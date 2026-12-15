@@ -61,3 +61,20 @@ matching key paths on stderr.
 File data defaults to stdin and stdout. Use `-` for a standard stream.
 Only one input can use stdin. Named outputs are published on success and
 never overwrite existing files. Discard partial stdout on a nonzero exit.
+
+## Conformance and benchmarks
+
+`cargo test --locked` checks the [independent reference vectors](vectors/README.md),
+including rejection cases. The test suite also exercises generated inputs,
+short and interrupted I/O, and both decryption paths.
+
+Run `cargo bench --locked --bench protocol` on macOS or Linux with
+`/usr/bin/time` (GNU time on Linux). It compares one and four Rayon workers
+at 1 KiB, 1 MiB and 64 MiB. Each row reports mean latency after one warmup,
+payload throughput, and peak resident memory for a single operation in a
+separate process. Key unlocking, including Argon2id, has its own row.
+
+Signing, verification and single-recipient encryption read synthetic bytes.
+Both decryption paths read the same temporary file. The stream path also
+spools the ciphertext. Output goes to a sink. Allow about 128 MiB of
+temporary space for the largest case.

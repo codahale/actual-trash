@@ -16,3 +16,10 @@ tempfile = "3"
 unicode-normalization = "=0.1.26"
 verified-garbage = "=0.1.1"
 zeroize = "1"
+
+[dev-dependencies]
+fastrand = "2"
+
+[[bench]]
+name = "protocol"
+harness = false

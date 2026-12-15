@@ -331,7 +331,7 @@ pub fn decrypt_seekable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::ENCRYPTION;
+    use crate::vectors::{ENCRYPTION, REJECT};
 
     #[test]
     fn valid_gcm_tag_still_requires_a_valid_sender_signature() {
@@ -339,24 +339,30 @@ mod tests {
         let receiver = SecretKey::from_seed(&vector.bytes("recipient_0")).unwrap();
         let sender = SecretKey::from_seed(&vector.bytes("sender")).unwrap();
         let mut message = vector.bytes::<{ FIXED + 2 * BLOCK }>("header").to_vec();
-        let mut invalid = [0; SIGNATURE_SIZE];
-        let tag = AesGcm::new(&vector.bytes::<32>("a"))
+        let trailer = REJECT.bytes::<TRAILER>("trailer");
+        message.extend_from_slice(&trailer);
+        // Confirm that only the ML-DSA context is wrong.
+        let (sig, tag) = trailer.split_at(SIGNATURE_SIZE);
+        let mut sig: [u8; SIGNATURE_SIZE] = sig.try_into().unwrap();
+        let d = vector.bytes::<64>("d");
+        AesGcm::new(&vector.bytes::<32>("a"))
             .unwrap()
-            .encrypt_in_place(NONCE, &vector.bytes::<64>("d"), &mut invalid)
+            .decrypt_in_place(NONCE, &d, &mut sig, tag.try_into().unwrap())
             .unwrap();
-        message.extend_from_slice(&invalid);
-        message.extend_from_slice(&tag);
-        let mut output = Vec::new();
-        assert!(matches!(
-            decrypt(
-                &[receiver],
-                &[sender.public_key()],
-                message.as_slice(),
-                &mut output
-            ),
-            Err(Error::InvalidMessage)
-        ));
-        assert!(output.is_empty());
+        let pk = sender.public_key();
+        let ctx = [b"actual-trash-v1 detached-sig".as_slice(), &pk.hash()].concat();
+        pk.vk.verify(&d, &ctx, &sig).unwrap();
+        reject(&[receiver], &[pk], &message);
+    }
+
+    fn reject(keys: &[SecretKey], senders: &[PublicKey], msg: &[u8]) {
+        let mut out = Vec::new();
+        let result = decrypt(keys, senders, msg, &mut out);
+        assert!(matches!(result, Err(Error::InvalidMessage)));
+        assert!(out.is_empty());
+        let result = decrypt_seekable(keys, senders, io::Cursor::new(msg), &mut out);
+        assert!(matches!(result, Err(Error::InvalidMessage)));
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -431,6 +437,20 @@ mod tests {
             assert_eq!(result.sender, senders[1]);
             assert_eq!(result.recipient, identities[1].public_key());
             assert_eq!(output, file);
+
+            output.clear();
+            let result = decrypt_seekable(
+                &identities[..1],
+                &senders,
+                io::Cursor::new(&msg),
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(result.sender, senders[1]);
+            assert_eq!(result.recipient, identities[0].public_key());
+            assert_eq!(output, file);
+            reject(&identities, &senders[..1], &msg);
+            reject(&[sender], &senders, &msg);
         }
     }
 }

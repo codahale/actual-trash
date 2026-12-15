@@ -1,6 +1,7 @@
 //! Values computed outside the crate. See vectors/README.md.
 
 pub const KEYS: Vector = Vector(include_str!("../vectors/keys.txt"));
+pub const REJECT: Vector = Vector(include_str!("../vectors/reject.txt"));
 pub const DEM: Vector = Vector(include_str!("../vectors/dem.txt"));
 pub const SIGNATURES: [Vector; 5] = [
     Vector(include_str!("../vectors/sign-0.txt")),

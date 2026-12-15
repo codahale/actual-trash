@@ -48,21 +48,31 @@ pub fn verify<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::{KEYS, SIGNATURES};
+    use crate::vectors::{ENCRYPTION, KEYS, REJECT, SIGNATURES};
 
     #[test]
     fn detached_vectors() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
         let ctx = context(&pk);
+        let other = SecretKey::from_seed(&ENCRYPTION[0].bytes("recipient_0")).unwrap();
+        let signers = [other.public_key(), pk.clone(), pk.clone()];
         for vector in SIGNATURES {
             let sig = vector.sign(&key, &ctx);
             assert_eq!(sig, vector.bytes("signature"));
-            assert_eq!(
-                verify(std::slice::from_ref(&pk), &vector.file()[..], &sig).unwrap(),
-                &pk
-            );
+            let file = vector.file();
+            let matched = verify(&signers, file.as_slice(), &sig).unwrap();
+            assert!(std::ptr::eq(matched, &signers[1]));
+            assert!(matches!(
+                verify(&signers[..1], file.as_slice(), &sig),
+                Err(Error::InvalidSignature)
+            ));
         }
+        let wrong_context = REJECT.bytes::<SIGNATURE_SIZE>("signature");
+        assert!(matches!(
+            verify(&signers, std::io::empty(), &wrong_context),
+            Err(Error::InvalidSignature)
+        ));
     }
 
     #[test]
