@@ -16,6 +16,23 @@ pub(crate) fn leaf(segment: &[u8]) -> [u8; 64] {
     h.finalize()
 }
 
+fn read_batch(input: &mut impl Read, buffer: &mut Vec<u8>, capacity: usize) -> io::Result<usize> {
+    // Probe one byte past a segment before committing to a full batch.
+    // Reuse the reservation on subsequent reads.
+    let probe = SEGMENT_SIZE + 1;
+    if capacity <= probe || buffer.capacity() - buffer.len() >= capacity {
+        return input.take(capacity as u64).read_to_end(buffer);
+    }
+    let n = input.take(probe as u64).read_to_end(buffer)?;
+    if n < probe {
+        return Ok(n);
+    }
+    // Avoid geometric growth past the batch size at the EOF check.
+    let remaining = capacity - n;
+    buffer.reserve_exact(remaining);
+    Ok(n + input.take(remaining as u64).read_to_end(buffer)?)
+}
+
 // Reserve the final trailer.len() bytes, even when EOF falls exactly on
 // a segment boundary. Only a complete batch or EOF ends a read.
 pub(crate) fn batches(
@@ -23,14 +40,14 @@ pub(crate) fn batches(
     trailer: &mut [u8],
     mut process: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
-    let capacity = (rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE) as u64;
+    let capacity = rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE;
     let mut buffer = Zeroizing::new(Vec::new());
     let mut total = 0u64;
     input.read_exact(trailer)?;
     loop {
         buffer.clear();
         buffer.extend_from_slice(trailer);
-        let n = input.by_ref().take(capacity).read_to_end(&mut buffer)?;
+        let n = read_batch(&mut input, &mut buffer, capacity)?;
         if n == 0 {
             break;
         }
@@ -38,7 +55,7 @@ pub(crate) fn batches(
         trailer.copy_from_slice(tail);
         process(total / SEGMENT_SIZE as u64, body)?;
         total = total.checked_add(n as u64).ok_or(Error::InvalidLength)?;
-        if n as u64 != capacity {
+        if n != capacity {
             break;
         }
     }
@@ -84,6 +101,22 @@ pub(crate) fn digest(prefix: &[u8], input: impl Read) -> Result<[u8; 64], Error>
 mod tests {
     use super::*;
     use crate::vectors::SIGNATURES;
+
+    #[test]
+    fn staged_batch_reservation() {
+        let capacity = 4 * SEGMENT_SIZE;
+        for n in [1024, SEGMENT_SIZE, SEGMENT_SIZE + 1, capacity] {
+            let mut input = io::repeat(1).take(n as u64);
+            let mut buffer = Vec::new();
+            assert_eq!(read_batch(&mut input, &mut buffer, capacity).unwrap(), n);
+            assert_eq!(buffer.len(), n);
+            if n <= SEGMENT_SIZE {
+                assert!(buffer.capacity() < capacity);
+            } else {
+                assert_eq!(buffer.capacity(), capacity);
+            }
+        }
+    }
 
     #[test]
     fn digest_vectors() {
