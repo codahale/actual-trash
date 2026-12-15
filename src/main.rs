@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 
-use actual_trash::{PreparedPassphrase, PublicKey, SIGNATURE_SIZE, SecretKey};
+use actual_trash::{Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey};
 use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     version,
     about = "Encrypt and sign files with Actual Trash v1 (experimental)",
-    after_help = "Use - for stdin or stdout. Supply already prepared passphrases. Unicode OpaqueString enforcement is pending."
+    after_help = "Use - for stdin or stdout."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -118,7 +118,7 @@ impl Output {
 #[derive(Args)]
 struct Password {
     /// Read the first line for all keys, or prompt per key if omitted.
-    /// Passphrases must already be prepared. No Unicode normalization is applied.
+    /// Passphrases are normalized to Unicode 18.0.0 NFC.
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
 }
@@ -162,24 +162,25 @@ impl Inputs {
             .collect()
     }
 
-    fn password(&mut self, source: &Password, prompt: &str) -> Result<Zeroizing<String>> {
-        let Some(path) = &source.passphrase_file else {
-            return Ok(Zeroizing::new(rpassword::prompt_password(prompt)?));
+    fn password(&mut self, source: &Password, prompt: &str) -> Result<Passphrase> {
+        let text = if let Some(path) = &source.passphrase_file {
+            let mut text = Zeroizing::new(String::new());
+            BufReader::new(self.open(path)?).read_line(&mut text)?;
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            if text.ends_with('\r') {
+                text.pop();
+            }
+            text
+        } else {
+            Zeroizing::new(rpassword::prompt_password(prompt)?)
         };
-        let mut text = Zeroizing::new(String::new());
-        BufReader::new(self.open(path)?).read_line(&mut text)?;
-        if text.ends_with('\n') {
-            text.pop();
-        }
-        if text.ends_with('\r') {
-            text.pop();
-        }
-        Ok(text)
+        Ok(Passphrase::new(&text)?)
     }
 
-    fn unlock(&mut self, path: &Path, passphrase: &str) -> Result<SecretKey> {
-        let prepared = PreparedPassphrase::assume_prepared(passphrase)?;
-        Ok(SecretKey::decrypt(&self.bytes(path, 87)?, prepared)?)
+    fn unlock(&mut self, path: &Path, passphrase: &Passphrase) -> Result<SecretKey> {
+        Ok(SecretKey::decrypt(&self.bytes(path, 87)?, passphrase)?)
     }
 
     fn signer(&mut self, signer: &Signer) -> Result<SecretKey> {
@@ -213,7 +214,7 @@ fn run(command: Command) -> Result<()> {
             {
                 return Err("passphrases differ".into());
             }
-            let key = SecretKey::generate()?.encrypt(PreparedPassphrase::assume_prepared(&pw)?)?;
+            let key = SecretKey::generate()?.encrypt(&pw)?;
             output.write(|out| Ok(writeln!(out, "{key}")?))
         }
         Command::PublicKey { signer, output } => {

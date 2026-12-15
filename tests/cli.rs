@@ -29,7 +29,7 @@ fn run(dir: &Path, args: &[&str], stdin: &[u8], success: bool) -> Output {
 fn commands_files_pipes_and_atomic_outputs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    fs::write(dir.join("pw"), b"sample\r\nignored\n").unwrap();
+    fs::write(dir.join("pw"), "cafe\u{301}\r\nignored\n").unwrap();
     for id in ["alice", "bob"] {
         run(
             dir,
@@ -48,7 +48,7 @@ fn commands_files_pipes_and_atomic_outputs() {
                 "-o",
                 &format!("{id}.pub"),
             ],
-            b"sample",
+            "café".as_bytes(),
             true,
         );
     }

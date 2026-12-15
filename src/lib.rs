@@ -9,7 +9,7 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use keys::{PreparedPassphrase, PublicKey, SecretKey};
+pub use keys::{Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify};
 pub use signcryption::{Identities, decrypt, decrypt_seekable, encrypt};
 

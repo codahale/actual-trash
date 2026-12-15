@@ -6,7 +6,7 @@ Lengths use big-endian u64. Files of length `n` have byte `i % 251` at each
 zero-based offset `i`.
 
 - `keys.txt` gives the seed and resulting public and encrypted keys. The
-  passphrase is already prepared.
+  passphrase is already in NFC.
 - `sign-<n>.txt` uses that seed, the indicated file length in decimal and the
   supplied ML-DSA randomness. Each vector includes all leaf hashes, the root
   digest and the full detached signature.

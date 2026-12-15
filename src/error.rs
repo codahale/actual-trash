@@ -19,7 +19,7 @@ impl fmt::Display for Error {
             Self::InvalidMessage => f.write_str("message rejected"),
             Self::InvalidRecipients => f.write_str("expected 1 to 1024 distinct recipient keys"),
             Self::InvalidKey => f.write_str("invalid key"),
-            Self::InvalidPassphrase => f.write_str("invalid prepared passphrase"),
+            Self::InvalidPassphrase => f.write_str("invalid passphrase"),
             Self::InvalidLength => f.write_str("invalid payload length"),
             Self::InvalidSignature => f.write_str("invalid signature"),
             Self::Randomness => f.write_str("operating system randomness unavailable"),

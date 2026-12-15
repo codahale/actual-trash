@@ -1,4 +1,5 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use unicode_normalization::UnicodeNormalization;
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
     hashes::sha512::Sha512,
@@ -97,17 +98,13 @@ impl SecretKey {
     }
 
     /// Encrypt the seed in at-rest format 1, using a fresh salt.
-    pub fn encrypt(&self, passphrase: PreparedPassphrase<'_>) -> Result<String, Error> {
+    pub fn encrypt(&self, passphrase: &Passphrase) -> Result<String, Error> {
         let mut salt = [0; 16];
         getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
         self.encrypt_with_salt(passphrase, &salt)
     }
 
-    fn encrypt_with_salt(
-        &self,
-        passphrase: PreparedPassphrase<'_>,
-        salt: &[u8; 16],
-    ) -> Result<String, Error> {
+    fn encrypt_with_salt(&self, passphrase: &Passphrase, salt: &[u8; 16]) -> Result<String, Error> {
         let cipher = passphrase.cipher(salt)?;
         let mut bytes = Zeroizing::new([0; 64]);
         bytes[..16].copy_from_slice(salt);
@@ -120,7 +117,7 @@ impl SecretKey {
     }
 
     /// Authenticate the stored seed before deriving either private key.
-    pub fn decrypt(encoded: &[u8], passphrase: PreparedPassphrase<'_>) -> Result<Self, Error> {
+    pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<64>(encoded)?;
         let cipher = passphrase.cipher(bytes[..16].try_into().unwrap())?;
         let mut seed = Zeroizing::new([0; 32]);
@@ -132,21 +129,22 @@ impl SecretKey {
     }
 }
 
-/// UTF-8 output of the OpaqueString enforcement step in §4.3.
-#[derive(Clone, Copy)]
-pub struct PreparedPassphrase<'a>(&'a str);
+const _: () = assert!(matches!(unicode_normalization::UNICODE_VERSION, (18, 0, 0)));
 
-impl<'a> PreparedPassphrase<'a> {
-    /// The caller must already have enforced OpaqueString. The draft has
-    /// yet to select its Unicode version, so no normalization happens here.
-    pub fn assume_prepared(text: &'a str) -> Result<Self, Error> {
+/// A passphrase normalized to Unicode 18.0.0 NFC for at-rest format 1.
+#[derive(PartialEq, Eq)]
+pub struct Passphrase(Zeroizing<String>);
+
+impl Passphrase {
+    /// Reject empty passphrases and an initial byte-order mark.
+    pub fn new(text: &str) -> Result<Self, Error> {
         if text.is_empty() || text.starts_with('\u{feff}') {
             return Err(Error::InvalidPassphrase);
         }
-        Ok(Self(text))
+        Ok(Self(Zeroizing::new(text.nfc().collect())))
     }
 
-    fn cipher(self, salt: &[u8; 16]) -> Result<AesGcm, Error> {
+    fn cipher(&self, salt: &[u8; 16]) -> Result<AesGcm, Error> {
         let params = argon2::Params {
             variant: argon2::Variant::Argon2id,
             iterations: 3,
@@ -172,15 +170,25 @@ mod tests {
     use crate::vectors::KEYS;
 
     #[test]
+    fn passphrase_nfc() {
+        let pw = Passphrase::new("cafe\u{301}").unwrap();
+        assert_eq!(pw.0.as_str(), "café");
+        assert!(pw == Passphrase::new("café").unwrap());
+
+        let unchanged = " A\u{a0}ﬁ\u{378} ";
+        assert_eq!(Passphrase::new(unchanged).unwrap().0.as_str(), unchanged);
+    }
+
+    #[test]
     fn key_vector() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
         assert_eq!(key.public_key(), pk);
         assert_eq!(pk.encode(), KEYS.field("public"));
-        let pw = PreparedPassphrase::assume_prepared(KEYS.field("passphrase")).unwrap();
-        let stored = key.encrypt_with_salt(pw, &KEYS.bytes("salt")).unwrap();
+        let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
+        let stored = key.encrypt_with_salt(&pw, &KEYS.bytes("salt")).unwrap();
         assert_eq!(stored, KEYS.field("stored"));
-        let restored = SecretKey::decrypt(stored.as_bytes(), pw).unwrap();
+        let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
         assert_eq!(*restored.seed, *key.seed);
         assert_eq!(restored.public_key(), pk);
     }
@@ -218,11 +226,11 @@ mod tests {
 
     #[test]
     fn stored_key_rejection() {
-        let pw = PreparedPassphrase::assume_prepared(KEYS.field("passphrase")).unwrap();
-        let wrong = PreparedPassphrase::assume_prepared("different").unwrap();
+        let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
+        let wrong = Passphrase::new("different").unwrap();
         let stored = KEYS.field("stored").as_bytes();
         assert!(matches!(
-            SecretKey::decrypt(stored, wrong),
+            SecretKey::decrypt(stored, &wrong),
             Err(Error::InvalidKey)
         ));
         for index in [0, 16, 48] {
@@ -230,11 +238,11 @@ mod tests {
             bytes[index] ^= 1;
             let encoded = URL_SAFE_NO_PAD.encode(bytes);
             assert!(matches!(
-                SecretKey::decrypt(encoded.as_bytes(), pw),
+                SecretKey::decrypt(encoded.as_bytes(), &pw),
                 Err(Error::InvalidKey)
             ));
         }
-        assert!(PreparedPassphrase::assume_prepared("").is_err());
-        assert!(PreparedPassphrase::assume_prepared("\u{feff}sample").is_err());
+        assert!(Passphrase::new("").is_err());
+        assert!(Passphrase::new("\u{feff}sample").is_err());
     }
 }

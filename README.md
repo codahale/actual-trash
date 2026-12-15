@@ -24,10 +24,14 @@ actual-trash public-key -i bob.key -o bob.pub
 Keep the encrypted `.key` files private. Check the provenance of a public
 key before accepting it as a sender or using it as a recipient.
 
-**Passphrase preparation is pending.** The CLI takes already prepared UTF-8
-and applies no Unicode normalization. Use the same bytes each time. Passphrases
-are prompted for on the terminal. For automation, `--passphrase-file PATH`
+Actual Trash normalizes passphrases to Unicode 18.0.0 NFC. For example,
+`é` and `e` followed by a combining acute accent are equivalent. Case and
+leading and trailing spaces matter. The CLI prompts on the terminal.
+For automation, `--passphrase-file PATH`
 reads the first line and uses it for all secret keys in that invocation.
+
+Earlier builds used the original UTF-8 bytes. Keys created with a passphrase
+whose bytes change under NFC require the earlier build to unlock.
 
 ## Sign and encrypt
 

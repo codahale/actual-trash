@@ -1,8 +1,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 use actual_trash::{
-    Error, PreparedPassphrase, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_seekable,
-    encrypt, verify,
+    Error, Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_seekable, encrypt,
+    verify,
 };
 
 #[test]
@@ -16,12 +16,13 @@ fn generated_key_round_trip() {
         pk
     );
 
-    let passphrase = PreparedPassphrase::assume_prepared("café").unwrap();
-    let first = key.encrypt(passphrase).unwrap();
-    let second = key.encrypt(passphrase).unwrap();
+    let passphrase = Passphrase::new("café").unwrap();
+    let first = key.encrypt(&passphrase).unwrap();
+    let second = key.encrypt(&passphrase).unwrap();
     assert_eq!(first.len(), 86);
     assert_ne!(first, second);
-    let restored = SecretKey::decrypt(format!("{first}\n").as_bytes(), passphrase).unwrap();
+    let equivalent = Passphrase::new("cafe\u{301}").unwrap();
+    let restored = SecretKey::decrypt(format!("{first}\n").as_bytes(), &equivalent).unwrap();
     assert_eq!(restored.public_key(), pk);
     let file = b"some contents".as_slice();
     let sig = restored.sign(file).unwrap();

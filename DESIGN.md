@@ -83,7 +83,7 @@ Authenticity assumes an honest sender key. Consistency allows any well-formed ke
 | Hash | SHA-512 | [FIPS180-4] |
 | KDF | HKDF-SHA-512 | [RFC5869] |
 | Passphrase KDF | Argon2id, version 0x13 | [RFC9106] |
-| Passphrase enforcement | PRECIS OpaqueString profile, enforcement | [RFC8265], [RFC8264] |
+| Passphrase normalization | Unicode 18.0.0 Normalization Form C (NFC) | [UAX15] |
 | Text encoding of keys | URL-safe base64, unpadded | [RFC4648] §5 |
 | Randomness | The operating system's RBG | [SP800-90A] |
 
@@ -95,7 +95,6 @@ The fixed GCM nonce and initial CTR counter require a fresh key for each GCM enc
 
 ```
 NAME         = "actual-trash"
-UNICODE      = Unicode version for OpaqueString (§4.3)
 PROTO        = NAME ‖ "-v1"
 VERSION      = 0x01
 MAX_BLOCKS   = 1024
@@ -110,7 +109,7 @@ K(purpose)   = NAME  ‖ " " ‖ purpose ; key labels (version-independent, §4)
 pkh(pk)      = SHA-512(pk)           ; pk = ek ‖ vk
 ```
 
-`UNICODE` remains to be fixed for v1. Quoted strings in cryptographic expressions denote ASCII bytes.
+Quoted strings in cryptographic expressions denote ASCII bytes.
 
 - `|x|` is the length of `x` in bytes. In particular, `|msg|` is the total length of a message and `|body|` the length of its plaintext.
 - `u8`, `u16`, `u64`, `u96` and `u128` are big-endian unsigned integers.
@@ -190,13 +189,13 @@ At-rest format 1 protects the seed locally and is versioned independently of the
 
 ```
 salt ← RBG(16)
-kw   = Argon2id(password=OpaqueString(passphrase) as UTF-8, salt, ARGON2)
+kw   = Argon2id(password=UTF-8(NFC(passphrase)), salt, ARGON2)
 encrypted_secret_key = salt ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad="", seed)   ; 16 + 32 + 16 = 64 bytes
 ```
 
 **Passphrase.** For file or stdin input, the passphrase consists of the bytes before the first LF or the entire input if there is no LF. One trailing CR, if present, is excluded. The result MUST be valid UTF-8 without an initial byte-order mark (EF BB BF).
 
-`OpaqueString` is the enforcement operation in [RFC8265, §4.2] and [RFC8264]. The `UNICODE` version (§3.1) applies to the PRECIS derived properties, space mapping and NFC. Enforcement failure or an empty result invalidates the passphrase.
+Both encryption and decryption MUST normalize the passphrase to NFC using Unicode 18.0.0 [UAX15], reject an empty result and use its UTF-8 encoding as the Argon2id password. Code points unassigned in Unicode 18.0.0 retain their unassigned normalization properties. No other mapping, trimming or case folding applies.
 
 **Stored key.** Each encryption uses a fresh salt. GCM authentication failure rejects the key. The encoding is exactly 86 characters of unpadded URL-safe base64 under the canonical encoding and file framing rules of §4.2. Format 1 has no version marker. A later format MUST differ in encoded length or start with a character outside the URL-safe base64 alphabet.
 
@@ -364,8 +363,7 @@ Keys use version-independent `K` labels (§4). Accepting older versions exposes 
 - **[RFC4648]** S. Josefsson. *The Base16, Base32, and Base64 Data Encodings*. RFC 4648, October 2006. https://www.rfc-editor.org/rfc/rfc4648
 - **[RFC5869]** H. Krawczyk, P. Eronen. *HMAC-based Extract-and-Expand Key Derivation Function (HKDF)*. RFC 5869, May 2010. https://www.rfc-editor.org/rfc/rfc5869
 - **[RFC8174]** B. Leiba. *Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words*. BCP 14, RFC 8174, May 2017. https://www.rfc-editor.org/rfc/rfc8174
-- **[RFC8264]** P. Saint-Andre, M. Blanchet. *PRECIS Framework: Preparation, Enforcement, and Comparison of Internationalized Strings in Application Protocols*. RFC 8264, October 2017. https://www.rfc-editor.org/rfc/rfc8264
-- **[RFC8265]** P. Saint-Andre, A. Melnikov. *Preparation, Enforcement, and Comparison of Internationalized Strings Representing Usernames and Passwords*. RFC 8265, October 2017. https://www.rfc-editor.org/rfc/rfc8265
+- **[UAX15]** Unicode Consortium. *Unicode Normalization Forms*. Unicode Standard Annex #15, revision 58, Unicode 18.0.0. https://www.unicode.org/reports/tr15/tr15-58.html
 - **[RFC9106]** A. Biryukov, D. Dinu, D. Khovratovich, S. Josefsson. *Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications*. RFC 9106, September 2021. https://www.rfc-editor.org/rfc/rfc9106
 - **[CNSA2]** NSA. *Announcing the Commercial National Security Algorithm Suite 2.0*. Cybersecurity Advisory PP-22-1338, Ver. 1.0, September 2022. https://media.defense.gov/2025/May/30/2003728741/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS.PDF
 - **[RFC9771]** *Properties of Authenticated Encryption with Associated Data (AEAD) Algorithms*. RFC 9771, 2025. https://www.rfc-editor.org/rfc/rfc9771.html#section-4.3
