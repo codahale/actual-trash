@@ -1,0 +1,92 @@
+//! Detached signatures (§6.3–6.4).
+use std::io::Read;
+
+use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
+
+use crate::{Error, PublicKey, SecretKey, digest::digest};
+
+pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
+
+fn context(pk: &PublicKey) -> [u8; 92] {
+    let label = b"actual-trash-v1 detached-sig";
+    let mut ctx = [0; 92];
+    ctx[..label.len()].copy_from_slice(label);
+    ctx[label.len()..].copy_from_slice(&pk.hash());
+    ctx
+}
+
+impl SecretKey {
+    /// Sign the complete file with hedged ML-DSA-87.
+    pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
+        let d = digest(b"", file)?;
+        self.sk
+            .sign(&d, &context(&self.public_key()))
+            .map_err(|err| match err {
+                MlDsaError::Randomness => Error::Randomness,
+                _ => Error::Cryptography,
+            })
+    }
+}
+
+/// Read the file once and return the first acceptable key that verifies it.
+pub fn verify<'a>(
+    signers: &'a [PublicKey],
+    file: impl Read,
+    signature: &[u8],
+) -> Result<&'a PublicKey, Error> {
+    if signers.is_empty() {
+        return Err(Error::InvalidKey);
+    }
+    let signature = signature.try_into().map_err(|_| Error::InvalidSignature)?;
+    let d = digest(b"", file)?;
+    signers
+        .iter()
+        .find(|pk| pk.vk.verify(&d, &context(pk), signature).is_ok())
+        .ok_or(Error::InvalidSignature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vectors::{KEYS, SIGNATURES};
+    use verified_garbage::hashes::sha3::Shake256;
+
+    #[test]
+    fn detached_vectors() {
+        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
+        let pk = key.public_key();
+        let ctx = context(&pk);
+        // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
+        let mut tr = [0; 64];
+        Shake256::digest(pk.vk.as_bytes(), &mut tr);
+        for vector in SIGNATURES {
+            let mut h = Shake256::new();
+            h.update(&tr);
+            h.update(&[0, ctx.len() as u8]);
+            h.update(&ctx);
+            h.update(&vector.bytes::<64>("d"));
+            let mut mu = [0; 64];
+            h.finalize(&mut mu);
+            let sig = key.sk.sign_mu(&mu, &vector.bytes("rnd")).unwrap();
+            assert_eq!(sig, vector.bytes("signature"));
+            assert_eq!(
+                verify(std::slice::from_ref(&pk), &vector.file()[..], &sig).unwrap(),
+                &pk
+            );
+        }
+    }
+
+    #[test]
+    fn binds_both_key_components_and_context() {
+        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
+        let pk = key.public_key();
+        let mut other = SecretKey::from_seed(&[42; 32]).unwrap().public_key();
+        other.vk = pk.vk.clone();
+        let file = b"example".as_slice();
+        let sig = key.sign(file).unwrap();
+        assert!(verify(&[other], file, &sig).is_err());
+        let d = digest(b"", file).unwrap();
+        let sig = key.sk.sign(&d, b"actual-trash-v1 signcryption").unwrap();
+        assert!(verify(&[pk], file, &sig).is_err());
+    }
+}
