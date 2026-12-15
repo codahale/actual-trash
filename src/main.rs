@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    fmt::Display,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -91,6 +92,39 @@ enum Command {
     },
 }
 
+impl Command {
+    fn inputs(&self) -> Vec<&PathBuf> {
+        match self {
+            Self::Keygen { password, .. } => password.passphrase_file.iter().collect(),
+            Self::PublicKey { signer, .. } => signer.inputs().collect(),
+            Self::Encrypt {
+                signer,
+                recipient,
+                input,
+                ..
+            } => signer.inputs().chain(recipient).chain([input]).collect(),
+            Self::Decrypt {
+                identity,
+                sender,
+                password,
+                input,
+                ..
+            } => identity
+                .iter()
+                .chain(sender)
+                .chain(&password.passphrase_file)
+                .chain([input])
+                .collect(),
+            Self::Sign { signer, input, .. } => signer.inputs().chain([input]).collect(),
+            Self::Verify {
+                signer,
+                signature,
+                input,
+            } => signer.iter().chain([signature, input]).collect(),
+        }
+    }
+}
+
 #[derive(Args)]
 struct Output {
     /// Write to a new file. Existing files are never replaced.
@@ -108,7 +142,8 @@ impl Output {
         } else {
             let mut tmp = NamedTempFile::new_in(self.output.parent().unwrap_or(Path::new(".")))?;
             let result = f(tmp.as_file_mut())?;
-            tmp.as_file_mut().flush()?;
+            // Surface deferred write errors before publishing the file.
+            tmp.as_file().sync_data()?;
             tmp.persist_noclobber(&self.output)?;
             Ok(result)
         }
@@ -132,6 +167,16 @@ struct Signer {
     password: Password,
 }
 
+impl Signer {
+    fn inputs(&self) -> impl Iterator<Item = &PathBuf> {
+        [&self.identity]
+            .into_iter()
+            .chain(&self.password.passphrase_file)
+    }
+}
+
+const STDIN_CONFLICT: &str = "only one input can use stdin";
+
 #[derive(Default)]
 struct Inputs {
     used_stdin: bool,
@@ -143,7 +188,7 @@ impl Inputs {
             return Ok(Box::new(File::open(path)?));
         }
         if self.used_stdin {
-            return Err("only one input can use stdin".into());
+            return Err(STDIN_CONFLICT.into());
         }
         self.used_stdin = true;
         Ok(Box::new(io::stdin().lock()))
@@ -204,7 +249,22 @@ impl Inputs {
     }
 }
 
+/// Print a message, ignoring failure. The exit status reports the outcome.
+fn diagnostic(message: impl Display) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
 fn run(command: Command) -> Result<()> {
+    let stdin = Path::new("-");
+    if command
+        .inputs()
+        .iter()
+        .filter(|path| **path == stdin)
+        .count()
+        > 1
+    {
+        return Err(STDIN_CONFLICT.into());
+    }
     let mut inputs = Inputs::default();
     match command {
         Command::Keygen { password, output } => {
@@ -266,7 +326,10 @@ fn run(command: Command) -> Result<()> {
                 .iter()
                 .position(|key| key.public_key() == matched.recipient)
                 .unwrap();
-            eprintln!("Authenticated {:?} for {:?}", sender[from], identity[to]);
+            diagnostic(format_args!(
+                "Authenticated {:?} for {:?}",
+                sender[from], identity[to]
+            ));
             Ok(())
         }
         Command::Sign {
@@ -289,7 +352,7 @@ fn run(command: Command) -> Result<()> {
                 .iter()
                 .position(|candidate| candidate == pk)
                 .unwrap();
-            eprintln!("Verified signature from {:?}", signer[index]);
+            diagnostic(format_args!("Verified signature from {:?}", signer[index]));
             Ok(())
         }
     }
@@ -299,7 +362,7 @@ fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("actual-trash: {err}");
+            diagnostic(format_args!("actual-trash: {err}"));
             ExitCode::FAILURE
         }
     }

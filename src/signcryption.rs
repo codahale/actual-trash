@@ -126,6 +126,8 @@ pub fn encrypt(
     drop(z);
     output.write_all(&header)?;
     let dem = Dem::new(keys[64..96].try_into().unwrap());
+    // One excess byte is enough for the DEM to reject an oversized body.
+    let body = body.take(MAX_LENGTH + 1);
     let (d, _) = transcript(&header, body, &mut [], Some(&dem), |chunk, _| {
         output.write_all(chunk)
     })?;

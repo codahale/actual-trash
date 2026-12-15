@@ -3,6 +3,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    thread,
 };
 
 fn run(dir: &Path, args: &[&str], stdin: &[u8], success: bool) -> Output {
@@ -14,8 +15,12 @@ fn run(dir: &Path, args: &[&str], stdin: &[u8], success: bool) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
-    let result = child.wait_with_output().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    // Drain the output while writing so neither process blocks on a full pipe.
+    let result = thread::scope(|s| {
+        s.spawn(move || pipe.write_all(stdin).unwrap());
+        child.wait_with_output().unwrap()
+    });
     assert_eq!(
         result.status.success(),
         success,
@@ -127,4 +132,115 @@ fn rejects_empty_bom_and_invalid_utf8_passphrases() {
         let result = run(tmp.path(), &["keygen", "--passphrase-file", "-"], pw, false);
         assert!(result.stdout.is_empty());
     }
+}
+
+fn keypair(dir: &Path) {
+    fs::write(dir.join("pw"), "password").unwrap();
+    for args in [
+        ["keygen", "--passphrase-file", "pw", "-o", "key"].as_slice(),
+        &[
+            "public-key",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "pub",
+        ],
+    ] {
+        run(dir, args, b"", true);
+    }
+}
+
+const ENCRYPT: [&str; 7] = [
+    "encrypt",
+    "-i",
+    "key",
+    "--passphrase-file",
+    "pw",
+    "-r",
+    "pub",
+];
+const DECRYPT: [&str; 7] = [
+    "decrypt",
+    "-i",
+    "key",
+    "--passphrase-file",
+    "pw",
+    "-s",
+    "pub",
+];
+
+#[test]
+fn pipes_larger_than_a_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let body = vec![7; 9 << 20];
+    let enc = run(dir, &ENCRYPT, &body, true);
+    let dec = run(dir, &DECRYPT, &enc.stdout, true);
+    assert!(dec.stdout == body);
+}
+
+#[test]
+fn rejects_stdin_conflicts_before_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    // No named file exists and stdin is empty, so reading any input first
+    // would report a different error.
+    for args in [
+        ["public-key", "-i", "-", "--passphrase-file", "-"].as_slice(),
+        &["encrypt", "-i", "key", "-r", "-", "-r", "-", "body"],
+        &[
+            "encrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "-",
+            "-r",
+            "pub",
+        ],
+        &["decrypt", "-i", "-", "-s", "pub"],
+        &["decrypt", "-i", "key", "-s", "-", "-"],
+        &["sign", "-i", "key", "--passphrase-file", "-"],
+        &["verify", "-s", "pub", "-S", "-"],
+    ] {
+        let result = run(tmp.path(), args, b"", false);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr),
+            "actual-trash: only one input can use stdin\n",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn closed_stderr_does_not_change_the_exit_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    fs::write(dir.join("body"), b"contents").unwrap();
+    let enc = run(dir, &ENCRYPT, b"contents", true);
+    fs::write(dir.join("message"), &enc.stdout).unwrap();
+    let sign = ["sign", "-i", "key", "--passphrase-file", "pw", "-o", "sig"];
+    run(dir, &sign, b"contents", true);
+
+    let status = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Command::new(env!("CARGO_BIN_EXE_actual-trash"))
+            .current_dir(dir)
+            .args(args)
+            .stderr(writer)
+            .status()
+            .unwrap()
+            .code()
+    };
+    let decrypt = [DECRYPT.as_slice(), &["message", "-o", "out"]].concat();
+    assert_eq!(status(&decrypt), Some(0));
+    assert_eq!(fs::read(dir.join("out")).unwrap(), b"contents");
+    assert_eq!(
+        status(&["verify", "-s", "pub", "-S", "sig", "body"]),
+        Some(0)
+    );
+    assert_eq!(status(&["verify", "-s", "pub", "-S", "sig", "pw"]), Some(1));
 }
