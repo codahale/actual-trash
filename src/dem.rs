@@ -4,7 +4,7 @@ use zeroize::Zeroizing;
 
 use crate::{Error, SEGMENT_SIZE};
 
-const MAX_LENGTH: u64 = 1 << 48;
+pub(crate) const MAX_LENGTH: u64 = 1 << 48;
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
@@ -13,7 +13,7 @@ impl Dem {
         Self(Hkdf::new(None, key))
     }
 
-    fn segment_key(&self, index: u64) -> Zeroizing<[u8; 32]> {
+    pub(crate) fn segment_key(&self, index: u64) -> Zeroizing<[u8; 32]> {
         const LABEL: &[u8] = b"actual-trash-v1 segment";
         let mut info = [0; LABEL.len() + 8];
         info[..LABEL.len()].copy_from_slice(LABEL);
@@ -35,7 +35,8 @@ impl Dem {
         Ok(())
     }
 
-    pub(crate) fn apply(&self, body: &mut [u8]) -> Result<(), Error> {
+    #[cfg(test)]
+    fn apply(&self, body: &mut [u8]) -> Result<(), Error> {
         if body.len() as u64 > MAX_LENGTH {
             return Err(Error::InvalidLength);
         }

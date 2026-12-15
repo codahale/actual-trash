@@ -1,39 +1,83 @@
-//! Two-level SHA-512 digest (§3.1).
+//! Ordered batches for the two-level digest and payload transform (§3.1).
 use std::io::{self, Read};
 
+use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
+use zeroize::Zeroizing;
 
-use crate::SEGMENT_SIZE;
+use crate::{Error, SEGMENT_SIZE, dem::Dem};
 
-fn leaf(segment: &[u8]) -> [u8; 64] {
+const BATCH_SEGMENTS: usize = 8;
+
+pub(crate) fn leaf(segment: &[u8]) -> [u8; 64] {
     let mut h = Sha512::default();
     h.update(&[0]);
     h.update(segment);
     h.finalize()
 }
 
-pub(crate) fn digest(prefix: &[u8], mut input: impl Read) -> io::Result<[u8; 64]> {
-    let mut root = Sha512::default();
-    root.update(&[1]);
-    root.update(prefix);
-
-    // A short read need not end a segment. Only EOF can do that.
-    let mut segment = Vec::new();
+// Reserve the final trailer.len() bytes, even when EOF falls exactly on
+// a segment boundary. Only a complete batch or EOF ends a read.
+pub(crate) fn batches(
+    mut input: impl Read,
+    trailer: &mut [u8],
+    mut process: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+) -> Result<u64, Error> {
+    let capacity = (rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE) as u64;
+    let mut buffer = Zeroizing::new(Vec::new());
+    let mut total = 0u64;
+    input.read_exact(trailer)?;
     loop {
-        segment.clear();
-        let n = input
-            .by_ref()
-            .take(SEGMENT_SIZE as u64)
-            .read_to_end(&mut segment)?;
+        buffer.clear();
+        buffer.extend_from_slice(trailer);
+        let n = input.by_ref().take(capacity).read_to_end(&mut buffer)?;
         if n == 0 {
             break;
         }
-        root.update(&leaf(&segment));
-        if n < SEGMENT_SIZE {
+        let (body, tail) = buffer.split_at_mut(n);
+        trailer.copy_from_slice(tail);
+        process(total / SEGMENT_SIZE as u64, body)?;
+        total = total.checked_add(n as u64).ok_or(Error::InvalidLength)?;
+        if n as u64 != capacity {
             break;
         }
     }
-    Ok(root.finalize())
+    Ok(total)
+}
+
+pub(crate) fn transcript(
+    prefix: &[u8],
+    input: impl Read,
+    trailer: &mut [u8],
+    encrypt: Option<&Dem>,
+    mut emit: impl FnMut(&[u8], &[u8; 64]) -> io::Result<()>,
+) -> Result<([u8; 64], u64), Error> {
+    let mut root = Sha512::default();
+    root.update(&[1]);
+    root.update(prefix);
+    let length = batches(input, trailer, |base, bytes| {
+        let hashes: Vec<_> = bytes
+            .par_chunks_mut(SEGMENT_SIZE)
+            .enumerate()
+            .map(|(i, chunk)| {
+                if let Some(dem) = encrypt {
+                    dem.apply_segment(base + i as u64, chunk)?;
+                }
+                Ok(leaf(chunk))
+            })
+            .collect::<Result<_, Error>>()?;
+        for (chunk, hash) in bytes.chunks(SEGMENT_SIZE).zip(hashes) {
+            root.update(&hash);
+            emit(chunk, &hash)?;
+        }
+        Ok(())
+    })?;
+    Ok((root.finalize(), length))
+}
+
+pub(crate) fn digest(prefix: &[u8], input: impl Read) -> Result<[u8; 64], Error> {
+    let (d, _) = transcript(prefix, input, &mut [], None, |_, _| Ok(()))?;
+    Ok(d)
 }
 
 #[cfg(test)]

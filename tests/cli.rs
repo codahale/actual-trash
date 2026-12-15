@@ -1,0 +1,130 @@
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+fn run(dir: &Path, args: &[&str], stdin: &[u8], success: bool) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(
+        result.status.success(),
+        success,
+        "{args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result
+}
+
+#[test]
+fn commands_files_pipes_and_atomic_outputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("pw"), b"sample\r\nignored\n").unwrap();
+    for id in ["alice", "bob"] {
+        run(
+            dir,
+            &["keygen", "--passphrase-file", "pw", "-o", id],
+            b"",
+            true,
+        );
+        run(
+            dir,
+            &[
+                "public-key",
+                "-i",
+                id,
+                "--passphrase-file",
+                "-",
+                "-o",
+                &format!("{id}.pub"),
+            ],
+            b"sample",
+            true,
+        );
+    }
+    let body = b"contents\0\xff\n";
+    let enc = run(
+        dir,
+        &[
+            "encrypt",
+            "-i",
+            "alice",
+            "--passphrase-file",
+            "pw",
+            "-r",
+            "alice.pub",
+            "-r",
+            "bob.pub",
+        ],
+        body,
+        true,
+    );
+    let decrypt = [
+        "decrypt",
+        "-i",
+        "bob",
+        "--passphrase-file",
+        "pw",
+        "-s",
+        "alice.pub",
+    ];
+    let recovered = run(dir, &decrypt, &enc.stdout, true);
+    assert_eq!(recovered.stdout, body);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("alice.pub"));
+    fs::write(dir.join("message"), &enc.stdout).unwrap();
+    let mut file_args = decrypt.to_vec();
+    file_args.extend(["-i", "alice", "-s", "bob.pub", "message", "-o", "out"]);
+    run(dir, &file_args, b"", true);
+    assert_eq!(fs::read(dir.join("out")).unwrap(), body);
+    fs::write(dir.join("out"), b"keep").unwrap();
+    run(dir, &file_args, b"", false);
+    assert_eq!(fs::read(dir.join("out")).unwrap(), b"keep");
+
+    let mut invalid = enc.stdout;
+    *invalid.last_mut().unwrap() ^= 1;
+    let rejected = run(dir, &decrypt, &invalid, false);
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
+    let mut with_output = decrypt.to_vec();
+    with_output.extend(["-o", "rejected"]);
+    run(dir, &with_output, &invalid, false);
+    assert!(!dir.join("rejected").exists());
+
+    run(
+        dir,
+        &[
+            "sign",
+            "-i",
+            "alice",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "sig",
+        ],
+        body,
+        true,
+    );
+    let verify = ["verify", "-s", "bob.pub", "-s", "alice.pub", "-S", "sig"];
+    let ok = run(dir, &verify, body, true);
+    assert!(String::from_utf8_lossy(&ok.stderr).contains("alice.pub"));
+    run(dir, &verify, b"other", false);
+}
+
+#[test]
+fn rejects_empty_bom_and_invalid_utf8_passphrases() {
+    let tmp = tempfile::tempdir().unwrap();
+    for pw in [b"\n".as_slice(), b"\xef\xbb\xbfpass", b"\xff"] {
+        let result = run(tmp.path(), &["keygen", "--passphrase-file", "-"], pw, false);
+        assert!(result.stdout.is_empty());
+    }
+}

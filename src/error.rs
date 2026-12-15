@@ -3,6 +3,8 @@ use std::{fmt, io};
 #[derive(Debug)]
 pub enum Error {
     InvalidKey,
+    InvalidMessage,
+    InvalidRecipients,
     InvalidPassphrase,
     InvalidLength,
     InvalidSignature,
@@ -14,6 +16,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidMessage => f.write_str("message rejected"),
+            Self::InvalidRecipients => f.write_str("expected 1 to 1024 distinct recipient keys"),
             Self::InvalidKey => f.write_str("invalid key"),
             Self::InvalidPassphrase => f.write_str("invalid prepared passphrase"),
             Self::InvalidLength => f.write_str("invalid payload length"),

@@ -10,6 +10,14 @@ pub const SIGNATURES: [Vector; 5] = [
     Vector(include_str!("../vectors/sign-2097152.txt")),
 ];
 
+pub const ENCRYPTION: [Vector; 5] = [
+    Vector(include_str!("../vectors/encrypt-0.txt")),
+    Vector(include_str!("../vectors/encrypt-1048575.txt")),
+    Vector(include_str!("../vectors/encrypt-1048576.txt")),
+    Vector(include_str!("../vectors/encrypt-1048577.txt")),
+    Vector(include_str!("../vectors/encrypt-2097152.txt")),
+];
+
 pub struct Vector(&'static str);
 
 impl Vector {
@@ -26,6 +34,21 @@ impl Vector {
         let hex = self.field(name);
         assert_eq!(hex.len(), 2 * N);
         std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+    }
+
+    // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
+    pub fn sign(&self, key: &crate::SecretKey, ctx: &[u8]) -> [u8; crate::SIGNATURE_SIZE] {
+        use verified_garbage::hashes::sha3::Shake256;
+        let mut tr = [0; 64];
+        Shake256::digest(key.sk.verifying_key().as_bytes(), &mut tr);
+        let mut h = Shake256::new();
+        h.update(&tr);
+        h.update(&[0, ctx.len() as u8]);
+        h.update(ctx);
+        h.update(&self.bytes::<64>("d"));
+        let mut mu = [0; 64];
+        h.finalize(&mut mu);
+        key.sk.sign_mu(&mu, &self.bytes("rnd")).unwrap()
     }
 
     pub fn file(&self) -> Vec<u8> {

@@ -24,7 +24,7 @@ fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
 /// A validated ML-KEM encapsulation key and ML-DSA verification key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
-    ek: EncapsulationKey1024,
+    pub(crate) ek: EncapsulationKey1024,
     pub(crate) vk: VerifyingKey87,
 }
 
@@ -60,7 +60,7 @@ impl PublicKey {
 /// A seed and the two private keys derived from it (§4.1).
 pub struct SecretKey {
     seed: Zeroizing<[u8; 32]>,
-    dk: DecapsulationKey1024,
+    pub(crate) dk: DecapsulationKey1024,
     pub(crate) sk: SigningKey87,
 }
 

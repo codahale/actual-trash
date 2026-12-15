@@ -49,25 +49,14 @@ pub fn verify<'a>(
 mod tests {
     use super::*;
     use crate::vectors::{KEYS, SIGNATURES};
-    use verified_garbage::hashes::sha3::Shake256;
 
     #[test]
     fn detached_vectors() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
         let ctx = context(&pk);
-        // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
-        let mut tr = [0; 64];
-        Shake256::digest(pk.vk.as_bytes(), &mut tr);
         for vector in SIGNATURES {
-            let mut h = Shake256::new();
-            h.update(&tr);
-            h.update(&[0, ctx.len() as u8]);
-            h.update(&ctx);
-            h.update(&vector.bytes::<64>("d"));
-            let mut mu = [0; 64];
-            h.finalize(&mut mu);
-            let sig = key.sk.sign_mu(&mu, &vector.bytes("rnd")).unwrap();
+            let sig = vector.sign(&key, &ctx);
             assert_eq!(sig, vector.bytes("signature"));
             assert_eq!(
                 verify(std::slice::from_ref(&pk), &vector.file()[..], &sig).unwrap(),
