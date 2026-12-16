@@ -201,17 +201,6 @@ fn open_file(path: &Path) -> io::Result<File> {
     File::open(path).map_err(|e| file_error(path, e))
 }
 
-// Stage exactly the bytes handed to the verifier, including for piped input.
-struct StagedInput<R, W>(R, W);
-
-impl<R: Read, W: Write> Read for StagedInput<R, W> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
-        self.1.write_all(&buf[..n])?;
-        Ok(n)
-    }
-}
-
 #[derive(Args)]
 struct Output {
     /// Write to a new file. Existing files are never replaced.
@@ -513,12 +502,12 @@ fn run(command: Command) -> Result<()> {
             let body = open_input(&input)?;
             let matched = if let Some(output) = output {
                 output.write(|out| {
-                    let staged = StagedInput(body, out);
-                    Ok(actual_trash::verify_many(
+                    Ok(actual_trash::verify_many_with_staging(
                         &signers,
-                        staged,
+                        body,
                         &signatures,
                         threshold,
+                        out,
                     )?)
                 })?
             } else {

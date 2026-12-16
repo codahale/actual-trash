@@ -2,7 +2,9 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-use actual_trash::{Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, encrypt, verify};
+use actual_trash::{
+    Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, encrypt, verify, verify_many_with_staging,
+};
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
 
@@ -190,7 +192,31 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
 }
 
 #[test]
-fn signcryption_propagates_flush_failures() {
+fn verification_propagates_staging_failures() {
+    let (keys, public) = keys();
+    let body = b"payload".as_slice();
+    let signatures = [keys[0].sign(body).unwrap()];
+    assert_io_error(verify_many_with_staging(
+        &public,
+        body,
+        &signatures,
+        1,
+        FailAfter(3),
+    ));
+    let mut staged = Vec::new();
+    verify_many_with_staging(
+        &public,
+        body,
+        &signatures,
+        1,
+        Choppy::new(&mut staged, &[0, 2]),
+    )
+    .unwrap();
+    assert_eq!(staged, body);
+}
+
+#[test]
+fn output_operations_propagate_flush_failures() {
     struct FailFlush;
 
     impl Write for FailFlush {
@@ -205,6 +231,14 @@ fn signcryption_propagates_flush_failures() {
 
     let (keys, public) = keys();
     let body = b"payload".as_slice();
+    let signatures = [keys[0].sign(body).unwrap()];
+    assert_io_error(verify_many_with_staging(
+        &public,
+        body,
+        &signatures,
+        1,
+        FailFlush,
+    ));
     assert_io_error(encrypt(&keys[0], &public, body, FailFlush));
     let mut msg = Vec::new();
     encrypt(&keys[0], &public, body, &mut msg).unwrap();

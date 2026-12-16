@@ -1,9 +1,12 @@
 //! Detached signatures (§6.3–6.4).
-use std::io::Read;
+use std::io::{self, Read, Write};
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
-use crate::{Error, PublicKey, SecretKey, digest::digest};
+use crate::{
+    Error, PublicKey, SecretKey,
+    digest::{digest, transcript},
+};
 
 /// The exact length of a detached signature in bytes.
 pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
@@ -81,6 +84,24 @@ pub fn verify_many<'a>(
     signatures: &[impl AsRef<[u8]>],
     threshold: usize,
 ) -> Result<Vec<&'a PublicKey>, Error> {
+    verify_many_with_staging(signers, file, signatures, threshold, io::sink())
+}
+
+/// Like [`verify_many`], copying the file to temporary storage as it is hashed.
+///
+/// The staging writer receives unverified bytes. Keep them private until
+/// this function succeeds and discard them on any error.
+///
+/// # Errors
+/// In addition to [`verify_many`]'s errors, returns [`Error::Io`] on a
+/// staging write or flush failure.
+pub fn verify_many_with_staging<'a>(
+    signers: &'a [PublicKey],
+    file: impl Read,
+    signatures: &[impl AsRef<[u8]>],
+    threshold: usize,
+    mut staging: impl Write,
+) -> Result<Vec<&'a PublicKey>, Error> {
     if signers.is_empty() {
         return Err(Error::InvalidKey);
     }
@@ -91,7 +112,7 @@ pub fn verify_many<'a>(
         .iter()
         .map(|sig| sig.as_ref().try_into().map_err(|_| Error::InvalidSignature))
         .collect::<Result<Vec<_>, _>>()?;
-    let d = digest(b"", file)?;
+    let d = transcript(b"", file, None, &mut staging)?;
     let mut matches = Vec::new();
     for signature in signatures {
         if let Some(pk) = matching_key(signers, &d, signature)
@@ -103,6 +124,7 @@ pub fn verify_many<'a>(
     if matches.len() < threshold {
         return Err(Error::InvalidSignature);
     }
+    staging.flush()?;
     Ok(matches)
 }
 
