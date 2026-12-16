@@ -126,6 +126,12 @@ pub struct SecretKey {
     public: PublicKey,
 }
 
+impl AsRef<PublicKey> for SecretKey {
+    fn as_ref(&self) -> &PublicKey {
+        &self.public
+    }
+}
+
 impl SecretKey {
     /// Length in bytes of the encrypted key encoding, excluding the optional LF.
     pub const ENCRYPTED_LEN: usize = base64::encoded_len(STORED_KEY_SIZE, false).unwrap();
@@ -290,6 +296,7 @@ mod tests {
         );
         let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
         assert_eq!(key.public_key(), pk);
+        assert_eq!(key.as_ref(), &pk);
         assert_eq!(pk.encode(), KEYS.field("public"));
         let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
         let stored = key.encrypt_with_salt(&pw, &KEYS.bytes("salt")).unwrap();

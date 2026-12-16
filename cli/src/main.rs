@@ -418,7 +418,7 @@ fn run(command: Command) -> Result<()> {
             let from = senders.iter().position(|pk| *pk == matched.sender).unwrap();
             let to = identities
                 .iter()
-                .position(|key| key.public_key() == matched.recipient)
+                .position(|key| key.as_ref() == &matched.recipient)
                 .unwrap();
             diagnostic(format_args!(
                 "Authenticated {:?} for {:?}",
