@@ -47,6 +47,24 @@ fn derive<const N: usize>(
     output
 }
 
+// HKDF output cm ‖ k ‖ a (§5.1).
+struct MessageKeys {
+    commitment: [u8; 64],
+    payload_key: Zeroizing<[u8; 32]>,
+    trailer_key: Zeroizing<[u8; 32]>,
+}
+
+impl MessageKeys {
+    fn derive(z: &[u8; 32], sender: &PublicKey) -> Self {
+        let material = derive::<128>(z, MESSAGE, &sender.hash());
+        Self {
+            commitment: material[..64].try_into().unwrap(),
+            payload_key: Zeroizing::new(material[64..96].try_into().unwrap()),
+            trailer_key: Zeroizing::new(material[96..].try_into().unwrap()),
+        }
+    }
+}
+
 fn wrap_aad(cm: &[u8], rcm: &[u8]) -> [u8; 128] {
     let mut aad = [0; 128];
     aad[..64].copy_from_slice(cm);
@@ -112,12 +130,11 @@ pub fn encrypt(
     let recipients = shuffled(recipients)?;
     let mut z = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = derive::<128>(&z, MESSAGE, &sender.public_key().hash());
-    let cm = &keys[..64];
+    let keys = MessageKeys::derive(&z, &sender.public_key());
     let mut header = vec![0; FIXED + BLOCK * recipients.len()];
     header[0] = 1;
     header[1..3].copy_from_slice(&(recipients.len() as u16).to_be_bytes());
-    header[3..FIXED].copy_from_slice(cm);
+    header[3..FIXED].copy_from_slice(&keys.commitment);
 
     // Assign slots in shuffled order. Splitting below 16 recipients costs
     // more than it saves, and a single worker never needs to split.
@@ -135,11 +152,18 @@ pub fn encrypt(
                 MlKemError::Randomness => Error::Randomness,
                 _ => Error::Cryptography,
             })?;
-            write_block(block, cm, recipient, &z, &Zeroizing::new(ss), &ct)
+            write_block(
+                block,
+                &keys.commitment,
+                recipient,
+                &z,
+                &Zeroizing::new(ss),
+                &ct,
+            )
         })?;
     drop(z);
     output.write_all(&header)?;
-    let dem = Dem::new(keys[64..96].try_into().unwrap());
+    let dem = Dem::new(&keys.payload_key);
     // One excess byte is enough for the DEM to reject an oversized body.
     let body = body.take(MAX_LENGTH + 1);
     let d = transcript(&header, body, Some(&dem), &mut output)?;
@@ -147,7 +171,7 @@ pub fn encrypt(
         MlDsaError::Randomness => Error::Randomness,
         _ => Error::Cryptography,
     })?);
-    let tag = AesGcm::new(&keys[96..])
+    let tag = AesGcm::new(&*keys.trailer_key)
         .unwrap()
         .encrypt_in_place(NONCE, &d, &mut *sig)
         .map_err(|_| Error::Cryptography)?;
@@ -174,7 +198,7 @@ fn find_match(
     header: &[u8],
     identities: &[SecretKey],
     senders: &[PublicKey],
-) -> Result<(Identities, Zeroizing<[u8; 128]>), Error> {
+) -> Result<(Identities, MessageKeys), Error> {
     let cm = &header[3..FIXED];
     let recipients: Vec<_> = identities
         .iter()
@@ -209,8 +233,8 @@ fn find_match(
                 continue;
             }
             for sender in senders {
-                let message = derive::<128>(&z, MESSAGE, &sender.hash());
-                if bool::from(message[..64].ct_eq(cm)) {
+                let message = MessageKeys::derive(&z, sender);
+                if bool::from(message.commitment.ct_eq(cm)) {
                     return Ok((
                         Identities {
                             sender: sender.clone(),
@@ -252,7 +276,7 @@ fn authenticate(
     let mut trailer = Zeroizing::new([0; TRAILER]);
     input.read_exact(&mut *trailer)?;
     let (sig, tag) = trailer.split_at_mut(SIGNATURE_SIZE);
-    AesGcm::new(&keys[96..])
+    AesGcm::new(&*keys.trailer_key)
         .unwrap()
         .decrypt_in_place(NONCE, &d, sig, (&*tag).try_into().unwrap())
         .map_err(|_| Error::InvalidMessage)?;
@@ -263,11 +287,7 @@ fn authenticate(
         .map_err(|_| Error::InvalidMessage)?;
 
     input.seek(SeekFrom::Start(start))?;
-    Ok((
-        identities,
-        Dem::new(keys[64..96].try_into().unwrap()),
-        length,
-    ))
+    Ok((identities, Dem::new(&keys.payload_key), length))
 }
 
 fn rejection(error: Error) -> Error {
@@ -324,15 +344,15 @@ mod tests {
             let key = |id| SecretKey::from_seed(&[id; 32]).unwrap();
             let sender = key(0).public_key();
             let z = [42; 32];
-            let message = derive::<128>(&z, MESSAGE, &sender.hash());
+            let message = MessageKeys::derive(&z, &sender);
             // Construct the blocks in the generated order, bypassing encrypt's shuffle.
             let mut header = vec![1, 0, wire.len() as u8];
-            header.extend_from_slice(&message[..64]);
+            header.extend_from_slice(&message.commitment);
             for &id in &wire {
                 let pk = key(id).public_key();
                 let (ss, ct) = pk.ek.encapsulate_internal(&[id; 32]).unwrap();
                 let mut block = [0; BLOCK];
-                write_block(&mut block, &message[..64], &pk, &z, &ss, &ct).unwrap();
+                write_block(&mut block, &message.commitment, &pk, &z, &ss, &ct).unwrap();
                 header.extend_from_slice(&block);
             }
 
@@ -400,12 +420,12 @@ mod tests {
         for v in ENCRYPTION {
             let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
             let z = v.bytes("z");
-            let keys = derive::<128>(&z, MESSAGE, &sender.public_key().hash());
-            assert_eq!(keys[..64], v.bytes::<64>("cm"));
-            assert_eq!(keys[64..96], v.bytes::<32>("k"));
-            assert_eq!(keys[96..], v.bytes::<32>("a"));
+            let keys = MessageKeys::derive(&z, &sender.public_key());
+            assert_eq!(keys.commitment, v.bytes("cm"));
+            assert_eq!(*keys.payload_key, v.bytes("k"));
+            assert_eq!(*keys.trailer_key, v.bytes("a"));
             let mut header = vec![1, 0, 2];
-            header.extend_from_slice(&keys[..64]);
+            header.extend_from_slice(&keys.commitment);
             let mut identities = Vec::new();
             for i in 0..2 {
                 let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
@@ -419,14 +439,14 @@ mod tests {
                 assert_eq!(wrapping[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(wrapping[64..], v.bytes::<32>(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
-                write_block(&mut block, &keys[..64], &pk, &z, &ss, &ct).unwrap();
+                write_block(&mut block, &keys.commitment, &pk, &z, &ss, &ct).unwrap();
                 assert_eq!(block[BLOCK - 48..], v.bytes::<48>(&format!("wrapped_{i}")));
                 header.extend_from_slice(&block);
                 identities.push(receiver);
             }
             assert_eq!(header, v.bytes::<{ FIXED + 2 * BLOCK }>("header"));
             let file = v.file();
-            let dem = Dem::new(&v.bytes("k"));
+            let dem = Dem::new(&keys.payload_key);
             let mut ciphertext = Vec::new();
             let d = transcript(&header, file.as_slice(), Some(&dem), &mut ciphertext).unwrap();
             assert_eq!(ciphertext.len(), file.len());
@@ -438,7 +458,7 @@ mod tests {
             assert_eq!(d, v.bytes("d"));
             let mut sig = v.sign(&sender, CONTEXT);
             assert_eq!(sig, v.bytes("signature"));
-            let tag = AesGcm::new(&keys[96..])
+            let tag = AesGcm::new(&*keys.trailer_key)
                 .unwrap()
                 .encrypt_in_place(NONCE, &d, &mut sig)
                 .unwrap();
