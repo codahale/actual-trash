@@ -52,6 +52,13 @@ impl PartialEq for PublicKey {
 
 impl Eq for PublicKey {}
 
+impl std::hash::Hash for PublicKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // The cached digest covers exactly the two components used by Eq.
+        state.write(self.hash());
+    }
+}
+
 impl PublicKey {
     /// Length in bytes of the encoded public key, excluding the optional LF.
     pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
@@ -357,6 +364,7 @@ mod tests {
         assert_ne!(encoded, pk.encode());
         assert_eq!(other.encode(), encoded);
         assert_eq!(pk, other);
+        assert_eq!(std::collections::HashSet::from([&pk, &other]).len(), 1);
         assert_eq!(pk.hash(), other.hash());
         let sender = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         assert!(matches!(
