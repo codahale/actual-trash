@@ -16,21 +16,21 @@ pub(crate) fn leaf(segment: &[u8]) -> [u8; 64] {
     h.finalize()
 }
 
-fn read_batch(input: &mut impl Read, buffer: &mut Vec<u8>, capacity: usize) -> io::Result<usize> {
+fn read_batch(input: &mut impl Read, buffer: &mut Vec<u8>, capacity: usize) -> io::Result<()> {
+    debug_assert!(buffer.is_empty());
     // Probe one byte past a segment before committing to a full batch.
-    // Reuse the reservation on subsequent reads.
     let probe = SEGMENT_SIZE + 1;
-    if capacity <= probe || buffer.capacity() - buffer.len() >= capacity {
-        return input.take(capacity as u64).read_to_end(buffer);
+    if capacity > probe && buffer.capacity() < capacity {
+        input.take(probe as u64).read_to_end(buffer)?;
+        if buffer.len() < probe {
+            return Ok(());
+        }
+        buffer.reserve_exact(capacity - buffer.len());
     }
-    let n = input.take(probe as u64).read_to_end(buffer)?;
-    if n < probe {
-        return Ok(n);
-    }
-    // Avoid geometric growth past the batch size at the EOF check.
-    let remaining = capacity - n;
-    buffer.reserve_exact(remaining);
-    Ok(n + input.take(remaining as u64).read_to_end(buffer)?)
+    input
+        .take((capacity - buffer.len()) as u64)
+        .read_to_end(buffer)?;
+    Ok(())
 }
 
 pub(crate) fn batches(
@@ -41,7 +41,8 @@ pub(crate) fn batches(
     let mut buffer = Zeroizing::new(Vec::new());
     let mut total = 0u64;
     loop {
-        let n = read_batch(&mut input, &mut buffer, capacity)?;
+        read_batch(&mut input, &mut buffer, capacity)?;
+        let n = buffer.len();
         if n == 0 {
             break;
         }
@@ -100,7 +101,7 @@ mod tests {
         for n in [1024, SEGMENT_SIZE, SEGMENT_SIZE + 1, capacity] {
             let mut input = io::repeat(1).take(n as u64);
             let mut buffer = Vec::new();
-            assert_eq!(read_batch(&mut input, &mut buffer, capacity).unwrap(), n);
+            read_batch(&mut input, &mut buffer, capacity).unwrap();
             assert_eq!(buffer.len(), n);
             if n <= SEGMENT_SIZE {
                 assert!(buffer.capacity() < capacity);

@@ -45,18 +45,21 @@ fn identity(ek: &EncapsulationKey1024, vk: &VerifyingKey87) -> [u8; IDENTITY_SIZ
 
 /// A self-signed ML-KEM encapsulation key and ML-DSA verification key.
 /// Only the two key components determine identity.
+/// Clones share the key components, self-signature, and cached identity hash.
 /// Display uses the canonical encoding. Parsing accepts an optional final LF.
 #[derive(Clone)]
-pub struct PublicKey {
+pub struct PublicKey(Arc<PublicKeyInner>);
+
+struct PublicKeyInner {
     ek: EncapsulationKey1024,
     vk: VerifyingKey87,
-    signature: Arc<[u8; SIGNATURE_SIZE]>,
+    signature: [u8; SIGNATURE_SIZE],
     hash: OnceLock<[u8; 64]>,
 }
 
 impl PartialEq for PublicKey {
     fn eq(&self, other: &Self) -> bool {
-        self.ek == other.ek && self.vk == other.vk
+        self.ek() == other.ek() && self.vk() == other.vk()
     }
 }
 
@@ -102,12 +105,12 @@ impl PublicKey {
         let signature = sk
             .sign_deterministic(&identity(&ek, vk), SELF_SIG_CONTEXT)
             .map_err(|_| Error::Cryptography)?;
-        Ok(Self {
+        Ok(Self(Arc::new(PublicKeyInner {
             ek,
             vk: vk.clone(),
-            signature: Arc::new(signature),
+            signature,
             hash: OnceLock::new(),
-        })
+        })))
     }
 
     /// Decode a canonical key, optionally followed by a single LF.
@@ -125,35 +128,35 @@ impl PublicKey {
         let vk = VerifyingKey87::from_bytes(vk.try_into().unwrap());
         vk.verify(pk, SELF_SIG_CONTEXT, signature)
             .map_err(|_| Error::InvalidKey)?;
-        Ok(Self {
+        Ok(Self(Arc::new(PublicKeyInner {
             ek,
             vk,
-            signature: Arc::new(*signature),
+            signature: *signature,
             hash: OnceLock::new(),
-        })
+        })))
     }
 
     /// Encode the key and its self-signature as unpadded URL-safe base64 without a trailing LF.
     pub fn encode(&self) -> String {
         let mut bytes = [0; PUBLIC_KEY_SIZE];
-        bytes[..IDENTITY_SIZE].copy_from_slice(&identity(&self.ek, &self.vk));
-        bytes[IDENTITY_SIZE..].copy_from_slice(self.signature.as_ref());
+        bytes[..IDENTITY_SIZE].copy_from_slice(&identity(self.ek(), self.vk()));
+        bytes[IDENTITY_SIZE..].copy_from_slice(&self.0.signature);
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
     pub(crate) fn ek(&self) -> &EncapsulationKey1024 {
-        &self.ek
+        &self.0.ek
     }
 
     pub(crate) fn vk(&self) -> &VerifyingKey87 {
-        &self.vk
+        &self.0.vk
     }
 
     pub(crate) fn hash(&self) -> &[u8; 64] {
-        self.hash.get_or_init(|| {
+        self.0.hash.get_or_init(|| {
             let mut h = Sha512::default();
-            h.update(self.ek.as_bytes());
-            h.update(self.vk.as_bytes());
+            h.update(self.ek().as_bytes());
+            h.update(self.vk().as_bytes());
             h.finalize()
         })
     }
@@ -432,26 +435,26 @@ mod tests {
         let other = SecretKey::from_seed(&KEYS.bytes("seed"))
             .unwrap()
             .public_key();
-        assert!(pk.hash.get().is_none());
+        assert!(pk.0.hash.get().is_none());
         let hash = pk.hash();
         assert!(std::ptr::eq(hash, pk.hash()));
         assert_eq!(pk, other);
-        assert!(other.hash.get().is_none());
+        assert!(other.0.hash.get().is_none());
         assert_eq!(pk.encode(), encoded);
-        assert_eq!(pk.clone().hash.get(), Some(hash));
+        assert!(std::ptr::eq(hash, pk.clone().hash()));
     }
 
     #[test]
     fn secret_key_caches_the_public_key_hash() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
-        assert!(key.public.hash.get().is_none());
-        assert!(pk.hash.get().is_none());
+        assert!(key.public.0.hash.get().is_none());
+        assert!(pk.0.hash.get().is_none());
 
         let hash = key.public_key_hash();
-        assert_eq!(hash, pk.hash());
+        assert!(std::ptr::eq(hash, pk.hash()));
         assert!(std::ptr::eq(hash, key.public_key_hash()));
-        assert_eq!(key.public_key().hash.get(), Some(hash));
+        assert_eq!(key.public_key().0.hash.get(), Some(hash));
     }
 
     #[test]

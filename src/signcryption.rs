@@ -134,12 +134,10 @@ fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
 fn write_block(
     block: &mut [u8],
     cm: &[u8],
-    pk: &PublicKey,
+    keys: &RecipientKeys,
     z: &[u8; 32],
-    ss: &[u8; 32],
     ct: &[u8; EncapsulationKey1024::CIPHERTEXT_SIZE],
 ) -> Result<(), Error> {
-    let keys = RecipientKeys::derive(ss, &recipient_info(pk.hash()));
     let aad = wrap_aad(cm, &*keys.commitment);
     let mut wrapped = Zeroizing::new(*z);
     let tag = AesGcm::new(&*keys.wrapping_key)
@@ -153,19 +151,10 @@ fn write_block(
     Ok(())
 }
 
-/// Encrypt in one pass. Discard partial output if any step fails.
-///
-/// # Errors
-/// Returns [`Error::InvalidRecipients`] unless there are 1 to [`MAX_RECIPIENTS`]
-/// distinct recipients, or [`Error::InvalidLength`] if the body exceeds [`MAX_PAYLOAD_LEN`] bytes.
-/// Read, write, and flush failures return [`Error::Io`]. Key generation,
-/// encryption, or signing can return [`Error::Randomness`] or [`Error::Cryptography`].
-pub fn encrypt(
+fn prepare_header(
     sender: &SecretKey,
     recipients: &[PublicKey],
-    body: impl Read,
-    mut output: impl Write,
-) -> Result<(), Error> {
+) -> Result<(Vec<u8>, MessageKeys), Error> {
     let recipients = shuffled(recipients)?;
     let mut z = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
@@ -191,16 +180,27 @@ pub fn encrypt(
                 MlKemError::Randomness => Error::Randomness,
                 _ => Error::Cryptography,
             })?;
-            write_block(
-                block,
-                &keys.commitment,
-                recipient,
-                &z,
-                &Zeroizing::new(ss),
-                &ct,
-            )
+            let wrapping =
+                RecipientKeys::derive(&Zeroizing::new(ss), &recipient_info(recipient.hash()));
+            write_block(block, &keys.commitment, &wrapping, &z, &ct)
         })?;
-    drop(z);
+    Ok((header, keys))
+}
+
+/// Encrypt in one pass. Discard partial output if any step fails.
+///
+/// # Errors
+/// Returns [`Error::InvalidRecipients`] unless there are 1 to [`MAX_RECIPIENTS`]
+/// distinct recipients, or [`Error::InvalidLength`] if the body exceeds [`MAX_PAYLOAD_LEN`] bytes.
+/// Read, write, and flush failures return [`Error::Io`]. Key generation,
+/// encryption, or signing can return [`Error::Randomness`] or [`Error::Cryptography`].
+pub fn encrypt(
+    sender: &SecretKey,
+    recipients: &[PublicKey],
+    body: impl Read,
+    mut output: impl Write,
+) -> Result<(), Error> {
+    let (header, keys) = prepare_header(sender, recipients)?;
     output.write_all(&header)?;
     let dem = Dem::new(&keys.payload_key);
     // One excess byte is enough for the DEM to reject an oversized body.
@@ -265,33 +265,39 @@ fn unwrap_secret(
     Ok(Some(z))
 }
 
+fn match_sender(
+    z: &[u8; 32],
+    cm: &[u8],
+    senders: &[PublicKey],
+) -> Option<(PublicKey, MessageKeys)> {
+    let hkdf = Hkdf::new(None, z);
+    for sender in senders {
+        let keys = MessageKeys::expand(&hkdf, sender.hash());
+        if bool::from(keys.commitment.ct_eq(cm)) {
+            return Some((sender.clone(), keys));
+        }
+    }
+    None
+}
+
 fn find_match(
     header: &[u8],
     identities: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<(Identities, MessageKeys), Error> {
     let cm = &header[MESSAGE_COMMITMENT];
-    let recipient_infos: Vec<_> = identities
+    let receivers: Vec<_> = identities
         .iter()
-        .map(|key| recipient_info(key.public_key_hash()))
+        .map(|key| (key, recipient_info(key.public_key_hash())))
         .collect();
     for block in header[FIXED..].as_chunks::<BLOCK>().0 {
-        for (receiver, info) in identities.iter().zip(&recipient_infos) {
+        for (receiver, info) in &receivers {
             let Some(z) = unwrap_secret(block, cm, receiver, info)? else {
                 continue;
             };
-            let hkdf = Hkdf::new(None, &*z);
-            for sender in senders {
-                let message = MessageKeys::expand(&hkdf, sender.hash());
-                if bool::from(message.commitment.ct_eq(cm)) {
-                    return Ok((
-                        Identities {
-                            sender: sender.clone(),
-                            recipient: receiver.public_key(),
-                        },
-                        message,
-                    ));
-                }
+            if let Some((sender, keys)) = match_sender(&z, cm, senders) {
+                let recipient = receiver.public_key();
+                return Ok((Identities { sender, recipient }, keys));
             }
         }
     }
@@ -563,8 +569,9 @@ mod tests {
             for &id in &wire {
                 let pk = key(id).public_key();
                 let (ss, ct) = pk.ek().encapsulate_internal(&[id; 32]).unwrap();
+                let wrapping = RecipientKeys::derive(&ss, &recipient_info(pk.hash()));
                 let mut block = [0; BLOCK];
-                write_block(&mut block, &message.commitment, &pk, &z, &ss, &ct).unwrap();
+                write_block(&mut block, &message.commitment, &wrapping, &z, &ct).unwrap();
                 header.extend_from_slice(&block);
             }
 
@@ -648,7 +655,7 @@ mod tests {
                 assert_eq!(*wrapping.commitment, v.bytes(&format!("rcm_{i}")));
                 assert_eq!(*wrapping.wrapping_key, v.bytes(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
-                write_block(&mut block, &keys.commitment, &pk, &z, &ss, &ct).unwrap();
+                write_block(&mut block, &keys.commitment, &wrapping, &z, &ct).unwrap();
                 assert_eq!(
                     block[WRAPPED_SECRET.start..],
                     v.bytes::<48>(&format!("wrapped_{i}"))
