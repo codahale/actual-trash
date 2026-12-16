@@ -434,6 +434,16 @@ impl<R> DecryptReader<R> {
     pub fn payload_len(&self) -> u64 {
         self.length
     }
+
+    /// Return the ciphertext reader without seeking it.
+    ///
+    /// After authentication it is at EOF. Each successful segment load leaves
+    /// it immediately after that ciphertext segment. Seeking in plaintext or
+    /// reading cached bytes does not move it. After an I/O failure its position
+    /// is unspecified.
+    pub fn into_inner(self) -> R {
+        self.input
+    }
 }
 
 impl<R: Read + Seek> Read for DecryptReader<R> {

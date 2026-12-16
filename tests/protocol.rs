@@ -186,6 +186,28 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
 }
 
 #[test]
+fn into_inner_preserves_the_ciphertext_position() {
+    let keys = [SecretKey::generate().unwrap()];
+    let public = [keys[0].public_key()];
+    let mut msg = Vec::new();
+    encrypt(
+        &keys[0],
+        &public,
+        io::repeat(0).take((1 << 20) + 1),
+        &mut msg,
+    )
+    .unwrap();
+    let (_, reader) = decrypt_reader(&keys, &public, Cursor::new(msg)).unwrap();
+    let mut input = reader.into_inner();
+    assert_eq!(input.position(), input.get_ref().len() as u64);
+    input.rewind().unwrap();
+    let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
+    reader.read_exact(&mut [0]).unwrap();
+    reader.seek(SeekFrom::End(0)).unwrap();
+    assert_eq!(reader.into_inner().position(), 67 + 1680 + (1 << 20));
+}
+
+#[test]
 fn buffered_plaintext_reads_share_the_seek_position() {
     let keys = [SecretKey::generate().unwrap()];
     let public = [keys[0].public_key()];
