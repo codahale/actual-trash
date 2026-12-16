@@ -21,8 +21,11 @@ fn body(n: u64) -> impl Read {
 }
 
 fn measure<T>(mut run: impl FnMut() -> T) {
+    let start = Instant::now();
     black_box(run());
+    let first = start.elapsed();
     if env::args().any(|s| s == "--once") {
+        println!("{}", first.as_secs_f64());
         return;
     }
     let mut count = 0;
@@ -75,7 +78,11 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     }
 }
 
-// Measure a single operation's peak RSS separately from the timing loop.
+fn seconds(stdout: &[u8]) -> f64 {
+    std::str::from_utf8(stdout).unwrap().trim().parse().unwrap()
+}
+
+// Measure first-call latency and peak RSS separately from the warm timing loop.
 fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
     let exe = env::current_exe().unwrap();
     let size = n.to_string();
@@ -99,6 +106,7 @@ fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
         .unwrap();
     let stats = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stats}");
+    let first_ms = 1000.0 * seconds(&output.stdout);
     let rss = if mac {
         stats
             .lines()
@@ -124,15 +132,13 @@ fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
         "{}",
         String::from_utf8_lossy(&timing.stderr)
     );
-    let seconds: f64 = String::from_utf8(timing.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let seconds = seconds(&timing.stdout);
     let ms = 1000.0 * seconds;
     let rate = n as f64 / MIB as f64 / seconds;
     let count = if recipients == 0 { "-" } else { &count };
-    println!("{op:10} {n:9} {count:>10} {threads:>7} {ms:10.3} {rate:10.1} {peak:10.1}");
+    println!(
+        "{op:10} {n:9} {count:>10} {threads:>7} {first_ms:10.3} {ms:10.3} {rate:10.1} {peak:10.1}"
+    );
 }
 
 fn main() {
@@ -155,7 +161,7 @@ fn main() {
     let public = [key.public_key()];
     let stored = key.encrypt(&Passphrase::new("sample").unwrap()).unwrap();
     fs::write(dir.join("key"), stored).unwrap();
-    println!("operation      bytes recipients workers      ms/op      MiB/s   peak MiB");
+    println!("operation      bytes recipients workers   first ms    warm ms      MiB/s   peak MiB");
     report("unlock", 0, 1, dir, 0);
     for n in [1024, MIB, 64 * MIB] {
         fs::write(dir.join("signature"), key.sign(body(n)).unwrap()).unwrap();

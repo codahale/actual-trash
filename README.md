@@ -86,9 +86,12 @@ short and interrupted I/O, and decryption from nonzero file offsets.
 
 Run `cargo bench --locked --bench protocol` on macOS or Linux with
 `/usr/bin/time` (GNU time on Linux). It compares one and four Rayon workers
-at 1 KiB, 1 MiB and 64 MiB. Each row reports mean latency after one warmup,
-payload throughput, and peak resident memory for a single operation in a
-separate process. Key unlocking, including Argon2id, has its own row.
+at 1 KiB, 1 MiB and 64 MiB. Each row reports the latency and peak resident
+memory of a single operation in a fresh process. This first timing starts
+with empty public key hash caches and includes any Rayon startup cost.
+It can vary considerably. A separate process runs one warmup and then
+measures mean latency and payload throughput, reusing the same keys and
+cached hashes. Key unlocking, including Argon2id, has its own row.
 
 Signing, verification and encryption read synthetic bytes. For 1 KiB
 messages the benchmark also measures encryption for up to 1024 recipients.
