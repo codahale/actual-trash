@@ -478,9 +478,12 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
         let base = index * SEGMENT_SIZE as u64;
         let len = (self.length - base).min(SEGMENT_SIZE as u64) as usize;
         if self.cached != Some(index) {
-            self.input.seek(SeekFrom::Start(self.start + base))?;
-            // A failed read may partially overwrite the previous segment.
-            self.cached = None;
+            // A successful load leaves the input at the next segment. Invalidate
+            // the cache before either a seek or a read can fail.
+            let previous = self.cached.take();
+            if !previous.is_some_and(|i| i + 1 == index) {
+                self.input.seek(SeekFrom::Start(self.start + base))?;
+            }
             self.input.read_exact(&mut self.buffer[..len])?;
             self.dem
                 .apply_segment(index, &mut self.buffer[..len])
@@ -586,6 +589,56 @@ mod tests {
                 prop_assert!(matches!(result, Err(Error::InvalidMessage)));
             }
         }
+    }
+
+    #[test]
+    fn sequential_segments_skip_seeks_until_an_io_failure() {
+        struct Input {
+            data: io::Cursor<Vec<u8>>,
+            seeks: usize,
+            fail_seek: bool,
+        }
+
+        impl Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.data.read(buf)
+            }
+        }
+
+        impl Seek for Input {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                if std::mem::take(&mut self.fail_seek) {
+                    self.data.set_position(0);
+                    return Err(io::Error::other("seek failed"));
+                }
+                self.data.seek(pos)
+            }
+        }
+
+        let keys = [SecretKey::generate().unwrap()];
+        let public = [keys[0].public_key()];
+        let body = io::repeat(7).take((2 * SEGMENT_SIZE + 1) as u64);
+        let mut msg = Vec::new();
+        encrypt(&keys[0], &public, body, &mut msg).unwrap();
+        let input = Input {
+            data: io::Cursor::new(msg),
+            seeks: 0,
+            fail_seek: false,
+        };
+        let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
+        let before = reader.input.seeks;
+        assert_eq!(reader.fill_buf().unwrap().len(), SEGMENT_SIZE);
+        reader.consume(SEGMENT_SIZE);
+        assert_eq!(reader.fill_buf().unwrap().len(), SEGMENT_SIZE);
+        assert_eq!(reader.input.seeks, before + 1);
+
+        reader.rewind().unwrap();
+        reader.input.fail_seek = true;
+        assert!(reader.fill_buf().is_err());
+        reader.seek(SeekFrom::End(-1)).unwrap();
+        assert_eq!(reader.fill_buf().unwrap(), &[7]);
+        assert_eq!(reader.input.seeks, before + 3);
     }
 
     #[test]

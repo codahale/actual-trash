@@ -122,15 +122,20 @@ pub fn verify_many_with_staging<'a>(
     }
     let d = transcript(b"", file, None, &mut staging)?;
     let mut matches = Vec::new();
-    for signature in signatures {
+    let mut remaining = signatures.iter();
+    while let Some(signature) = remaining.next() {
         if let Some(pk) = matching_key(signers, &d, signature.borrow())
             && !matches.contains(&pk)
         {
             matches.push(pk);
+            // Return all matches, even beyond the threshold.
+            if matches.len() == signers.len() {
+                break;
+            }
         }
-    }
-    if matches.len() < threshold {
-        return Err(Error::InvalidSignature);
+        if matches.len() + remaining.len() < threshold {
+            return Err(Error::InvalidSignature);
+        }
     }
     staging.flush()?;
     Ok(matches)

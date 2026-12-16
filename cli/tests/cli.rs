@@ -634,6 +634,31 @@ fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
 }
 
 #[test]
+fn range_output_spans_partial_and_full_segments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let segment = 1 << 20;
+    let body: Vec<_> = (0..=250u8).cycle().take(2 * segment + 17).collect();
+    let message = run(dir, &ENCRYPT, &body, true).stdout;
+    fs::write(dir.join("message"), message).unwrap();
+    let offset = segment - 3;
+    let length = segment + 6;
+    let start = offset.to_string();
+    let count = length.to_string();
+    let args = [
+        DECRYPT.as_slice(),
+        &[
+            "message", "--offset", &start, "--length", &count, "-o", "out",
+        ],
+    ]
+    .concat();
+    let result = run(dir, &args, b"", true);
+    assert!(result.stdout.is_empty());
+    assert!(fs::read(dir.join("out")).unwrap() == body[offset..offset + length]);
+}
+
+#[test]
 fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

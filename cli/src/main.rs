@@ -319,10 +319,11 @@ fn open_input(path: &Path) -> Result<Box<dyn Read + '_>> {
 }
 
 fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
     // Read one extra byte so oversized inputs fail decoding.
+    let max_read = limit + 1;
+    let mut buf = Vec::with_capacity(max_read);
     open_input(path)?
-        .take(limit as u64 + 1)
+        .take(max_read as u64)
         .read_to_end(&mut buf)?;
     Ok(buf)
 }
@@ -553,7 +554,18 @@ impl DecryptArgs {
         }
         reader.seek(SeekFrom::Start(offset))?;
         self.output.write(|out| {
-            io::copy(&mut reader.take(length), out)?;
+            let mut range = reader.take(length);
+            loop {
+                let bytes = match range.fill_buf() {
+                    Ok([]) => break,
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let n = bytes.len();
+                out.write_all(bytes)?;
+                range.consume(n);
+            }
             Ok(())
         })
     }
