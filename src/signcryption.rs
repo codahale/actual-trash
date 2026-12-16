@@ -1,5 +1,5 @@
 //! Multi-recipient signcryption (§5–6).
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 
 use rayon::prelude::*;
 use subtle::ConstantTimeEq;
@@ -388,7 +388,8 @@ pub fn authenticate(
 /// A seekable plaintext view returned by [`decrypt_reader`].
 ///
 /// Positions are relative to the start of the payload. Reads decrypt and
-/// cache one 1 MiB segment at a time. Keep the ciphertext unchanged for the
+/// cache one 1 MiB segment at a time. [`BufRead::fill_buf`] borrows the unread
+/// part of the current segment. Keep the ciphertext unchanged for the
 /// reader's entire lifetime. Changes after authentication can produce
 /// unauthenticated plaintext without an error.
 pub struct DecryptReader<R> {
@@ -437,8 +438,19 @@ impl<R> DecryptReader<R> {
 
 impl<R: Read + Seek> Read for DecryptReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.position >= self.length {
+        if buf.is_empty() {
             return Ok(0);
+        }
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> BufRead for DecryptReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.position >= self.length {
+            return Ok(&[]);
         }
         let index = self.position / SEGMENT_SIZE as u64;
         let base = index * SEGMENT_SIZE as u64;
@@ -454,10 +466,11 @@ impl<R: Read + Seek> Read for DecryptReader<R> {
             self.cached = Some(index);
         }
         let offset = (self.position - base) as usize;
-        let n = buf.len().min(len - offset);
-        buf[..n].copy_from_slice(&self.buffer[offset..offset + n]);
-        self.position += n as u64;
-        Ok(n)
+        Ok(&self.buffer[offset..len])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.position = self.position.saturating_add(amt as u64);
     }
 }
 

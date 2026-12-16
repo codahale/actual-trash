@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
     Error, Passphrase, PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt,
@@ -183,6 +183,31 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
     assert_eq!(result.payload_len, 4);
     assert_eq!(input.1, end - 6);
     assert_eq!(input.0.position(), end as u64);
+}
+
+#[test]
+fn buffered_plaintext_reads_share_the_seek_position() {
+    let keys = [SecretKey::generate().unwrap()];
+    let public = [keys[0].public_key()];
+    let mut body = vec![b'x'; (1 << 20) - 3];
+    let start = body.len() as u64;
+    body.extend_from_slice(b"first\nlast");
+    let mut msg = Vec::new();
+    encrypt(&keys[0], &public, body.as_slice(), &mut msg).unwrap();
+    let (_, mut reader) = decrypt_reader(&keys, &public, Cursor::new(msg)).unwrap();
+    reader.seek(SeekFrom::Start(start)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), b"fir");
+    reader.consume(1);
+    assert_eq!(reader.fill_buf().unwrap(), b"ir");
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "irst\n");
+    assert_eq!(reader.stream_position().unwrap(), start + 6);
+    assert_eq!(reader.fill_buf().unwrap(), b"last");
+    reader.consume(4);
+    assert!(reader.fill_buf().unwrap().is_empty());
+    reader.seek(SeekFrom::Start(start)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), b"fir");
 }
 
 #[test]
