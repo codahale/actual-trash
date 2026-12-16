@@ -77,8 +77,9 @@ fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
     Ok(keys)
 }
 
-fn append_block(
-    header: &mut Vec<u8>,
+fn write_block(
+    block: &mut [u8],
+    cm: &[u8],
     pk: &PublicKey,
     z: &[u8; 32],
     ss: &[u8; 32],
@@ -86,16 +87,18 @@ fn append_block(
 ) -> Result<(), Error> {
     let keys = derive::<96>(ss, RECIPIENT, &pk.hash());
     let (rcm, w) = keys.split_at(64);
-    let aad = wrap_aad(&header[3..FIXED], rcm);
+    let aad = wrap_aad(cm, rcm);
     let mut wrapped = Zeroizing::new(*z);
     let tag = AesGcm::new(w)
         .unwrap()
         .encrypt_in_place(NONCE, &aad, &mut *wrapped)
         .map_err(|_| Error::Cryptography)?;
-    header.extend_from_slice(ct);
-    header.extend_from_slice(rcm);
-    header.extend_from_slice(&*wrapped);
-    header.extend_from_slice(&tag);
+    let (ciphertext, rest) = block.split_at_mut(CT);
+    let (commitment, wrap) = rest.split_at_mut(64);
+    ciphertext.copy_from_slice(ct);
+    commitment.copy_from_slice(rcm);
+    wrap[..32].copy_from_slice(&*wrapped);
+    wrap[32..].copy_from_slice(&tag);
     Ok(())
 }
 
@@ -110,17 +113,30 @@ pub fn encrypt(
     let mut z = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
     let keys = derive::<128>(&z, MESSAGE, &sender.public_key().hash());
-    let mut header = Vec::with_capacity(FIXED + BLOCK * recipients.len());
-    header.push(1);
-    header.extend_from_slice(&(recipients.len() as u16).to_be_bytes());
-    header.extend_from_slice(&keys[..64]);
-    for recipient in recipients {
-        let (ss, ct) = recipient.ek.encapsulate().map_err(|e| match e {
-            MlKemError::Randomness => Error::Randomness,
-            _ => Error::Cryptography,
+    let cm = &keys[..64];
+    let mut header = vec![0; FIXED + BLOCK * recipients.len()];
+    header[0] = 1;
+    header[1..3].copy_from_slice(&(recipients.len() as u16).to_be_bytes());
+    header[3..FIXED].copy_from_slice(cm);
+
+    // Assign slots in shuffled order. Splitting below 16 recipients costs
+    // more than it saves, and a single worker never needs to split.
+    let min_blocks = if rayon::current_num_threads() == 1 {
+        recipients.len()
+    } else {
+        8
+    };
+    header[FIXED..]
+        .par_chunks_exact_mut(BLOCK)
+        .zip_eq(recipients)
+        .with_min_len(min_blocks)
+        .try_for_each(|(block, recipient)| {
+            let (ss, ct) = recipient.ek.encapsulate().map_err(|e| match e {
+                MlKemError::Randomness => Error::Randomness,
+                _ => Error::Cryptography,
+            })?;
+            write_block(block, cm, recipient, &z, &Zeroizing::new(ss), &ct)
         })?;
-        append_block(&mut header, recipient, &z, &Zeroizing::new(ss), &ct)?;
-    }
     drop(z);
     output.write_all(&header)?;
     let dem = Dem::new(keys[64..96].try_into().unwrap());
@@ -315,7 +331,9 @@ mod tests {
             for &id in &wire {
                 let pk = key(id).public_key();
                 let (ss, ct) = pk.ek.encapsulate_internal(&[id; 32]).unwrap();
-                append_block(&mut header, &pk, &z, &ss, &ct).unwrap();
+                let mut block = [0; BLOCK];
+                write_block(&mut block, &message[..64], &pk, &z, &ss, &ct).unwrap();
+                header.extend_from_slice(&block);
             }
 
             let identities: Vec<_> = candidates.iter().copied().map(key).collect();
@@ -400,11 +418,10 @@ mod tests {
                 let wrapping = derive::<96>(&ss, RECIPIENT, &pk.hash());
                 assert_eq!(wrapping[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(wrapping[64..], v.bytes::<32>(&format!("w_{i}")));
-                append_block(&mut header, &pk, &z, &ss, &ct).unwrap();
-                assert_eq!(
-                    header[header.len() - 48..],
-                    v.bytes::<48>(&format!("wrapped_{i}"))
-                );
+                let mut block = [0; BLOCK];
+                write_block(&mut block, &keys[..64], &pk, &z, &ss, &ct).unwrap();
+                assert_eq!(block[BLOCK - 48..], v.bytes::<48>(&format!("wrapped_{i}")));
+                header.extend_from_slice(&block);
                 identities.push(receiver);
             }
             assert_eq!(header, v.bytes::<{ FIXED + 2 * BLOCK }>("header"));

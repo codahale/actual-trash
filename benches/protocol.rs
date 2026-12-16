@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actual_trash::{Passphrase, SecretKey, decrypt, encrypt, verify};
+use actual_trash::{Passphrase, PublicKey, SecretKey, decrypt, encrypt, verify};
 
 const MIB: u64 = 1 << 20;
 const SEED: [u8; 32] = [42; 32];
@@ -38,7 +38,7 @@ fn measure<T>(mut run: impl FnMut() -> T) {
     }
 }
 
-fn worker(op: &str, n: u64, dir: &Path) {
+fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     let keys = [SecretKey::from_seed(&SEED).unwrap()];
     let public = [keys[0].public_key()];
     match op {
@@ -52,7 +52,18 @@ fn worker(op: &str, n: u64, dir: &Path) {
             let sig = fs::read(dir.join("signature")).unwrap();
             measure(|| verify(&public, body(n), &sig).unwrap());
         }
-        "encrypt" => measure(|| encrypt(&keys[0], &public, body(n), io::sink()).unwrap()),
+        "encrypt" => {
+            // Use decoded keys as the CLI does. Keep key setup outside the timing loop.
+            let recipients: Vec<_> = (0..recipients)
+                .map(|i| {
+                    let mut seed = [0; 32];
+                    seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    let key = SecretKey::from_seed(&seed).unwrap().public_key();
+                    PublicKey::decode(key.encode().as_bytes()).unwrap()
+                })
+                .collect();
+            measure(|| encrypt(&keys[0], &recipients, body(n), io::sink()).unwrap());
+        }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
             measure(|| {
@@ -65,10 +76,11 @@ fn worker(op: &str, n: u64, dir: &Path) {
 }
 
 // Measure a single operation's peak RSS separately from the timing loop.
-fn report(op: &str, n: u64, threads: usize, dir: &Path) {
+fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
     let exe = env::current_exe().unwrap();
     let size = n.to_string();
-    let args = ["--worker", op, &size, dir.to_str().unwrap()];
+    let count = recipients.to_string();
+    let args = ["--worker", op, &size, dir.to_str().unwrap(), &count];
     let threads = threads.to_string();
     let mac = cfg!(target_os = "macos");
     let mut time = Command::new("/usr/bin/time");
@@ -119,13 +131,19 @@ fn report(op: &str, n: u64, threads: usize, dir: &Path) {
         .unwrap();
     let ms = 1000.0 * seconds;
     let rate = n as f64 / MIB as f64 / seconds;
-    println!("{op:10} {n:9} {threads:>7} {ms:10.3} {rate:10.1} {peak:10.1}");
+    let count = if recipients == 0 { "-" } else { &count };
+    println!("{op:10} {n:9} {count:>10} {threads:>7} {ms:10.3} {rate:10.1} {peak:10.1}");
 }
 
 fn main() {
     let args: Vec<_> = env::args().collect();
     if args.get(1).is_some_and(|s| s == "--worker") {
-        return worker(&args[2], args[3].parse().unwrap(), Path::new(&args[4]));
+        return worker(
+            &args[2],
+            args[3].parse().unwrap(),
+            Path::new(&args[4]),
+            args[5].parse().unwrap(),
+        );
     }
     if !args.iter().any(|s| s == "--bench") {
         return;
@@ -137,15 +155,21 @@ fn main() {
     let public = [key.public_key()];
     let stored = key.encrypt(&Passphrase::new("sample").unwrap()).unwrap();
     fs::write(dir.join("key"), stored).unwrap();
-    println!("operation      bytes workers      ms/op      MiB/s   peak MiB");
-    report("unlock", 0, 1, dir);
+    println!("operation      bytes recipients workers      ms/op      MiB/s   peak MiB");
+    report("unlock", 0, 1, dir, 0);
     for n in [1024, MIB, 64 * MIB] {
         fs::write(dir.join("signature"), key.sign(body(n)).unwrap()).unwrap();
         let msg = File::create(dir.join("message")).unwrap();
         encrypt(&key, &public, body(n), msg).unwrap();
         for threads in [1, 4] {
-            for op in ["sign", "verify", "encrypt", "decrypt"] {
-                report(op, n, threads, dir);
+            report("sign", n, threads, dir, 0);
+            report("verify", n, threads, dir, 0);
+            report("encrypt", n, threads, dir, 1);
+            report("decrypt", n, threads, dir, 1);
+            if n == 1024 {
+                for recipients in [8, 16, 32, 64, 256, 1024] {
+                    report("encrypt", n, threads, dir, recipients);
+                }
             }
         }
     }

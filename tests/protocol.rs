@@ -69,6 +69,39 @@ fn multiple_recipients_and_batches() {
 }
 
 #[test]
+fn every_recipient_can_decrypt_across_parallel_split_boundaries() {
+    let sender = SecretKey::from_seed(&[0; 32]).unwrap();
+    let senders = [sender.public_key()];
+    let receivers: Vec<_> = (1..=33)
+        .map(|i| SecretKey::from_seed(&[i; 32]).unwrap())
+        .collect();
+    let recipients: Vec<_> = receivers
+        .iter()
+        .map(|key| PublicKey::decode(key.public_key().encode().as_bytes()).unwrap())
+        .collect();
+    let body = b"shared message";
+    for n in [15, 16, 17, 33] {
+        let mut msg = Vec::new();
+        encrypt(&sender, &recipients[..n], &body[..], &mut msg).unwrap();
+        assert_eq!(&msg[..3], &[1, 0, n as u8]);
+        assert_eq!(msg.len(), 4710 + 1680 * n + body.len());
+        for (i, receiver) in receivers[..n].iter().enumerate() {
+            let mut out = Vec::new();
+            let matched = decrypt(
+                std::slice::from_ref(receiver),
+                &senders,
+                Cursor::new(&msg),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(matched.sender, senders[0]);
+            assert_eq!(matched.recipient, recipients[i]);
+            assert_eq!(out, body);
+        }
+    }
+}
+
+#[test]
 fn reject_invalid_recipient_lists_before_output() {
     let key = SecretKey::generate().unwrap();
     let pk = key.public_key();

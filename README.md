@@ -82,6 +82,8 @@ at 1 KiB, 1 MiB and 64 MiB. Each row reports mean latency after one warmup,
 payload throughput, and peak resident memory for a single operation in a
 separate process. Key unlocking, including Argon2id, has its own row.
 
-Signing, verification and single-recipient encryption read synthetic bytes.
-Decryption reads a temporary file twice. Output goes to a sink. Allow
-about 64 MiB of temporary space for the largest case.
+Signing, verification and encryption read synthetic bytes. For 1 KiB
+messages the benchmark also measures encryption for up to 1024 recipients.
+The timing excludes key generation and decoding. Peak memory includes the
+recipient keys. Decryption reads a temporary file twice. Output goes to a
+sink. Allow about 64 MiB of temporary space for the largest case.
