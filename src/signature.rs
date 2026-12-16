@@ -1,5 +1,8 @@
 //! Detached signatures (§6.3–6.4).
-use std::io::{self, Read, Write};
+use std::{
+    borrow::Borrow,
+    io::{self, Read, Write},
+};
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
@@ -70,18 +73,19 @@ fn matching_key<'a>(
 
 /// Verify independent detached signatures in one pass over the file.
 ///
-/// Each signature counts for its first matching key, as in [`verify`].
+/// Supply the fixed-size arrays returned by [`SecretKey::sign`] or references
+/// to them. Each signature counts for its first matching key, as in [`verify`].
 /// Return all distinct matches in signature order if at least `threshold`
 /// keys match. To require a distinct signer per signature, use `signatures.len()`.
 ///
 /// # Errors
 /// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
-/// for a zero or unmet threshold or any wrong signature length, [`Error::Io`]
+/// for a zero or unmet threshold, [`Error::Io`]
 /// on read failure, or [`Error::InvalidLength`] if the byte count exceeds `u64`.
 pub fn verify_many<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
-    signatures: &[impl AsRef<[u8]>],
+    signatures: &[impl Borrow<[u8; SIGNATURE_SIZE]>],
     threshold: usize,
 ) -> Result<Vec<&'a PublicKey>, Error> {
     verify_many_with_staging(signers, file, signatures, threshold, io::sink())
@@ -98,7 +102,7 @@ pub fn verify_many<'a>(
 pub fn verify_many_with_staging<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
-    signatures: &[impl AsRef<[u8]>],
+    signatures: &[impl Borrow<[u8; SIGNATURE_SIZE]>],
     threshold: usize,
     mut staging: impl Write,
 ) -> Result<Vec<&'a PublicKey>, Error> {
@@ -108,14 +112,10 @@ pub fn verify_many_with_staging<'a>(
     if threshold == 0 || threshold > signatures.len() || threshold > signers.len() {
         return Err(Error::InvalidSignature);
     }
-    let signatures = signatures
-        .iter()
-        .map(|sig| sig.as_ref().try_into().map_err(|_| Error::InvalidSignature))
-        .collect::<Result<Vec<_>, _>>()?;
     let d = transcript(b"", file, None, &mut staging)?;
     let mut matches = Vec::new();
     for signature in signatures {
-        if let Some(pk) = matching_key(signers, &d, signature)
+        if let Some(pk) = matching_key(signers, &d, signature.borrow())
             && !matches.contains(&pk)
         {
             matches.push(pk);

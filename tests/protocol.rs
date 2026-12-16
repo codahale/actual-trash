@@ -51,7 +51,7 @@ fn signature_threshold_counts_distinct_keys_in_signature_order() {
     let b = bob.sign(file).unwrap();
     let again = alice.sign(file).unwrap();
     let wrong = bob.sign(io::empty()).unwrap();
-    let signatures = [&a[..], &wrong, &again, &b];
+    let signatures = [&a, &wrong, &again, &b];
     let matched = verify_many(&signers, Fragmented(file), &signatures, 2).unwrap();
     assert_eq!(matched, [&signers[1], &signers[0]]);
     assert!(std::ptr::eq(matched[0], &signers[1]));
@@ -59,8 +59,7 @@ fn signature_threshold_counts_distinct_keys_in_signature_order() {
         (&signatures[..], 0),
         (&signatures[..], 3),
         (&signatures[..3], 2),
-        (&[&a[..], &a][..], 2),
-        (&[&a[..], &b[..1]][..], 1),
+        (&[&a, &a][..], 2),
         (&[][..], 1),
     ] {
         assert!(matches!(
