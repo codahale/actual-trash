@@ -43,8 +43,9 @@ actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
 Repeat `-r` for more recipients. Include `-r alice.pub` if Alice should also
 be able to decrypt. Decryption accepts repeated `-i` identities and `-s`
 acceptable senders. It authenticates the entire message before decrypting
-the payload. It rereads regular files and checks each segment against its
-authenticated hash. For pipes, allow temporary space for the ciphertext.
+the payload. It rereads seekable regular files, including files redirected
+to stdin on Unix and Windows, and checks each segment against its authenticated
+hash. For pipes, allow temporary space for the ciphertext.
 
 ## Detached signatures
 

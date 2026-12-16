@@ -56,15 +56,14 @@ fn wrap_aad(cm: &[u8], rcm: &[u8]) -> [u8; 128] {
 }
 
 fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
-    if !(1..=MAX_BLOCKS).contains(&recipients.len())
-        || recipients
-            .iter()
-            .enumerate()
-            .any(|(i, pk)| recipients[..i].contains(pk))
-    {
+    if !(1..=MAX_BLOCKS).contains(&recipients.len()) {
         return Err(Error::InvalidRecipients);
     }
     let mut keys: Vec<_> = recipients.iter().collect();
+    keys.sort_unstable_by_key(|pk| (pk.ek.as_bytes(), pk.vk.as_bytes()));
+    if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::InvalidRecipients);
+    }
     for n in (2..=keys.len()).rev() {
         // Fisher–Yates with rejection sampling to avoid modulo bias.
         let mask = n.next_power_of_two() - 1;
@@ -316,6 +315,7 @@ pub fn decrypt(
 }
 
 /// Decrypt from the current position to EOF without spooling the ciphertext.
+/// On success the reader is positioned just past the authenticated trailer.
 pub fn decrypt_seekable(
     identities: &[SecretKey],
     senders: &[PublicKey],
@@ -327,13 +327,32 @@ pub fn decrypt_seekable(
     input.seek(SeekFrom::Current(
         -((authenticated.length + TRAILER as u64) as i64),
     ))?;
-    authenticated.release(input, output)
+    let matched = authenticated.release(&mut input, output)?;
+    input.seek(SeekFrom::Current(TRAILER as i64))?;
+    Ok(matched)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vectors::{ENCRYPTION, REJECT};
+
+    #[test]
+    fn recipient_equality_uses_both_keys() {
+        let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
+        let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
+        let mixed = PublicKey {
+            ek: a.ek.clone(),
+            vk: b.vk.clone(),
+        };
+        let mut recipients = vec![a, mixed, b];
+        assert!(shuffled(&recipients).is_ok());
+        recipients.push(recipients[0].clone());
+        assert!(matches!(
+            shuffled(&recipients),
+            Err(Error::InvalidRecipients)
+        ));
+    }
 
     #[test]
     fn valid_gcm_tag_still_requires_a_valid_sender_signature() {

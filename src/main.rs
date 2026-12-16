@@ -4,7 +4,7 @@
 use std::{
     fmt::Display,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -249,6 +249,24 @@ impl Inputs {
     }
 }
 
+// Duplicating stdin preserves the offset set by the caller, unlike reopening it.
+fn stdin_file() -> Option<File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Some(File::from(io::stdin().as_fd().try_clone_to_owned().ok()?))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Some(File::from(
+            io::stdin().as_handle().try_clone_to_owned().ok()?,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
 /// Print a message, ignoring failure. The exit status reports the outcome.
 fn diagnostic(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
@@ -302,9 +320,14 @@ fn run(command: Command) -> Result<()> {
             let senders = inputs.public_keys(&sender)?;
             let identities = inputs.identities(&identity, &password)?;
             let matched = output.write(|out| {
-                if input != Path::new("-") {
-                    let file = File::open(input)?;
-                    if file.metadata()?.is_file() {
+                let file = if input == stdin {
+                    stdin_file()
+                } else {
+                    Some(File::open(&input)?)
+                };
+                if let Some(mut file) = file {
+                    if file.metadata().is_ok_and(|m| m.is_file()) && file.stream_position().is_ok()
+                    {
                         return Ok(actual_trash::decrypt_seekable(
                             &identities,
                             &senders,

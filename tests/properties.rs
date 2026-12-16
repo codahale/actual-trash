@@ -111,6 +111,7 @@ fn round_trips_survive_short_and_interrupted_io() {
         input.set_position(offset as u64);
         out.clear();
         let seekable = decrypt_seekable(&keys, &public, &mut input, &mut out).unwrap();
+        assert_eq!(input.position(), input.get_ref().len() as u64);
         assert_eq!(matched, seekable);
         assert_eq!(out, body, "length {n}");
 

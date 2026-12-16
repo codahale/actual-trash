@@ -183,6 +183,36 @@ fn pipes_larger_than_a_batch() {
 }
 
 #[test]
+#[cfg(any(unix, windows))]
+fn redirected_file_needs_no_ciphertext_spool() {
+    use std::io::{Seek, SeekFrom};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let body = vec![7; (1 << 20) + 1];
+    let enc = run(dir, &ENCRYPT, &body, true);
+    let mut file = fs::File::create_new(dir.join("message")).unwrap();
+    file.write_all(b"prefix").unwrap();
+    file.write_all(&enc.stdout).unwrap();
+    file.seek(SeekFrom::Start(6)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
+        .current_dir(dir)
+        .args(DECRYPT)
+        .env("TMPDIR", dir.join("missing"))
+        .env("TMP", dir.join("missing"))
+        .stdin(file)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout == body);
+}
+
+#[test]
 fn rejects_stdin_conflicts_before_reading() {
     let tmp = tempfile::tempdir().unwrap();
     // No named file exists and stdin is empty, so reading any input first
