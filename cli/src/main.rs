@@ -273,14 +273,14 @@ fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
         .iter()
         .map(|path| {
             let encoded = read_bytes(path, PublicKey::ENCODED_LEN + 1)?;
-            Ok(PublicKey::decode(&encoded)?)
+            PublicKey::decode(&encoded).map_err(|e| format!("{path:?}: {e}").into())
         })
         .collect()
 }
 
 fn unlock_key(path: &Path, passphrase: &Passphrase) -> Result<SecretKey> {
     let encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
-    Ok(SecretKey::decrypt(&encoded, passphrase)?)
+    SecretKey::decrypt(&encoded, passphrase).map_err(|e| format!("{path:?}: {e}").into())
 }
 
 fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {

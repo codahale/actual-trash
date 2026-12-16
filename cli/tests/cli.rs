@@ -180,6 +180,25 @@ fn filesystem_errors_identify_the_path() {
 }
 
 #[test]
+fn invalid_keys_identify_the_failing_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    fs::write(dir.join("bad.pub"), b"invalid").unwrap();
+    let bad = run(
+        dir,
+        &[ENCRYPT.as_slice(), &["-r", "bad.pub"]].concat(),
+        b"",
+        false,
+    );
+    assert_eq!(bad.stderr, b"actual-trash: \"bad.pub\": invalid key\n");
+
+    fs::write(dir.join("pw"), "different").unwrap();
+    let bad = run(dir, &ENCRYPT, b"", false);
+    assert_eq!(bad.stderr, b"actual-trash: \"key\": invalid key\n");
+}
+
+#[test]
 fn rejects_empty_bom_and_invalid_utf8_passphrases() {
     let tmp = tempfile::tempdir().unwrap();
     for pw in [b"\n".as_slice(), b"\xef\xbb\xbfpass", b"\xff"] {
