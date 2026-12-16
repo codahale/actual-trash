@@ -61,6 +61,9 @@ impl PublicKey {
     }
 
     /// Decode a canonical key, optionally followed by a single LF.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] for a noncanonical encoding or invalid encapsulation key.
     pub fn decode(encoded: &[u8]) -> Result<Self, Error> {
         let bytes = decode::<PUBLIC_KEY_SIZE>(encoded)?;
         let (ek, vk) = bytes
@@ -72,6 +75,7 @@ impl PublicKey {
         ))
     }
 
+    /// Encode the key as unpadded URL-safe base64 without a trailing LF.
     pub fn encode(&self) -> String {
         let mut bytes = [0; PUBLIC_KEY_SIZE];
         let (ek, vk) = bytes.split_at_mut(EncapsulationKey1024::SIZE);
@@ -106,6 +110,11 @@ impl SecretKey {
     /// Length in bytes of the encrypted key encoding, excluding the optional LF.
     pub const ENCRYPTED_LEN: usize = base64::encoded_len(STORED_KEY_SIZE, false).unwrap();
 
+    /// Generate a new key from operating system randomness.
+    ///
+    /// # Errors
+    /// Returns [`Error::Randomness`] if the seed cannot be generated or
+    /// [`Error::Cryptography`] if key derivation fails.
     pub fn generate() -> Result<Self, Error> {
         let mut seed = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
@@ -113,6 +122,9 @@ impl SecretKey {
     }
 
     /// Import a uniformly random 32-byte seed.
+    ///
+    /// # Errors
+    /// Returns [`Error::Cryptography`] if key derivation fails.
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, Error> {
         Self::expand(Zeroizing::new(*seed))
     }
@@ -131,6 +143,7 @@ impl SecretKey {
         })
     }
 
+    /// Return the corresponding public key for encryption and verification.
     pub fn public_key(&self) -> PublicKey {
         PublicKey {
             ek: self.dk.encapsulation_key().clone(),
@@ -153,6 +166,10 @@ impl SecretKey {
     }
 
     /// Encrypt the seed in at-rest format 1, using a fresh salt.
+    ///
+    /// # Errors
+    /// Returns [`Error::Randomness`] if salt generation fails or
+    /// [`Error::Cryptography`] if key derivation or encryption fails.
     pub fn encrypt(&self, passphrase: &Passphrase) -> Result<String, Error> {
         let mut salt = [0; 16];
         getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
@@ -172,6 +189,10 @@ impl SecretKey {
     }
 
     /// Authenticate the stored seed before deriving either private key.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
+    /// including an incorrect passphrase, and [`Error::Cryptography`] for derivation failures.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
         let cipher = passphrase.cipher(bytes[..16].try_into().unwrap())?;
@@ -191,7 +212,10 @@ const _: () = assert!(matches!(unicode_normalization::UNICODE_VERSION, (18, 0, 0
 pub struct Passphrase(Zeroizing<String>);
 
 impl Passphrase {
-    /// Reject empty passphrases and an initial byte-order mark.
+    /// Normalize the supplied text without trimming whitespace.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPassphrase`] for empty text or an initial byte-order mark.
     pub fn new(text: &str) -> Result<Self, Error> {
         if text.is_empty() || text.starts_with('\u{feff}') {
             return Err(Error::InvalidPassphrase);

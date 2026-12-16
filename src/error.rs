@@ -1,15 +1,25 @@
 use std::{fmt, io};
 
+/// Errors returned by key, signature, and message operations.
 #[derive(Debug)]
 pub enum Error {
+    /// A key is malformed, a stored key could not be unlocked, or no signer was supplied.
     InvalidKey,
+    /// Decryption rejected the message or found no acceptable identity pair.
     InvalidMessage,
+    /// Encryption requires 1 to 1024 distinct recipient keys.
     InvalidRecipients,
+    /// The passphrase is empty or starts with a byte-order mark.
     InvalidPassphrase,
+    /// The payload exceeds the supported length.
     InvalidLength,
+    /// The detached signature has the wrong length or no signer verified it.
     InvalidSignature,
+    /// The operating system could not supply randomness.
     Randomness,
+    /// An underlying cryptographic operation failed.
     Cryptography,
+    /// A read, seek, write, or flush failed.
     Io(io::Error),
 }
 

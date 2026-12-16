@@ -5,6 +5,7 @@ use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
 use crate::{Error, PublicKey, SecretKey, digest::digest};
 
+/// The exact length of a detached signature in bytes.
 pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
 fn context(pk_hash: &[u8; 64]) -> [u8; 92] {
@@ -17,6 +18,11 @@ fn context(pk_hash: &[u8; 64]) -> [u8; 92] {
 
 impl SecretKey {
     /// Sign the complete file with hedged ML-DSA-87.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] on read failure, [`Error::InvalidLength`] if the
+    /// byte count exceeds `u64`, or [`Error::Randomness`] or [`Error::Cryptography`]
+    /// if signing fails.
     pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
         let d = digest(b"", file)?;
         self.sk()
@@ -29,6 +35,11 @@ impl SecretKey {
 }
 
 /// Read the file once and return the first acceptable key that verifies it.
+///
+/// # Errors
+/// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
+/// for a wrong length or no match, [`Error::Io`] on read failure, or
+/// [`Error::InvalidLength`] if the byte count exceeds `u64`.
 pub fn verify<'a>(
     signers: &'a [PublicKey],
     file: impl Read,

@@ -31,7 +31,9 @@ const NONCE: &[u8; 12] = &[0; 12];
 /// The authenticated sender and the first matching recipient in wire order.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Identities {
+    /// The first acceptable sender that matched the message commitment.
     pub sender: PublicKey,
+    /// The first matching recipient in the message's block order.
     pub recipient: PublicKey,
 }
 
@@ -144,6 +146,12 @@ fn write_block(
 }
 
 /// Encrypt in one pass. Discard partial output if any step fails.
+///
+/// # Errors
+/// Returns [`Error::InvalidRecipients`] unless there are 1 to 1024 distinct
+/// recipients, or [`Error::InvalidLength`] if the body exceeds 2^48 bytes.
+/// Read, write, and flush failures return [`Error::Io`]. Key generation,
+/// encryption, or signing can return [`Error::Randomness`] or [`Error::Cryptography`].
 pub fn encrypt(
     sender: &SecretKey,
     recipients: &[PublicKey],
@@ -339,6 +347,11 @@ fn rejection(error: Error) -> Error {
 /// The second pass decrypts the ciphertext without checking it again, so
 /// concurrent changes can produce unauthenticated plaintext even on success.
 /// On success the reader is at EOF. Discard partial output on error.
+///
+/// # Errors
+/// Returns [`Error::InvalidMessage`] for malformed or truncated messages,
+/// empty key lists, missing matches, or failed authentication. Other read,
+/// seek, write, and flush failures return [`Error::Io`].
 pub fn decrypt(
     identities: &[SecretKey],
     senders: &[PublicKey],
