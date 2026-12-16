@@ -40,7 +40,7 @@ These are the security targets for the multi-recipient signcryption tag-KEM in �
 |---|---|
 | Insider confidentiality | Even given the sender's signing key and access to decryption, an adversary cannot distinguish encryptions of equal-length bodies to the same honest recipients. The exact challenge message is excluded at every challenge recipient. |
 | Insider strong unforgeability | Even a co-recipient who knows the master secret `Z` cannot produce a byte string accepted as an honest sender's message unless that sender previously emitted those exact bytes for a set containing the accepting recipient key. |
-| Sender anonymity | For the same body and recipient keys, an outsider cannot distinguish which of two candidate senders encrypted the message. An accepting recipient learns the sender's public key. |
+| Sender anonymity | For the same body and recipient keys, an outsider given both candidate senders' ML-DSA signing keys and adaptive access to decryption cannot distinguish which sender encrypted the message. An accepting recipient learns the sender's public key. |
 | Recipient anonymity | For the same sender, body and block count, an outsider cannot distinguish two sets of recipient keys. |
 | Recipient privacy | For the same sender, body and block count, even a recipient cannot distinguish two recipient sets that agree on the membership of every key it controls. |
 | Key binding | Each recipient commitment binds its block to the recipient's full public key. The message commitment and signature bind the message to the sender's full public key. Neither binding proves possession of both corresponding secret keys. |
@@ -48,7 +48,9 @@ These are the security targets for the multi-recipient signcryption tag-KEM in �
 
 Confidentiality assumes honestly generated recipient keys and secret recipient decryption keys. The sender's seed yields both the signing key and the decryption key. Disclosure of the seed therefore also exposes messages addressed to the sender.
 
-Anonymity and recipient privacy assume honest generation of the candidate keys and no observable replay outcome (§2.2). The adversary lacks the private keys of the candidate senders in the sender comparison and of the recipients whose membership differs in the recipient comparisons. With adaptive access to decryption in the recipient comparisons, the challenge sender must also be honest and its signing key secret (Appendix C).
+Anonymity and recipient privacy assume honest generation of the candidate keys and no observable replay outcome (§2.2). In the recipient comparisons, the adversary lacks the private keys of recipients whose membership differs. With adaptive access to decryption in those comparisons, the challenge sender must also be honest and its signing key secret (Appendix C).
+
+In the sender comparison, all seeds and decapsulation keys remain secret, even when a candidate sender is also a recipient. The exact challenge message is excluded at every recipient (Appendix D).
 
 Authenticity assumes an honest sender key. Consistency allows any well-formed keys. All targets assume the release and error rules in §6.2.
 
@@ -577,3 +579,33 @@ Keep the simulated answers and drop all monitors. Use the replacements from the 
 Switch `ct*` directly from Alice to Bob by ML-KEM ANO-CCA [MX23, Fig. 3]. The simulator ignores the supplied shared secret. It never needs to decapsulate `ct*` under either candidate and can query the KEM oracles for all other ciphertexts. Reversing the replacements and simulation for Bob completes the comparison.
 
 For larger set differences, pair the keys and change one pair at a time. Exclude the exact challenge at every identity in either difference throughout. The distinguishing costs add over the pairs. This gives the fixed-set recipient privacy argument and covers recipient anonymity by withholding the co-recipient's secrets. Without decryption queries, the shared secret and HKDF replacements followed by the same ciphertext switch suffice. No event bounds or additional assumptions from §C.3 are needed.
+
+## Appendix D. Sender anonymity
+
+This informal sketch reuses Appendix B's decryption simulation. Once the simulation no longer needs the trailer key, one GCM confidentiality step hides the sender's signature.
+
+### D.1 Challenge and oracles
+
+Fix two distinct senders and a common set of honest recipients. Generate each distinct identity honestly and independently. Either or both senders may be recipients. Give the adversary all public keys and both senders' ML-DSA signing keys before its first query. Keep every seed and decapsulation key secret.
+
+The adversary chooses a body. The challenger chooses one sender by a fair coin, runs §6.1 with fresh randomness and returns the message. The adversary guesses the sender.
+
+Before and after the challenge, the adversary may query §6.2 with any ordered list of identities from the recipient set and any acceptable sender list, including a list containing only one candidate. After the challenge, exclude only the exact challenge bytes regardless of the lists. Timing is outside the model (§2.2).
+
+### D.2 Hiding the sender
+
+Fix either sender. Apply the key generation replacement in §B.2 once per distinct identity. This lets the simulator disclose both signing keys even when it embeds an ML-KEM challenge key in a sender's identity. Sample challenge Sym privately before the first query. When the adversary supplies the body, compute `C* = DEM(k*, body)` and use `C*` as the challenge tag. The simulator keeps `k*` private from the file adversary.
+
+Apply §§B.3–B.4 with the real payload key for this sender. Use the payload key from each successful simulated decapsulation to return the body and matching identities as in §6.2. The `BadWrap` and `BadTrailer` bounds hold even when the adversary can sign for either candidate. After the replacements the wraps contain zeros and `cm*`, `k*` and `a*` are independent uniform strings. Both monitors can now be dropped.
+
+The recipient set is fixed and the payload key is independent of the sender choice. The simulator can therefore use the same `header*` and `C*` for both senders. It computes both signatures with fresh randomness.
+
+```
+d* = Digest(header*, C*)
+σ₀ = ML-DSA-87.Sign(sk₀, d*, ctx=P("signcryption"))
+σ₁ = ML-DSA-87.Sign(sk₁, d*, ctx=P("signcryption"))
+```
+
+Submit `σ₀` and `σ₁` as the two 4627-byte plaintexts in a single GCM IND-CPA challenge with nonce `u96(0)` and associated data `d*`. Use the returned ciphertext and authentication tag as the trailer. The simulator rejects all queries with `cm = cm*` and can answer every other query without knowing `a*` or which signature was sealed.
+
+Each choice of GCM plaintext gives exactly the corresponding simulated sender experiment. One GCM IND-CPA advantage therefore bounds the difference between the probabilities that the adversary guesses sender 1 in these two experiments. The argument requires no ML-DSA unforgeability, ML-KEM anonymity or DEM confidentiality.
