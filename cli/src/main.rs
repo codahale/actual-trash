@@ -51,8 +51,11 @@ enum Command {
         #[command(flatten)]
         signer: Signer,
         /// Recipient public key. Repeat for each recipient.
-        #[arg(short, long, required = true, value_name = "FILE")]
+        #[arg(short, long, required_unless_present = "to_self", value_name = "FILE")]
         recipient: Vec<PathBuf>,
+        /// Include the sender as a recipient. May be used without -r.
+        #[arg(long)]
+        to_self: bool,
         #[command(flatten)]
         output: Output,
         #[arg(default_value = "-")]
@@ -333,8 +336,8 @@ fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
         .collect()
 }
 
-fn read_recipients(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
-    if paths.len() > MAX_RECIPIENTS {
+fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
+    if paths.len() + usize::from(to_self) > MAX_RECIPIENTS {
         return Err(format!("at most {MAX_RECIPIENTS} recipients are allowed").into());
     }
     let keys = read_public_keys(paths)?;
@@ -509,12 +512,19 @@ fn run(command: Command) -> Result<()> {
         Command::Encrypt {
             signer,
             recipient,
+            to_self,
             output,
             input,
         } => {
-            let recipients = read_recipients(&recipient)?;
+            let mut recipients = read_recipients(&recipient, to_self)?;
             let body = open_input(&input)?;
             let sk = signer.unlock()?;
+            if to_self {
+                if let Some(i) = recipients.iter().position(|pk| pk == sk.as_ref()) {
+                    return Err(format!("--to-self duplicates recipient {:?}", recipient[i]).into());
+                }
+                recipients.push(sk.public_key());
+            }
             output.write(|out| Ok(actual_trash::encrypt(&sk, &recipients, body, out)?))
         }
         Command::Decrypt {

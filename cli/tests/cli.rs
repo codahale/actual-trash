@@ -383,6 +383,47 @@ fn invalid_keys_identify_the_failing_path() {
 }
 
 #[test]
+fn encrypt_to_self_alone_and_with_other_recipients() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let bob = actual_trash::SecretKey::generate().unwrap();
+    fs::write(dir.join("bob.pub"), bob.public_key().encode()).unwrap();
+    let args = ["encrypt", "-i", "key", "--passphrase-file", "pw"];
+    run(dir, &args, b"", false);
+    let to_self = [args.as_slice(), &["--to-self"]].concat();
+    let body = b"message";
+    let shared = [to_self.as_slice(), &["-r", "bob.pub"]].concat();
+    for args in [&to_self, &shared] {
+        let message = run(dir, args, body, true).stdout;
+        fs::write(dir.join("message"), message).unwrap();
+        let plain = run(dir, &[DECRYPT.as_slice(), &["message"]].concat(), b"", true);
+        assert_eq!(plain.stdout, body);
+    }
+    let sender = actual_trash::PublicKey::decode(&fs::read(dir.join("pub")).unwrap()).unwrap();
+    let mut plain = Vec::new();
+    actual_trash::decrypt(
+        &[bob],
+        &[sender],
+        fs::File::open(dir.join("message")).unwrap(),
+        &mut plain,
+    )
+    .unwrap();
+    assert_eq!(plain, body);
+    let bad = run(
+        dir,
+        &[ENCRYPT.as_slice(), &["--to-self"]].concat(),
+        b"",
+        false,
+    );
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: --to-self duplicates recipient \"pub\"\n"
+    );
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
 fn duplicate_recipients_name_both_files_before_unlocking() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

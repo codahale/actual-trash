@@ -53,9 +53,10 @@ actual-trash decrypt --check -i bob.key -s alice.pub note.at
 actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
 ```
 
-Repeat `-r` for more recipients. Include `-r alice.pub` if Alice should also
-be able to decrypt. Decryption accepts repeated `-i` identities and `-s`
-acceptable senders.
+Repeat `-r` for more recipients. Add `--to-self` if Alice should also be able
+to decrypt, or use it alone to encrypt only to Alice. Each recipient must
+appear once, so omit `-r alice.pub` when using `--to-self`. Decryption
+accepts repeated `-i` identities and `-s` acceptable senders.
 
 `decrypt --check` authenticates the entire message in one pass and reports
 the matching key paths and payload size on stderr. It skips payload
