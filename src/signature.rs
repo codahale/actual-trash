@@ -11,7 +11,7 @@ fn context(pk: &PublicKey) -> [u8; 92] {
     let label = b"actual-trash-v1 detached-sig";
     let mut ctx = [0; 92];
     ctx[..label.len()].copy_from_slice(label);
-    ctx[label.len()..].copy_from_slice(&pk.hash());
+    ctx[label.len()..].copy_from_slice(pk.hash());
     ctx
 }
 
@@ -41,7 +41,7 @@ pub fn verify<'a>(
     let d = digest(b"", file)?;
     signers
         .iter()
-        .find(|pk| pk.vk.verify(&d, &context(pk), signature).is_ok())
+        .find(|pk| pk.vk().verify(&d, &context(pk), signature).is_ok())
         .ok_or(Error::InvalidSignature)
 }
 
@@ -79,11 +79,11 @@ mod tests {
     fn binds_both_key_components_and_context() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
-        let mut other = SecretKey::from_seed(&[42; 32]).unwrap().public_key();
-        other.vk = pk.vk.clone();
+        let other = SecretKey::from_seed(&[42; 32]).unwrap().public_key();
+        let mixed = PublicKey::new(other.ek().clone(), pk.vk().clone());
         let file = b"example".as_slice();
         let sig = key.sign(file).unwrap();
-        assert!(verify(&[other], file, &sig).is_err());
+        assert!(verify(&[mixed], file, &sig).is_err());
         let d = digest(b"", file).unwrap();
         let sig = key.sk.sign(&d, b"actual-trash-v1 signcryption").unwrap();
         assert!(verify(&[pk], file, &sig).is_err());

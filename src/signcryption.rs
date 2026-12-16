@@ -40,7 +40,7 @@ type RecipientInfo = [u8; RECIPIENT.len() + 64];
 fn recipient_info(pk: &PublicKey) -> RecipientInfo {
     let mut info = [0; RECIPIENT.len() + 64];
     info[..RECIPIENT.len()].copy_from_slice(RECIPIENT);
-    info[RECIPIENT.len()..].copy_from_slice(&pk.hash());
+    info[RECIPIENT.len()..].copy_from_slice(pk.hash());
     info
 }
 
@@ -67,7 +67,7 @@ impl MessageKeys {
     fn expand(hkdf: &Hkdf<Sha512>, sender: &PublicKey) -> Self {
         let mut info = [0; MESSAGE.len() + 64];
         info[..MESSAGE.len()].copy_from_slice(MESSAGE);
-        info[MESSAGE.len()..].copy_from_slice(&sender.hash());
+        info[MESSAGE.len()..].copy_from_slice(sender.hash());
         let mut material = Zeroizing::new([0; 128]);
         hkdf.expand(&info, &mut *material).unwrap();
         Self {
@@ -90,7 +90,7 @@ fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
         return Err(Error::InvalidRecipients);
     }
     let mut keys: Vec<_> = recipients.iter().collect();
-    keys.sort_unstable_by_key(|pk| (pk.ek.as_bytes(), pk.vk.as_bytes()));
+    keys.sort_unstable_by_key(|pk| (pk.ek().as_bytes(), pk.vk().as_bytes()));
     if keys.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Error::InvalidRecipients);
     }
@@ -161,7 +161,7 @@ pub fn encrypt(
         .zip_eq(recipients)
         .with_min_len(min_blocks)
         .try_for_each(|(block, recipient)| {
-            let (ss, ct) = recipient.ek.encapsulate().map_err(|e| match e {
+            let (ss, ct) = recipient.ek().encapsulate().map_err(|e| match e {
                 MlKemError::Randomness => Error::Randomness,
                 _ => Error::Cryptography,
             })?;
@@ -296,7 +296,7 @@ fn authenticate(
         .map_err(|_| Error::InvalidMessage)?;
     identities
         .sender
-        .vk
+        .vk()
         .verify(&d, CONTEXT, (&*sig).try_into().unwrap())
         .map_err(|_| Error::InvalidMessage)?;
 
@@ -364,7 +364,7 @@ mod tests {
             header.extend_from_slice(&message.commitment);
             for &id in &wire {
                 let pk = key(id).public_key();
-                let (ss, ct) = pk.ek.encapsulate_internal(&[id; 32]).unwrap();
+                let (ss, ct) = pk.ek().encapsulate_internal(&[id; 32]).unwrap();
                 let mut block = [0; BLOCK];
                 write_block(&mut block, &message.commitment, &pk, &z, &ss, &ct).unwrap();
                 header.extend_from_slice(&block);
@@ -387,10 +387,7 @@ mod tests {
     fn recipient_equality_uses_both_keys() {
         let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
         let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
-        let mixed = PublicKey {
-            ek: a.ek.clone(),
-            vk: b.vk.clone(),
-        };
+        let mixed = PublicKey::new(a.ek().clone(), b.vk().clone());
         let mut recipients = vec![a, mixed, b];
         assert!(shuffled(&recipients).is_ok());
         recipients.push(recipients[0].clone());
@@ -417,8 +414,8 @@ mod tests {
             .decrypt_in_place(NONCE, &d, &mut sig, tag.try_into().unwrap())
             .unwrap();
         let pk = sender.public_key();
-        let ctx = [b"actual-trash-v1 detached-sig".as_slice(), &pk.hash()].concat();
-        pk.vk.verify(&d, &ctx, &sig).unwrap();
+        let ctx = [b"actual-trash-v1 detached-sig".as_slice(), pk.hash()].concat();
+        pk.vk().verify(&d, &ctx, &sig).unwrap();
         reject(&[receiver], &[pk], &message);
     }
 
@@ -445,7 +442,7 @@ mod tests {
                 let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
                 let pk = receiver.public_key();
                 let (ss, ct) = pk
-                    .ek
+                    .ek()
                     .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                     .unwrap();
                 assert_eq!(ss, v.bytes(&format!("ss_{i}")));

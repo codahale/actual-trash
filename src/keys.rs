@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use unicode_normalization::UnicodeNormalization;
 use verified_garbage::{
@@ -24,15 +26,32 @@ fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
 }
 
 /// A validated ML-KEM encapsulation key and ML-DSA verification key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PublicKey {
-    pub(crate) ek: EncapsulationKey1024,
-    pub(crate) vk: VerifyingKey87,
+    ek: EncapsulationKey1024,
+    vk: VerifyingKey87,
+    hash: OnceLock<[u8; 64]>,
 }
+
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.ek == other.ek && self.vk == other.vk
+    }
+}
+
+impl Eq for PublicKey {}
 
 impl PublicKey {
     /// Length in bytes of the encoded public key, excluding the optional LF.
     pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
+
+    pub(crate) fn new(ek: EncapsulationKey1024, vk: VerifyingKey87) -> Self {
+        Self {
+            ek,
+            vk,
+            hash: OnceLock::new(),
+        }
+    }
 
     /// Decode a canonical key, optionally followed by a single LF.
     pub fn decode(encoded: &[u8]) -> Result<Self, Error> {
@@ -40,10 +59,10 @@ impl PublicKey {
         let (ek, vk) = bytes
             .split_first_chunk::<{ EncapsulationKey1024::SIZE }>()
             .unwrap();
-        Ok(Self {
-            ek: EncapsulationKey1024::from_bytes(ek).map_err(|_| Error::InvalidKey)?,
-            vk: VerifyingKey87::from_bytes(vk.try_into().unwrap()),
-        })
+        Ok(Self::new(
+            EncapsulationKey1024::from_bytes(ek).map_err(|_| Error::InvalidKey)?,
+            VerifyingKey87::from_bytes(vk.try_into().unwrap()),
+        ))
     }
 
     pub fn encode(&self) -> String {
@@ -54,11 +73,21 @@ impl PublicKey {
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
-    pub(crate) fn hash(&self) -> [u8; 64] {
-        let mut h = Sha512::default();
-        h.update(self.ek.as_bytes());
-        h.update(self.vk.as_bytes());
-        h.finalize()
+    pub(crate) fn ek(&self) -> &EncapsulationKey1024 {
+        &self.ek
+    }
+
+    pub(crate) fn vk(&self) -> &VerifyingKey87 {
+        &self.vk
+    }
+
+    pub(crate) fn hash(&self) -> &[u8; 64] {
+        self.hash.get_or_init(|| {
+            let mut h = Sha512::default();
+            h.update(self.ek.as_bytes());
+            h.update(self.vk.as_bytes());
+            h.finalize()
+        })
     }
 }
 
@@ -98,10 +127,10 @@ impl SecretKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey {
-            ek: self.dk.encapsulation_key().clone(),
-            vk: self.sk.verifying_key().clone(),
-        }
+        PublicKey::new(
+            self.dk.encapsulation_key().clone(),
+            self.sk.verifying_key().clone(),
+        )
     }
 
     /// Encrypt the seed in at-rest format 1, using a fresh salt.
@@ -198,6 +227,22 @@ mod tests {
         let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
         assert_eq!(*restored.seed, *key.seed);
         assert_eq!(restored.public_key(), pk);
+    }
+
+    #[test]
+    fn public_key_hash_is_lazy_and_independent_of_equality() {
+        let encoded = KEYS.field("public");
+        let pk = PublicKey::decode(encoded.as_bytes()).unwrap();
+        let other = SecretKey::from_seed(&KEYS.bytes("seed"))
+            .unwrap()
+            .public_key();
+        assert!(pk.hash.get().is_none());
+        let hash = pk.hash();
+        assert!(std::ptr::eq(hash, pk.hash()));
+        assert_eq!(pk, other);
+        assert!(other.hash.get().is_none());
+        assert_eq!(pk.encode(), encoded);
+        assert_eq!(pk.clone().hash.get(), Some(hash));
     }
 
     #[test]
