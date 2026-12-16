@@ -133,7 +133,7 @@ fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
 }
 
 fn write_block(
-    block: &mut [u8],
+    block: &mut [u8; BLOCK],
     cm: &[u8],
     keys: &RecipientKeys,
     z: &[u8; 32],
@@ -172,7 +172,9 @@ fn prepare_header(
         8
     };
     header[FIXED..]
-        .par_chunks_exact_mut(BLOCK)
+        .as_chunks_mut::<BLOCK>()
+        .0
+        .par_iter_mut()
         .zip_eq(recipients)
         .with_min_len(min_blocks)
         .try_for_each(|(block, recipient)| {
