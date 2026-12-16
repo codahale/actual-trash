@@ -305,6 +305,18 @@ fn authenticate_message(
     senders: &[PublicKey],
     input: &mut (impl Read + Seek),
 ) -> Result<Authenticated, Error> {
+    // Treat truncation during authentication like any other message rejection.
+    match authenticate_inner(identities, senders, input) {
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error::InvalidMessage),
+        result => result,
+    }
+}
+
+fn authenticate_inner(
+    identities: &[SecretKey],
+    senders: &[PublicKey],
+    input: &mut (impl Read + Seek),
+) -> Result<Authenticated, Error> {
     if identities.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
@@ -345,13 +357,6 @@ fn authenticate_message(
     })
 }
 
-fn rejection(error: Error) -> Error {
-    match error {
-        Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => Error::InvalidMessage,
-        other => other,
-    }
-}
-
 /// Authenticate from the current position to EOF without decrypting the payload.
 ///
 /// Keep the input stable throughout the call. On success the reader is at EOF
@@ -365,7 +370,7 @@ pub fn authenticate(
     senders: &[PublicKey],
     mut input: impl Read + Seek,
 ) -> Result<(Identities, u64), Error> {
-    let message = authenticate_message(identities, senders, &mut input).map_err(rejection)?;
+    let message = authenticate_message(identities, senders, &mut input)?;
     Ok((message.identities, message.length))
 }
 
@@ -399,7 +404,7 @@ pub fn decrypt_reader<R: Read + Seek>(
     senders: &[PublicKey],
     mut input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
-    let message = authenticate_message(identities, senders, &mut input).map_err(rejection)?;
+    let message = authenticate_message(identities, senders, &mut input)?;
     let reader = DecryptReader {
         input,
         dem: Dem::new(&message.payload_key),
@@ -467,7 +472,7 @@ pub fn decrypt(
     mut input: impl Read + Seek,
     mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let message = authenticate_message(identities, senders, &mut input).map_err(rejection)?;
+    let message = authenticate_message(identities, senders, &mut input)?;
     input.seek(SeekFrom::Start(message.start))?;
     let length = message.length;
     let dem = Dem::new(&message.payload_key);
