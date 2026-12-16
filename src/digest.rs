@@ -40,7 +40,7 @@ fn read_batch(input: &mut impl Read, buffer: &mut Vec<u8>, capacity: usize) -> i
 pub(crate) fn batches(
     mut input: impl Read,
     limit: u64,
-    mut process: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
+    mut process: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
 ) -> Result<u64, Error> {
     let capacity = batch_size();
     let mut buffer = Zeroizing::new(Vec::new());
@@ -94,8 +94,7 @@ pub(crate) fn transcript(
         for hash in hashes {
             root.update(&hash);
         }
-        output.write_all(bytes)?;
-        Ok(())
+        output.write_all(bytes)
     })?;
     Ok(root.finalize())
 }

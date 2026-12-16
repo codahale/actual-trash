@@ -536,8 +536,7 @@ pub fn decrypt(
             .par_chunks_mut(SEGMENT_SIZE)
             .enumerate()
             .for_each(|(i, segment)| dem.apply_segment(base + i as u64, segment));
-        output.write_all(bytes)?;
-        Ok(())
+        output.write_all(bytes)
     })?;
     if n != length {
         return Err(Error::InvalidMessage);
