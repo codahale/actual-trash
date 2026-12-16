@@ -564,8 +564,8 @@ fn run(command: Command) -> Result<()> {
             let identities = unlock_identities(&identity, &password)?;
             let file = WithPath(&input, file);
             let (matched, checked_length) = if check {
-                let (matched, length) = actual_trash::authenticate(&identities, &senders, file)?;
-                (matched, Some(length))
+                let result = actual_trash::authenticate(&identities, &senders, file)?;
+                (result.identities, Some(result.payload_len))
             } else if offset.is_some() || length.is_some() {
                 let (matched, mut reader) =
                     actual_trash::decrypt_reader(&identities, &senders, file)?;

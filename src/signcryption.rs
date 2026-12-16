@@ -356,6 +356,15 @@ fn authenticate_inner(
     })
 }
 
+/// Information returned by [`authenticate`] after verifying the entire message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Authentication {
+    /// The sender and recipient selected as in [`decrypt`].
+    pub identities: Identities,
+    /// Size of the plaintext in bytes.
+    pub payload_len: u64,
+}
+
 /// Authenticate from the current position to EOF without decrypting the payload.
 ///
 /// Keep the input stable throughout the call. On success the reader is at EOF
@@ -368,9 +377,12 @@ pub fn authenticate(
     identities: &[SecretKey],
     senders: &[PublicKey],
     mut input: impl Read + Seek,
-) -> Result<(Identities, u64), Error> {
+) -> Result<Authentication, Error> {
     let message = authenticate_message(identities, senders, &mut input)?;
-    Ok((message.identities, message.length))
+    Ok(Authentication {
+        identities: message.identities,
+        payload_len: message.length,
+    })
 }
 
 /// A seekable plaintext view returned by [`decrypt_reader`].

@@ -177,10 +177,10 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
     let end = msg.len();
     let mut input = Counted(Cursor::new(msg), 0);
     input.0.set_position(6);
-    let (matched, length) = authenticate(&keys, &senders, &mut input).unwrap();
-    assert_eq!(matched.sender, senders[0]);
-    assert_eq!(matched.recipient, keys[0].public_key());
-    assert_eq!(length, 4);
+    let result: actual_trash::Authentication = authenticate(&keys, &senders, &mut input).unwrap();
+    assert_eq!(result.identities.sender, senders[0]);
+    assert_eq!(result.identities.recipient, keys[0].public_key());
+    assert_eq!(result.payload_len, 4);
     assert_eq!(input.1, end - 6);
     assert_eq!(input.0.position(), end as u64);
 }

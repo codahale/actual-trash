@@ -76,7 +76,9 @@ mod signcryption;
 pub use error::Error;
 pub use keys::{Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify, verify_many, verify_many_with_staging};
-pub use signcryption::{DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt};
+pub use signcryption::{
+    Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
+};
 
 /// Maximum number of distinct recipients for [`encrypt`].
 pub const MAX_RECIPIENTS: usize = 1024;
