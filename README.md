@@ -116,6 +116,63 @@ File data defaults to stdin and stdout. Use `-` for a standard stream.
 Only one input can use stdin. Named outputs are published on success and
 never overwrite existing files. Discard partial stdout on a nonzero exit.
 
+## Recipes
+
+### Encrypt a directory without writing a plaintext archive
+
+In Bash or Zsh, enable `pipefail` so a failure in either command fails
+the pipeline. If `tar` fails, discard `dist.at` even if encryption succeeds.
+It may contain only part of the directory.
+
+```sh
+set -o pipefail
+tar -cf - -C dist . | actual-trash encrypt -i alice.key -r bob.pub -o dist.at
+```
+
+Bob can extract the authenticated archive into a new directory.
+
+```sh
+set -o pipefail
+mkdir received &&
+    actual-trash decrypt -i bob.key -s alice.pub dist.at | tar -xf - -C received
+```
+
+### Sign a directory manifest
+
+To check files individually, use the `tar` and `mtree` tools on macOS.
+For a tree of regular files and directories, record paths, types, file
+sizes and SHA-256 digests. Keep the manifest outside `dist/`.
+
+```sh
+tar -cf dist.mtree --format=mtree-classic --options='!all,type,size,sha256' -C dist . &&
+    actual-trash sign -i alice.key -o dist.mtree.sig dist.mtree
+```
+
+Verify the manifest first, then compare the local tree against the
+verified copy. `mtree` reports missing, extra and changed files.
+
+```sh
+actual-trash verify -s alice.pub -S dist.mtree.sig -o verified.mtree dist.mtree &&
+    mtree -p dist -f verified.mtree
+```
+
+### Require two signatures on a release
+
+Alice and Bob each sign the same archive bytes on their own machines.
+Repacking the directory can change those bytes.
+
+```sh
+actual-trash sign -i alice.key -o alice.sig release.tar
+actual-trash sign -i bob.key -o bob.sig release.tar
+```
+
+Publish a local copy only after both signatures verify under distinct keys.
+
+```sh
+actual-trash verify -s alice.pub -s bob.pub -S alice.sig -S bob.sig \
+    --threshold 2 -o verified.tar release.tar
+```
+
 ## Conformance and benchmarks
 
 `cargo test --locked` checks the [independent reference vectors](vectors/README.md),
