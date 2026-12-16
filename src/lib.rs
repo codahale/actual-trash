@@ -1,4 +1,66 @@
 //! Actual Trash v1 file cryptography.
+//!
+//! # Encrypt and decrypt
+//!
+//! Every message is signed. Supply the recipient's public key to [`encrypt`]
+//! and the acceptable sender's public key to [`decrypt`].
+//!
+//! ```
+//! use actual_trash::{SecretKey, decrypt, encrypt};
+//!
+//! let alice = SecretKey::generate()?;
+//! let bob = SecretKey::generate()?;
+//! let recipients = [bob.public_key()];
+//! let senders = [alice.public_key()];
+//! let mut message = Vec::new();
+//! encrypt(&alice, &recipients, &b"hello Bob"[..], &mut message)?;
+//!
+//! let mut body = Vec::new();
+//! let matched = decrypt(&[bob], &senders, &message[..], &mut body)?;
+//! assert_eq!(matched.sender, senders[0]);
+//! assert_eq!(matched.recipient, recipients[0]);
+//! assert_eq!(body, b"hello Bob");
+//! # Ok::<(), actual_trash::Error>(())
+//! ```
+//!
+//! For a seekable file, [`decrypt_seekable`] rereads the ciphertext from the
+//! file instead of storing a temporary copy. Discard partial output on error.
+//!
+//! # Sign and verify a file
+//!
+//! A detached signature covers the file contents. [`verify`] returns the
+//! first matching key from the supplied list.
+//!
+//! ```
+//! use actual_trash::{SecretKey, verify};
+//!
+//! let key = SecretKey::generate()?;
+//! let signers = [key.public_key()];
+//! let file = b"release notes".as_slice();
+//! let signature = key.sign(file)?;
+//! let signer = verify(&signers, file, &signature)?;
+//! assert_eq!(signer, &signers[0]);
+//! # Ok::<(), actual_trash::Error>(())
+//! ```
+//!
+//! # Store and reload keys
+//!
+//! The caller supplies `password` as a `&str`. Keep the encrypted secret key
+//! and its passphrase private.
+//!
+//! ```
+//! use actual_trash::{Passphrase, PublicKey, SecretKey};
+//!
+//! # let password = "example only";
+//! let passphrase = Passphrase::new(password)?;
+//! let key = SecretKey::generate()?;
+//! let public = key.public_key().encode();
+//! let stored = key.encrypt(&passphrase)?;
+//!
+//! let restored = SecretKey::decrypt(stored.as_bytes(), &passphrase)?;
+//! assert_eq!(restored.public_key(), PublicKey::decode(public.as_bytes())?);
+//! # Ok::<(), actual_trash::Error>(())
+//! ```
 #![forbid(unsafe_code)]
 
 mod dem;
