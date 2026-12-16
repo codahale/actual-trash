@@ -45,7 +45,6 @@ pub(crate) fn batches(
     let mut total = 0u64;
     input.read_exact(trailer)?;
     loop {
-        buffer.clear();
         buffer.extend_from_slice(trailer);
         let n = read_batch(&mut input, &mut buffer, capacity)?;
         if n == 0 {
@@ -54,6 +53,8 @@ pub(crate) fn batches(
         let (body, tail) = buffer.split_at_mut(n);
         trailer.copy_from_slice(tail);
         process(total / SEGMENT_SIZE as u64, body)?;
+        // Zeroizing wipes spare capacity in bulk, including the final partial batch.
+        buffer.clear();
         total = total.checked_add(n as u64).ok_or(Error::InvalidLength)?;
         if n != capacity {
             break;
