@@ -23,7 +23,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash v1 (experimental)",
-    after_help = "Use - for stdin or stdout."
+    after_help = "Use - for stdin or stdout. Only one input may use stdin.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,6 +33,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Generate an encrypted secret key.
+    #[command(after_help = "Example\n  actual-trash keygen -o alice.key")]
     Keygen {
         #[command(flatten)]
         password: Password,
@@ -40,13 +41,17 @@ enum Command {
         output: Output,
     },
     /// Derive a public key from an encrypted secret key.
+    #[command(after_help = "Example\n  actual-trash public-key -i alice.key -o alice.pub")]
     PublicKey {
         #[command(flatten)]
         signer: Signer,
         #[command(flatten)]
         output: Output,
     },
-    /// Sign and encrypt for one or more recipients.
+    /// Sign and encrypt for recipients specified by -r, --to-self or both.
+    #[command(
+        after_help = "Example\n  actual-trash encrypt -i alice.key --to-self -r bob.pub -o note.at note.txt"
+    )]
     Encrypt {
         #[command(flatten)]
         signer: Signer,
@@ -58,10 +63,14 @@ enum Command {
         to_self: bool,
         #[command(flatten)]
         output: Output,
+        /// Plaintext file or - for stdin. Pipes are accepted.
         #[arg(default_value = "-")]
         input: PathBuf,
     },
     /// Authenticate and decrypt a message from an acceptable sender.
+    #[command(
+        after_help = "Example\n  actual-trash decrypt -i bob.key -s alice.pub -o note.txt note.at"
+    )]
     Decrypt {
         /// Encrypted recipient secret key. Repeat for additional identities.
         #[arg(short, long, required = true, value_name = "FILE")]
@@ -85,20 +94,24 @@ enum Command {
         password: Password,
         #[command(flatten)]
         output: Output,
-        /// Seekable file or redirected file on stdin. Keep it unchanged during decryption.
+        /// Ciphertext file or - for a file redirected to stdin. Pipes are unsupported.
+        /// Keep the file unchanged throughout decryption.
         #[arg(default_value = "-")]
         input: PathBuf,
     },
     /// Create a detached signature.
+    #[command(after_help = "Example\n  actual-trash sign -i alice.key -o note.sig note.txt")]
     Sign {
         #[command(flatten)]
         signer: Signer,
         #[command(flatten)]
         output: Output,
+        /// File to sign or - for stdin.
         #[arg(default_value = "-")]
         input: PathBuf,
     },
     /// Check detached signatures against one or more public keys.
+    #[command(after_help = "Example\n  actual-trash verify -s alice.pub -S note.sig note.txt")]
     Verify {
         /// Acceptable signer public key. Repeat to accept more signers.
         #[arg(short, long, required = true, value_name = "FILE")]
@@ -112,9 +125,10 @@ enum Command {
         /// Suppress successful verification messages.
         #[arg(short, long)]
         quiet: bool,
-        /// Publish a copy after verification succeeds. Requires a new named file.
+        /// Publish a verified copy to a new named file. Omit to verify without saving.
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
+        /// Signed file or - for stdin.
         #[arg(default_value = "-")]
         input: PathBuf,
     },
@@ -213,7 +227,7 @@ fn open_file(path: &Path) -> io::Result<File> {
 
 #[derive(Args)]
 struct Output {
-    /// Write to a new file. Existing files are never replaced.
+    /// Write to a new file or - for stdout. Existing files are never replaced.
     #[arg(short, long, default_value = "-", value_name = "FILE")]
     output: PathBuf,
 }

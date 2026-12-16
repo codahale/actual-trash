@@ -31,6 +31,32 @@ fn run(dir: &Path, args: &[&str], stdin: &[u8], success: bool) -> Output {
 }
 
 #[test]
+fn subcommand_help_includes_examples_and_stream_defaults() {
+    let tmp = tempfile::tempdir().unwrap();
+    for command in [
+        "keygen",
+        "public-key",
+        "encrypt",
+        "decrypt",
+        "sign",
+        "verify",
+    ] {
+        let output = run(tmp.path(), &[command, "--help"], b"", true);
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            help.contains(&format!("Example\n  actual-trash {command} ")),
+            "{help}"
+        );
+        if command != "verify" {
+            assert!(help.contains("stdout"), "{help}");
+        }
+        if matches!(command, "encrypt" | "decrypt" | "sign" | "verify") {
+            assert!(help.contains("stdin"), "{help}");
+        }
+    }
+}
+
+#[test]
 fn commands_files_pipes_and_atomic_outputs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
