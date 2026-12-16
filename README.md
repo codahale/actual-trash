@@ -139,12 +139,16 @@ mkdir received &&
 
 ### Sign a directory manifest
 
-To check files individually, use the `tar` and `mtree` tools on macOS.
-For a tree of regular files and directories, record paths, types, file
-sizes and SHA-256 digests. Keep the manifest outside `dist/`.
+macOS includes `bsdtar` and `mtree`. On Linux, install both tools using
+your distribution's package manager. On Debian, run
+`sudo apt install libarchive-tools mtree-netbsd`.
+
+On either platform, use `bsdtar` to record paths, types, file sizes and
+SHA-256 digests for a tree of regular files and directories. Keep the
+manifest outside `dist/`.
 
 ```sh
-tar -cf dist.mtree --format=mtree-classic --options='!all,type,size,sha256' -C dist . &&
+bsdtar -cf dist.mtree --format=mtree-classic --options='!all,type,size,sha256' -C dist . &&
     actual-trash sign -i alice.key -o dist.mtree.sig dist.mtree
 ```
 
