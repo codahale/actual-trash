@@ -315,9 +315,11 @@ fn seek_failure_releases_nothing() {
 
 #[test]
 fn maximum_recipient_count_and_empty_body() {
+    assert_eq!(actual_trash::MAX_RECIPIENTS, 1024);
+    assert_eq!(actual_trash::MAX_PAYLOAD_LEN, 1 << 48);
     let key = SecretKey::generate().unwrap();
     let mut recipients = vec![key.public_key()];
-    for _ in 1..1024 {
+    for _ in 1..actual_trash::MAX_RECIPIENTS {
         recipients.push(SecretKey::generate().unwrap().public_key());
     }
     let mut msg = Vec::new();

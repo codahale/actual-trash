@@ -2,9 +2,7 @@
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
-use crate::{Error, SEGMENT_SIZE};
-
-pub(crate) const MAX_LENGTH: u64 = 1 << 48;
+use crate::{Error, MAX_PAYLOAD_LEN, SEGMENT_SIZE};
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
@@ -24,7 +22,8 @@ impl Dem {
     }
 
     pub(crate) fn apply_segment(&self, index: u64, segment: &mut [u8]) -> Result<(), Error> {
-        if index >= MAX_LENGTH / SEGMENT_SIZE as u64 || !(1..=SEGMENT_SIZE).contains(&segment.len())
+        if index >= MAX_PAYLOAD_LEN / SEGMENT_SIZE as u64
+            || !(1..=SEGMENT_SIZE).contains(&segment.len())
         {
             return Err(Error::InvalidLength);
         }
@@ -37,7 +36,7 @@ impl Dem {
 
     #[cfg(test)]
     fn apply(&self, body: &mut [u8]) -> Result<(), Error> {
-        if body.len() as u64 > MAX_LENGTH {
+        if body.len() as u64 > MAX_PAYLOAD_LEN {
             return Err(Error::InvalidLength);
         }
         for (index, segment) in body.chunks_mut(SEGMENT_SIZE).enumerate() {

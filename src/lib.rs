@@ -78,6 +78,13 @@ pub use keys::{Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify, verify_many, verify_many_with_staging};
 pub use signcryption::{DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt};
 
+/// Maximum number of distinct recipients for [`encrypt`].
+pub const MAX_RECIPIENTS: usize = 1024;
+
+/// Maximum plaintext size in bytes for [`encrypt`]. Detached signatures
+/// support files up to `u64::MAX` bytes.
+pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
+
 const SEGMENT_SIZE: usize = 1 << 20;
 
 #[cfg(test)]

@@ -13,12 +13,11 @@ use verified_garbage::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, PublicKey, SEGMENT_SIZE, SIGNATURE_SIZE, SecretKey,
-    dem::{Dem, MAX_LENGTH},
+    Error, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, PublicKey, SEGMENT_SIZE, SIGNATURE_SIZE, SecretKey,
+    dem::Dem,
     digest::{batches, digest, transcript},
 };
 
-const MAX_BLOCKS: usize = 1024;
 const CT: usize = EncapsulationKey1024::CIPHERTEXT_SIZE;
 const BLOCK: usize = CT + 64 + 32 + 16;
 const FIXED: usize = 1 + 2 + 64;
@@ -99,7 +98,7 @@ fn wrap_aad(cm: &[u8], rcm: &[u8]) -> [u8; 128] {
 }
 
 fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
-    if !(1..=MAX_BLOCKS).contains(&recipients.len()) {
+    if !(1..=MAX_RECIPIENTS).contains(&recipients.len()) {
         return Err(Error::InvalidRecipients);
     }
     let mut keys: Vec<_> = recipients.iter().collect();
@@ -148,8 +147,8 @@ fn write_block(
 /// Encrypt in one pass. Discard partial output if any step fails.
 ///
 /// # Errors
-/// Returns [`Error::InvalidRecipients`] unless there are 1 to 1024 distinct
-/// recipients, or [`Error::InvalidLength`] if the body exceeds 2^48 bytes.
+/// Returns [`Error::InvalidRecipients`] unless there are 1 to [`MAX_RECIPIENTS`]
+/// distinct recipients, or [`Error::InvalidLength`] if the body exceeds [`MAX_PAYLOAD_LEN`] bytes.
 /// Read, write, and flush failures return [`Error::Io`]. Key generation,
 /// encryption, or signing can return [`Error::Randomness`] or [`Error::Cryptography`].
 pub fn encrypt(
@@ -196,7 +195,7 @@ pub fn encrypt(
     output.write_all(&header)?;
     let dem = Dem::new(&keys.payload_key);
     // One excess byte is enough for the DEM to reject an oversized body.
-    let body = body.take(MAX_LENGTH + 1);
+    let body = body.take(MAX_PAYLOAD_LEN + 1);
     let d = transcript(&header, body, Some(&dem), &mut output)?;
     let mut sig = Zeroizing::new(sender.sk().sign(&d, CONTEXT).map_err(|err| match err {
         MlDsaError::Randomness => Error::Randomness,
@@ -216,7 +215,7 @@ fn read_header(input: &mut impl Read) -> Result<Vec<u8>, Error> {
     let mut prefix = [0; 3];
     input.read_exact(&mut prefix)?;
     let count = u16::from_be_bytes([prefix[1], prefix[2]]) as usize;
-    if prefix[0] != 1 || !(1..=MAX_BLOCKS).contains(&count) {
+    if prefix[0] != 1 || !(1..=MAX_RECIPIENTS).contains(&count) {
         return Err(Error::InvalidMessage);
     }
     let mut header = vec![0; FIXED + count * BLOCK];
@@ -326,7 +325,7 @@ fn authenticate_inner(
     let length = end
         .checked_sub(start)
         .and_then(|n| n.checked_sub(TRAILER as u64))
-        .filter(|&n| n <= MAX_LENGTH)
+        .filter(|&n| n <= MAX_PAYLOAD_LEN)
         .ok_or(Error::InvalidMessage)?;
     let (identities, keys) = find_match(&header, identities, senders)?;
 
