@@ -18,7 +18,7 @@ verified-garbage = "=0.1.1"
 zeroize = "1"
 
 [dev-dependencies]
-fastrand = "2"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "protocol"

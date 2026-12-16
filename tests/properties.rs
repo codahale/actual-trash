@@ -1,46 +1,67 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-use actual_trash::{Error, PublicKey, SecretKey, decrypt, decrypt_seekable, encrypt, verify};
-use fastrand::Rng;
+use actual_trash::{
+    Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_seekable, encrypt, verify,
+};
+use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
+use verified_garbage::hashes::sha3::Shake256;
 
 const SEGMENT: usize = 1 << 20;
 
-// Force a retry before each short transfer, including the first read or write.
-struct Choppy<T> {
-    inner: T,
-    limit: usize,
-    interrupt: bool,
+fn lengths() -> impl Strategy<Value = usize> {
+    prop_oneof![
+        5 => 0usize..=65536,
+        4 => prop::sample::select(vec![0, 1, 15, 16, 17, 31, 32, 33]),
+        2 => SEGMENT - 1..=SEGMENT + 1,
+        1 => (prop::sample::select(vec![2, 4, 8]), 0usize..=2)
+            .prop_map(|(segments, delta)| segments * SEGMENT - 1 + delta),
+    ]
 }
 
-impl<T> Choppy<T> {
-    fn new(inner: T, rng: &mut Rng) -> Self {
+// Keep the generated input small enough to shrink and print even for large bodies.
+fn payload(seed: u64, len: usize) -> Vec<u8> {
+    let mut body = vec![0; len];
+    Shake256::digest(&seed.to_le_bytes(), &mut body);
+    body
+}
+
+// Zero means Interrupted. Each cycle must allow at least one transfer.
+fn schedule() -> impl Strategy<Value = Vec<usize>> {
+    prop::collection::vec(prop_oneof![1 => Just(0), 3 => 1usize..=4096], 1..=8)
+        .prop_filter("must make progress", |steps| steps.iter().any(|&n| n > 0))
+}
+
+struct Choppy<'a, T> {
+    inner: T,
+    steps: std::iter::Cycle<std::slice::Iter<'a, usize>>,
+}
+
+impl<'a, T> Choppy<'a, T> {
+    fn new(inner: T, schedule: &'a [usize]) -> Self {
         Self {
             inner,
-            limit: rng.usize(1..=4096),
-            interrupt: true,
+            steps: schedule.iter().cycle(),
         }
     }
 
     fn next(&mut self, len: usize) -> io::Result<usize> {
-        self.interrupt = !self.interrupt;
-        if self.interrupt {
-            Ok(len.min(self.limit))
-        } else {
-            Err(io::ErrorKind::Interrupted.into())
+        match *self.steps.next().unwrap() {
+            0 => Err(io::ErrorKind::Interrupted.into()),
+            limit => Ok(len.min(limit)),
         }
     }
 }
 
-impl<T: Read> Read for Choppy<T> {
+impl<T: Read> Read for Choppy<'_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.next(buf.len())?;
         self.inner.read(&mut buf[..n])
     }
 }
 
-impl<T: Write> Write for Choppy<T> {
+impl<T: Write> Write for Choppy<'_, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.next(buf.len())?;
         self.inner.write(&buf[..n])
@@ -51,76 +72,272 @@ impl<T: Write> Write for Choppy<T> {
     }
 }
 
-#[test]
-fn public_key_encoding_is_canonical() {
-    let mut rng = Rng::with_seed(1);
-    for _ in 0..64 {
-        let mut seed = [0; 32];
-        rng.fill(&mut seed);
-        let key = SecretKey::from_seed(&seed).unwrap().public_key();
-        let mut encoded = key.encode().into_bytes();
-        assert_eq!(PublicKey::decode(&encoded).unwrap(), key);
-        let i = rng.usize(..encoded.len());
-        encoded[i] = rng.u8(..);
-        if let Ok(decoded) = PublicKey::decode(&encoded) {
-            assert_eq!(decoded.encode().as_bytes(), encoded);
+// The prefix is readable, but the next read fails instead of reporting EOF.
+struct FailAtEof<'a>(Cursor<&'a [u8]>);
+
+impl Read for FailAtEof<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf)? {
+            0 if !buf.is_empty() => Err(io::Error::other("read failed")),
+            n => Ok(n),
         }
-        encoded[i] = b'=';
-        assert!(matches!(
-            PublicKey::decode(&encoded),
-            Err(Error::InvalidKey)
-        ));
     }
 }
 
+impl Seek for FailAtEof<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+struct FailAfter(usize);
+
+impl Write for FailAfter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0 == 0 {
+            return Err(io::Error::other("write failed"));
+        }
+        let n = self.0.min(buf.len());
+        self.0 -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[track_caller]
+fn assert_io_error<T>(result: Result<T, Error>) {
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+}
+
+fn keys() -> ([SecretKey; 1], [PublicKey; 1]) {
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let public = key.public_key();
+    ([key], [public])
+}
+
+fn check_signature(body: &[u8], sign: &[usize], check: &[usize]) {
+    let (keys, public) = keys();
+    let sig = keys[0].sign(Choppy::new(body, sign)).unwrap();
+    verify(&public, Choppy::new(body, check), &sig).unwrap();
+    verify(&public, body, &sig).unwrap();
+}
+
+fn check_encryption(
+    body: &[u8],
+    read: &[usize],
+    write: &[usize],
+    reread: &[usize],
+    output: &[usize],
+) {
+    let (keys, public) = keys();
+    let mut msg = Vec::new();
+    encrypt(
+        &keys[0],
+        &public,
+        Choppy::new(body, read),
+        Choppy::new(&mut msg, write),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let matched = decrypt(
+        &keys,
+        &public,
+        Choppy::new(&msg[..], reread),
+        Choppy::new(&mut out, output),
+    )
+    .unwrap();
+    assert!(out == body);
+    assert!(matched.sender == public[0]);
+    assert!(matched.recipient == public[0]);
+}
+
+fn check_decryption(body: &[u8], offset: usize) {
+    let (keys, public) = keys();
+    let mut msg = vec![0; offset];
+    encrypt(&keys[0], &public, body, &mut msg).unwrap();
+
+    let mut out = Vec::new();
+    let matched = decrypt(&keys, &public, &msg[offset..], &mut out).unwrap();
+    assert!(out == body);
+
+    let mut input = Cursor::new(msg);
+    input.set_position(offset as u64);
+    out.clear();
+    let seekable = decrypt_seekable(&keys, &public, &mut input, &mut out).unwrap();
+    assert_eq!(input.position(), input.get_ref().len() as u64);
+    assert!(matched == seekable);
+    assert!(out == body);
+}
+
+fn check_corruption(body: &[u8], offset: usize, bit: usize) {
+    let (keys, public) = keys();
+    let mut msg = vec![0; offset];
+    encrypt(&keys[0], &public, body, &mut msg).unwrap();
+    let i = offset + (bit / 8) % (msg.len() - offset);
+    msg[i] ^= 1 << (bit % 8);
+
+    let mut out = Vec::new();
+    let result = decrypt(&keys, &public, &msg[offset..], &mut out);
+    assert!(matches!(result, Err(Error::InvalidMessage)));
+    assert!(out.is_empty());
+
+    let mut input = Cursor::new(msg);
+    input.set_position(offset as u64);
+    let result = decrypt_seekable(&keys, &public, input, &mut out);
+    assert!(matches!(result, Err(Error::InvalidMessage)));
+    assert!(out.is_empty());
+}
+
 #[test]
-fn round_trips_survive_short_and_interrupted_io() {
-    let mut rng = Rng::with_seed(2);
-    let keys = [SecretKey::from_seed(&[1; 32]).unwrap()];
-    let public = [keys[0].public_key()];
-    let mut lengths = vec![0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1];
-    lengths.extend((0..24).map(|_| rng.usize(1..65536)));
-    for n in lengths {
-        let mut body = vec![0; n];
-        rng.fill(&mut body);
-        let sig = keys[0].sign(Choppy::new(&body[..], &mut rng)).unwrap();
-        verify(&public, Choppy::new(&body[..], &mut rng), &sig).unwrap();
-        verify(&public, &body[..], &sig).unwrap();
+fn block_and_segment_boundaries() {
+    let steps = &[0, 307];
+    for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
+        let body = payload(2, len);
+        check_signature(&body, steps, steps);
+        check_encryption(&body, steps, steps, steps, steps);
+        check_decryption(&body, 17);
+        check_corruption(&body, 17, len * 8);
+    }
+}
 
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn public_key_encoding_is_canonical(
+        seed in any::<[u8; 32]>(), index in any::<Index>(), replacement in any::<u8>(),
+    ) {
+        let key = SecretKey::from_seed(&seed).unwrap().public_key();
+        let mut encoded = key.encode().into_bytes();
+        prop_assert!(PublicKey::decode(&encoded).unwrap() == key);
+        let i = index.index(encoded.len());
+        encoded[i] = replacement;
+        if let Ok(decoded) = PublicKey::decode(&encoded) {
+            prop_assert!(decoded.encode().as_bytes() == encoded);
+        }
+        encoded[i] = b'=';
+        prop_assert!(matches!(PublicKey::decode(&encoded), Err(Error::InvalidKey)));
+    }
+
+    #[test]
+    fn first_acceptable_signer(
+        others in prop::collection::vec(1u8..=4, 1..=6),
+        first in any::<Index>(), second in any::<Index>(),
+    ) {
+        let key = SecretKey::from_seed(&[0; 32]).unwrap();
+        let sig = key.sign(io::empty()).unwrap();
+        let mut signers: Vec<_> = others.into_iter()
+            .map(|id| SecretKey::from_seed(&[id; 32]).unwrap().public_key())
+            .collect();
+        prop_assert!(matches!(verify(&[], io::empty(), &sig), Err(Error::InvalidKey)));
+        prop_assert!(matches!(verify(&signers, io::empty(), &sig), Err(Error::InvalidSignature)));
+
+        let i = first.index(signers.len() + 1);
+        signers.insert(i, key.public_key());
+        let j = second.index(signers.len() + 1);
+        signers.insert(j, key.public_key());
+        let matched = verify(&signers, io::empty(), &sig).unwrap();
+        prop_assert!(std::ptr::eq(matched, &signers[i.min(j)]));
+    }
+
+    #[test]
+    fn rejects_changed_signatures_and_files(
+        seed in any::<u64>(), len in lengths(), index in any::<Index>(),
+        bit in 0u8..8, suffix in prop::collection::vec(any::<u8>(), 1..=16),
+    ) {
+        let (keys, public) = keys();
+        let mut body = payload(seed, len.max(1));
+        let mut sig = keys[0].sign(&body[..]).unwrap();
+        let rejected = |file: &[u8], signature: &[u8]| {
+            matches!(verify(&public, file, signature), Err(Error::InvalidSignature))
+        };
+
+        let i = index.index(sig.len());
+        sig[i] ^= 1 << bit;
+        prop_assert!(rejected(&body, &sig));
+        sig[i] ^= 1 << bit;
+        prop_assert!(rejected(&body, &sig[..i]));
+        prop_assert!(rejected(&body, &sig[..SIGNATURE_SIZE - 1]));
+        let extended = [sig.as_slice(), &suffix].concat();
+        prop_assert!(rejected(&body, &extended[..SIGNATURE_SIZE + 1]));
+        prop_assert!(rejected(&body, &extended));
+
+        let i = index.index(body.len());
+        body[i] ^= 1 << bit;
+        prop_assert!(rejected(&body, &sig));
+        body[i] ^= 1 << bit;
+        prop_assert!(rejected(&body[..i], &sig));
+        body.extend_from_slice(&suffix);
+        prop_assert!(rejected(&body, &sig));
+    }
+
+    #[test]
+    fn io_errors_never_sign_or_verify_a_prefix(offset in lengths()) {
+        let (keys, public) = keys();
+        let prefix = vec![23; offset];
+        let sig = keys[0].sign(&prefix[..]).unwrap();
+        let input = || FailAtEof(Cursor::new(&prefix[..]));
+        assert_io_error(keys[0].sign(input()));
+        assert_io_error(verify(&public, input(), &sig));
+    }
+
+    #[test]
+    fn signcryption_propagates_io_failures(
+        offset in lengths(), wire in any::<Index>(),
+    ) {
+        let (keys, public) = keys();
+        let body = vec![23; offset + 1];
         let mut msg = Vec::new();
-        encrypt(
-            &keys[0],
-            &public,
-            Choppy::new(&body[..], &mut rng),
-            Choppy::new(&mut msg, &mut rng),
-        )
-        .unwrap();
-        let mut out = Vec::new();
-        let matched = decrypt(
-            &keys,
-            &public,
-            Choppy::new(&msg[..], &mut rng),
-            Choppy::new(&mut out, &mut rng),
-        )
-        .unwrap();
-        assert_eq!(out, body, "length {n}");
+        encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
+        let cut = if offset == 0 { 0 } else { wire.index(msg.len()) };
+        let input = FailAtEof(Cursor::new(&body[..offset]));
+        assert_io_error(encrypt(&keys[0], &public, input, io::sink()));
+        assert_io_error(encrypt(&keys[0], &public, &body[..], FailAfter(cut)));
+        assert_io_error(decrypt(&keys, &public, &msg[..], FailAfter(offset)));
+        assert_io_error(decrypt_seekable(&keys, &public, Cursor::new(&msg), FailAfter(offset)));
 
-        // The seekable API starts at the caller's current position.
-        let offset = rng.usize(1..256);
-        let mut input = Cursor::new([vec![0; offset], msg].concat());
-        input.set_position(offset as u64);
-        out.clear();
-        let seekable = decrypt_seekable(&keys, &public, &mut input, &mut out).unwrap();
-        assert_eq!(input.position(), input.get_ref().len() as u64);
-        assert_eq!(matched, seekable);
-        assert_eq!(out, body, "length {n}");
+        // Even a complete valid message needs a successful EOF read.
+        for n in [cut, msg.len()] {
+            let input = || FailAtEof(Cursor::new(&msg[..n]));
+            let mut out = Vec::new();
+            assert_io_error(decrypt(&keys, &public, input(), &mut out));
+            prop_assert!(out.is_empty());
+            assert_io_error(decrypt_seekable(&keys, &public, input(), &mut out));
+            prop_assert!(out.is_empty());
+        }
+    }
 
-        let i = rng.usize(offset..input.get_ref().len());
-        input.get_mut()[i] ^= 1 << rng.u8(0..8);
-        input.set_position(offset as u64);
-        out.clear();
-        let result = decrypt_seekable(&keys, &public, input, &mut out);
-        assert!(matches!(result, Err(Error::InvalidMessage)), "length {n}");
-        assert!(out.is_empty());
+    #[test]
+    fn signatures_survive_short_and_interrupted_io(
+        seed in any::<u64>(), len in lengths(), sign in schedule(), check in schedule(),
+    ) {
+        check_signature(&payload(seed, len), &sign, &check);
+    }
+
+    #[test]
+    fn encryption_survives_short_and_interrupted_io(
+        seed in any::<u64>(), len in lengths(),
+        read in schedule(), write in schedule(), reread in schedule(), output in schedule(),
+    ) {
+        check_encryption(&payload(seed, len), &read, &write, &reread, &output);
+    }
+
+    #[test]
+    fn decryption_paths_agree(seed in any::<u64>(), len in lengths(), offset in 1usize..256) {
+        check_decryption(&payload(seed, len), offset);
+    }
+
+    #[test]
+    fn corruption_releases_no_plaintext(
+        seed in any::<u64>(), len in lengths(), offset in 0usize..256, bit in any::<usize>(),
+    ) {
+        check_corruption(&payload(seed, len), offset, bit);
     }
 }

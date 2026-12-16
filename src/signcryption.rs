@@ -336,6 +336,41 @@ pub fn decrypt_seekable(
 mod tests {
     use super::*;
     use crate::vectors::{ENCRYPTION, REJECT};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn first_matching_recipient_in_wire_order(
+            wire in prop::sample::subsequence(vec![1u8, 2, 3, 4, 5], 1..=5).prop_shuffle(),
+            candidates in prop::collection::vec(1u8..=6, 0..=8),
+        ) {
+            let key = |id| SecretKey::from_seed(&[id; 32]).unwrap();
+            let sender = key(0).public_key();
+            let z = [42; 32];
+            let message = derive::<128>(&z, MESSAGE, &sender.hash());
+            // Construct the blocks in the generated order, bypassing encrypt's shuffle.
+            let mut header = vec![1, 0, wire.len() as u8];
+            header.extend_from_slice(&message[..64]);
+            for &id in &wire {
+                let pk = key(id).public_key();
+                let (ss, ct) = pk.ek.encapsulate_internal(&[id; 32]).unwrap();
+                append_block(&mut header, &pk, &z, &ss, &ct).unwrap();
+            }
+
+            let identities: Vec<_> = candidates.iter().copied().map(key).collect();
+            let senders = [key(6).public_key(), sender];
+            let result = find_match(&header, &identities, &senders);
+            if let Some(&id) = wire.iter().find(|id| candidates.contains(id)) {
+                let (matched, _) = result.unwrap();
+                prop_assert!(matched.recipient == key(id).public_key());
+                prop_assert!(matched.sender == senders[1]);
+            } else {
+                prop_assert!(matches!(result, Err(Error::InvalidMessage)));
+            }
+        }
+    }
 
     #[test]
     fn recipient_equality_uses_both_keys() {

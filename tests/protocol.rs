@@ -1,8 +1,7 @@
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_seekable, encrypt,
-    verify,
+    Error, Passphrase, PublicKey, SecretKey, decrypt, decrypt_seekable, encrypt, verify,
 };
 
 #[test]
@@ -31,40 +30,6 @@ fn generated_key_round_trip() {
     verify(&[pk], file, &sig).unwrap();
 }
 
-#[test]
-fn first_acceptable_signer() {
-    let key = SecretKey::generate().unwrap();
-    let other = SecretKey::generate().unwrap();
-    let signers = [other.public_key(), key.public_key(), key.public_key()];
-    let sig = key.sign(io::empty()).unwrap();
-    let matched = verify(&signers, io::empty(), &sig).unwrap();
-    assert!(std::ptr::eq(matched, &signers[1]));
-    assert!(matches!(
-        verify(&[], io::empty(), &sig),
-        Err(Error::InvalidKey)
-    ));
-    assert!(verify(&signers[..1], io::empty(), &sig).is_err());
-}
-
-#[test]
-fn rejects_incorrect_signatures_and_files() {
-    let key = SecretKey::generate().unwrap();
-    let signers = [key.public_key()];
-    let file = b"message".as_slice();
-    let mut sig = key.sign(file).unwrap();
-    assert!(verify(&signers, &file[..6], &sig).is_err());
-    assert!(verify(&signers, b"Message".as_slice(), &sig).is_err());
-    assert!(verify(&signers, file, &sig[..SIGNATURE_SIZE - 1]).is_err());
-    let mut longer = sig.to_vec();
-    longer.push(0);
-    assert!(verify(&signers, file, &longer).is_err());
-    sig[0] ^= 1;
-    assert!(matches!(
-        verify(&signers, file, &sig),
-        Err(Error::InvalidSignature)
-    ));
-}
-
 struct Fragmented<'a>(&'a [u8]);
 
 impl Read for Fragmented<'_> {
@@ -72,36 +37,6 @@ impl Read for Fragmented<'_> {
         let n = buf.len().min(307);
         self.0.read(&mut buf[..n])
     }
-}
-
-#[test]
-fn short_reads_preserve_segment_boundaries() {
-    let file = vec![23; (1 << 20) + 1];
-    let key = SecretKey::generate().unwrap();
-    let signers = [key.public_key()];
-    let sig = key.sign(Fragmented(&file)).unwrap();
-    verify(&signers, &file[..], &sig).unwrap();
-    verify(&signers, Fragmented(&file), &sig).unwrap();
-}
-
-struct Failed;
-
-impl Read for Failed {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::other("read failed"))
-    }
-}
-
-#[test]
-fn io_errors_never_sign_or_verify_a_prefix() {
-    let key = SecretKey::generate().unwrap();
-    let data = b"prefix".as_slice();
-    let sig = key.sign(data).unwrap();
-    assert!(matches!(key.sign(data.chain(Failed)), Err(Error::Io(_))));
-    assert!(matches!(
-        verify(&[key.public_key()], data.chain(Failed), &sig),
-        Err(Error::Io(_))
-    ));
 }
 
 #[test]
@@ -226,41 +161,6 @@ fn changing_ciphertext_between_passes_is_rejected() {
     let mut output = Vec::new();
     let result = decrypt_seekable(&keys, &public, ChangingFile(Cursor::new(msg)), &mut output);
     assert!(matches!(result, Err(Error::InvalidMessage)));
-    assert!(output.is_empty());
-}
-
-impl Write for Failed {
-    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-        Err(io::Error::other("write failed"))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[test]
-fn signcryption_propagates_io_failures() {
-    let keys = [SecretKey::generate().unwrap()];
-    let public = [keys[0].public_key()];
-    let mut msg = Vec::new();
-    encrypt(&keys[0], &public, b"payload".as_slice(), &mut msg).unwrap();
-    assert!(matches!(
-        encrypt(&keys[0], &public, io::empty(), Failed),
-        Err(Error::Io(_))
-    ));
-    assert!(matches!(
-        encrypt(&keys[0], &public, Failed, io::sink()),
-        Err(Error::Io(_))
-    ));
-    assert!(matches!(
-        decrypt(&keys, &public, &msg[..], Failed),
-        Err(Error::Io(_))
-    ));
-    let mut output = Vec::new();
-    assert!(matches!(
-        decrypt(&keys, &public, msg.as_slice().chain(Failed), &mut output),
-        Err(Error::Io(_))
-    ));
     assert!(output.is_empty());
 }
 
