@@ -209,6 +209,25 @@ struct Password {
     passphrase_file: Option<PathBuf>,
 }
 
+impl Password {
+    fn read(&self, prompt: &str) -> Result<Passphrase> {
+        let text = if let Some(path) = &self.passphrase_file {
+            let mut text = Zeroizing::new(String::new());
+            BufReader::new(open_input(path)?).read_line(&mut text)?;
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            if text.ends_with('\r') {
+                text.pop();
+            }
+            text
+        } else {
+            Zeroizing::new(rpassword::prompt_password(prompt)?)
+        };
+        Ok(Passphrase::new(&text)?)
+    }
+}
+
 #[derive(Args)]
 struct Signer {
     /// Encrypted secret key.
@@ -224,87 +243,57 @@ impl Signer {
             .into_iter()
             .chain(&self.password.passphrase_file)
     }
+
+    fn unlock(&self) -> Result<SecretKey> {
+        let pw = self.password.read("Passphrase: ")?;
+        unlock_key(&self.identity, &pw)
+    }
 }
 
-const STDIN_CONFLICT: &str = "only one input can use stdin";
-
-#[derive(Default)]
-struct Inputs {
-    used_stdin: bool,
-}
-
-impl Inputs {
-    fn open<'a>(&mut self, path: &'a Path) -> Result<Box<dyn Read + 'a>> {
-        if path != Path::new("-") {
-            return Ok(Box::new(WithPath(path, open_file(path)?)));
-        }
-        if self.used_stdin {
-            return Err(STDIN_CONFLICT.into());
-        }
-        self.used_stdin = true;
+fn open_input(path: &Path) -> Result<Box<dyn Read + '_>> {
+    if path == Path::new("-") {
         Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(WithPath(path, open_file(path)?)))
     }
+}
 
-    fn bytes(&mut self, path: &Path, limit: usize) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        // Read one extra byte so oversized inputs fail decoding.
-        self.open(path)?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut buf)?;
-        Ok(buf)
-    }
+fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    // Read one extra byte so oversized inputs fail decoding.
+    open_input(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
 
-    fn public_keys(&mut self, paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
+fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
+    paths
+        .iter()
+        .map(|path| {
+            let encoded = read_bytes(path, PublicKey::ENCODED_LEN + 1)?;
+            Ok(PublicKey::decode(&encoded)?)
+        })
+        .collect()
+}
+
+fn unlock_key(path: &Path, passphrase: &Passphrase) -> Result<SecretKey> {
+    let encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
+    Ok(SecretKey::decrypt(&encoded, passphrase)?)
+}
+
+fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {
+    if password.passphrase_file.is_some() {
+        let pw = password.read("")?;
+        paths.iter().map(|path| unlock_key(path, &pw)).collect()
+    } else {
         paths
             .iter()
             .map(|path| {
-                Ok(PublicKey::decode(
-                    &self.bytes(path, PublicKey::ENCODED_LEN + 1)?,
-                )?)
+                let pw = password.read(&format!("Passphrase for {path:?}: "))?;
+                unlock_key(path, &pw)
             })
             .collect()
-    }
-
-    fn password(&mut self, source: &Password, prompt: &str) -> Result<Passphrase> {
-        let text = if let Some(path) = &source.passphrase_file {
-            let mut text = Zeroizing::new(String::new());
-            BufReader::new(self.open(path)?).read_line(&mut text)?;
-            if text.ends_with('\n') {
-                text.pop();
-            }
-            if text.ends_with('\r') {
-                text.pop();
-            }
-            text
-        } else {
-            Zeroizing::new(rpassword::prompt_password(prompt)?)
-        };
-        Ok(Passphrase::new(&text)?)
-    }
-
-    fn unlock(&mut self, path: &Path, passphrase: &Passphrase) -> Result<SecretKey> {
-        let encoded = self.bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
-        Ok(SecretKey::decrypt(&encoded, passphrase)?)
-    }
-
-    fn signer(&mut self, signer: &Signer) -> Result<SecretKey> {
-        let pw = self.password(&signer.password, "Passphrase: ")?;
-        self.unlock(&signer.identity, &pw)
-    }
-
-    fn identities(&mut self, paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {
-        if password.passphrase_file.is_some() {
-            let pw = self.password(password, "")?;
-            paths.iter().map(|path| self.unlock(path, &pw)).collect()
-        } else {
-            paths
-                .iter()
-                .map(|path| {
-                    let pw = self.password(password, &format!("Passphrase for {path:?}: "))?;
-                    self.unlock(path, &pw)
-                })
-                .collect()
-        }
     }
 }
 
@@ -340,7 +329,7 @@ fn run(command: Command) -> Result<()> {
         .count()
         > 1
     {
-        return Err(STDIN_CONFLICT.into());
+        return Err("only one input can use stdin".into());
     }
     match &command {
         Command::Keygen { output, .. }
@@ -350,20 +339,17 @@ fn run(command: Command) -> Result<()> {
         | Command::Sign { output, .. } => output.check()?,
         Command::Verify { .. } => {}
     }
-    let mut inputs = Inputs::default();
     match command {
         Command::Keygen { password, output } => {
-            let pw = inputs.password(&password, "New passphrase: ")?;
-            if password.passphrase_file.is_none()
-                && pw != inputs.password(&password, "Confirm passphrase: ")?
-            {
+            let pw = password.read("New passphrase: ")?;
+            if password.passphrase_file.is_none() && pw != password.read("Confirm passphrase: ")? {
                 return Err("passphrases differ".into());
             }
             let key = SecretKey::generate()?.encrypt(&pw)?;
             output.write(|out| Ok(writeln!(out, "{key}")?))
         }
         Command::PublicKey { signer, output } => {
-            let pk = inputs.signer(&signer)?.public_key();
+            let pk = signer.unlock()?.public_key();
             output.write(|out| Ok(writeln!(out, "{}", pk.encode())?))
         }
         Command::Encrypt {
@@ -372,9 +358,9 @@ fn run(command: Command) -> Result<()> {
             output,
             input,
         } => {
-            let recipients = inputs.public_keys(&recipient)?;
-            let sk = inputs.signer(&signer)?;
-            let body = inputs.open(&input)?;
+            let recipients = read_public_keys(&recipient)?;
+            let sk = signer.unlock()?;
+            let body = open_input(&input)?;
             output.write(|out| Ok(actual_trash::encrypt(&sk, &recipients, body, out)?))
         }
         Command::Decrypt {
@@ -392,8 +378,8 @@ fn run(command: Command) -> Result<()> {
             if file.stream_position().is_err() {
                 return Err(format!("{input:?}: decryption requires a seekable input file").into());
             }
-            let senders = inputs.public_keys(&sender)?;
-            let identities = inputs.identities(&identity, &password)?;
+            let senders = read_public_keys(&sender)?;
+            let identities = unlock_identities(&identity, &password)?;
             let matched = output.write(|out| {
                 Ok(actual_trash::decrypt(
                     &identities,
@@ -418,7 +404,7 @@ fn run(command: Command) -> Result<()> {
             output,
             input,
         } => {
-            let sig = inputs.signer(&signer)?.sign(inputs.open(&input)?)?;
+            let sig = signer.unlock()?.sign(open_input(&input)?)?;
             output.write(|out| Ok(out.write_all(&sig)?))
         }
         Command::Verify {
@@ -426,9 +412,9 @@ fn run(command: Command) -> Result<()> {
             signature,
             input,
         } => {
-            let signers = inputs.public_keys(&signer)?;
-            let sig = inputs.bytes(&signature, SIGNATURE_SIZE)?;
-            let pk = actual_trash::verify(&signers, inputs.open(&input)?, &sig)?;
+            let signers = read_public_keys(&signer)?;
+            let sig = read_bytes(&signature, SIGNATURE_SIZE)?;
+            let pk = actual_trash::verify(&signers, open_input(&input)?, &sig)?;
             let index = signers
                 .iter()
                 .position(|candidate| candidate == pk)
