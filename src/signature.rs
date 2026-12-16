@@ -67,7 +67,7 @@ mod tests {
         let pk = key.public_key();
         let ctx = context(key.public_key_hash());
         let other = SecretKey::from_seed(&ENCRYPTION[0].bytes("recipient_0")).unwrap();
-        let signers = [other.public_key(), pk.clone(), pk.clone()];
+        let signers = [other.public_key(), pk.clone(), pk];
         for vector in SIGNATURES {
             let sig = vector.sign(&key, &ctx);
             assert_eq!(sig, vector.bytes("signature"));
