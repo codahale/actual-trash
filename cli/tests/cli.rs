@@ -341,6 +341,31 @@ fn invalid_keys_identify_the_failing_path() {
 }
 
 #[test]
+fn all_secret_key_files_are_read_before_the_passphrase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    fs::write(dir.join("msg"), b"").unwrap();
+    for args in [
+        ["public-key"].as_slice(),
+        &["sign"],
+        &["encrypt", "-r", "pub"],
+        &["decrypt", "-s", "pub", "-i", "key", "msg"],
+    ] {
+        let args = [
+            args,
+            &["-i", "missing.key", "--passphrase-file", "missing.pw"],
+        ]
+        .concat();
+        let bad = run(dir, &args, b"", false);
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("missing.key"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn missing_body_is_reported_before_reading_the_passphrase() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

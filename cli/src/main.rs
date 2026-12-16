@@ -287,8 +287,9 @@ impl Signer {
     }
 
     fn unlock(&self) -> Result<SecretKey> {
+        let encoded = read_bytes(&self.identity, SecretKey::ENCRYPTED_LEN + 1)?;
         let pw = self.password.read("Passphrase: ")?;
-        unlock_key(&self.identity, &pw)
+        unlock_key(&self.identity, &encoded, &pw)
     }
 }
 
@@ -325,24 +326,32 @@ fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
         .collect()
 }
 
-fn unlock_key(path: &Path, passphrase: &Passphrase) -> Result<SecretKey> {
-    let encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
-    SecretKey::decrypt(&encoded, passphrase).map_err(|e| format!("{path:?}: {e}").into())
+fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<SecretKey> {
+    SecretKey::decrypt(encoded, passphrase).map_err(|e| format!("{path:?}: {e}").into())
 }
 
 fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {
-    if password.passphrase_file.is_some() {
-        let pw = password.read("")?;
-        paths.iter().map(|path| unlock_key(path, &pw)).collect()
-    } else {
-        paths
-            .iter()
-            .map(|path| {
+    let encoded = paths
+        .iter()
+        .map(|path| read_bytes(path, SecretKey::ENCRYPTED_LEN + 1))
+        .collect::<Result<Vec<_>>>()?;
+    let shared = password
+        .passphrase_file
+        .as_ref()
+        .map(|_| password.read(""))
+        .transpose()?;
+    paths
+        .iter()
+        .zip(encoded)
+        .map(|(path, key)| {
+            if let Some(pw) = &shared {
+                unlock_key(path, &key, pw)
+            } else {
                 let pw = password.read(&format!("Passphrase for {path:?}: "))?;
-                unlock_key(path, &pw)
-            })
-            .collect()
-    }
+                unlock_key(path, &key, &pw)
+            }
+        })
+        .collect()
 }
 
 // Duplicating stdin preserves the offset set by the caller, unlike reopening it.
