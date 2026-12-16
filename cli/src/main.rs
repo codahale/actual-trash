@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fmt::Display,
+    error::Error,
+    fmt::{self, Display},
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -14,7 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
 #[command(
@@ -127,8 +128,32 @@ impl Command {
     }
 }
 
-fn file_error(path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{path:?}: {error}"))
+#[derive(Debug)]
+struct FileError {
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.path, self.source)
+    }
+}
+
+impl Error for FileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn file_error(path: &Path, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        FileError {
+            path: path.to_owned(),
+            source,
+        },
+    )
 }
 
 // Keep the filename attached to I/O failures inside streaming operations.
@@ -435,6 +460,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn file_error_preserves_the_os_error() {
+    let original = io::Error::from_raw_os_error(2);
+    let kind = original.kind();
+    let error = file_error(Path::new("input"), original);
+    assert_eq!(error.kind(), kind);
+    let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    assert_eq!(source.raw_os_error(), Some(2));
 }
 
 #[test]
