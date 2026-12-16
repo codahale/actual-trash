@@ -521,7 +521,7 @@ fn run(command: Command) -> Result<()> {
         }
         Command::PublicKey { signer, output } => {
             let pk = signer.unlock()?.public_key();
-            output.write(|out| Ok(writeln!(out, "{}", pk.encode())?))
+            output.write(|out| Ok(writeln!(out, "{pk}")?))
         }
         Command::Encrypt {
             signer,

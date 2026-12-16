@@ -1,4 +1,8 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    fmt,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use unicode_normalization::UnicodeNormalization;
@@ -36,6 +40,7 @@ fn identity(ek: &EncapsulationKey1024, vk: &VerifyingKey87) -> [u8; IDENTITY_SIZ
 
 /// A self-signed ML-KEM encapsulation key and ML-DSA verification key.
 /// Only the two key components determine identity.
+/// Display uses the canonical encoding. Parsing accepts an optional final LF.
 #[derive(Clone, Debug)]
 pub struct PublicKey {
     ek: EncapsulationKey1024,
@@ -51,6 +56,20 @@ impl PartialEq for PublicKey {
 }
 
 impl Eq for PublicKey {}
+
+impl FromStr for PublicKey {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        Self::decode(text.as_bytes())
+    }
+}
+
+impl fmt::Display for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.encode())
+    }
+}
 
 impl std::hash::Hash for PublicKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -351,6 +370,20 @@ mod tests {
             let mut changed = signed.clone();
             changed[i] ^= 1;
             reject(&changed);
+        }
+    }
+
+    #[test]
+    fn public_key_text_round_trip() {
+        let encoded = KEYS.field("public");
+        let key = encoded.parse::<PublicKey>().unwrap();
+        assert_eq!(key.to_string(), encoded);
+        assert_eq!(format!("{encoded}\n").parse::<PublicKey>().unwrap(), key);
+        for suffix in [" ", "=", "\r\n", "\n\n"] {
+            assert!(matches!(
+                format!("{encoded}{suffix}").parse::<PublicKey>(),
+                Err(Error::InvalidKey)
+            ));
         }
     }
 
