@@ -54,14 +54,22 @@ Authenticity assumes an honest sender key. Consistency allows any well-formed ke
 
 ### 2.1 Assumptions
 
-- **ML-KEM-1024.** Assume IND-CCA security. Recipient anonymity and privacy additionally require anonymity under chosen-ciphertext attack, including when a recipient knows the wrapped secret. [CRYPTREC, §4] discusses the underlying anonymity and robustness assumptions.
+The adversary may perform quantum computation but makes classical queries to the protocol and pseudorandom function (PRF) oracles.
+
+- **ML-KEM-1024.** Assume IND-CCA security and negligible probability `δ` that honest decapsulation fails to recover the encapsulated secret [FIPS203, §3.2]. For recipient anonymity and privacy, also assume that an ML-KEM ciphertext hides which of two honestly generated encapsulation keys was used, under chosen-ciphertext attack [CRYPTREC, §4.2].
 - **ML-DSA-87.** Assume strong unforgeability under chosen-message attack with strict verification and distinct contexts for self-signatures, signcryption and detached signatures. For detached signatures (§6.4), also assume exclusive ownership and message binding. Both properties rely on collision resistance of ML-DSA's internal SHAKE256 hashes [RFC9881, §9].
-- **AES-256-GCM.** Assume confidentiality and ciphertext integrity, including authentication of associated data, for fresh secret keys. Agreement and recipient binding rely on the commitments in §5.4 and require neither GCM key commitment nor full commitment [RFC9771, §4.3].
-- **SHA-512 and HKDF.** Assume collision resistance of SHA-512 and pseudorandomness of HKDF-SHA-512 on secret inputs. Revealing `cm` must leave `k` and `a` jointly pseudorandom. Revealing `rcm_i` must leave `w_i` pseudorandom. With empty salt, this assumes HKDF-Extract produces pseudorandom output with a fixed HMAC key and the secret in the message input. The binding argument for both commitments is separate (§5.4).
-- **AES-256-CTR.** Assume AES-256 is a secure permutation and HKDF outputs for distinct segment indices are jointly pseudorandom. Rekeying every 1 MiB limits each segment key to 2^16 AES blocks. With independent uniform segment keys, the permutation-to-function switching term for at most 2^28 segments is bounded by `2^28 · (2^16)² / 2^129 = 2^−69` per message. This term accumulates across messages and excludes the cost of replacing the derived keys with uniform keys.
+- **AES-256-GCM.** Assume nonce-respecting IND-CPA confidentiality and INT-CTXT integrity covering both ciphertext and associated data [RFC9771, §4.2]. Appendix B needs at most one encryption per independent uniform key, with potentially many verification attempts. Agreement and recipient binding rely on the commitments in §5.4 and require neither GCM key commitment nor full commitment [RFC9771, §4.3].
+- **SHA-512.** Assume collision resistance for the transcript and commitment binding arguments (§5.4).
+- **HMAC-SHA-512 for extraction.** Assume multi-user swap-PRF security of `F_X(s) = HMAC-SHA-512(s, X)` for independent uniform 32-byte secrets `X` and fixed-length 64-byte public inputs `s`. HKDF-Extract uses only the all-zero input `s` [RFC5869, §2.2].
+- **HMAC-SHA-512 for expansion.** Assume multi-user PRF security of `G_K(m) = HMAC-SHA-512(K, m)` for independent uniform 64-byte keys `K`. Appendix B.2 derives joint pseudorandomness of the v1 key schedules from these two HMAC assumptions.
+- **AES-256-CTR.** Assume multi-user pseudorandom permutation (PRP) security of AES-256 under independent uniform keys. Rekeying every 1 MiB limits each segment key to 2^16 AES blocks. For at most 2^28 segments, the permutation-to-function switching term is bounded by `2^28 · (2^16)² / 2^129 = 2^−69` per message. This term accumulates across messages. Appendix B.5 accounts separately for key derivation and AES PRP security.
 - **Randomness.** The operating system's random bit generator (RBG) is sound (§7).
 
-[BjD06, §3] describes how to combine a signcryption tag-KEM with a passively secure data encryption mechanism (DEM). Its composition result covers one sender and one receiver. Its tag-KEM confidentiality game gives the adversary a real or random candidate payload key before it chooses the tag. In §5 that key is `k`, and the master secret `Z` stays private. This protocol additionally targets confidentiality under disclosure of the sender's signing key and access to multiple recipients' decryption oracles.
+For recipient privacy, a co-recipient knows `Z` and sees the other blocks' commitments and wraps as well as their ML-KEM ciphertexts. Establishing that this whole view hides the other recipients requires a separate argument beyond ML-KEM anonymity.
+
+Backendal et al. [BBGS23, Theorems 10–11] analyze both HMAC properties in the standard model under assumptions on the underlying compression function. Zhou et al. [ZCJ+26, §6] give multi-user bounds with quantum access to an idealized hash function and classical PRF queries. For SHA-512's 128-byte block size, the 64-byte salt falls within the 127-byte limit in [ZCJ+26, Theorem 6.5]. We assume both properties for HMAC-SHA-512.
+
+[BjD06, §3] describes how to combine a signcryption tag-KEM with a passively secure data encryption mechanism (DEM). Its composition result covers one sender and one receiver. Its tag-KEM confidentiality game gives the adversary a real or random candidate payload key before it chooses the tag. In §5 that key is `k`, and the master secret `Z` stays private. Appendix B sketches the confidentiality argument for a fixed set of recipients with the sender's signing key disclosed.
 
 ### 2.2 Known limitations
 
@@ -386,14 +394,16 @@ Key derivation and public key self-signatures use version-independent `K` labels
 - **[UAX15]** Unicode Consortium. *Unicode Normalization Forms*. Unicode Standard Annex #15, revision 58, Unicode 18.0.0. https://www.unicode.org/reports/tr15/tr15-58.html
 - **[RFC9106]** A. Biryukov, D. Dinu, D. Khovratovich, S. Josefsson. *Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications*. RFC 9106, September 2021. https://www.rfc-editor.org/rfc/rfc9106
 - **[CNSA2]** NSA. *Announcing the Commercial National Security Algorithm Suite 2.0*. Cybersecurity Advisory PP-22-1338, Ver. 1.0, September 2022. https://media.defense.gov/2025/May/30/2003728741/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS.PDF
-- **[RFC9771]** *Properties of Authenticated Encryption with Associated Data (AEAD) Algorithms*. RFC 9771, 2025. https://www.rfc-editor.org/rfc/rfc9771.html#section-4.3
+- **[RFC9771]** *Properties of Authenticated Encryption with Associated Data (AEAD) Algorithms*. RFC 9771, 2025. https://www.rfc-editor.org/rfc/rfc9771.html
 - **[RFC9881]** *Internet X.509 Public Key Infrastructure — Algorithm Identifiers for the Module-Lattice-Based Digital Signature Algorithm (ML-DSA)*. RFC 9881, October 2025. https://www.rfc-editor.org/rfc/rfc9881.html#section-9
 - **[PQCFAQ]** NIST. *Post-Quantum Cryptography FAQs*, seed formats for FIPS 203 and FIPS 204. https://csrc.nist.gov/projects/post-quantum-cryptography/faqs
 
 ### Papers and reports
 
+- **[BBGS23]** M. Backendal, M. Bellare, F. Günther and M. Scarlata. *When Messages Are Keys: Is HMAC a Dual-PRF?* CRYPTO 2023, full version. https://eprint.iacr.org/2023/861
 - **[BjD06]** T. E. Bjørstad and A. W. Dent. *Building Better Signcryption Schemes with Tag-KEMs*. PKC 2006. https://eprint.iacr.org/2005/405
 - **[CRYPTREC]** PQShield. *CRYPTREC: ML-KEM Evaluation Report*, §4. https://www.cryptrec.go.jp/exreport/cryptrec-ex-3502-2025.pdf
+- **[ZCJ+26]** B. Zhou, J. Chen, H. Jiang, R. Chen and Y. Zhao. *Tightly Secure and Modular Post-Quantum TLS Handshakes*. Cryptology ePrint Archive, 2026/2864. https://eprint.iacr.org/2026/2864
 
 ## Appendix A. Test vectors
 
@@ -414,3 +424,91 @@ Key generation vectors include `pk`, `σ_pk` and the encoded signed public key. 
 Encryption and detached signing vectors include each segment digest `h_j`, the final digest `d` and σ. Both cover input lengths of 0, `SEGMENT_SIZE − 1`, `SEGMENT_SIZE`, `SEGMENT_SIZE + 1` and `2·SEGMENT_SIZE` bytes. The two full segments of `X` in the last case are distinct.
 
 Encryption vectors also include `cm`, `k`, `a`, each `ct_i`, `ss_i`, `rcm_i`, `w_i` and `wrapped_i`, the serialized header, each segment key `k_j`, `C`, the trailer and the complete message.
+
+## Appendix B. Insider confidentiality of the tag-KEM
+
+This informal sketch adapts the game in [BjD06, §3.2] to one sender and a fixed set of `r` honest recipients. The main question is how to answer decapsulation queries that reuse parts of the challenge. The simulator below is only a device for the argument. Implementations follow §§5–6.
+
+### B.1 Challenge and oracles
+
+An asterisk marks challenge values. The adversary knows the public keys and the sender's ML-DSA signing key `sk_S`. Every recipient's seed and decapsulation key remain secret, including the sender's if the sender is a recipient.
+
+Since the recipient set is fixed, the challenger can run challenge Sym (§5.1) privately before the first oracle query. This changes no observable distribution and lets the simulator recognize challenge ciphertexts from the outset.
+
+1. At the adversary's request, the challenger gives it either `k*` or an independent uniform 32-byte key, chosen by a fair coin. The challenge state stays private.
+2. The adversary chooses `τ*`. The challenger runs Encap once and returns `(header*, trailer*)`.
+3. The adversary guesses which key it received.
+
+The adversary can make adaptive queries before, between and after the first two steps. An ordinary Sym query returns a fresh payload key and stores the corresponding state separately from the challenge. An ordinary Encap query consumes that state and returns the encapsulation for a supplied tag.
+
+Decapsulation queries specify a header, tag, trailer, an ordered list of receiver identities from the fixed set and an ordered list of acceptable senders. The oracle follows the selection and error rules in §6.2, returning the payload key and matching identities on success or `⊥` on rejection. Timing is outside the model (§2.2).
+
+After step 2, only the exact triple `(header*, τ*, trailer*)` is excluded at every challenge recipient, regardless of the supplied lists.
+
+### B.2 Replacing HKDF outputs
+
+Let `X` be an independent uniform 32-byte secret. Once the experiment uses `X` only through its v1 HKDF calls, we can replace their outputs jointly with independent uniform strings, one per distinct `info` value. Repeated calls with the same `X` and `info` reuse the same string. Each v1 label fixes the output length.
+
+First replace `PRK = HMAC-SHA-512(0^512, X)` with a uniform 64-byte key by swap-PRF security (§2.1). Use the same replacement for every expansion from that input. Then replace HMAC under `PRK` with a random function by ordinary PRF security. The longest v1 expansion uses two blocks [RFC5869, §2.3].
+
+```
+T(1) = HMAC-SHA-512(PRK, info ‖ 0x01)
+T(2) = HMAC-SHA-512(PRK, T(1) ‖ info ‖ 0x02)
+```
+
+The final byte separates the two calls. For each block number, distinct `info` values give distinct inputs because the prefix is either empty or exactly 64 bytes. The second call therefore evaluates the random function at a fresh input even given `T(1)`. Publishing `T(1)` as a commitment leaves `T(2)` uniform in this experiment. Truncating a block or splitting it into disjoint fields preserves joint uniformity.
+
+**First application (§4.1).** For each honest identity, replace `d ‖ z` and `ξ` with independent uniform strings under the two key generation labels. The experiment never discloses the seed. The simulator can now pair an ML-KEM challenge public key with an independently generated ML-DSA key pair, produce the §4.2 self-signature and disclose `sk_S` even if the sender is a recipient.
+
+### B.3 Simulating decapsulation
+
+Starting with the first query, partition well-framed decapsulation queries by the message commitment. Two private flags, initially clear, record events that could make the simulation diverge from real decapsulation. Setting a flag never changes an answer.
+
+| Query | Simulated answer | Event to record |
+|---|---|---|
+| `cm = cm*` | Reject the whole query. | Set `BadTrailer` if GCM under `a*` accepts a pair `(Digest(header, τ), trailer)` that challenge Encap has not already produced. |
+| `cm ≠ cm*` | Skip each pair of a challenge ciphertext `ct_i*` and its corresponding receiver `R_i`, wherever it occurs. Continue the ordinary search in §6.2 order. | Set `BadWrap` if a skipped pair has `rcm = rcm_i*` and its wrap opens under `w_i*` with associated data `cm ‖ rcm`. |
+
+**Same commitment.** By §5.4, every real match gives `Z*`, the challenge sender and therefore `a*`, regardless of which match comes first. The trailer monitor checks GCM even if no block matches or the signature would fail. Before challenge Encap, any successful opening sets the flag. Afterward, reusing the original `(d*, trailer*)` requires the original header and tag or a digest collision. The original triple is excluded.
+
+**Different commitment.** For a skipped pair, honest ML-KEM decapsulation recovers `ss_i*` except on a correctness failure. A match then requires the challenge recipient commitment and a valid wrap under changed associated data. If no skipped pair matches, the first match among the remaining pairs is unchanged. In particular, a query containing a copied ciphertext can still succeed through another block.
+
+Fix either value of the challenge coin. Let `Real` and `Sim` denote the adversary's output bit with ordinary and simulated decapsulation, respectively. Both experiments use the independent key generation inputs from §B.2. The message and recipient commitments still use the original construction, so §5.4 applies. With the same randomness, the answers agree until a flag is set, a binding collision occurs or a challenge encapsulation fails to decapsulate correctly. Thus
+
+```
+|Pr[Real = 1] − Pr[Sim = 1]|
+    ≤ Pr_Sim[BadWrap ∨ BadTrailer] + ε_binding + ε_correctness
+```
+
+Here `ε_binding` bounds the probability of a commitment or transcript digest collision. A union bound over the `r` challenge encapsulations gives `ε_correctness ≤ r · δ`. Under the heuristic estimate `δ ≈ 2^−174.8` [FIPS203, §3.2, Table 1], the resulting bound at 1024 recipients is about `2^−164.8` per challenge.
+
+### B.4 Bounding the two events
+
+For each value of the challenge coin, track the adversary's guess and the flags together. Each replacement changes the probability of any event on these bits by at most the corresponding distinguishing advantage. This lets us bound both the flag probabilities in §B.3 and the change in the simulated adversary's output probability. Once an event's probability is bounded, we can stop tracking it because the oracle never consults the flag.
+
+1. **Replace the challenge shared secrets.** Apply ML-KEM IND-CCA one recipient at a time. The simulator receives the challenge ciphertext and a real or random shared secret. It can derive the wrap and evaluate `BadWrap` from that candidate. Neither branch in §B.3 needs to ask the underlying ML-KEM oracle to decapsulate its challenge ciphertext under the target key. Other ciphertexts under that key use the ordinary ML-KEM oracle.
+2. **Replace the recipient HKDF outputs.** Each uniform `ss_i*` now appears only in the recipient derivation. Apply §B.2 to replace each `rcm_i* ‖ w_i*` with 96 uniform bytes. Both values remain available to the wrap monitor.
+3. **Bound `BadWrap`.** Each independent wrapping key has authenticated one wrap. Every monitored attempt uses different associated data because `cm ≠ cm*`. A successful opening therefore constitutes a GCM integrity forgery. Account for attempts across all recipients, then drop the wrap monitor.
+4. **Hide the wrapped master secret.** Replace each encryption of `Z*` with an encryption of 32 zero bytes under the same associated data, one recipient at a time. The simulator knows both candidate plaintexts. GCM confidentiality suffices because neither the simulated answers nor the remaining monitor needs the wrapping key. The simulator still knows `a*` and can check `BadTrailer`.
+5. **Replace the message HKDF output.** The challenge wraps now contain zeros. The only remaining use of `Z*` is to derive `cm* ‖ k* ‖ a*`. Apply §B.2 to replace the whole tuple with 128 uniform bytes. The simulator uses the supplied `cm*` to partition queries and `a*` to generate the trailer and run its monitor.
+6. **Bound `BadTrailer`.** The trailer key is now uniform and independent of the candidate payload key. Challenge Encap uses it at most once. A successful opening for any new pair of digest and trailer constitutes a GCM integrity forgery, even when the adversary can sign. Drop the trailer monitor.
+
+Both integrity arguments must cover all verification attempts. With a single-attempt integrity game, a reduction can guess which attempt to submit and stop there. It can answer all earlier queries without knowing the integrity key because the simulated answers ignore the monitor.
+
+### B.5 From the payload key to the file
+
+In the final game, the challenger uses `k*` only as a possible candidate key. The two choices have identical distributions, even though the adversary chooses the tag after seeing the candidate. The argument uses trailer integrity without relying on ML-DSA unforgeability.
+
+For file encryption, obtain two equal-length bodies before requesting the candidate key. Use that key to encrypt one of the bodies chosen uniformly at random and submit the resulting `C` as the tag. Answer ordinary decryption queries using the payload key returned by the decapsulation oracle. The real candidate gives §5 encryption. With an independent candidate, distinguishing the bodies reduces to passive security of the DEM [BjD06, §3.3].
+
+In the independent case, the candidate key stays private from the file adversary and appears only in the segment derivations. Apply §B.2 to obtain independent uniform segment keys, one per distinct `u64(j)`. Use multi-user PRP security to replace AES under those keys with independent random permutations, then switch to independent random functions. Each segment uses distinct counter blocks, so the resulting keystream is uniform and the ciphertext has the same distribution for either body.
+
+For one challenge file, let `Adv_DEM` be the absolute difference between the probability of guessing the chosen body correctly and `1/2`. Measure each replacement cost as a difference in acceptance probabilities. Then
+
+```
+Adv_DEM ≤ Adv_HKDF + Adv_AES-PRP + ε_switch
+```
+
+`Adv_HKDF` accounts for the two HMAC replacements in the segment derivation, `Adv_AES-PRP` covers all segment keys together and `ε_switch ≤ 2^−69` is the switching term from §2.1.
+
+The per-recipient replacements incur losses across `r` blocks. This sketch leaves a full concrete bound and adaptive selection of challenge users open. Anonymity and recipient privacy are separate targets.
