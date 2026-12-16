@@ -44,12 +44,23 @@ fn recipient_info(pk_hash: &[u8; 64]) -> RecipientInfo {
     info
 }
 
-fn recipient_keys(ss: &[u8; 32], info: &RecipientInfo) -> Zeroizing<[u8; 96]> {
-    let mut output = Zeroizing::new([0; 96]);
-    Hkdf::<Sha512>::new(None, ss)
-        .expand(info, &mut *output)
-        .unwrap();
-    output
+// HKDF output rcm ‖ w (§5.1).
+struct RecipientKeys {
+    commitment: Zeroizing<[u8; 64]>,
+    wrapping_key: Zeroizing<[u8; 32]>,
+}
+
+impl RecipientKeys {
+    fn derive(ss: &[u8; 32], info: &RecipientInfo) -> Self {
+        let mut material = Zeroizing::new([0; 96]);
+        Hkdf::<Sha512>::new(None, ss)
+            .expand(info, &mut *material)
+            .unwrap();
+        Self {
+            commitment: Zeroizing::new(material[..64].try_into().unwrap()),
+            wrapping_key: Zeroizing::new(material[64..].try_into().unwrap()),
+        }
+    }
 }
 
 // HKDF output cm ‖ k ‖ a (§5.1).
@@ -116,18 +127,17 @@ fn write_block(
     ss: &[u8; 32],
     ct: &[u8; CT],
 ) -> Result<(), Error> {
-    let keys = recipient_keys(ss, &recipient_info(pk.hash()));
-    let (rcm, w) = keys.split_at(64);
-    let aad = wrap_aad(cm, rcm);
+    let keys = RecipientKeys::derive(ss, &recipient_info(pk.hash()));
+    let aad = wrap_aad(cm, &*keys.commitment);
     let mut wrapped = Zeroizing::new(*z);
-    let tag = AesGcm::new(w)
+    let tag = AesGcm::new(&*keys.wrapping_key)
         .unwrap()
         .encrypt_in_place(NONCE, &aad, &mut *wrapped)
         .map_err(|_| Error::Cryptography)?;
     let (ciphertext, rest) = block.split_at_mut(CT);
     let (commitment, wrap) = rest.split_at_mut(64);
     ciphertext.copy_from_slice(ct);
-    commitment.copy_from_slice(rcm);
+    commitment.copy_from_slice(&*keys.commitment);
     wrap[..32].copy_from_slice(&*wrapped);
     wrap[32..].copy_from_slice(&tag);
     Ok(())
@@ -207,6 +217,41 @@ fn read_header(input: &mut impl Read) -> Result<Vec<u8>, Error> {
     Ok(header)
 }
 
+fn unwrap_secret(
+    block: &[u8; BLOCK],
+    cm: &[u8],
+    receiver: &SecretKey,
+    info: &RecipientInfo,
+) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
+    let (ct, rest) = block.split_first_chunk::<CT>().unwrap();
+    let (rcm, wrapped) = rest.split_at(64);
+    let ss = Zeroizing::new(
+        receiver
+            .dk()
+            .decapsulate(ct)
+            .map_err(|_| Error::InvalidMessage)?,
+    );
+    let keys = RecipientKeys::derive(&ss, info);
+    if !bool::from(keys.commitment.ct_eq(rcm)) {
+        return Ok(None);
+    }
+    let mut z = Zeroizing::new([0; 32]);
+    z.copy_from_slice(&wrapped[..32]);
+    if AesGcm::new(&*keys.wrapping_key)
+        .unwrap()
+        .decrypt_in_place(
+            NONCE,
+            &wrap_aad(cm, rcm),
+            &mut *z,
+            wrapped[32..].try_into().unwrap(),
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(z))
+}
+
 fn find_match(
     header: &[u8],
     identities: &[SecretKey],
@@ -218,33 +263,10 @@ fn find_match(
         .map(|key| recipient_info(key.public_key_hash()))
         .collect();
     for block in header[FIXED..].as_chunks::<BLOCK>().0 {
-        let (ct, rest) = block.split_first_chunk::<CT>().unwrap();
-        let (rcm, wrapped) = rest.split_at(64);
         for (receiver, info) in identities.iter().zip(&recipient_infos) {
-            let ss = Zeroizing::new(
-                receiver
-                    .dk()
-                    .decapsulate(ct)
-                    .map_err(|_| Error::InvalidMessage)?,
-            );
-            let keys = recipient_keys(&ss, info);
-            if !bool::from(keys[..64].ct_eq(rcm)) {
+            let Some(z) = unwrap_secret(block, cm, receiver, info)? else {
                 continue;
-            }
-            let mut z = Zeroizing::new([0; 32]);
-            z.copy_from_slice(&wrapped[..32]);
-            if AesGcm::new(&keys[64..])
-                .unwrap()
-                .decrypt_in_place(
-                    NONCE,
-                    &wrap_aad(cm, rcm),
-                    &mut *z,
-                    wrapped[32..].try_into().unwrap(),
-                )
-                .is_err()
-            {
-                continue;
-            }
+            };
             let hkdf = Hkdf::new(None, &*z);
             for sender in senders {
                 let message = MessageKeys::expand(&hkdf, sender.hash());
@@ -446,9 +468,9 @@ mod tests {
                     .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                     .unwrap();
                 assert_eq!(ss, v.bytes(&format!("ss_{i}")));
-                let wrapping = recipient_keys(&ss, &recipient_info(pk.hash()));
-                assert_eq!(wrapping[..64], v.bytes::<64>(&format!("rcm_{i}")));
-                assert_eq!(wrapping[64..], v.bytes::<32>(&format!("w_{i}")));
+                let wrapping = RecipientKeys::derive(&ss, &recipient_info(pk.hash()));
+                assert_eq!(*wrapping.commitment, v.bytes(&format!("rcm_{i}")));
+                assert_eq!(*wrapping.wrapping_key, v.bytes(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
                 write_block(&mut block, &keys.commitment, &pk, &z, &ss, &ct).unwrap();
                 assert_eq!(block[BLOCK - 48..], v.bytes::<48>(&format!("wrapped_{i}")));
