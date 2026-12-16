@@ -2,7 +2,7 @@
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
-use crate::{Error, MAX_PAYLOAD_LEN, SEGMENT_SIZE};
+use crate::{MAX_PAYLOAD_LEN, SEGMENT_SIZE};
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
@@ -21,28 +21,20 @@ impl Dem {
         key
     }
 
-    pub(crate) fn apply_segment(&self, index: u64, segment: &mut [u8]) -> Result<(), Error> {
-        if index >= MAX_PAYLOAD_LEN / SEGMENT_SIZE as u64
-            || !(1..=SEGMENT_SIZE).contains(&segment.len())
-        {
-            return Err(Error::InvalidLength);
-        }
+    pub(crate) fn apply_segment(&self, index: u64, segment: &mut [u8]) {
+        debug_assert!(index < MAX_PAYLOAD_LEN / SEGMENT_SIZE as u64);
+        debug_assert!((1..=SEGMENT_SIZE).contains(&segment.len()));
         let key = self.segment_key(index);
         AesCtr::new(&*key, &[0; 16])
             .unwrap()
             .apply_keystream_final(segment);
-        Ok(())
     }
 
     #[cfg(test)]
-    fn apply(&self, body: &mut [u8]) -> Result<(), Error> {
-        if body.len() as u64 > MAX_PAYLOAD_LEN {
-            return Err(Error::InvalidLength);
-        }
+    fn apply(&self, body: &mut [u8]) {
         for (index, segment) in body.chunks_mut(SEGMENT_SIZE).enumerate() {
-            self.apply_segment(index as u64, segment)?;
+            self.apply_segment(index as u64, segment);
         }
-        Ok(())
     }
 }
 
@@ -58,11 +50,11 @@ mod tests {
             assert_eq!(*dem.segment_key(i), DEM.bytes(name));
         }
         let mut data = contents(SEGMENT_SIZE + 33);
-        dem.apply(&mut data).unwrap();
+        dem.apply(&mut data);
         assert_eq!(&data[..33], &DEM.bytes::<33>("first"));
         assert_eq!(&data[SEGMENT_SIZE..], &DEM.bytes::<33>("second"));
         assert_eq!(Sha512::digest(&data), DEM.bytes("ciphertext_sha512"));
-        dem.apply(&mut data).unwrap();
+        dem.apply(&mut data);
         assert_eq!(data, contents(data.len()));
     }
 
@@ -70,7 +62,7 @@ mod tests {
     fn block_and_segment_boundaries() {
         let dem = Dem::new(&DEM.bytes("k"));
         let mut expected = contents(SEGMENT_SIZE + 33);
-        dem.apply(&mut expected).unwrap();
+        dem.apply(&mut expected);
         for n in [
             0,
             1,
@@ -85,12 +77,9 @@ mod tests {
             SEGMENT_SIZE + 1,
         ] {
             let mut bytes = contents(n);
-            dem.apply(&mut bytes).unwrap();
+            dem.apply(&mut bytes);
             assert_eq!(bytes, &expected[..n]);
         }
-        assert!(dem.apply_segment(0, &mut []).is_err());
-        assert!(dem.apply_segment(0, &mut expected).is_err());
-        assert!(dem.apply_segment((1 << 28) - 1, &mut [0]).is_ok());
-        assert!(dem.apply_segment(1 << 28, &mut [0]).is_err());
+        dem.apply_segment((1 << 28) - 1, &mut [0]);
     }
 }

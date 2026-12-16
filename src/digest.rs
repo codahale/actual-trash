@@ -5,9 +5,13 @@ use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 use zeroize::Zeroizing;
 
-use crate::{Error, SEGMENT_SIZE, dem::Dem};
+use crate::{Error, MAX_PAYLOAD_LEN, SEGMENT_SIZE, dem::Dem};
 
 const BATCH_SEGMENTS: usize = 8;
+
+fn batch_size() -> usize {
+    rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE
+}
 
 pub(crate) fn leaf(segment: &[u8]) -> [u8; 64] {
     let mut h = Sha512::default();
@@ -35,9 +39,10 @@ fn read_batch(input: &mut impl Read, buffer: &mut Vec<u8>, capacity: usize) -> i
 
 pub(crate) fn batches(
     mut input: impl Read,
+    limit: u64,
     mut process: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
-    let capacity = rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE;
+    let capacity = batch_size();
     let mut buffer = Zeroizing::new(Vec::new());
     let mut total = 0u64;
     loop {
@@ -46,10 +51,14 @@ pub(crate) fn batches(
         if n == 0 {
             break;
         }
-        process(total / SEGMENT_SIZE as u64, &mut buffer)?;
+        let base = total / SEGMENT_SIZE as u64;
+        total = total
+            .checked_add(n as u64)
+            .filter(|&end| end <= limit)
+            .ok_or(Error::InvalidLength)?;
+        process(base, &mut buffer)?;
         // Zeroizing wipes spare capacity in bulk, including the final partial batch.
         buffer.clear();
-        total = total.checked_add(n as u64).ok_or(Error::InvalidLength)?;
         if n != capacity {
             break;
         }
@@ -66,17 +75,22 @@ pub(crate) fn transcript(
     let mut root = Sha512::default();
     root.update(&[1]);
     root.update(prefix);
-    batches(input, |base, bytes| {
+    let limit = if encrypt.is_some() {
+        MAX_PAYLOAD_LEN
+    } else {
+        u64::MAX
+    };
+    batches(input, limit, |base, bytes| {
         let hashes: Vec<_> = bytes
             .par_chunks_mut(SEGMENT_SIZE)
             .enumerate()
             .map(|(i, chunk)| {
                 if let Some(dem) = encrypt {
-                    dem.apply_segment(base + i as u64, chunk)?;
+                    dem.apply_segment(base + i as u64, chunk);
                 }
-                Ok(leaf(chunk))
+                leaf(chunk)
             })
-            .collect::<Result<_, Error>>()?;
+            .collect();
         for hash in hashes {
             root.update(&hash);
         }
@@ -94,6 +108,24 @@ pub(crate) fn digest(prefix: &[u8], input: impl Read) -> Result<[u8; 64], Error>
 mod tests {
     use super::*;
     use crate::vectors::SIGNATURES;
+
+    #[test]
+    fn length_limit_is_checked_before_processing_a_batch() {
+        let limit = batch_size() as u64;
+        for n in [limit, limit + 1] {
+            let mut processed = 0;
+            let result = batches(io::repeat(0).take(n), limit, |_, bytes| {
+                processed += bytes.len() as u64;
+                Ok(())
+            });
+            assert_eq!(processed, limit);
+            if n == limit {
+                assert_eq!(result.unwrap(), limit);
+            } else {
+                assert!(matches!(result, Err(Error::InvalidLength)));
+            }
+        }
+    }
 
     #[test]
     fn staged_batch_reservation() {

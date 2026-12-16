@@ -203,7 +203,7 @@ pub fn encrypt(
     let (header, keys) = prepare_header(sender, recipients)?;
     output.write_all(&header)?;
     let dem = Dem::new(&keys.payload_key);
-    // One excess byte is enough for the DEM to reject an oversized body.
+    // One excess byte is enough to reject an oversized body.
     let body = body.take(MAX_PAYLOAD_LEN + 1);
     let d = transcript(&header, body, Some(&dem), &mut output)?;
     let mut sig = Zeroizing::new(sender.sign_digest(&d, CONTEXT)?);
@@ -485,9 +485,7 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
                 self.input.seek(SeekFrom::Start(self.start + base))?;
             }
             self.input.read_exact(&mut self.buffer[..len])?;
-            self.dem
-                .apply_segment(index, &mut self.buffer[..len])
-                .map_err(io::Error::other)?;
+            self.dem.apply_segment(index, &mut self.buffer[..len]);
             self.cached = Some(index);
         }
         let offset = (self.position - base) as usize;
@@ -532,11 +530,11 @@ pub fn decrypt(
     input.seek(SeekFrom::Start(message.start))?;
     let length = message.length;
     let dem = Dem::new(&message.payload_key);
-    let n = batches(input.by_ref().take(length), |base, bytes| {
+    let n = batches(input.by_ref().take(length), length, |base, bytes| {
         bytes
             .par_chunks_mut(SEGMENT_SIZE)
             .enumerate()
-            .try_for_each(|(i, segment)| dem.apply_segment(base + i as u64, segment))?;
+            .for_each(|(i, segment)| dem.apply_segment(base + i as u64, segment));
         output.write_all(bytes)?;
         Ok(())
     })?;
