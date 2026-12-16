@@ -92,7 +92,8 @@ fn commands_files_pipes_and_atomic_outputs() {
     run(dir, &file_args, b"", true);
     assert_eq!(fs::read(dir.join("out")).unwrap(), body);
     fs::write(dir.join("out"), b"keep").unwrap();
-    run(dir, &file_args, b"", false);
+    let exists = run(dir, &file_args, b"", false);
+    assert!(String::from_utf8_lossy(&exists.stderr).contains("\"out\""));
     assert_eq!(fs::read(dir.join("out")).unwrap(), b"keep");
 
     let mut invalid = enc.stdout;
@@ -123,6 +124,36 @@ fn commands_files_pipes_and_atomic_outputs() {
     let ok = run(dir, &verify, body, true);
     assert!(String::from_utf8_lossy(&ok.stderr).contains("alice.pub"));
     run(dir, &verify, b"other", false);
+}
+
+#[test]
+fn filesystem_errors_identify_the_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let missing = run(
+        dir,
+        &["keygen", "--passphrase-file", "missing.pw"],
+        b"",
+        false,
+    );
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing.pw"));
+
+    fs::create_dir(dir.join("directory.pw")).unwrap();
+    let directory = run(
+        dir,
+        &["keygen", "--passphrase-file", "directory.pw"],
+        b"",
+        false,
+    );
+    assert!(String::from_utf8_lossy(&directory.stderr).contains("directory.pw"));
+
+    let output = run(
+        dir,
+        &["keygen", "--passphrase-file", "-", "-o", "missing/new.key"],
+        b"pw",
+        false,
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("new.key"));
 }
 
 #[test]

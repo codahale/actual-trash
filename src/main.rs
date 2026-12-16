@@ -4,7 +4,7 @@
 use std::{
     fmt::Display,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -125,6 +125,39 @@ impl Command {
     }
 }
 
+fn file_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{path:?}: {error}"))
+}
+
+// Keep the filename attached to I/O failures inside streaming operations.
+struct WithPath<'a, T>(&'a Path, T);
+
+impl<T: Read> Read for WithPath<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.1.read(buf).map_err(|e| file_error(self.0, e))
+    }
+}
+
+impl<T: Seek> Seek for WithPath<'_, T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.1.seek(pos).map_err(|e| file_error(self.0, e))
+    }
+}
+
+impl<T: Write> Write for WithPath<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.1.write(buf).map_err(|e| file_error(self.0, e))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.1.flush().map_err(|e| file_error(self.0, e))
+    }
+}
+
+fn open_file(path: &Path) -> io::Result<File> {
+    File::open(path).map_err(|e| file_error(path, e))
+}
+
 #[derive(Args)]
 struct Output {
     /// Write to a new file. Existing files are never replaced.
@@ -140,11 +173,14 @@ impl Output {
             out.flush()?;
             Ok(result)
         } else {
-            let mut tmp = NamedTempFile::new_in(self.output.parent().unwrap_or(Path::new(".")))?;
-            let result = f(tmp.as_file_mut())?;
+            let path = &self.output;
+            let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+                .map_err(|e| file_error(path, e))?;
+            let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
             // Surface deferred write errors before publishing the file.
-            tmp.as_file().sync_data()?;
-            tmp.persist_noclobber(&self.output)?;
+            tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
+            tmp.persist_noclobber(path)
+                .map_err(|e| file_error(path, e.error))?;
             Ok(result)
         }
     }
@@ -183,9 +219,9 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn open(&mut self, path: &Path) -> Result<Box<dyn Read>> {
+    fn open<'a>(&mut self, path: &'a Path) -> Result<Box<dyn Read + 'a>> {
         if path != Path::new("-") {
-            return Ok(Box::new(File::open(path)?));
+            return Ok(Box::new(WithPath(path, open_file(path)?)));
         }
         if self.used_stdin {
             return Err(STDIN_CONFLICT.into());
@@ -331,7 +367,7 @@ fn run(command: Command) -> Result<()> {
                 let file = if input == stdin {
                     stdin_file()
                 } else {
-                    Some(File::open(&input)?)
+                    Some(open_file(&input)?)
                 };
                 if let Some(mut file) = file {
                     if file.metadata().is_ok_and(|m| m.is_file()) && file.stream_position().is_ok()
@@ -339,11 +375,16 @@ fn run(command: Command) -> Result<()> {
                         return Ok(actual_trash::decrypt_seekable(
                             &identities,
                             &senders,
-                            file,
+                            WithPath(&input, file),
                             out,
                         )?);
                     }
-                    return Ok(actual_trash::decrypt(&identities, &senders, file, out)?);
+                    return Ok(actual_trash::decrypt(
+                        &identities,
+                        &senders,
+                        WithPath(&input, file),
+                        out,
+                    )?);
                 }
                 Ok(actual_trash::decrypt(
                     &identities,
