@@ -198,6 +198,35 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
 }
 
 #[test]
+fn impossible_thresholds_report_the_limiting_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let key = actual_trash::SecretKey::generate().unwrap();
+    fs::write(dir.join("pub"), key.public_key().encode()).unwrap();
+    fs::copy(dir.join("pub"), dir.join("copy")).unwrap();
+    let verify = ["verify", "-s", "pub", "-S", "first", "-S", "second"];
+    for (flags, expected) in [
+        (&["--threshold", "0"][..], "threshold must be positive"),
+        (
+            &["--threshold", "3"],
+            "threshold 3 exceeds signature count (2)",
+        ),
+        (&[][..], "threshold 2 exceeds signer count (1)"),
+        (
+            &["-s", "copy"],
+            "threshold 2 exceeds distinct signer count (1)",
+        ),
+    ] {
+        let args = [verify.as_slice(), flags].concat();
+        let bad = run(dir, &args, b"", false);
+        assert_eq!(
+            String::from_utf8_lossy(&bad.stderr),
+            format!("actual-trash: {expected}\n")
+        );
+    }
+}
+
+#[test]
 fn verify_reports_the_malformed_signature_before_opening_later_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

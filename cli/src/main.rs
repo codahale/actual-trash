@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt::{self, Display},
     fs::File,
@@ -412,13 +412,27 @@ fn run_verify(
         out.check()?;
     }
     let threshold = threshold.unwrap_or(signature_paths.len());
-    if threshold == 0 || threshold > signature_paths.len() || threshold > signer_paths.len() {
-        return Err(
-            "threshold must be positive and cannot exceed the number of signatures or signers"
-                .into(),
-        );
+    if threshold == 0 {
+        return Err("threshold must be positive".into());
+    }
+    for (kind, count) in [
+        ("signature", signature_paths.len()),
+        ("signer", signer_paths.len()),
+    ] {
+        if threshold > count {
+            return Err(format!("threshold {threshold} exceeds {kind} count ({count})").into());
+        }
     }
     let signers = read_public_keys(signer_paths)?;
+    if threshold > 1 {
+        let distinct = signers.iter().collect::<HashSet<_>>().len();
+        if threshold > distinct {
+            return Err(format!(
+                "threshold {threshold} exceeds distinct signer count ({distinct})"
+            )
+            .into());
+        }
+    }
     let signatures = signature_paths
         .iter()
         .map(|path| read_signature(path))
