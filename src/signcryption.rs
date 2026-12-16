@@ -35,14 +35,19 @@ pub struct Identities {
     pub recipient: PublicKey,
 }
 
-fn derive<const N: usize>(
-    secret: &[u8; 32],
-    label: &[u8],
-    pk_hash: &[u8; 64],
-) -> Zeroizing<[u8; N]> {
-    let mut output = Zeroizing::new([0; N]);
-    Hkdf::<Sha512>::new(None, secret)
-        .expand(&[label, pk_hash].concat(), &mut *output)
+type RecipientInfo = [u8; RECIPIENT.len() + 64];
+
+fn recipient_info(pk: &PublicKey) -> RecipientInfo {
+    let mut info = [0; RECIPIENT.len() + 64];
+    info[..RECIPIENT.len()].copy_from_slice(RECIPIENT);
+    info[RECIPIENT.len()..].copy_from_slice(&pk.hash());
+    info
+}
+
+fn recipient_keys(ss: &[u8; 32], info: &RecipientInfo) -> Zeroizing<[u8; 96]> {
+    let mut output = Zeroizing::new([0; 96]);
+    Hkdf::<Sha512>::new(None, ss)
+        .expand(info, &mut *output)
         .unwrap();
     output
 }
@@ -56,7 +61,15 @@ struct MessageKeys {
 
 impl MessageKeys {
     fn derive(z: &[u8; 32], sender: &PublicKey) -> Self {
-        let material = derive::<128>(z, MESSAGE, &sender.hash());
+        Self::expand(&Hkdf::new(None, z), sender)
+    }
+
+    fn expand(hkdf: &Hkdf<Sha512>, sender: &PublicKey) -> Self {
+        let mut info = [0; MESSAGE.len() + 64];
+        info[..MESSAGE.len()].copy_from_slice(MESSAGE);
+        info[MESSAGE.len()..].copy_from_slice(&sender.hash());
+        let mut material = Zeroizing::new([0; 128]);
+        hkdf.expand(&info, &mut *material).unwrap();
         Self {
             commitment: material[..64].try_into().unwrap(),
             payload_key: Zeroizing::new(material[64..96].try_into().unwrap()),
@@ -103,7 +116,7 @@ fn write_block(
     ss: &[u8; 32],
     ct: &[u8; CT],
 ) -> Result<(), Error> {
-    let keys = derive::<96>(ss, RECIPIENT, &pk.hash());
+    let keys = recipient_keys(ss, &recipient_info(pk));
     let (rcm, w) = keys.split_at(64);
     let aad = wrap_aad(cm, rcm);
     let mut wrapped = Zeroizing::new(*z);
@@ -200,21 +213,21 @@ fn find_match(
     senders: &[PublicKey],
 ) -> Result<(Identities, MessageKeys), Error> {
     let cm = &header[3..FIXED];
-    let recipients: Vec<_> = identities
+    let recipient_infos: Vec<_> = identities
         .iter()
-        .map(|key| key.public_key().hash())
+        .map(|key| recipient_info(&key.public_key()))
         .collect();
     for block in header[FIXED..].as_chunks::<BLOCK>().0 {
         let (ct, rest) = block.split_first_chunk::<CT>().unwrap();
         let (rcm, wrapped) = rest.split_at(64);
-        for (receiver, hash) in identities.iter().zip(&recipients) {
+        for (receiver, info) in identities.iter().zip(&recipient_infos) {
             let ss = Zeroizing::new(
                 receiver
                     .dk
                     .decapsulate(ct)
                     .map_err(|_| Error::InvalidMessage)?,
             );
-            let keys = derive::<96>(&ss, RECIPIENT, hash);
+            let keys = recipient_keys(&ss, info);
             if !bool::from(keys[..64].ct_eq(rcm)) {
                 continue;
             }
@@ -232,8 +245,9 @@ fn find_match(
             {
                 continue;
             }
+            let hkdf = Hkdf::new(None, &*z);
             for sender in senders {
-                let message = MessageKeys::derive(&z, sender);
+                let message = MessageKeys::expand(&hkdf, sender);
                 if bool::from(message.commitment.ct_eq(cm)) {
                     return Ok((
                         Identities {
@@ -435,7 +449,7 @@ mod tests {
                     .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                     .unwrap();
                 assert_eq!(ss, v.bytes(&format!("ss_{i}")));
-                let wrapping = derive::<96>(&ss, RECIPIENT, &pk.hash());
+                let wrapping = recipient_keys(&ss, &recipient_info(&pk));
                 assert_eq!(wrapping[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(wrapping[64..], v.bytes::<32>(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
