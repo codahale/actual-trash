@@ -48,7 +48,7 @@ These are the security targets for the multi-recipient signcryption tag-KEM in �
 
 Confidentiality assumes honestly generated recipient keys and secret recipient decryption keys. The sender's seed yields both the signing key and the decryption key. Disclosure of the seed therefore also exposes messages addressed to the sender.
 
-Anonymity and recipient privacy assume honest generation of the candidate keys and no observable replay outcome (§2.2). The adversary lacks the private keys of the candidate senders in the sender comparison and of the recipients whose membership differs in the recipient comparisons.
+Anonymity and recipient privacy assume honest generation of the candidate keys and no observable replay outcome (§2.2). The adversary lacks the private keys of the candidate senders in the sender comparison and of the recipients whose membership differs in the recipient comparisons. With adaptive access to decryption in the recipient comparisons, the challenge sender must also be honest and its signing key secret (Appendix C).
 
 Authenticity assumes an honest sender key. Consistency allows any well-formed keys. All targets assume the release and error rules in §6.2.
 
@@ -57,7 +57,7 @@ Authenticity assumes an honest sender key. Consistency allows any well-formed ke
 The adversary may perform quantum computation but makes classical queries to the protocol and pseudorandom function (PRF) oracles.
 
 - **ML-KEM-1024.** Assume IND-CCA security and negligible probability `δ` that honest decapsulation fails to recover the encapsulated secret [FIPS203, §3.2]. For recipient anonymity and privacy, also assume that an ML-KEM ciphertext hides which of two honestly generated encapsulation keys was used, under chosen-ciphertext attack [CRYPTREC, §4.2].
-- **ML-DSA-87.** Assume strong unforgeability under chosen-message attack with strict verification and distinct contexts for self-signatures, signcryption and detached signatures. For detached signatures (§6.4), also assume exclusive ownership and message binding. Both properties rely on collision resistance of ML-DSA's internal SHAKE256 hashes [RFC9881, §9].
+- **ML-DSA-87.** Assume strong unforgeability under chosen-message attack with strict verification. The same key produces the public deterministic self-signature and hedged signatures for signcryption and detached signing, each in a distinct context. The assumption covers this combination. For detached signatures (§6.4), also assume exclusive ownership and message binding. Both properties rely on collision resistance of ML-DSA's internal SHAKE256 hashes [RFC9881, §9].
 - **AES-256-GCM.** Assume nonce-respecting IND-CPA confidentiality and INT-CTXT integrity covering both ciphertext and associated data [RFC9771, §4.2]. Appendix B needs at most one encryption per independent uniform key, with potentially many verification attempts. Agreement and recipient binding rely on the commitments in §5.4 and require neither GCM key commitment nor full commitment [RFC9771, §4.3].
 - **SHA-512.** Assume collision resistance for the transcript and commitment binding arguments (§5.4).
 - **HMAC-SHA-512 for extraction.** Assume multi-user swap-PRF security of `F_X(s) = HMAC-SHA-512(s, X)` for independent uniform 32-byte secrets `X` and fixed-length 64-byte public inputs `s`. HKDF-Extract uses only the all-zero input `s` [RFC5869, §2.2].
@@ -65,7 +65,7 @@ The adversary may perform quantum computation but makes classical queries to the
 - **AES-256-CTR.** Assume multi-user pseudorandom permutation (PRP) security of AES-256 under independent uniform keys. Rekeying every 1 MiB limits each segment key to 2^16 AES blocks. For at most 2^28 segments, the permutation-to-function switching term is bounded by `2^28 · (2^16)² / 2^129 = 2^−69` per message. This term accumulates across messages. Appendix B.5 accounts separately for key derivation and AES PRP security.
 - **Randomness.** The operating system's random bit generator (RBG) is sound (§7).
 
-For recipient privacy, a co-recipient knows `Z` and sees the other blocks' commitments and wraps as well as their ML-KEM ciphertexts. Establishing that this whole view hides the other recipients requires a separate argument beyond ML-KEM anonymity.
+For recipient privacy with adaptive decryption queries, Appendix C also assumes that a fresh encapsulation for an independent key passes the ML-KEM re-encryption check with negligible probability under the candidate key, and that `ct ↦ J(z ‖ ct)` is a PRF for uniform secret `z`. Section C.3 motivates both assumptions and explains where they enter the argument.
 
 Backendal et al. [BBGS23, Theorems 10–11] analyze both HMAC properties in the standard model under assumptions on the underlying compression function. Zhou et al. [ZCJ+26, §6] give multi-user bounds with quantum access to an idealized hash function and classical PRF queries. For SHA-512's 128-byte block size, the 64-byte salt falls within the 127-byte limit in [ZCJ+26, Theorem 6.5]. We assume both properties for HMAC-SHA-512.
 
@@ -403,6 +403,7 @@ Key derivation and public key self-signatures use version-independent `K` labels
 - **[BBGS23]** M. Backendal, M. Bellare, F. Günther and M. Scarlata. *When Messages Are Keys: Is HMAC a Dual-PRF?* CRYPTO 2023, full version. https://eprint.iacr.org/2023/861
 - **[BjD06]** T. E. Bjørstad and A. W. Dent. *Building Better Signcryption Schemes with Tag-KEMs*. PKC 2006. https://eprint.iacr.org/2005/405
 - **[CRYPTREC]** PQShield. *CRYPTREC: ML-KEM Evaluation Report*, §4. https://www.cryptrec.go.jp/exreport/cryptrec-ex-3502-2025.pdf
+- **[MX23]** V. Maram and K. Xagawa. *Post-Quantum Anonymity of Kyber*. Cryptology ePrint Archive, 2022/1696. https://eprint.iacr.org/2022/1696
 - **[ZCJ+26]** B. Zhou, J. Chen, H. Jiang, R. Chen and Y. Zhao. *Tightly Secure and Modular Post-Quantum TLS Handshakes*. Cryptology ePrint Archive, 2026/2864. https://eprint.iacr.org/2026/2864
 
 ## Appendix A. Test vectors
@@ -512,3 +513,67 @@ Adv_DEM ≤ Adv_HKDF + Adv_AES-PRP + ε_switch
 `Adv_HKDF` accounts for the two HMAC replacements in the segment derivation, `Adv_AES-PRP` covers all segment keys together and `ε_switch ≤ 2^−69` is the switching term from §2.1.
 
 The per-recipient replacements incur losses across `r` blocks. This sketch leaves a full concrete bound and adaptive selection of challenge users open. Anonymity and recipient privacy are separate targets.
+
+## Appendix C. Recipient privacy
+
+This informal sketch gives a co-recipient adaptive access to decryption. The co-recipient already knows the plaintext of every wrap and can authenticate a trailer. The argument uses the sender's signature and the integrity of the wraps. It needs no confidentiality from GCM or the DEM.
+
+### C.1 Challenge and oracles
+
+Fix an honest sender and two equal-sized recipient sets. Start with sets that differ in one position before shuffling, occupied by Alice in one set and Bob in the other. Both candidates have independently generated honest keys. Their seeds and private keys stay secret, as do the sender's seed and signing key. The sender may also be a recipient. The adversary may control any common recipients consistent with these restrictions.
+
+The adversary chooses a body. The challenger picks a set by a fair coin, runs §6.1 and returns the message together with `Z*`, `k*` and `a*`. The adversary guesses the coin. Use the same random permutation in both experiments so that the differing block occupies the same random position.
+
+Before and after the challenge, the adversary can request ordinary encryptions by the sender with fresh randomness and detached signatures under §6.3. It can query §6.2 with ordered receiver lists including either or both candidates and arbitrary acceptable sender lists. After the challenge, exclude the exact challenge bytes in every query whose receiver list includes either candidate. All other queries remain available, including those that reuse individual blocks. Only the specified results are visible (§2.2).
+
+### C.2 Simulating decryption
+
+Apply §B.2 to the honest identities whose seeds stay secret. This separates the sender's signing key from its decapsulation key even when the sender is a candidate. As in §B.1, sample challenge Sym privately before the first query. Write `ct*` for the ML-KEM ciphertext in the differing block.
+
+Answer queries that include neither candidate normally. For queries including either or both candidates, use the same rules whichever set the challenger chose.
+
+- If `cm = cm*`, reject the whole query.
+- If `cm ≠ cm*`, skip every occurrence of `(Alice, ct*)` and `(Bob, ct*)`. Continue the search in §6.2 order. Another block or identity can still yield an answer.
+
+Suppose the challenge is for Alice. As in §B.3, record three private events without changing any answer.
+
+| Event | When to record it |
+|---|---|
+| `BadSignature` | A query rejected by the first rule would have passed ordinary §6.2 decryption. |
+| `BadWrap` | A pair skipped under Alice has `rcm = rcm*` and its wrap opens under `w*` with associated data `cm ‖ rcm`. |
+| `BadCommitment` | A pair skipped under Bob supplies the recipient commitment derived from `Decaps(dk_B, ct*)` and Bob's public key. |
+
+The first rule changes an answer only on `BadSignature`. Under the second rule, any skipped match sets one of the other two flags unless Alice's honest decapsulation fails (probability at most `δ`). Without a skipped match, the first match is unchanged. For a challenge to Bob, exchange the roles of Alice and Bob.
+
+Fix either value of the challenge coin. Let `Real` and `Sim` denote the adversary's output bit with ordinary and simulated decryption, respectively. Both experiments use the independent key generation inputs from §B.2. With the same randomness, the answers agree until one of the three events occurs or the intended recipient fails to decapsulate `ct*` correctly. A union bound gives
+
+```
+|Pr[Real = 1] − Pr[Sim = 1]|
+    ≤ Pr_Sim[BadSignature] + Pr_Sim[BadWrap] + Pr_Sim[BadCommitment] + δ
+```
+
+Since the monitors never affect answers, we can bound each event separately in the simulation, omitting the other monitors.
+
+### C.3 Bounding the three events
+
+**BadSignature.** The co-recipient knows `a*`, so §B.3's trailer integrity argument is unavailable. By §5.4, acceptance with `cm = cm*` requires the challenge sender and `Z*`, barring a binding collision. An ordinary encryption can supply a signature for such a transcript only if it repeats `Z*`, with probability at most `q_enc / 2^256` over `q_enc` requests. The other signature contexts are distinct. Before challenge signing, any remaining acceptance gives a forgery. Afterward, a new digest or a different valid signature on the challenge digest gives a strong forgery. Reusing both digest and signature fixes the entire message, including the deterministic GCM trailer, so the replay exclusion applies.
+
+**BadWrap.** Follow steps 1–3 of §B.4 for Alice's block alone. Track the adversary's guess and this flag together. Replace `ss*` with an independent uniform secret using ML-KEM IND-CCA, then `rcm* ‖ w*` with 96 uniform bytes using §B.2. Keep sealing the real `Z*`. Every monitored attempt uses different associated data from the challenge wrap, so GCM integrity bounds the event even given the plaintext.
+
+**BadCommitment.** For this bound, generate Alice's encapsulation honestly. Assume negligible probability that `ct*` passes Bob's re-encryption check [FIPS203, Algorithm 18]. This concerns two independent honest keys and one fresh encapsulation. Ordinary correctness concerns the intended key and gives no bound here.
+
+To motivate this assumption, consider just this sampling experiment with ideal hashes. Bob decrypts `ct*` to `m′` before deriving re-encryption coins from `G(m′ ‖ H(ek_B))`. Barring a public key or key hash collision, this input differs from Alice's encapsulation input. Key generation uses shorter inputs to `G`. The re-encryption seed is therefore fresh. Apart from seed collisions, the SHAKE256 calls expanding it at distinct counters give independent noise samples.
+
+Condition on the matrix and ephemeral vector in [FIPS203, Algorithm 14]. Each of the 1024 coefficients of `u` still has independent additive noise with probabilities `(1, 4, 6, 4, 1) / 16`. Compression from modulus 3329 to 11 bits maps at most two residues to any output [FIPS203, Eq. (4.7), Table 2]. The two largest masses sum to `10/16`. The probability of reproducing even the first component of `ct*` is at most `(10/16)^1024` in this idealized calculation, apart from the collisions above.
+
+On a failed check Bob returns `J(z_B ‖ ct*)`. Assume this secret-prefix use of SHAKE256 is a PRF on 1568-byte inputs with a uniform 32-byte key and 32-byte output. The analogous ideal hash result is [MX23, Lemma 2]. After §B.2, `z_B` is independent of Bob's K-PKE key. A simulator can run every re-encryption check itself and use one PRF oracle for all of Bob's failed checks, including the monitor's. Replace that oracle by a random function.
+
+Only the monitor uses the value at `ct*`, since the simulation skips that ciphertext under Bob. By §B.2, replace the resulting commitment by a single uniform 64-byte string independent of the visible transcript. With at most `q` skipped occurrences under Bob, the hit probability is at most `q / 2^512` after the replacements. These replacements apply only to the event bound.
+
+### C.4 Switching recipients
+
+Keep the simulated answers and drop all monitors. Use the replacements from the `BadWrap` argument on each side. The differing block now contains `ct*`, an independent uniform `rcm*` and a genuine wrap of `Z*` under an independent uniform `w*`. Form the signature and trailer over each experiment's actual transcript.
+
+Switch `ct*` directly from Alice to Bob by ML-KEM ANO-CCA [MX23, Fig. 3]. The simulator ignores the supplied shared secret. It never needs to decapsulate `ct*` under either candidate and can query the KEM oracles for all other ciphertexts. Reversing the replacements and simulation for Bob completes the comparison.
+
+For larger set differences, pair the keys and change one pair at a time. Exclude the exact challenge at every identity in either difference throughout. The distinguishing costs add over the pairs. This gives the fixed-set recipient privacy argument and covers recipient anonymity by withholding the co-recipient's secrets. Without decryption queries, the shared secret and HKDF replacements followed by the same ciphertext switch suffice. No event bounds or additional assumptions from §C.3 are needed.
