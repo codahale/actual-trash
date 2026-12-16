@@ -324,21 +324,22 @@ fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<Secre
 }
 
 // Duplicating stdin preserves the offset set by the caller, unlike reopening it.
-fn stdin_file() -> Option<File> {
+fn stdin_file() -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
-        Some(File::from(io::stdin().as_fd().try_clone_to_owned().ok()?))
+        io::stdin().as_fd().try_clone_to_owned().map(File::from)
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsHandle;
-        Some(File::from(
-            io::stdin().as_handle().try_clone_to_owned().ok()?,
-        ))
+        io::stdin().as_handle().try_clone_to_owned().map(File::from)
     }
     #[cfg(not(any(unix, windows)))]
-    None
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "decryption requires a seekable input file",
+    ))
 }
 
 /// Print a message, ignoring failure. The exit status reports the outcome.
@@ -397,7 +398,7 @@ fn run(command: Command) -> Result<()> {
             input,
         } => {
             let mut file = if input == stdin {
-                stdin_file().ok_or("decryption requires a seekable input file")?
+                stdin_file().map_err(|e| file_error(&input, e))?
             } else {
                 open_file(&input)?
             };
