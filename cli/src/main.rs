@@ -66,6 +66,9 @@ enum Command {
         /// Acceptable sender public key. Repeat to accept more senders.
         #[arg(short, long, required = true, value_name = "FILE")]
         sender: Vec<PathBuf>,
+        /// Suppress successful authentication and payload size messages.
+        #[arg(short, long)]
+        quiet: bool,
         /// Authenticate and report the identities and payload size without decrypting.
         #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
         check: bool,
@@ -103,6 +106,9 @@ enum Command {
         /// Require N distinct signers. Defaults to the number of signatures.
         #[arg(long, value_name = "N")]
         threshold: Option<usize>,
+        /// Suppress successful verification messages.
+        #[arg(short, long)]
+        quiet: bool,
         /// Publish a copy after verification succeeds. Requires a new named file.
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
@@ -401,6 +407,7 @@ fn run_verify(
     signer_paths: &[PathBuf],
     signature_paths: &[PathBuf],
     threshold: Option<usize>,
+    quiet: bool,
     output: Option<PathBuf>,
     input: &Path,
 ) -> Result<()> {
@@ -451,6 +458,9 @@ fn run_verify(
     } else {
         actual_trash::verify_many(&signers, body, &signatures, threshold)?
     };
+    if quiet {
+        return Ok(());
+    }
     for pk in matched {
         let index = signers
             .iter()
@@ -510,6 +520,7 @@ fn run(command: Command) -> Result<()> {
         Command::Decrypt {
             identity,
             sender,
+            quiet,
             check,
             offset,
             length,
@@ -554,6 +565,9 @@ fn run(command: Command) -> Result<()> {
                     .write(|out| Ok(actual_trash::decrypt(&identities, &senders, file, out)?))?;
                 (matched, None)
             };
+            if quiet {
+                return Ok(());
+            }
             let from = senders.iter().position(|pk| *pk == matched.sender).unwrap();
             let to = identities
                 .iter()
@@ -581,9 +595,10 @@ fn run(command: Command) -> Result<()> {
             signer,
             signature,
             threshold,
+            quiet,
             output,
             input,
-        } => run_verify(&signer, &signature, threshold, output, &input),
+        } => run_verify(&signer, &signature, threshold, quiet, output, &input),
     }
 }
 

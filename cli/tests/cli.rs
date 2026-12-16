@@ -87,9 +87,15 @@ fn commands_files_pipes_and_atomic_outputs() {
     fs::write(dir.join("message"), &enc.stdout).unwrap();
     let recovered = run(dir, &decrypt, b"", true);
     assert_eq!(recovered.stdout, body);
+    let quiet = run(dir, &[decrypt.as_slice(), &["-q"]].concat(), b"", true);
+    assert!(quiet.stderr.is_empty());
+    assert_eq!(quiet.stdout, body);
     let check = [decrypt.as_slice(), &["--check"]].concat();
     let checked = run(dir, &check, b"", true);
     assert!(checked.stdout.is_empty());
+    let quiet_check = [check.as_slice(), &["--quiet"]].concat();
+    let quiet = run(dir, &quiet_check, b"", true);
+    assert!(quiet.stderr.is_empty() && quiet.stdout.is_empty());
     assert_eq!(
         checked.stderr,
         b"Authenticated \"alice.pub\" for \"bob\"\nPayload: 11 bytes\n"
@@ -118,6 +124,7 @@ fn commands_files_pipes_and_atomic_outputs() {
     assert!(rejected.stdout.is_empty());
     assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
     let checked = run(dir, &check, b"", false);
+    assert_eq!(run(dir, &quiet_check, b"", false).stderr, rejected.stderr);
     assert!(checked.stdout.is_empty());
     assert_eq!(checked.stderr, rejected.stderr);
     let mut with_output = decrypt.to_vec();
@@ -142,6 +149,12 @@ fn commands_files_pipes_and_atomic_outputs() {
     let verify = ["verify", "-s", "bob.pub", "-s", "alice.pub", "-S", "sig"];
     let ok = run(dir, &verify, body, true);
     assert!(String::from_utf8_lossy(&ok.stderr).contains("alice.pub"));
+    let quiet = [verify.as_slice(), &["-q"]].concat();
+    assert!(run(dir, &quiet, body, true).stderr.is_empty());
+    assert_eq!(
+        run(dir, &quiet, b"other", false).stderr,
+        b"actual-trash: invalid signature\n"
+    );
     run(dir, &verify, b"other", false);
 }
 

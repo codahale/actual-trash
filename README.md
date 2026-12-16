@@ -88,7 +88,9 @@ actual-trash verify -s alice.pub -S note.sig note.txt
 ```
 
 Repeat `-s` to accept more signers. Verification and decryption report
-matching key paths on stderr.
+matching key paths on stderr. Use `-q` or `--quiet` with `verify` or
+`decrypt` to suppress success messages, including the `--check` size report.
+Errors and passphrase prompts still appear.
 
 Repeat `-S` to verify multiple independent signatures in one pass. By
 default, each signature must verify under a distinct acceptable key.
