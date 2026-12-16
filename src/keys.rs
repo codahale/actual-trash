@@ -41,7 +41,7 @@ fn identity(ek: &EncapsulationKey1024, vk: &VerifyingKey87) -> [u8; IDENTITY_SIZ
 /// A self-signed ML-KEM encapsulation key and ML-DSA verification key.
 /// Only the two key components determine identity.
 /// Display uses the canonical encoding. Parsing accepts an optional final LF.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PublicKey {
     ek: EncapsulationKey1024,
     vk: VerifyingKey87,
@@ -56,6 +56,16 @@ impl PartialEq for PublicKey {
 }
 
 impl Eq for PublicKey {}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PublicKey(")?;
+        for byte in &self.hash()[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str("…)")
+    }
+}
 
 impl FromStr for PublicKey {
     type Err = Error;
@@ -397,6 +407,9 @@ mod tests {
         assert_ne!(encoded, pk.encode());
         assert_eq!(other.encode(), encoded);
         assert_eq!(pk, other);
+        let debug = format!("{pk:?}");
+        assert_eq!(debug, format!("{other:#?}"));
+        assert!(debug.starts_with("PublicKey(") && debug.len() < 40);
         assert_eq!(std::collections::HashSet::from([&pk, &other]).len(), 1);
         assert_eq!(pk.hash(), other.hash());
         let sender = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
