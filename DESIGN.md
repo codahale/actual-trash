@@ -187,7 +187,7 @@ NIST permits storage and import of the individual algorithms' seeds and use of t
 
 ### 4.2 Public key self-signature, encoding and validation
 
-Exporters MUST sign the identity bytes directly using the deterministic variant of ML-DSA-87 and the keys derived in §4.1.
+When exporting a public key from a seed, implementations MUST sign the identity bytes directly using the deterministic variant of ML-DSA-87 and the keys derived in §4.1.
 
 ```
 pk        = ek ‖ vk
@@ -205,7 +205,7 @@ A public key is **well-formed** if it decodes under these rules into `ek ‖ vk 
 ML-DSA-87.Verify(vk, ek ‖ vk, σ_pk, ctx=K("self-sig"))
 ```
 
-Verification cannot distinguish deterministic and hedged signatures [RFC9881, §9]. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid, even if another entry has the same identity.
+Verification cannot distinguish deterministic and hedged signatures [RFC9881, §9]. When re-encoding an imported public key, implementations MUST preserve the supplied `σ_pk`. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid, even if another entry has the same identity.
 
 Public keys are equal when their `pk` values are byte-for-byte equal. Equality, duplicate detection, `pkh` and the identities returned by §6 all exclude `σ_pk`.
 
@@ -221,7 +221,7 @@ encrypted_secret_key = salt ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad="", seed) 
 
 **Passphrase.** For file or stdin input, the passphrase consists of the bytes before the first LF or the entire input if there is no LF. One trailing CR, if present, is excluded. The result MUST be valid UTF-8 without an initial byte-order mark (EF BB BF).
 
-Both encryption and decryption MUST normalize the passphrase to NFC using Unicode 18.0.0 [UAX15], reject an empty result and use its UTF-8 encoding as the Argon2id password. Code points unassigned in Unicode 18.0.0 retain their unassigned normalization properties. No other mapping, trimming or case folding applies.
+Both encryption and decryption MUST normalize the passphrase to NFC using Unicode 18.0.0 [UAX15] and use its UTF-8 encoding as the Argon2id password. They MUST reject the normalized UTF-8 encoding if it is empty or exceeds `2^32 − 1` bytes [RFC9106, §3.1]. Code points unassigned in Unicode 18.0.0 retain their unassigned normalization properties. No other mapping, trimming or case folding applies.
 
 **Stored key.** Each encryption uses a fresh salt. GCM authentication failure rejects the key. The encoding is exactly 86 characters of unpadded URL-safe base64 under the canonical encoding and file framing rules of §4.2. Unused bits in the final character MUST be zero. Format 1 has no version marker. A later format MUST differ in encoded length or start with a character outside the URL-safe base64 alphabet.
 
@@ -316,7 +316,7 @@ Decap returns `k` only if the trailer opens and the signature verifies. Otherwis
 - **Commitments.** Both `cm` and `rcm_i` use the entire first HKDF-Expand block, `T(1)`. The keys come from `T(2)`. For fixed-length HMAC keys and full SHA-512 outputs, a collision in distinct (key, message) pairs implies a collision in the outer or inner SHA-512 invocation. Applying this to Expand, Extract and `pkh` binds `cm` to `(Z, pk_S)` and `rcm_i` to `(ss_i, pk_R)` [RFC2104] [RFC5869].
 - **Agreement.** Barring a SHA-512 collision, every match gives the same `Z`, sender, `k` and `a`. The common header fixes the ciphertext boundaries, so every accepting recipient recovers the same body.
 - **Recipient binding.** Matching the same block under two distinct public keys would require a collision in `rcm_i`, even if the keys share `ek_R` or the recipient knows `Z` and `w_i`. Each wrap authenticates `Z` with `cm ‖ rcm_i` as associated data. The signed transcript binds the block's position and the other blocks.
-- **Co-recipients.** A recipient knows `Z` and can seal a trailer. The sender's signature authenticates `d`. Changing the transcript changes `d` barring a hash collision. Producing a different valid signature on the same digest requires a strong forgery. With the same key, nonce, digest and signature, GCM sealing is deterministic.
+- **Insider strong unforgeability.** A co-recipient knows `Z` and can seal a trailer. Unless the accepted pair `(d, σ)` is a strong forgery, the honest sender previously produced `σ` by signing `d` in the signcryption context. Barring a hash collision, `d` fixes the original header and ciphertext, and `cm` fixes the sender and `Z`. This fixes `a`, so deterministic GCM sealing with the same nonce, digest and signature reproduces the original trailer. The accepted bytes are therefore exactly those the sender emitted. Recipient binding identifies the accepting key as the one for which the sender created the matching block.
 - **Holders of the signing key.** Sealing the signature hides it from outsiders. Using `d` as associated data binds the trailer to the transcript under `a`. Even someone who can sign and knows the payload key `k` still needs to authenticate the trailer under `a`.
 
 ## 6. Procedures
@@ -424,7 +424,7 @@ Key generation vectors include `pk`, `σ_pk` and the encoded signed public key. 
 
 Encryption and detached signing vectors include each segment digest `h_j`, the final digest `d` and σ. Both cover input lengths of 0, `SEGMENT_SIZE − 1`, `SEGMENT_SIZE`, `SEGMENT_SIZE + 1` and `2·SEGMENT_SIZE` bytes. The two full segments of `X` in the last case are distinct.
 
-Encryption vectors also include `cm`, `k`, `a`, each `ct_i`, `ss_i`, `rcm_i`, `w_i` and `wrapped_i`, the serialized header, each segment key `k_j`, `C`, the trailer and the complete message.
+Encryption vectors also include `cm`, `k`, `a`, each `ss_i`, `rcm_i`, `w_i` and `wrapped_i`, each segment key `k_j`, the serialized header and the trailer. The header contains each `ct_i`. The checked-in fixtures record SHA-512 checksums of `C` and the complete message. The [vector generator](vectors/README.md#reproduction) writes both byte strings to binary files when run with `--output`.
 
 ## Appendix B. Insider confidentiality of the tag-KEM
 
