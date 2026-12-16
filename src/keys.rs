@@ -9,6 +9,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use unicode_normalization::UnicodeNormalization;
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
+    error::PasswordHashError,
     hashes::sha512::Sha512,
     kdf::{argon2, hkdf::Hkdf},
     mldsa87::{SigningKey87, VerifyingKey87},
@@ -21,6 +22,7 @@ use crate::{Error, SIGNATURE_SIZE};
 const IDENTITY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
 const PUBLIC_KEY_SIZE: usize = IDENTITY_SIZE + SIGNATURE_SIZE;
 const SELF_SIG_CONTEXT: &[u8] = b"actual-trash self-sig";
+const _: () = assert!(SELF_SIG_CONTEXT.len() <= u8::MAX as usize);
 
 const SALT: Range<usize> = 0..16;
 const ENCRYPTED_SEED: Range<usize> = SALT.end..SALT.end + 32;
@@ -237,7 +239,7 @@ impl SecretKey {
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if salt generation fails or
-    /// [`Error::Cryptography`] if key derivation or encryption fails.
+    /// [`Error::Cryptography`] if key derivation fails.
     pub fn encrypt(&self, passphrase: &Passphrase) -> Result<String, Error> {
         let mut salt = [0; 16];
         getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
@@ -251,7 +253,7 @@ impl SecretKey {
         bytes[ENCRYPTED_SEED].copy_from_slice(&*self.seed);
         let tag = cipher
             .encrypt_in_place(&[0; 12], b"", &mut bytes[ENCRYPTED_SEED])
-            .map_err(|_| Error::Cryptography)?;
+            .unwrap();
         bytes[SEED_TAG].copy_from_slice(&tag);
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
     }
@@ -318,7 +320,10 @@ impl Passphrase {
             64 * 1024 * 1024,
             &mut *key,
         )
-        .map_err(|_| Error::Cryptography)?;
+        .map_err(|err| {
+            debug_assert_eq!(err, PasswordHashError::AllocationFailed);
+            Error::Cryptography
+        })?;
         Ok(AesGcm::new(&*key).unwrap())
     }
 }

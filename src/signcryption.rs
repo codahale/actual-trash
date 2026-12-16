@@ -32,6 +32,7 @@ const TRAILER: usize = SIGNATURE_SIZE + AesGcm::TAG_SIZE;
 const MESSAGE: &[u8] = b"actual-trash-v1 message";
 const RECIPIENT: &[u8] = b"actual-trash-v1 recipient";
 const CONTEXT: &[u8] = b"actual-trash-v1 signcryption";
+const _: () = assert!(CONTEXT.len() <= u8::MAX as usize);
 const NONCE: &[u8; 12] = &[0; 12];
 
 const fn header_len(count: usize) -> usize {
@@ -137,18 +138,17 @@ fn write_block(
     keys: &RecipientKeys,
     z: &[u8; 32],
     ct: &[u8; EncapsulationKey1024::CIPHERTEXT_SIZE],
-) -> Result<(), Error> {
+) {
     let aad = wrap_aad(cm, &*keys.commitment);
     let mut wrapped = Zeroizing::new(*z);
     let tag = AesGcm::new(&*keys.wrapping_key)
         .unwrap()
         .encrypt_in_place(NONCE, &aad, &mut *wrapped)
-        .map_err(|_| Error::Cryptography)?;
+        .unwrap();
     block[CIPHERTEXT].copy_from_slice(ct);
     block[RECIPIENT_COMMITMENT].copy_from_slice(&*keys.commitment);
     block[WRAPPED_SECRET].copy_from_slice(&*wrapped);
     block[WRAP_TAG].copy_from_slice(&tag);
-    Ok(())
 }
 
 fn prepare_header(
@@ -182,7 +182,8 @@ fn prepare_header(
             })?;
             let wrapping =
                 RecipientKeys::derive(&Zeroizing::new(ss), &recipient_info(recipient.hash()));
-            write_block(block, &keys.commitment, &wrapping, &z, &ct)
+            write_block(block, &keys.commitment, &wrapping, &z, &ct);
+            Ok::<_, Error>(())
         })?;
     Ok((header, keys))
 }
@@ -192,8 +193,8 @@ fn prepare_header(
 /// # Errors
 /// Returns [`Error::InvalidRecipients`] unless there are 1 to [`MAX_RECIPIENTS`]
 /// distinct recipients, or [`Error::InvalidLength`] if the body exceeds [`MAX_PAYLOAD_LEN`] bytes.
-/// Read, write, and flush failures return [`Error::Io`]. Key generation,
-/// encryption, or signing can return [`Error::Randomness`] or [`Error::Cryptography`].
+/// Read, write, and flush failures return [`Error::Io`]. Shuffling, key generation,
+/// encapsulation, or signing can return [`Error::Randomness`] or [`Error::Cryptography`].
 pub fn encrypt(
     sender: &SecretKey,
     recipients: &[PublicKey],
@@ -210,7 +211,7 @@ pub fn encrypt(
     let tag = AesGcm::new(&*keys.trailer_key)
         .unwrap()
         .encrypt_in_place(NONCE, &d, &mut *sig)
-        .map_err(|_| Error::Cryptography)?;
+        .unwrap();
     output.write_all(&*sig)?;
     output.write_all(&tag)?;
     output.flush()?;
@@ -572,7 +573,7 @@ mod tests {
                 let (ss, ct) = pk.ek().encapsulate_internal(&[id; 32]).unwrap();
                 let wrapping = RecipientKeys::derive(&ss, &recipient_info(pk.hash()));
                 let mut block = [0; BLOCK];
-                write_block(&mut block, &message.commitment, &wrapping, &z, &ct).unwrap();
+                write_block(&mut block, &message.commitment, &wrapping, &z, &ct);
                 header.extend_from_slice(&block);
             }
 
@@ -706,7 +707,7 @@ mod tests {
                 assert_eq!(*wrapping.commitment, v.bytes(&format!("rcm_{i}")));
                 assert_eq!(*wrapping.wrapping_key, v.bytes(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
-                write_block(&mut block, &keys.commitment, &wrapping, &z, &ct).unwrap();
+                write_block(&mut block, &keys.commitment, &wrapping, &z, &ct);
                 assert_eq!(
                     block[WRAPPED_SECRET.start..],
                     v.bytes::<48>(&format!("wrapped_{i}"))

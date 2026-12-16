@@ -16,6 +16,7 @@ pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
 const LABEL: &[u8] = b"actual-trash-v1 detached-sig";
 const CONTEXT_SIZE: usize = LABEL.len() + 64;
+const _: () = assert!(CONTEXT_SIZE <= u8::MAX as usize);
 
 fn context(pk_hash: &[u8; 64]) -> [u8; CONTEXT_SIZE] {
     let mut ctx = [0; CONTEXT_SIZE];
@@ -41,6 +42,7 @@ impl SecretKey {
         digest: &[u8; 64],
         context: &[u8],
     ) -> Result<[u8; SIGNATURE_SIZE], Error> {
+        debug_assert!(context.len() <= u8::MAX as usize);
         self.sk().sign(digest, context).map_err(|err| match err {
             MlDsaError::Randomness => Error::Randomness,
             _ => Error::Cryptography,
