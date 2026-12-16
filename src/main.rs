@@ -194,16 +194,23 @@ impl Inputs {
         Ok(Box::new(io::stdin().lock()))
     }
 
-    fn bytes(&mut self, path: &Path, limit: u64) -> Result<Vec<u8>> {
+    fn bytes(&mut self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
-        self.open(path)?.take(limit + 1).read_to_end(&mut buf)?;
+        // Read one extra byte so oversized inputs fail decoding.
+        self.open(path)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut buf)?;
         Ok(buf)
     }
 
     fn public_keys(&mut self, paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
         paths
             .iter()
-            .map(|path| Ok(PublicKey::decode(&self.bytes(path, 5548)?)?))
+            .map(|path| {
+                Ok(PublicKey::decode(
+                    &self.bytes(path, PublicKey::ENCODED_LEN + 1)?,
+                )?)
+            })
             .collect()
     }
 
@@ -225,7 +232,8 @@ impl Inputs {
     }
 
     fn unlock(&mut self, path: &Path, passphrase: &Passphrase) -> Result<SecretKey> {
-        Ok(SecretKey::decrypt(&self.bytes(path, 87)?, passphrase)?)
+        let encoded = self.bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
+        Ok(SecretKey::decrypt(&encoded, passphrase)?)
     }
 
     fn signer(&mut self, signer: &Signer) -> Result<SecretKey> {
@@ -369,7 +377,7 @@ fn run(command: Command) -> Result<()> {
             input,
         } => {
             let signers = inputs.public_keys(&signer)?;
-            let sig = inputs.bytes(&signature, SIGNATURE_SIZE as u64)?;
+            let sig = inputs.bytes(&signature, SIGNATURE_SIZE)?;
             let pk = actual_trash::verify(&signers, inputs.open(&input)?, &sig)?;
             let index = signers
                 .iter()

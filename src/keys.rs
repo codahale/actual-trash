@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::Error;
 
 const PUBLIC_KEY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
+const STORED_KEY_SIZE: usize = 16 + 32 + 16; // Salt, encrypted seed, tag.
 
 fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     let encoded = encoded.strip_suffix(b"\n").unwrap_or(encoded);
@@ -30,6 +31,9 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
+    /// Length in bytes of the encoded public key, excluding the optional LF.
+    pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
+
     /// Decode a canonical key, optionally followed by a single LF.
     pub fn decode(encoded: &[u8]) -> Result<Self, Error> {
         let bytes = decode::<PUBLIC_KEY_SIZE>(encoded)?;
@@ -66,6 +70,9 @@ pub struct SecretKey {
 }
 
 impl SecretKey {
+    /// Length in bytes of the encrypted key encoding, excluding the optional LF.
+    pub const ENCRYPTED_LEN: usize = base64::encoded_len(STORED_KEY_SIZE, false).unwrap();
+
     pub fn generate() -> Result<Self, Error> {
         let mut seed = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
@@ -106,7 +113,7 @@ impl SecretKey {
 
     fn encrypt_with_salt(&self, passphrase: &Passphrase, salt: &[u8; 16]) -> Result<String, Error> {
         let cipher = passphrase.cipher(salt)?;
-        let mut bytes = Zeroizing::new([0; 64]);
+        let mut bytes = Zeroizing::new([0; STORED_KEY_SIZE]);
         bytes[..16].copy_from_slice(salt);
         bytes[16..48].copy_from_slice(&*self.seed);
         let tag = cipher
@@ -118,7 +125,7 @@ impl SecretKey {
 
     /// Authenticate the stored seed before deriving either private key.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
-        let bytes = decode::<64>(encoded)?;
+        let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
         let cipher = passphrase.cipher(bytes[..16].try_into().unwrap())?;
         let mut seed = Zeroizing::new([0; 32]);
         seed.copy_from_slice(&bytes[16..48]);
@@ -213,8 +220,8 @@ mod tests {
             *last = alphabet[i ^ 1];
             assert!(decode::<N>(&alias).is_err());
         }
-        check::<4160>(KEYS.field("public"));
-        check::<64>(KEYS.field("stored"));
+        check::<PUBLIC_KEY_SIZE>(KEYS.field("public"));
+        check::<STORED_KEY_SIZE>(KEYS.field("stored"));
     }
 
     #[test]
@@ -234,7 +241,7 @@ mod tests {
             Err(Error::InvalidKey)
         ));
         for index in [0, 16, 48] {
-            let mut bytes = decode::<64>(stored).unwrap();
+            let mut bytes = decode::<STORED_KEY_SIZE>(stored).unwrap();
             bytes[index] ^= 1;
             let encoded = URL_SAFE_NO_PAD.encode(bytes);
             assert!(matches!(
