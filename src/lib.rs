@@ -29,7 +29,8 @@
 //! # Sign and verify a file
 //!
 //! A detached signature covers the file contents. [`verify`] returns the
-//! first matching key from the supplied list.
+//! first matching key from the supplied list. [`verify_many`] checks a
+//! threshold of distinct signers while reading the file once.
 //!
 //! ```
 //! use actual_trash::{SecretKey, verify};
@@ -72,7 +73,7 @@ mod signcryption;
 
 pub use error::Error;
 pub use keys::{Passphrase, PublicKey, SecretKey};
-pub use signature::{SIGNATURE_SIZE, verify};
+pub use signature::{SIGNATURE_SIZE, verify, verify_many};
 pub use signcryption::{Identities, authenticate, decrypt, encrypt};
 
 const SEGMENT_SIZE: usize = 1 << 20;

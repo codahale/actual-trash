@@ -81,6 +81,17 @@ actual-trash verify -s alice.pub -S note.sig note.txt
 Repeat `-s` to accept more signers. Verification and decryption report
 matching key paths on stderr.
 
+Repeat `-S` to verify multiple independent signatures in one pass. By
+default, each signature must verify under a distinct acceptable key.
+Use `--threshold N` to require at least N distinct matches instead.
+Repeated keys and multiple signatures from the same key count once.
+Every signature file must be readable and exactly 4627 bytes.
+
+```sh
+actual-trash verify -s alice.pub -s bob.pub -s carol.pub \
+    -S alice.sig -S bob.sig -S carol.sig --threshold 2 release.tar
+```
+
 ## Input and output
 
 File data defaults to stdin and stdout. Use `-` for a standard stream.

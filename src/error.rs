@@ -14,7 +14,7 @@ pub enum Error {
     InvalidPassphrase,
     /// The payload exceeds the supported length.
     InvalidLength,
-    /// The detached signature has the wrong length or no signer verified it.
+    /// A detached signature has the wrong length or the signer threshold is invalid or unmet.
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,

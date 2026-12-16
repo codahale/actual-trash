@@ -85,14 +85,17 @@ enum Command {
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// Check a detached signature against one or more public keys.
+    /// Check detached signatures against one or more public keys.
     Verify {
         /// Acceptable signer public key. Repeat to accept more signers.
         #[arg(short, long, required = true, value_name = "FILE")]
         signer: Vec<PathBuf>,
-        /// Detached signature.
-        #[arg(short = 'S', long, value_name = "FILE")]
-        signature: PathBuf,
+        /// Detached signature. Repeat for additional signatures.
+        #[arg(short = 'S', long, required = true, value_name = "FILE")]
+        signature: Vec<PathBuf>,
+        /// Require N distinct signers. Defaults to the number of signatures.
+        #[arg(long, value_name = "N")]
+        threshold: Option<usize>,
         #[arg(default_value = "-")]
         input: PathBuf,
     },
@@ -126,7 +129,8 @@ impl Command {
                 signer,
                 signature,
                 input,
-            } => signer.iter().chain([signature, input]).collect(),
+                ..
+            } => signer.iter().chain(signature).chain([input]).collect(),
         }
     }
 }
@@ -446,16 +450,27 @@ fn run(command: Command) -> Result<()> {
         Command::Verify {
             signer,
             signature,
+            threshold,
             input,
         } => {
+            let threshold = threshold.unwrap_or(signature.len());
+            if threshold == 0 || threshold > signature.len() || threshold > signer.len() {
+                return Err("threshold must be positive and cannot exceed the number of signatures or signers".into());
+            }
             let signers = read_public_keys(&signer)?;
-            let sig = read_bytes(&signature, SIGNATURE_SIZE)?;
-            let pk = actual_trash::verify(&signers, open_input(&input)?, &sig)?;
-            let index = signers
+            let signatures = signature
                 .iter()
-                .position(|candidate| candidate == pk)
-                .unwrap();
-            diagnostic(format_args!("Verified signature from {:?}", signer[index]));
+                .map(|path| read_bytes(path, SIGNATURE_SIZE))
+                .collect::<Result<Vec<_>>>()?;
+            let matched =
+                actual_trash::verify_many(&signers, open_input(&input)?, &signatures, threshold)?;
+            for pk in matched {
+                let index = signers
+                    .iter()
+                    .position(|candidate| candidate == pk)
+                    .unwrap();
+                diagnostic(format_args!("Verified signature from {:?}", signer[index]));
+            }
             Ok(())
         }
     }

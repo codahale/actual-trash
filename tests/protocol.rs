@@ -1,7 +1,7 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, Passphrase, PublicKey, SecretKey, authenticate, decrypt, encrypt, verify,
+    Error, Passphrase, PublicKey, SecretKey, authenticate, decrypt, encrypt, verify, verify_many,
 };
 
 #[test]
@@ -38,6 +38,39 @@ impl Read for Fragmented<'_> {
         let n = buf.len().min(307);
         self.0.read(&mut buf[..n])
     }
+}
+
+#[test]
+fn signature_threshold_counts_distinct_keys_in_signature_order() {
+    let alice = SecretKey::generate().unwrap();
+    let bob = SecretKey::generate().unwrap();
+    let signers = [bob.public_key(), alice.public_key(), alice.public_key()];
+    let file = b"release".as_slice();
+    let a = alice.sign(file).unwrap();
+    let b = bob.sign(file).unwrap();
+    let again = alice.sign(file).unwrap();
+    let wrong = bob.sign(io::empty()).unwrap();
+    let signatures = [&a[..], &wrong, &again, &b];
+    let matched = verify_many(&signers, Fragmented(file), &signatures, 2).unwrap();
+    assert_eq!(matched, [&signers[1], &signers[0]]);
+    assert!(std::ptr::eq(matched[0], &signers[1]));
+    for (sigs, threshold) in [
+        (&signatures[..], 0),
+        (&signatures[..], 3),
+        (&signatures[..3], 2),
+        (&[&a[..], &a][..], 2),
+        (&[&a[..], &b[..1]][..], 1),
+        (&[][..], 1),
+    ] {
+        assert!(matches!(
+            verify_many(&signers, file, sigs, threshold),
+            Err(Error::InvalidSignature)
+        ));
+    }
+    assert!(matches!(
+        verify_many(&[], file, &signatures, 1),
+        Err(Error::InvalidKey)
+    ));
 }
 
 #[test]

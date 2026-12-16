@@ -50,10 +50,60 @@ pub fn verify<'a>(
     }
     let signature = signature.try_into().map_err(|_| Error::InvalidSignature)?;
     let d = digest(b"", file)?;
-    signers
+    matching_key(signers, &d, signature).ok_or(Error::InvalidSignature)
+}
+
+fn matching_key<'a>(
+    signers: &'a [PublicKey],
+    digest: &[u8; 64],
+    signature: &[u8; SIGNATURE_SIZE],
+) -> Option<&'a PublicKey> {
+    signers.iter().find(|pk| {
+        pk.vk()
+            .verify(digest, &context(pk.hash()), signature)
+            .is_ok()
+    })
+}
+
+/// Verify independent detached signatures in one pass over the file.
+///
+/// Each signature counts for its first matching key, as in [`verify`].
+/// Return all distinct matches in signature order if at least `threshold`
+/// keys match. To require a distinct signer per signature, use `signatures.len()`.
+///
+/// # Errors
+/// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
+/// for a zero or unmet threshold or any wrong signature length, [`Error::Io`]
+/// on read failure, or [`Error::InvalidLength`] if the byte count exceeds `u64`.
+pub fn verify_many<'a>(
+    signers: &'a [PublicKey],
+    file: impl Read,
+    signatures: &[impl AsRef<[u8]>],
+    threshold: usize,
+) -> Result<Vec<&'a PublicKey>, Error> {
+    if signers.is_empty() {
+        return Err(Error::InvalidKey);
+    }
+    if threshold == 0 || threshold > signatures.len() || threshold > signers.len() {
+        return Err(Error::InvalidSignature);
+    }
+    let signatures = signatures
         .iter()
-        .find(|pk| pk.vk().verify(&d, &context(pk.hash()), signature).is_ok())
-        .ok_or(Error::InvalidSignature)
+        .map(|sig| sig.as_ref().try_into().map_err(|_| Error::InvalidSignature))
+        .collect::<Result<Vec<_>, _>>()?;
+    let d = digest(b"", file)?;
+    let mut matches = Vec::new();
+    for signature in signatures {
+        if let Some(pk) = matching_key(signers, &d, signature)
+            && !matches.contains(&pk)
+        {
+            matches.push(pk);
+        }
+    }
+    if matches.len() < threshold {
+        return Err(Error::InvalidSignature);
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]

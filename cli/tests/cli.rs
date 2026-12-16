@@ -146,6 +146,49 @@ fn commands_files_pipes_and_atomic_outputs() {
 }
 
 #[test]
+fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let body = b"release".as_slice();
+    for name in ["alice", "bob"] {
+        let key = actual_trash::SecretKey::generate().unwrap();
+        fs::write(dir.join(name), key.public_key().encode()).unwrap();
+        fs::write(dir.join(format!("{name}.sig")), key.sign(body).unwrap()).unwrap();
+    }
+    let args = [
+        "verify",
+        "-s",
+        "bob",
+        "-s",
+        "alice",
+        "-S",
+        "alice.sig",
+        "-S",
+        "bob.sig",
+    ];
+    let ok = run(dir, &args, body, true);
+    assert_eq!(
+        ok.stderr,
+        b"Verified signature from \"alice\"\nVerified signature from \"bob\"\n"
+    );
+    fs::copy(dir.join("alice.sig"), dir.join("bob.sig")).unwrap();
+    let rejected = run(dir, &args, body, false);
+    assert_eq!(rejected.stderr, b"actual-trash: invalid signature\n");
+    let one = [args.as_slice(), &["--threshold", "1"]].concat();
+    let ok = run(dir, &one, body, true);
+    assert_eq!(ok.stderr, b"Verified signature from \"alice\"\n");
+    run(dir, &one, b"changed", false);
+    for n in ["0", "3"] {
+        run(
+            dir,
+            &[args.as_slice(), &["--threshold", n]].concat(),
+            b"",
+            false,
+        );
+    }
+}
+
+#[test]
 fn existing_outputs_are_rejected_before_opening_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -355,6 +398,7 @@ fn rejects_stdin_conflicts_before_reading() {
         &["decrypt", "-i", "key", "-s", "-", "-"],
         &["sign", "-i", "key", "--passphrase-file", "-"],
         &["verify", "-s", "pub", "-S", "-"],
+        &["verify", "-s", "pub", "-S", "-", "-S", "-", "body"],
     ] {
         let result = run(tmp.path(), args, b"", false);
         assert_eq!(
