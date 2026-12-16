@@ -172,8 +172,17 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
         b"Verified signature from \"alice\"\nVerified signature from \"bob\"\n"
     );
     fs::copy(dir.join("alice.sig"), dir.join("bob.sig")).unwrap();
-    let rejected = run(dir, &args, body, false);
+    let save = [args.as_slice(), &["-o", "verified"]].concat();
+    let rejected = run(dir, &save, body, false);
     assert_eq!(rejected.stderr, b"actual-trash: invalid signature\n");
+    assert!(!dir.join("verified").exists());
+    run(
+        dir,
+        &[save.as_slice(), &["--threshold", "1"]].concat(),
+        body,
+        true,
+    );
+    assert_eq!(fs::read(dir.join("verified")).unwrap(), body);
     let one = [args.as_slice(), &["--threshold", "1"]].concat();
     let ok = run(dir, &one, body, true);
     assert_eq!(ok.stderr, b"Verified signature from \"alice\"\n");
@@ -189,6 +198,34 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
 }
 
 #[test]
+fn verify_publishes_only_the_verified_bytes_from_a_pipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let key = actual_trash::SecretKey::generate().unwrap();
+    let mut data: Vec<_> = (0..=255u8).cycle().take((9 << 20) + 1).collect();
+    fs::write(dir.join("pub"), key.public_key().encode()).unwrap();
+    fs::write(dir.join("sig"), key.sign(&data[..]).unwrap()).unwrap();
+    let args = ["verify", "-s", "pub", "-S", "sig", "-o", "out"];
+    data[0] ^= 1;
+    let rejected = run(dir, &args, &data, false);
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(rejected.stderr, b"actual-trash: invalid signature\n");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    data[0] ^= 1;
+    let ok = run(dir, &args, &data, true);
+    assert!(ok.stdout.is_empty());
+    assert!(fs::read(dir.join("out")).unwrap() == data);
+    let rejected = run(
+        dir,
+        &["verify", "-s", "pub", "-S", "sig", "-o", "-"],
+        b"",
+        false,
+    );
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("named output"));
+}
+
+#[test]
 fn existing_outputs_are_rejected_before_opening_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -199,6 +236,7 @@ fn existing_outputs_are_rejected_before_opening_inputs() {
         &ENCRYPT,
         &DECRYPT,
         &["sign", "-i", "key", "--passphrase-file", "missing"],
+        &["verify", "-s", "missing", "-S", "sig"],
     ] {
         let result = run(dir, &[args, &["-o", "out"]].concat(), b"", false);
         assert!(

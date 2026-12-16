@@ -101,6 +101,15 @@ actual-trash verify -s alice.pub -s bob.pub -s carol.pub \
     -S alice.sig -S bob.sig -S carol.sig --threshold 2 release.tar
 ```
 
+Use `verify -o FILE` to save the exact bytes verified, including from a pipe.
+The CLI stages the input in a temporary file in the output directory and
+publishes it only after verification succeeds. The destination must be a
+new named file. Omit `-o` to verify without saving a copy.
+
+```sh
+actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
+```
+
 ## Input and output
 
 File data defaults to stdin and stdout. Use `-` for a standard stream.

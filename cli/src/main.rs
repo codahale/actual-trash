@@ -102,6 +102,9 @@ enum Command {
         /// Require N distinct signers. Defaults to the number of signatures.
         #[arg(long, value_name = "N")]
         threshold: Option<usize>,
+        /// Publish a copy after verification succeeds. Requires a new named file.
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
         #[arg(default_value = "-")]
         input: PathBuf,
     },
@@ -196,6 +199,17 @@ impl<T: Write> Write for WithPath<'_, T> {
 
 fn open_file(path: &Path) -> io::Result<File> {
     File::open(path).map_err(|e| file_error(path, e))
+}
+
+// Stage exactly the bytes handed to the verifier, including for piped input.
+struct StagedInput<R, W>(R, W);
+
+impl<R: Read, W: Write> Read for StagedInput<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.write_all(&buf[..n])?;
+        Ok(n)
+    }
 }
 
 #[derive(Args)]
@@ -477,8 +491,16 @@ fn run(command: Command) -> Result<()> {
             signer,
             signature,
             threshold,
+            output,
             input,
         } => {
+            let output = output.map(|output| Output { output });
+            if let Some(out) = &output {
+                if out.output == stdin {
+                    return Err("verify requires a named output file".into());
+                }
+                out.check()?;
+            }
             let threshold = threshold.unwrap_or(signature.len());
             if threshold == 0 || threshold > signature.len() || threshold > signer.len() {
                 return Err("threshold must be positive and cannot exceed the number of signatures or signers".into());
@@ -488,8 +510,20 @@ fn run(command: Command) -> Result<()> {
                 .iter()
                 .map(|path| read_bytes(path, SIGNATURE_SIZE))
                 .collect::<Result<Vec<_>>>()?;
-            let matched =
-                actual_trash::verify_many(&signers, open_input(&input)?, &signatures, threshold)?;
+            let body = open_input(&input)?;
+            let matched = if let Some(output) = output {
+                output.write(|out| {
+                    let staged = StagedInput(body, out);
+                    Ok(actual_trash::verify_many(
+                        &signers,
+                        staged,
+                        &signatures,
+                        threshold,
+                    )?)
+                })?
+            } else {
+                actual_trash::verify_many(&signers, body, &signatures, threshold)?
+            };
             for pk in matched {
                 let index = signers
                     .iter()
