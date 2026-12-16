@@ -25,6 +25,8 @@
 //!
 //! [`decrypt`] requires a seekable input that stays unchanged while it
 //! authenticates and then rereads the ciphertext. Discard partial output on error.
+//! [`authenticate`] skips the second pass. [`decrypt_reader`] supports random
+//! access if you can keep the input stable for the life of the reader.
 //!
 //! # Sign and verify a file
 //!
@@ -74,7 +76,7 @@ mod signcryption;
 pub use error::Error;
 pub use keys::{Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify, verify_many};
-pub use signcryption::{Identities, authenticate, decrypt, encrypt};
+pub use signcryption::{DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt};
 
 const SEGMENT_SIZE: usize = 1 << 20;
 

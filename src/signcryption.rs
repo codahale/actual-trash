@@ -369,6 +369,87 @@ pub fn authenticate(
     Ok((message.identities, message.length))
 }
 
+/// A seekable plaintext view returned by [`decrypt_reader`].
+///
+/// Positions are relative to the start of the payload. Reads decrypt and
+/// cache one 1 MiB segment at a time. Keep the ciphertext unchanged for the
+/// reader's entire lifetime. Changes after authentication can produce
+/// unauthenticated plaintext without an error.
+pub struct DecryptReader<R> {
+    input: R,
+    dem: Dem,
+    start: u64,
+    length: u64,
+    position: u64,
+    cached: Option<u64>,
+    buffer: Zeroizing<Vec<u8>>,
+}
+
+/// Authenticate the entire message from the current position to EOF, then
+/// return the matched identities and a reader at plaintext offset zero.
+///
+/// The input must remain stable until the reader is dropped. For sequential
+/// decryption, [`decrypt`] processes multiple segments in parallel.
+///
+/// # Errors
+/// Returns [`Error::InvalidMessage`] on rejection as in [`decrypt`], or
+/// [`Error::Io`] on other read or seek failures.
+pub fn decrypt_reader<R: Read + Seek>(
+    identities: &[SecretKey],
+    senders: &[PublicKey],
+    mut input: R,
+) -> Result<(Identities, DecryptReader<R>), Error> {
+    let message = authenticate_message(identities, senders, &mut input).map_err(rejection)?;
+    let reader = DecryptReader {
+        input,
+        dem: Dem::new(&message.payload_key),
+        start: message.start,
+        length: message.length,
+        position: 0,
+        cached: None,
+        buffer: Zeroizing::new(vec![0; message.length.min(SEGMENT_SIZE as u64) as usize]),
+    };
+    Ok((message.identities, reader))
+}
+
+impl<R: Read + Seek> Read for DecryptReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.position >= self.length {
+            return Ok(0);
+        }
+        let index = self.position / SEGMENT_SIZE as u64;
+        let base = index * SEGMENT_SIZE as u64;
+        let len = (self.length - base).min(SEGMENT_SIZE as u64) as usize;
+        if self.cached != Some(index) {
+            self.input.seek(SeekFrom::Start(self.start + base))?;
+            // A failed read may partially overwrite the previous segment.
+            self.cached = None;
+            self.input.read_exact(&mut self.buffer[..len])?;
+            self.dem
+                .apply_segment(index, &mut self.buffer[..len])
+                .map_err(io::Error::other)?;
+            self.cached = Some(index);
+        }
+        let offset = (self.position - base) as usize;
+        let n = buf.len().min(len - offset);
+        buf[..n].copy_from_slice(&self.buffer[offset..offset + n]);
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for DecryptReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.position = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
+            SeekFrom::End(n) => self.length.checked_add_signed(n),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
 /// Authenticate and decrypt from the current position to EOF.
 ///
 /// The caller must ensure the input stays unchanged for the entire operation.

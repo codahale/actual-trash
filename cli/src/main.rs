@@ -66,8 +66,14 @@ enum Command {
         #[arg(short, long, required = true, value_name = "FILE")]
         sender: Vec<PathBuf>,
         /// Authenticate and report the identities and payload size without decrypting.
-        #[arg(long, conflicts_with = "output")]
+        #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
         check: bool,
+        /// Start at this zero-based plaintext byte offset (default 0).
+        #[arg(long, value_name = "BYTES")]
+        offset: Option<u64>,
+        /// Extract exactly this many bytes (default through the end of the payload).
+        #[arg(long, value_name = "BYTES")]
+        length: Option<u64>,
         #[command(flatten)]
         password: Password,
         #[command(flatten)]
@@ -401,6 +407,8 @@ fn run(command: Command) -> Result<()> {
             identity,
             sender,
             check,
+            offset,
+            length,
             password,
             output,
             input,
@@ -416,9 +424,27 @@ fn run(command: Command) -> Result<()> {
             let senders = read_public_keys(&sender)?;
             let identities = unlock_identities(&identity, &password)?;
             let file = WithPath(&input, file);
-            let (matched, length) = if check {
+            let (matched, checked_length) = if check {
                 let (matched, length) = actual_trash::authenticate(&identities, &senders, file)?;
                 (matched, Some(length))
+            } else if offset.is_some() || length.is_some() {
+                let (matched, mut reader) =
+                    actual_trash::decrypt_reader(&identities, &senders, file)?;
+                let offset = offset.unwrap_or(0);
+                let remaining = reader
+                    .seek(SeekFrom::End(0))?
+                    .checked_sub(offset)
+                    .ok_or("offset exceeds payload length")?;
+                let length = length.unwrap_or(remaining);
+                if length > remaining {
+                    return Err("range exceeds payload length".into());
+                }
+                reader.seek(SeekFrom::Start(offset))?;
+                output.write(|out| {
+                    io::copy(&mut reader.take(length), out)?;
+                    Ok(())
+                })?;
+                (matched, None)
             } else {
                 let matched = output
                     .write(|out| Ok(actual_trash::decrypt(&identities, &senders, file, out)?))?;
@@ -433,7 +459,7 @@ fn run(command: Command) -> Result<()> {
                 "Authenticated {:?} for {:?}",
                 sender[from], identity[to]
             ));
-            if let Some(length) = length {
+            if let Some(length) = checked_length {
                 diagnostic(format_args!("Payload: {length} bytes"));
             }
             Ok(())

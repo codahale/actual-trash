@@ -336,6 +336,43 @@ fn decryption_rejects_piped_input_before_opening_keys() {
 }
 
 #[test]
+fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let body = b"0123456789";
+    let mut msg = run(dir, &ENCRYPT, body, true).stdout;
+    fs::write(dir.join("message"), &msg).unwrap();
+    let args = [DECRYPT.as_slice(), &["message"]].concat();
+    let extract =
+        |flags: &[&str], success| run(dir, &[args.as_slice(), flags].concat(), b"", success);
+    assert_eq!(
+        extract(&["--offset", "3", "--length", "2"], true).stdout,
+        b"34"
+    );
+    assert_eq!(extract(&["--offset", "7"], true).stdout, b"789");
+    assert_eq!(extract(&["--length", "4"], true).stdout, b"0123");
+    assert!(
+        extract(&["--offset", "10", "--length", "0"], true)
+            .stdout
+            .is_empty()
+    );
+    for flags in [
+        ["--offset", "11"].as_slice(),
+        &["--offset", "1", "--length", "18446744073709551615"],
+        &["--check", "--length", "1"],
+        &["--check", "--offset", "0"],
+    ] {
+        assert!(extract(flags, false).stdout.is_empty());
+    }
+    msg[67 + 1680] ^= 1;
+    fs::write(dir.join("message"), &msg).unwrap();
+    let rejected = extract(&["--offset", "5", "-o", "out"], false);
+    assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
+    assert!(!dir.join("out").exists());
+}
+
+#[test]
 fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

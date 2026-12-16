@@ -61,6 +61,15 @@ acceptable senders.
 the matching key paths and payload size on stderr. It skips payload
 decryption, writes nothing to stdout and cannot be combined with `-o`.
 
+To extract a byte range, specify a zero-based plaintext offset, a length,
+or both. The defaults are offset zero and all remaining bytes. The range
+must fit entirely within the payload. The command authenticates the whole
+message first, then decrypts only the 1 MiB segments overlapping the range.
+
+```sh
+actual-trash decrypt -i bob.key -s alice.pub --offset 1048576 --length 4096 archive.at
+```
+
 **Decryption requires a stable, seekable input.** Pass a file path or redirect
 a file to stdin on Unix or Windows. Save piped ciphertext to a file first.
 Keep the file unchanged until decryption finishes. The first pass authenticates
