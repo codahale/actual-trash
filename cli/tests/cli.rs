@@ -199,6 +199,24 @@ fn invalid_keys_identify_the_failing_path() {
 }
 
 #[test]
+fn missing_body_is_reported_before_reading_the_passphrase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    for args in [
+        ["sign", "-i", "key"].as_slice(),
+        &["encrypt", "-i", "key", "-r", "pub"],
+    ] {
+        let args = [args, &["--passphrase-file", "missing.pw", "missing.body"]].concat();
+        let bad = run(dir, &args, b"", false);
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("missing.body"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_empty_bom_and_invalid_utf8_passphrases() {
     let tmp = tempfile::tempdir().unwrap();
     for pw in [b"\n".as_slice(), b"\xef\xbb\xbfpass", b"\xff"] {

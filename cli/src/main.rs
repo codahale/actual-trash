@@ -360,8 +360,8 @@ fn run(command: Command) -> Result<()> {
             input,
         } => {
             let recipients = read_public_keys(&recipient)?;
-            let sk = signer.unlock()?;
             let body = open_input(&input)?;
+            let sk = signer.unlock()?;
             output.write(|out| Ok(actual_trash::encrypt(&sk, &recipients, body, out)?))
         }
         Command::Decrypt {
@@ -405,7 +405,8 @@ fn run(command: Command) -> Result<()> {
             output,
             input,
         } => {
-            let sig = signer.unlock()?.sign(open_input(&input)?)?;
+            let body = open_input(&input)?;
+            let sig = signer.unlock()?.sign(body)?;
             output.write(|out| Ok(out.write_all(&sig)?))
         }
         Command::Verify {
