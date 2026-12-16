@@ -3,7 +3,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use rayon::prelude::*;
 use subtle::ConstantTimeEq;
-use tempfile::{SpooledTempFile, spooled_tempfile};
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
     error::{MlDsaError, MlKemError},
@@ -16,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::{
     Error, PublicKey, SEGMENT_SIZE, SIGNATURE_SIZE, SecretKey,
     dem::{Dem, MAX_LENGTH},
-    digest::{batches, leaf, transcript},
+    digest::{batches, digest, transcript},
 };
 
 const MAX_BLOCKS: usize = 1024;
@@ -127,9 +126,7 @@ pub fn encrypt(
     let dem = Dem::new(keys[64..96].try_into().unwrap());
     // One excess byte is enough for the DEM to reject an oversized body.
     let body = body.take(MAX_LENGTH + 1);
-    let (d, _) = transcript(&header, body, &mut [], Some(&dem), |chunk, _| {
-        output.write_all(chunk)
-    })?;
+    let d = transcript(&header, body, Some(&dem), &mut output)?;
     let mut sig = Zeroizing::new(sender.sk.sign(&d, CONTEXT).map_err(|err| match err {
         MlDsaError::Randomness => Error::Randomness,
         _ => Error::Cryptography,
@@ -212,40 +209,32 @@ fn find_match(
     Err(Error::InvalidMessage)
 }
 
-// Only authentication can create the state that releases plaintext.
-struct Authenticated {
-    identities: Identities,
-    dem: Dem,
-    length: u64,
-    leaves: SpooledTempFile,
-}
-
 fn authenticate(
     identities: &[SecretKey],
     senders: &[PublicKey],
-    mut input: impl Read,
-    mut copy: impl Write,
-) -> Result<Authenticated, Error> {
+    input: &mut (impl Read + Seek),
+) -> Result<(Identities, Dem, u64), Error> {
     if identities.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
-    let header = read_header(&mut input)?;
+    let header = read_header(input)?;
+    let start = input.stream_position()?;
+    let end = input.seek(SeekFrom::End(0))?;
+    let length = end
+        .checked_sub(start)
+        .and_then(|n| n.checked_sub(TRAILER as u64))
+        .filter(|&n| n <= MAX_LENGTH)
+        .ok_or(Error::InvalidMessage)?;
     let (identities, keys) = find_match(&header, identities, senders)?;
-    let mut leaves = spooled_tempfile(SEGMENT_SIZE);
-    let mut trailer = Zeroizing::new([0; TRAILER]);
-    let (d, length) = transcript(
-        &header,
-        input.take(MAX_LENGTH + TRAILER as u64 + 1),
-        &mut *trailer,
-        None,
-        |chunk, hash| {
-            leaves.write_all(hash)?;
-            copy.write_all(chunk)
-        },
-    )?;
-    if length > MAX_LENGTH {
+
+    input.seek(SeekFrom::Start(start))?;
+    let mut ciphertext = input.take(length);
+    let d = digest(&header, &mut ciphertext)?;
+    if ciphertext.limit() != 0 {
         return Err(Error::InvalidMessage);
     }
+    let mut trailer = Zeroizing::new([0; TRAILER]);
+    input.read_exact(&mut *trailer)?;
     let (sig, tag) = trailer.split_at_mut(SIGNATURE_SIZE);
     AesGcm::new(&keys[96..])
         .unwrap()
@@ -256,41 +245,13 @@ fn authenticate(
         .vk
         .verify(&d, CONTEXT, (&*sig).try_into().unwrap())
         .map_err(|_| Error::InvalidMessage)?;
-    leaves.rewind()?;
-    Ok(Authenticated {
-        identities,
-        dem: Dem::new(keys[64..96].try_into().unwrap()),
-        length,
-        leaves,
-    })
-}
 
-impl Authenticated {
-    fn release(mut self, input: impl Read, mut output: impl Write) -> Result<Identities, Error> {
-        // The source can change between passes. Check each buffered segment
-        // against the authenticated digest list before decrypting those bytes.
-        let n = batches(input.take(self.length), &mut [], |base, bytes| {
-            let mut expected = vec![[0; 64]; bytes.len().div_ceil(SEGMENT_SIZE)];
-            self.leaves.read_exact(expected.as_flattened_mut())?;
-            bytes
-                .par_chunks_mut(SEGMENT_SIZE)
-                .zip(expected)
-                .enumerate()
-                .try_for_each(|(i, (segment, hash))| {
-                    if leaf(segment) != hash {
-                        return Err(Error::InvalidMessage);
-                    }
-                    self.dem.apply_segment(base + i as u64, segment)
-                })?;
-            output.write_all(bytes)?;
-            Ok(())
-        })?;
-        if n != self.length {
-            return Err(Error::InvalidMessage);
-        }
-        output.flush()?;
-        Ok(self.identities)
-    }
+    input.seek(SeekFrom::Start(start))?;
+    Ok((
+        identities,
+        Dem::new(keys[64..96].try_into().unwrap()),
+        length,
+    ))
 }
 
 fn rejection(error: Error) -> Error {
@@ -300,35 +261,33 @@ fn rejection(error: Error) -> Error {
     }
 }
 
-/// Decrypt a pipe or stream. Retain the ciphertext privately until authenticated.
+/// Authenticate and decrypt from the current position to EOF.
+///
+/// The caller must ensure the input stays unchanged for the entire operation.
+/// The second pass decrypts the ciphertext without checking it again, so
+/// concurrent changes can produce unauthenticated plaintext even on success.
+/// On success the reader is at EOF. Discard partial output on error.
 pub fn decrypt(
     identities: &[SecretKey],
     senders: &[PublicKey],
-    input: impl Read,
-    output: impl Write,
-) -> Result<Identities, Error> {
-    let mut ciphertext = spooled_tempfile(SEGMENT_SIZE);
-    let authenticated =
-        authenticate(identities, senders, input, &mut ciphertext).map_err(rejection)?;
-    ciphertext.rewind()?;
-    authenticated.release(ciphertext, output)
-}
-
-/// Decrypt from the current position to EOF without spooling the ciphertext.
-/// On success the reader is positioned just past the authenticated trailer.
-pub fn decrypt_seekable(
-    identities: &[SecretKey],
-    senders: &[PublicKey],
     mut input: impl Read + Seek,
-    output: impl Write,
+    mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let authenticated =
-        authenticate(identities, senders, &mut input, io::sink()).map_err(rejection)?;
-    input.seek(SeekFrom::Current(
-        -((authenticated.length + TRAILER as u64) as i64),
-    ))?;
-    let matched = authenticated.release(&mut input, output)?;
+    let (matched, dem, length) =
+        authenticate(identities, senders, &mut input).map_err(rejection)?;
+    let n = batches(input.by_ref().take(length), |base, bytes| {
+        bytes
+            .par_chunks_mut(SEGMENT_SIZE)
+            .enumerate()
+            .try_for_each(|(i, segment)| dem.apply_segment(base + i as u64, segment))?;
+        output.write_all(bytes)?;
+        Ok(())
+    })?;
+    if n != length {
+        return Err(Error::InvalidMessage);
+    }
     input.seek(SeekFrom::Current(TRAILER as i64))?;
+    output.flush()?;
     Ok(matched)
 }
 
@@ -413,10 +372,7 @@ mod tests {
 
     fn reject(keys: &[SecretKey], senders: &[PublicKey], msg: &[u8]) {
         let mut out = Vec::new();
-        let result = decrypt(keys, senders, msg, &mut out);
-        assert!(matches!(result, Err(Error::InvalidMessage)));
-        assert!(out.is_empty());
-        let result = decrypt_seekable(keys, senders, io::Cursor::new(msg), &mut out);
+        let result = decrypt(keys, senders, io::Cursor::new(msg), &mut out);
         assert!(matches!(result, Err(Error::InvalidMessage)));
         assert!(out.is_empty());
     }
@@ -455,21 +411,12 @@ mod tests {
             let file = v.file();
             let dem = Dem::new(&v.bytes("k"));
             let mut ciphertext = Vec::new();
-            let (d, n) = transcript(
-                &header,
-                file.as_slice(),
-                &mut [],
-                Some(&dem),
-                |part, hash| {
-                    let i = ciphertext.len() / SEGMENT_SIZE;
-                    assert_eq!(*hash, v.bytes(&format!("h_{i}")));
-                    assert_eq!(*dem.segment_key(i as u64), v.bytes(&format!("k_{i}")));
-                    ciphertext.extend_from_slice(part);
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(n, file.len() as u64);
+            let d = transcript(&header, file.as_slice(), Some(&dem), &mut ciphertext).unwrap();
+            assert_eq!(ciphertext.len(), file.len());
+            for (i, part) in ciphertext.chunks(SEGMENT_SIZE).enumerate() {
+                assert_eq!(crate::digest::leaf(part), v.bytes(&format!("h_{i}")));
+                assert_eq!(*dem.segment_key(i as u64), v.bytes(&format!("k_{i}")));
+            }
             assert_eq!(Sha512::digest(&ciphertext), v.bytes("ciphertext_sha512"));
             assert_eq!(d, v.bytes("d"));
             let mut sig = v.sign(&sender, CONTEXT);
@@ -489,13 +436,14 @@ mod tests {
             identities.reverse();
             let mut output = Vec::new();
             let senders = [identities[0].public_key(), sender.public_key()];
-            let result = decrypt(&identities, &senders, msg.as_slice(), &mut output).unwrap();
+            let result =
+                decrypt(&identities, &senders, io::Cursor::new(&msg), &mut output).unwrap();
             assert_eq!(result.sender, senders[1]);
             assert_eq!(result.recipient, identities[1].public_key());
             assert_eq!(output, file);
 
             output.clear();
-            let result = decrypt_seekable(
+            let result = decrypt(
                 &identities[..1],
                 &senders,
                 io::Cursor::new(&msg),

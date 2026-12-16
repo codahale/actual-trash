@@ -1,8 +1,6 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use actual_trash::{
-    Error, Passphrase, PublicKey, SecretKey, decrypt, decrypt_seekable, encrypt, verify,
-};
+use actual_trash::{Error, Passphrase, PublicKey, SecretKey, decrypt, encrypt, verify};
 
 #[test]
 fn generated_key_round_trip() {
@@ -57,7 +55,7 @@ fn multiple_recipients_and_batches() {
         let matched = decrypt(
             std::slice::from_ref(receiver),
             &senders,
-            Fragmented(&msg),
+            Cursor::new(&msg),
             &mut output,
         )
         .unwrap();
@@ -66,7 +64,7 @@ fn multiple_recipients_and_batches() {
         assert_eq!(output, body);
     }
     let mut output = Vec::new();
-    decrypt_seekable(&receivers, &senders, Cursor::new(msg), &mut output).unwrap();
+    decrypt(&receivers, &senders, Cursor::new(msg), &mut output).unwrap();
     assert_eq!(output, body);
 }
 
@@ -95,7 +93,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     let reject = |keys: &[SecretKey], acceptable: &[PublicKey], data: &[u8]| {
         let mut output = Vec::new();
         assert!(matches!(
-            decrypt(keys, acceptable, data, &mut output),
+            decrypt(keys, acceptable, Cursor::new(data), &mut output),
             Err(Error::InvalidMessage)
         ));
         assert!(output.is_empty());
@@ -137,30 +135,29 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     reject(&receivers, &senders, &msg);
 }
 
-struct ChangingFile(Cursor<Vec<u8>>);
+struct Unseekable(Cursor<Vec<u8>>);
 
-impl Read for ChangingFile {
+impl Read for Unseekable {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
 }
 
-impl Seek for ChangingFile {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.0.get_mut()[67 + 1680] ^= 1;
-        self.0.seek(pos)
+impl Seek for Unseekable {
+    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+        Err(io::ErrorKind::NotSeekable.into())
     }
 }
 
 #[test]
-fn changing_ciphertext_between_passes_is_rejected() {
+fn seek_failure_releases_nothing() {
     let keys = [SecretKey::generate().unwrap()];
     let public = [keys[0].public_key()];
     let mut msg = Vec::new();
     encrypt(&keys[0], &public, b"payload".as_slice(), &mut msg).unwrap();
     let mut output = Vec::new();
-    let result = decrypt_seekable(&keys, &public, ChangingFile(Cursor::new(msg)), &mut output);
-    assert!(matches!(result, Err(Error::InvalidMessage)));
+    let result = decrypt(&keys, &public, Unseekable(Cursor::new(msg)), &mut output);
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotSeekable));
     assert!(output.is_empty());
 }
 
@@ -176,8 +173,7 @@ fn maximum_recipient_count_and_empty_body() {
     assert_eq!(&msg[..3], &[1, 4, 0]);
     assert_eq!(msg.len(), 1_725_030);
     let mut output = Vec::new();
-    let matched =
-        decrypt_seekable(&[key], &recipients[..1], Cursor::new(msg), &mut output).unwrap();
+    let matched = decrypt(&[key], &recipients[..1], Cursor::new(msg), &mut output).unwrap();
     assert_eq!(matched.sender, recipients[0]);
     assert_eq!(matched.recipient, recipients[0]);
     assert!(output.is_empty());

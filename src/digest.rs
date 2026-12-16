@@ -1,5 +1,5 @@
 //! Ordered batches for the two-level digest and payload transform (§3.1).
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
@@ -33,26 +33,19 @@ fn read_batch(input: &mut impl Read, buffer: &mut Vec<u8>, capacity: usize) -> i
     Ok(n + input.take(remaining as u64).read_to_end(buffer)?)
 }
 
-// Reserve the final trailer.len() bytes, even when EOF falls exactly on
-// a segment boundary. Only a complete batch or EOF ends a read.
 pub(crate) fn batches(
     mut input: impl Read,
-    trailer: &mut [u8],
     mut process: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let capacity = rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE;
     let mut buffer = Zeroizing::new(Vec::new());
     let mut total = 0u64;
-    input.read_exact(trailer)?;
     loop {
-        buffer.extend_from_slice(trailer);
         let n = read_batch(&mut input, &mut buffer, capacity)?;
         if n == 0 {
             break;
         }
-        let (body, tail) = buffer.split_at_mut(n);
-        trailer.copy_from_slice(tail);
-        process(total / SEGMENT_SIZE as u64, body)?;
+        process(total / SEGMENT_SIZE as u64, &mut buffer)?;
         // Zeroizing wipes spare capacity in bulk, including the final partial batch.
         buffer.clear();
         total = total.checked_add(n as u64).ok_or(Error::InvalidLength)?;
@@ -66,14 +59,13 @@ pub(crate) fn batches(
 pub(crate) fn transcript(
     prefix: &[u8],
     input: impl Read,
-    trailer: &mut [u8],
     encrypt: Option<&Dem>,
-    mut emit: impl FnMut(&[u8], &[u8; 64]) -> io::Result<()>,
-) -> Result<([u8; 64], u64), Error> {
+    mut output: impl Write,
+) -> Result<[u8; 64], Error> {
     let mut root = Sha512::default();
     root.update(&[1]);
     root.update(prefix);
-    let length = batches(input, trailer, |base, bytes| {
+    batches(input, |base, bytes| {
         let hashes: Vec<_> = bytes
             .par_chunks_mut(SEGMENT_SIZE)
             .enumerate()
@@ -84,18 +76,17 @@ pub(crate) fn transcript(
                 Ok(leaf(chunk))
             })
             .collect::<Result<_, Error>>()?;
-        for (chunk, hash) in bytes.chunks(SEGMENT_SIZE).zip(hashes) {
+        for hash in hashes {
             root.update(&hash);
-            emit(chunk, &hash)?;
         }
+        output.write_all(bytes)?;
         Ok(())
     })?;
-    Ok((root.finalize(), length))
+    Ok(root.finalize())
 }
 
 pub(crate) fn digest(prefix: &[u8], input: impl Read) -> Result<[u8; 64], Error> {
-    let (d, _) = transcript(prefix, input, &mut [], None, |_, _| Ok(()))?;
-    Ok(d)
+    transcript(prefix, input, None, io::sink())
 }
 
 #[cfg(test)]

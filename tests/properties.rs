@@ -2,9 +2,7 @@
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-use actual_trash::{
-    Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_seekable, encrypt, verify,
-};
+use actual_trash::{Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, encrypt, verify};
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
 
@@ -61,6 +59,12 @@ impl<T: Read> Read for Choppy<'_, T> {
     }
 }
 
+impl<T: Seek> Seek for Choppy<'_, T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 impl<T: Write> Write for Choppy<'_, T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.next(buf.len())?;
@@ -72,19 +76,22 @@ impl<T: Write> Write for Choppy<'_, T> {
     }
 }
 
-// The prefix is readable, but the next read fails instead of reporting EOF.
-struct FailAtEof<'a>(Cursor<&'a [u8]>);
+// Count reads across seeks so failures can occur on either pass.
+struct FailReadAfter<'a>(Cursor<&'a [u8]>, usize);
 
-impl Read for FailAtEof<'_> {
+impl Read for FailReadAfter<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.0.read(buf)? {
-            0 if !buf.is_empty() => Err(io::Error::other("read failed")),
-            n => Ok(n),
+        if self.1 == 0 && !buf.is_empty() {
+            return Err(io::Error::other("read failed"));
         }
+        let limit = self.1.min(buf.len());
+        let n = self.0.read(&mut buf[..limit])?;
+        self.1 -= n;
+        Ok(n)
     }
 }
 
-impl Seek for FailAtEof<'_> {
+impl Seek for FailReadAfter<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.0.seek(pos)
     }
@@ -145,7 +152,7 @@ fn check_encryption(
     let matched = decrypt(
         &keys,
         &public,
-        Choppy::new(&msg[..], reread),
+        Choppy::new(Cursor::new(&msg), reread),
         Choppy::new(&mut out, output),
     )
     .unwrap();
@@ -160,15 +167,10 @@ fn check_decryption(body: &[u8], offset: usize) {
     encrypt(&keys[0], &public, body, &mut msg).unwrap();
 
     let mut out = Vec::new();
-    let matched = decrypt(&keys, &public, &msg[offset..], &mut out).unwrap();
-    assert!(out == body);
-
     let mut input = Cursor::new(msg);
     input.set_position(offset as u64);
-    out.clear();
-    let seekable = decrypt_seekable(&keys, &public, &mut input, &mut out).unwrap();
+    decrypt(&keys, &public, &mut input, &mut out).unwrap();
     assert_eq!(input.position(), input.get_ref().len() as u64);
-    assert!(matched == seekable);
     assert!(out == body);
 }
 
@@ -180,13 +182,9 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     msg[i] ^= 1 << (bit % 8);
 
     let mut out = Vec::new();
-    let result = decrypt(&keys, &public, &msg[offset..], &mut out);
-    assert!(matches!(result, Err(Error::InvalidMessage)));
-    assert!(out.is_empty());
-
     let mut input = Cursor::new(msg);
     input.set_position(offset as u64);
-    let result = decrypt_seekable(&keys, &public, input, &mut out);
+    let result = decrypt(&keys, &public, input, &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
     assert!(out.is_empty());
 }
@@ -283,7 +281,7 @@ proptest! {
         let (keys, public) = keys();
         let prefix = vec![23; offset];
         let sig = keys[0].sign(&prefix[..]).unwrap();
-        let input = || FailAtEof(Cursor::new(&prefix[..]));
+        let input = || FailReadAfter(Cursor::new(&prefix[..]), offset);
         assert_io_error(keys[0].sign(input()));
         assert_io_error(verify(&public, input(), &sig));
     }
@@ -297,21 +295,19 @@ proptest! {
         let mut msg = Vec::new();
         encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
         let cut = if offset == 0 { 0 } else { wire.index(msg.len()) };
-        let input = FailAtEof(Cursor::new(&body[..offset]));
+        let input = FailReadAfter(Cursor::new(&body[..]), offset);
         assert_io_error(encrypt(&keys[0], &public, input, io::sink()));
         assert_io_error(encrypt(&keys[0], &public, &body[..], FailAfter(cut)));
-        assert_io_error(decrypt(&keys, &public, &msg[..], FailAfter(offset)));
-        assert_io_error(decrypt_seekable(&keys, &public, Cursor::new(&msg), FailAfter(offset)));
+        assert_io_error(decrypt(&keys, &public, Cursor::new(&msg), FailAfter(offset)));
 
-        // Even a complete valid message needs a successful EOF read.
-        for n in [cut, msg.len()] {
-            let input = || FailAtEof(Cursor::new(&msg[..n]));
-            let mut out = Vec::new();
-            assert_io_error(decrypt(&keys, &public, input(), &mut out));
-            prop_assert!(out.is_empty());
-            assert_io_error(decrypt_seekable(&keys, &public, input(), &mut out));
-            prop_assert!(out.is_empty());
-        }
+        let mut out = Vec::new();
+        let input = FailReadAfter(Cursor::new(&msg), cut);
+        assert_io_error(decrypt(&keys, &public, input, &mut out));
+        prop_assert!(out.is_empty());
+
+        let input = FailReadAfter(Cursor::new(&msg), msg.len() + offset);
+        assert_io_error(decrypt(&keys, &public, input, &mut out));
+        prop_assert!(body.starts_with(&out));
     }
 
     #[test]
@@ -330,7 +326,7 @@ proptest! {
     }
 
     #[test]
-    fn decryption_paths_agree(seed in any::<u64>(), len in lengths(), offset in 1usize..256) {
+    fn decryption_starts_at_current_position_and_ends_at_eof(seed in any::<u64>(), len in lengths(), offset in 1usize..256) {
         check_decryption(&payload(seed, len), offset);
     }
 

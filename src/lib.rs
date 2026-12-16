@@ -16,15 +16,15 @@
 //! encrypt(&alice, &recipients, &b"hello Bob"[..], &mut message)?;
 //!
 //! let mut body = Vec::new();
-//! let matched = decrypt(&[bob], &senders, &message[..], &mut body)?;
+//! let matched = decrypt(&[bob], &senders, std::io::Cursor::new(message), &mut body)?;
 //! assert_eq!(matched.sender, senders[0]);
 //! assert_eq!(matched.recipient, recipients[0]);
 //! assert_eq!(body, b"hello Bob");
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! For a seekable file, [`decrypt_seekable`] rereads the ciphertext from the
-//! file instead of storing a temporary copy. Discard partial output on error.
+//! [`decrypt`] requires a seekable input that stays unchanged while it
+//! authenticates and then rereads the ciphertext. Discard partial output on error.
 //!
 //! # Sign and verify a file
 //!
@@ -73,7 +73,7 @@ mod signcryption;
 pub use error::Error;
 pub use keys::{Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify};
-pub use signcryption::{Identities, decrypt, decrypt_seekable, encrypt};
+pub use signcryption::{Identities, decrypt, encrypt};
 
 const SEGMENT_SIZE: usize = 1 << 20;
 

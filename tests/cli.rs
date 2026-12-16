@@ -82,13 +82,14 @@ fn commands_files_pipes_and_atomic_outputs() {
         "pw",
         "-s",
         "alice.pub",
+        "message",
     ];
-    let recovered = run(dir, &decrypt, &enc.stdout, true);
+    fs::write(dir.join("message"), &enc.stdout).unwrap();
+    let recovered = run(dir, &decrypt, b"", true);
     assert_eq!(recovered.stdout, body);
     assert!(String::from_utf8_lossy(&recovered.stderr).contains("alice.pub"));
-    fs::write(dir.join("message"), &enc.stdout).unwrap();
     let mut file_args = decrypt.to_vec();
-    file_args.extend(["-i", "alice", "-s", "bob.pub", "message", "-o", "out"]);
+    file_args.extend(["-i", "alice", "-s", "bob.pub", "-o", "out"]);
     run(dir, &file_args, b"", true);
     assert_eq!(fs::read(dir.join("out")).unwrap(), body);
     fs::write(dir.join("out"), b"keep").unwrap();
@@ -98,12 +99,13 @@ fn commands_files_pipes_and_atomic_outputs() {
 
     let mut invalid = enc.stdout;
     *invalid.last_mut().unwrap() ^= 1;
-    let rejected = run(dir, &decrypt, &invalid, false);
+    fs::write(dir.join("message"), &invalid).unwrap();
+    let rejected = run(dir, &decrypt, b"", false);
     assert!(rejected.stdout.is_empty());
     assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
     let mut with_output = decrypt.to_vec();
     with_output.extend(["-o", "rejected"]);
-    run(dir, &with_output, &invalid, false);
+    run(dir, &with_output, b"", false);
     assert!(!dir.join("rejected").exists());
 
     run(
@@ -224,19 +226,28 @@ const DECRYPT: [&str; 7] = [
 ];
 
 #[test]
-fn pipes_larger_than_a_batch() {
+fn decryption_rejects_piped_input_before_opening_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let result = run(tmp.path(), &DECRYPT, b"", false);
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("seekable input file"));
+}
+
+#[test]
+fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     keypair(dir);
     let body = vec![7; 9 << 20];
     let enc = run(dir, &ENCRYPT, &body, true);
-    let dec = run(dir, &DECRYPT, &enc.stdout, true);
+    fs::write(dir.join("message"), &enc.stdout).unwrap();
+    let dec = run(dir, &[DECRYPT.as_slice(), &["message"]].concat(), b"", true);
     assert!(dec.stdout == body);
 }
 
 #[test]
 #[cfg(any(unix, windows))]
-fn redirected_file_needs_no_ciphertext_spool() {
+fn redirected_file_preserves_the_starting_offset() {
     use std::io::{Seek, SeekFrom};
 
     let tmp = tempfile::tempdir().unwrap();

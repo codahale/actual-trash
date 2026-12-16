@@ -307,11 +307,13 @@ The sender key pair is derived from the seed (§4.1). Encrypt returns the messag
 
 Decrypt requires a message framed according to §5, at least one receiver identity and at least one acceptable sender. Each identity is the key pair derived from a supplied seed (§4.1). Every acceptable sender key MUST be well-formed (§4.2).
 
+The caller MUST supply a seekable input and keep its contents and length unchanged throughout decryption. Decrypt authenticates the message on the first pass and relies on the same ciphertext being available on the second. If the input changes between passes, decryption can succeed and return unauthenticated plaintext.
+
 Among the matches defined in §5.3, the earliest block in wire order takes precedence, followed by identity order and then acceptable sender order in the supplied lists. Duplicate identities or acceptable keys have no effect.
 
 Decrypt MUST reject if there is no match or if Decap fails for the selected match. By §5.4 all matches give the same verification inputs. On success Decrypt returns `body = DEM(k, C)` (§5.2), the sender's public key `pk_S` and the matching identity's public key `pk_R`.
 
-Decrypt MUST authenticate the entire message before decrypting the payload `C` and MUST decrypt exactly the bytes of `C` authenticated by Decap. Decrypt MUST NOT release plaintext, the claimed sender, the matching identity or the block position before acceptance. All rejections visible to a potential attacker MUST give the same opaque error.
+Decrypt MUST authenticate the entire message before decrypting the payload `C`. Decrypt MUST NOT release plaintext, the claimed sender, the matching identity or the block position before acceptance. All rejections visible to a potential attacker MUST give the same opaque error.
 
 ### 6.3 Sign(seed, file)
 

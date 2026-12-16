@@ -42,10 +42,17 @@ actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
 
 Repeat `-r` for more recipients. Include `-r alice.pub` if Alice should also
 be able to decrypt. Decryption accepts repeated `-i` identities and `-s`
-acceptable senders. It authenticates the entire message before decrypting
-the payload. It rereads seekable regular files, including files redirected
-to stdin on Unix and Windows, and checks each segment against its authenticated
-hash. For pipes, allow temporary space for the ciphertext.
+acceptable senders.
+
+**Decryption requires a stable, seekable input.** Pass a file path or redirect
+a file to stdin on Unix or Windows. Save piped ciphertext to a file first.
+Keep the file unchanged until decryption finishes. The first pass authenticates
+the whole message, and the second decrypts the ciphertext without checking
+it again. Concurrent changes can produce unauthenticated plaintext even if
+the command succeeds.
+
+Encryption still accepts pipes and reads the plaintext once. Both commands
+can write to stdout.
 
 ## Detached signatures
 
@@ -67,7 +74,7 @@ never overwrite existing files. Discard partial stdout on a nonzero exit.
 
 `cargo test --locked` checks the [independent reference vectors](vectors/README.md),
 including rejection cases. The test suite also exercises generated inputs,
-short and interrupted I/O, and both decryption paths.
+short and interrupted I/O, and decryption from nonzero file offsets.
 
 Run `cargo bench --locked --bench protocol` on macOS or Linux with
 `/usr/bin/time` (GNU time on Linux). It compares one and four Rayon workers
@@ -76,6 +83,5 @@ payload throughput, and peak resident memory for a single operation in a
 separate process. Key unlocking, including Argon2id, has its own row.
 
 Signing, verification and single-recipient encryption read synthetic bytes.
-Both decryption paths read the same temporary file. The stream path also
-spools the ciphertext. Output goes to a sink. Allow about 128 MiB of
-temporary space for the largest case.
+Decryption reads a temporary file twice. Output goes to a sink. Allow
+about 64 MiB of temporary space for the largest case.

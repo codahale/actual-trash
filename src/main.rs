@@ -67,6 +67,7 @@ enum Command {
         password: Password,
         #[command(flatten)]
         output: Output,
+        /// Seekable file or redirected file on stdin. Keep it unchanged during decryption.
         #[arg(default_value = "-")]
         input: PathBuf,
     },
@@ -383,35 +384,21 @@ fn run(command: Command) -> Result<()> {
             output,
             input,
         } => {
+            let mut file = if input == stdin {
+                stdin_file().ok_or("decryption requires a seekable input file")?
+            } else {
+                open_file(&input)?
+            };
+            if file.stream_position().is_err() {
+                return Err(format!("{input:?}: decryption requires a seekable input file").into());
+            }
             let senders = inputs.public_keys(&sender)?;
             let identities = inputs.identities(&identity, &password)?;
             let matched = output.write(|out| {
-                let file = if input == stdin {
-                    stdin_file()
-                } else {
-                    Some(open_file(&input)?)
-                };
-                if let Some(mut file) = file {
-                    if file.metadata().is_ok_and(|m| m.is_file()) && file.stream_position().is_ok()
-                    {
-                        return Ok(actual_trash::decrypt_seekable(
-                            &identities,
-                            &senders,
-                            WithPath(&input, file),
-                            out,
-                        )?);
-                    }
-                    return Ok(actual_trash::decrypt(
-                        &identities,
-                        &senders,
-                        WithPath(&input, file),
-                        out,
-                    )?);
-                }
                 Ok(actual_trash::decrypt(
                     &identities,
                     &senders,
-                    inputs.open(&input)?,
+                    WithPath(&input, file),
                     out,
                 )?)
             })?;

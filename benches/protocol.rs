@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actual_trash::{Passphrase, SecretKey, decrypt, decrypt_seekable, encrypt, verify};
+use actual_trash::{Passphrase, SecretKey, decrypt, encrypt, verify};
 
 const MIB: u64 = 1 << 20;
 const SEED: [u8; 32] = [42; 32];
@@ -53,15 +53,11 @@ fn worker(op: &str, n: u64, dir: &Path) {
             measure(|| verify(&public, body(n), &sig).unwrap());
         }
         "encrypt" => measure(|| encrypt(&keys[0], &public, body(n), io::sink()).unwrap()),
-        "seekable" | "stream" => {
+        "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
             measure(|| {
                 msg.rewind().unwrap();
-                if op == "seekable" {
-                    decrypt_seekable(&keys, &public, &mut msg, io::sink()).unwrap()
-                } else {
-                    decrypt(&keys, &public, &mut msg, io::sink()).unwrap()
-                }
+                decrypt(&keys, &public, &mut msg, io::sink()).unwrap()
             });
         }
         _ => unreachable!(),
@@ -148,7 +144,7 @@ fn main() {
         let msg = File::create(dir.join("message")).unwrap();
         encrypt(&key, &public, body(n), msg).unwrap();
         for threads in [1, 4] {
-            for op in ["sign", "verify", "encrypt", "seekable", "stream"] {
+            for op in ["sign", "verify", "encrypt", "decrypt"] {
                 report(op, n, threads, dir);
             }
         }
