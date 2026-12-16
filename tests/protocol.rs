@@ -199,6 +199,7 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     let (matched, mut reader) = decrypt_reader(&keys, &public, &mut input).unwrap();
     assert_eq!(matched.sender, public[0]);
     assert_eq!(matched.recipient, public[0]);
+    assert_eq!(reader.payload_len(), body.len() as u64);
     assert_eq!(reader.stream_position().unwrap(), 0);
     assert!(reader.seek(SeekFrom::Current(-1)).is_err());
     assert_eq!(reader.read(&mut []).unwrap(), 0);
@@ -212,6 +213,7 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     assert_eq!(buf, body[body.len() - 9..]);
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     reader.seek(SeekFrom::Start(u64::MAX)).unwrap();
+    assert_eq!(reader.payload_len(), body.len() as u64);
     assert!(reader.seek(SeekFrom::Current(1)).is_err());
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
@@ -220,6 +222,7 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     let mut msg = Vec::new();
     encrypt(&keys[0], &public, io::empty(), &mut msg).unwrap();
     let (_, mut empty) = decrypt_reader(&keys, &public, Cursor::new(msg)).unwrap();
+    assert_eq!(empty.payload_len(), 0);
     assert_eq!(empty.read(&mut buf).unwrap(), 0);
 }
 

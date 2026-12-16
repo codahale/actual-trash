@@ -417,6 +417,13 @@ pub fn decrypt_reader<R: Read + Seek>(
     Ok((message.identities, reader))
 }
 
+impl<R> DecryptReader<R> {
+    /// Total authenticated plaintext length in bytes, independent of the current position.
+    pub fn payload_len(&self) -> u64 {
+        self.length
+    }
+}
+
 impl<R: Read + Seek> Read for DecryptReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.position >= self.length {

@@ -441,7 +441,7 @@ fn run(command: Command) -> Result<()> {
                     actual_trash::decrypt_reader(&identities, &senders, file)?;
                 let offset = offset.unwrap_or(0);
                 let remaining = reader
-                    .seek(SeekFrom::End(0))?
+                    .payload_len()
                     .checked_sub(offset)
                     .ok_or("offset exceeds payload length")?;
                 let length = length.unwrap_or(remaining);
