@@ -369,6 +369,59 @@ fn diagnostic(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
+fn run_verify(
+    signer_paths: &[PathBuf],
+    signature_paths: &[PathBuf],
+    threshold: Option<usize>,
+    output: Option<PathBuf>,
+    input: &Path,
+) -> Result<()> {
+    let output = output.map(|output| Output { output });
+    if let Some(out) = &output {
+        if out.output == Path::new("-") {
+            return Err("verify requires a named output file".into());
+        }
+        out.check()?;
+    }
+    let threshold = threshold.unwrap_or(signature_paths.len());
+    if threshold == 0 || threshold > signature_paths.len() || threshold > signer_paths.len() {
+        return Err(
+            "threshold must be positive and cannot exceed the number of signatures or signers"
+                .into(),
+        );
+    }
+    let signers = read_public_keys(signer_paths)?;
+    let signatures = signature_paths
+        .iter()
+        .map(|path| read_signature(path))
+        .collect::<Result<Vec<_>>>()?;
+    let body = open_input(input)?;
+    let matched = if let Some(output) = output {
+        output.write(|out| {
+            Ok(actual_trash::verify_many_with_staging(
+                &signers,
+                body,
+                &signatures,
+                threshold,
+                out,
+            )?)
+        })?
+    } else {
+        actual_trash::verify_many(&signers, body, &signatures, threshold)?
+    };
+    for pk in matched {
+        let index = signers
+            .iter()
+            .position(|candidate| candidate == pk)
+            .unwrap();
+        diagnostic(format_args!(
+            "Verified signature from {:?}",
+            signer_paths[index]
+        ));
+    }
+    Ok(())
+}
+
 fn run(command: Command) -> Result<()> {
     let stdin = Path::new("-");
     if command
@@ -488,46 +541,7 @@ fn run(command: Command) -> Result<()> {
             threshold,
             output,
             input,
-        } => {
-            let output = output.map(|output| Output { output });
-            if let Some(out) = &output {
-                if out.output == stdin {
-                    return Err("verify requires a named output file".into());
-                }
-                out.check()?;
-            }
-            let threshold = threshold.unwrap_or(signature.len());
-            if threshold == 0 || threshold > signature.len() || threshold > signer.len() {
-                return Err("threshold must be positive and cannot exceed the number of signatures or signers".into());
-            }
-            let signers = read_public_keys(&signer)?;
-            let signatures = signature
-                .iter()
-                .map(|path| read_signature(path))
-                .collect::<Result<Vec<_>>>()?;
-            let body = open_input(&input)?;
-            let matched = if let Some(output) = output {
-                output.write(|out| {
-                    Ok(actual_trash::verify_many_with_staging(
-                        &signers,
-                        body,
-                        &signatures,
-                        threshold,
-                        out,
-                    )?)
-                })?
-            } else {
-                actual_trash::verify_many(&signers, body, &signatures, threshold)?
-            };
-            for pk in matched {
-                let index = signers
-                    .iter()
-                    .position(|candidate| candidate == pk)
-                    .unwrap();
-                diagnostic(format_args!("Verified signature from {:?}", signer[index]));
-            }
-            Ok(())
-        }
+        } => run_verify(&signer, &signature, threshold, output, &input),
     }
 }
 
