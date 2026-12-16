@@ -74,6 +74,13 @@ impl RecipientKeys {
             wrapping_key: Zeroizing::new(material[64..].try_into().unwrap()),
         }
     }
+
+    fn wrap_aad(&self, cm: &[u8; 64]) -> [u8; 128] {
+        let mut aad = [0; 128];
+        aad[..64].copy_from_slice(cm);
+        aad[64..].copy_from_slice(&*self.commitment);
+        aad
+    }
 }
 
 // HKDF output cm ‖ k ‖ a (§5.1).
@@ -102,13 +109,6 @@ impl MessageKeys {
     }
 }
 
-fn wrap_aad(cm: &[u8], rcm: &[u8]) -> [u8; 128] {
-    let mut aad = [0; 128];
-    aad[..64].copy_from_slice(cm);
-    aad[64..].copy_from_slice(rcm);
-    aad
-}
-
 fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
     if !(1..=MAX_RECIPIENTS).contains(&recipients.len()) {
         return Err(Error::InvalidRecipients);
@@ -134,16 +134,15 @@ fn shuffled(recipients: &[PublicKey]) -> Result<Vec<&PublicKey>, Error> {
 
 fn write_block(
     block: &mut [u8; BLOCK],
-    cm: &[u8],
+    cm: &[u8; 64],
     keys: &RecipientKeys,
     z: &[u8; 32],
     ct: &[u8; EncapsulationKey1024::CIPHERTEXT_SIZE],
 ) {
-    let aad = wrap_aad(cm, &*keys.commitment);
     let mut wrapped = Zeroizing::new(*z);
     let tag = AesGcm::new(&*keys.wrapping_key)
         .unwrap()
-        .encrypt_in_place(NONCE, &aad, &mut *wrapped)
+        .encrypt_in_place(NONCE, &keys.wrap_aad(cm), &mut *wrapped)
         .unwrap();
     block[CIPHERTEXT].copy_from_slice(ct);
     block[RECIPIENT_COMMITMENT].copy_from_slice(&*keys.commitment);
@@ -234,7 +233,7 @@ fn read_header(input: &mut impl Read) -> Result<Vec<u8>, Error> {
 
 fn unwrap_secret(
     block: &[u8; BLOCK],
-    cm: &[u8],
+    cm: &[u8; 64],
     receiver: &SecretKey,
     info: &RecipientInfo,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
@@ -256,7 +255,7 @@ fn unwrap_secret(
         .unwrap()
         .decrypt_in_place(
             NONCE,
-            &wrap_aad(cm, rcm),
+            &keys.wrap_aad(cm),
             &mut *z,
             block[WRAP_TAG].try_into().unwrap(),
         )
@@ -269,7 +268,7 @@ fn unwrap_secret(
 
 fn match_sender(
     z: &[u8; 32],
-    cm: &[u8],
+    cm: &[u8; 64],
     senders: &[PublicKey],
 ) -> Option<(PublicKey, MessageKeys)> {
     let hkdf = Hkdf::new(None, z);
@@ -287,7 +286,7 @@ fn find_match(
     identities: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<(Identities, MessageKeys), Error> {
-    let cm = &header[MESSAGE_COMMITMENT];
+    let cm = header[MESSAGE_COMMITMENT].try_into().unwrap();
     let receivers: Vec<_> = identities
         .iter()
         .map(|key| (key, recipient_info(key.as_ref())))
