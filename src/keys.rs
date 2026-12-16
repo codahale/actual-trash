@@ -231,10 +231,6 @@ impl SecretKey {
         &self.sk
     }
 
-    pub(crate) fn public_key_hash(&self) -> &[u8; 64] {
-        self.public.hash()
-    }
-
     /// Encrypt the seed in at-rest format 1, using a fresh salt.
     ///
     /// # Errors
@@ -456,9 +452,9 @@ mod tests {
         assert!(key.public.0.hash.get().is_none());
         assert!(pk.0.hash.get().is_none());
 
-        let hash = key.public_key_hash();
+        let hash = key.as_ref().hash();
         assert!(std::ptr::eq(hash, pk.hash()));
-        assert!(std::ptr::eq(hash, key.public_key_hash()));
+        assert!(std::ptr::eq(hash, key.as_ref().hash()));
         assert_eq!(key.public_key().0.hash.get(), Some(hash));
     }
 

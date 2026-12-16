@@ -50,10 +50,10 @@ pub struct Identities {
 
 type RecipientInfo = [u8; RECIPIENT.len() + 64];
 
-fn recipient_info(pk_hash: &[u8; 64]) -> RecipientInfo {
+fn recipient_info(recipient: &PublicKey) -> RecipientInfo {
     let mut info = [0; RECIPIENT.len() + 64];
     info[..RECIPIENT.len()].copy_from_slice(RECIPIENT);
-    info[RECIPIENT.len()..].copy_from_slice(pk_hash);
+    info[RECIPIENT.len()..].copy_from_slice(recipient.hash());
     info
 }
 
@@ -84,14 +84,14 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive(z: &[u8; 32], sender_hash: &[u8; 64]) -> Self {
-        Self::expand(&Hkdf::new(None, z), sender_hash)
+    fn derive(z: &[u8; 32], sender: &PublicKey) -> Self {
+        Self::expand(&Hkdf::new(None, z), sender)
     }
 
-    fn expand(hkdf: &Hkdf<Sha512>, sender_hash: &[u8; 64]) -> Self {
+    fn expand(hkdf: &Hkdf<Sha512>, sender: &PublicKey) -> Self {
         let mut info = [0; MESSAGE.len() + 64];
         info[..MESSAGE.len()].copy_from_slice(MESSAGE);
-        info[MESSAGE.len()..].copy_from_slice(sender_hash);
+        info[MESSAGE.len()..].copy_from_slice(sender.hash());
         let mut material = Zeroizing::new([0; 128]);
         hkdf.expand(&info, &mut *material).unwrap();
         Self {
@@ -158,7 +158,7 @@ fn prepare_header(
     let recipients = shuffled(recipients)?;
     let mut z = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = MessageKeys::derive(&z, sender.public_key_hash());
+    let keys = MessageKeys::derive(&z, sender.as_ref());
     let mut header = vec![0; header_len(recipients.len())];
     header[0] = VERSION;
     header[COUNT].copy_from_slice(&(recipients.len() as u16).to_be_bytes());
@@ -180,8 +180,7 @@ fn prepare_header(
                 MlKemError::Randomness => Error::Randomness,
                 _ => Error::Cryptography,
             })?;
-            let wrapping =
-                RecipientKeys::derive(&Zeroizing::new(ss), &recipient_info(recipient.hash()));
+            let wrapping = RecipientKeys::derive(&Zeroizing::new(ss), &recipient_info(recipient));
             write_block(block, &keys.commitment, &wrapping, &z, &ct);
             Ok::<_, Error>(())
         })?;
@@ -273,7 +272,7 @@ fn match_sender(
 ) -> Option<(PublicKey, MessageKeys)> {
     let hkdf = Hkdf::new(None, z);
     for sender in senders {
-        let keys = MessageKeys::expand(&hkdf, sender.hash());
+        let keys = MessageKeys::expand(&hkdf, sender);
         if bool::from(keys.commitment.ct_eq(cm)) {
             return Some((sender.clone(), keys));
         }
@@ -289,7 +288,7 @@ fn find_match(
     let cm = &header[MESSAGE_COMMITMENT];
     let receivers: Vec<_> = identities
         .iter()
-        .map(|key| (key, recipient_info(key.public_key_hash())))
+        .map(|key| (key, recipient_info(key.as_ref())))
         .collect();
     for block in header[FIXED..].as_chunks::<BLOCK>().0 {
         for (receiver, info) in &receivers {
@@ -563,14 +562,14 @@ mod tests {
             let key = |id| SecretKey::from_seed(&[id; 32]).unwrap();
             let sender = key(0).public_key();
             let z = [42; 32];
-            let message = MessageKeys::derive(&z, sender.hash());
+            let message = MessageKeys::derive(&z, &sender);
             // Construct the blocks in the generated order, bypassing encrypt's shuffle.
             let mut header = vec![1, 0, wire.len() as u8];
             header.extend_from_slice(&message.commitment);
             for &id in &wire {
                 let pk = key(id).public_key();
                 let (ss, ct) = pk.ek().encapsulate_internal(&[id; 32]).unwrap();
-                let wrapping = RecipientKeys::derive(&ss, &recipient_info(pk.hash()));
+                let wrapping = RecipientKeys::derive(&ss, &recipient_info(&pk));
                 let mut block = [0; BLOCK];
                 write_block(&mut block, &message.commitment, &wrapping, &z, &ct);
                 header.extend_from_slice(&block);
@@ -687,7 +686,7 @@ mod tests {
         for v in ENCRYPTION {
             let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
             let z = v.bytes("z");
-            let keys = MessageKeys::derive(&z, sender.public_key_hash());
+            let keys = MessageKeys::derive(&z, sender.as_ref());
             assert_eq!(keys.commitment, v.bytes("cm"));
             assert_eq!(*keys.payload_key, v.bytes("k"));
             assert_eq!(*keys.trailer_key, v.bytes("a"));
@@ -702,7 +701,7 @@ mod tests {
                     .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                     .unwrap();
                 assert_eq!(ss, v.bytes(&format!("ss_{i}")));
-                let wrapping = RecipientKeys::derive(&ss, &recipient_info(pk.hash()));
+                let wrapping = RecipientKeys::derive(&ss, &recipient_info(&pk));
                 assert_eq!(*wrapping.commitment, v.bytes(&format!("rcm_{i}")));
                 assert_eq!(*wrapping.wrapping_key, v.bytes(&format!("w_{i}")));
                 let mut block = [0; BLOCK];

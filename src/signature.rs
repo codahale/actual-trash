@@ -18,10 +18,10 @@ const LABEL: &[u8] = b"actual-trash-v1 detached-sig";
 const CONTEXT_SIZE: usize = LABEL.len() + 64;
 const _: () = assert!(CONTEXT_SIZE <= u8::MAX as usize);
 
-fn context(pk_hash: &[u8; 64]) -> [u8; CONTEXT_SIZE] {
+fn context(pk: &PublicKey) -> [u8; CONTEXT_SIZE] {
     let mut ctx = [0; CONTEXT_SIZE];
     ctx[..LABEL.len()].copy_from_slice(LABEL);
-    ctx[LABEL.len()..].copy_from_slice(pk_hash);
+    ctx[LABEL.len()..].copy_from_slice(pk.hash());
     ctx
 }
 
@@ -34,7 +34,7 @@ impl SecretKey {
     /// if signing fails.
     pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
         let d = digest(b"", file)?;
-        self.sign_digest(&d, &context(self.public_key_hash()))
+        self.sign_digest(&d, &context(self.as_ref()))
     }
 
     pub(crate) fn sign_digest(
@@ -74,11 +74,9 @@ fn matching_key<'a>(
     digest: &[u8; 64],
     signature: &[u8; SIGNATURE_SIZE],
 ) -> Option<&'a PublicKey> {
-    signers.iter().find(|pk| {
-        pk.vk()
-            .verify(digest, &context(pk.hash()), signature)
-            .is_ok()
-    })
+    signers
+        .iter()
+        .find(|pk| pk.vk().verify(digest, &context(pk), signature).is_ok())
 }
 
 /// Verify independent detached signatures in one pass over the file.
@@ -152,7 +150,7 @@ mod tests {
     fn detached_vectors() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
-        let ctx = context(key.public_key_hash());
+        let ctx = context(&pk);
         let other = SecretKey::from_seed(&ENCRYPTION[0].bytes("recipient_0")).unwrap();
         let signers = [other.public_key(), pk.clone(), pk];
         for vector in SIGNATURES {
