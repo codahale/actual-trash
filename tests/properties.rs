@@ -190,6 +190,55 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
 }
 
 #[test]
+fn signcryption_propagates_flush_failures() {
+    struct FailFlush;
+
+    impl Write for FailFlush {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
+    let (keys, public) = keys();
+    let body = b"payload".as_slice();
+    assert_io_error(encrypt(&keys[0], &public, body, FailFlush));
+    let mut msg = Vec::new();
+    encrypt(&keys[0], &public, body, &mut msg).unwrap();
+    assert_io_error(decrypt(&keys, &public, Cursor::new(msg), FailFlush));
+}
+
+#[test]
+fn multibatch_messages_and_signatures_work_across_worker_counts() {
+    let pool = |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    };
+    let one = pool(1);
+    let four = pool(4);
+    let (keys, public) = keys();
+    let body = payload(42, 9 * SEGMENT + 17);
+    for (writer, reader) in [(&one, &four), (&four, &one)] {
+        let mut msg = Vec::new();
+        let sig = writer.install(|| {
+            encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
+            keys[0].sign(&body[..]).unwrap()
+        });
+        reader.install(|| {
+            verify(&public, &body[..], &sig).unwrap();
+            let mut out = Vec::new();
+            decrypt(&keys, &public, Cursor::new(&msg), &mut out).unwrap();
+            assert!(out == body);
+        });
+    }
+}
+
+#[test]
 fn block_and_segment_boundaries() {
     let steps = &[0, 307];
     for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
