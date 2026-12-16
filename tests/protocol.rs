@@ -7,7 +7,7 @@ fn generated_key_round_trip() {
     let key = SecretKey::generate().unwrap();
     let pk = key.public_key();
     let encoded = pk.encode();
-    assert_eq!(encoded.len(), 5547);
+    assert_eq!(encoded.len(), 11716);
     assert_eq!(
         PublicKey::decode(format!("{encoded}\n").as_bytes()).unwrap(),
         pk
@@ -21,6 +21,7 @@ fn generated_key_round_trip() {
     let equivalent = Passphrase::new("cafe\u{301}").unwrap();
     let restored = SecretKey::decrypt(format!("{first}\n").as_bytes(), &equivalent).unwrap();
     assert_eq!(restored.public_key(), pk);
+    assert_eq!(restored.public_key().encode(), encoded);
     let file = b"some contents".as_slice();
     let sig = restored.sign(file).unwrap();
     assert_eq!(sig.len(), 4627);

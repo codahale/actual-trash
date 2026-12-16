@@ -421,9 +421,9 @@ mod tests {
     #[test]
     fn recipient_equality_uses_both_keys() {
         let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
-        let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
-        let mixed = PublicKey::new(a.ek().clone(), b.vk().clone());
-        let mut recipients = vec![a, mixed, b];
+        let b = SecretKey::from_seed(&[2; 32]).unwrap();
+        let mixed = PublicKey::signed(a.ek().clone(), b.sk()).unwrap();
+        let mut recipients = vec![a, mixed, b.public_key()];
         assert!(shuffled(&recipients).is_ok());
         recipients.push(recipients[0].clone());
         assert!(matches!(

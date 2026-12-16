@@ -32,6 +32,10 @@ actual-trash public-key -i bob.key -o bob.pub
 Keep the encrypted `.key` files private. Check the provenance of a public
 key before accepting it as a sender or using it as a recipient.
 
+Public keys now include a deterministic ML-DSA self-signature. To replace
+an older unsigned `.pub` file, run `actual-trash public-key` with the
+existing secret key and a new output path. The identity is unchanged.
+
 Actual Trash normalizes passphrases to Unicode 18.0.0 NFC. For example,
 `é` and `e` followed by a combining acute accent are equivalent. Case and
 leading and trailing spaces matter. The CLI prompts on the terminal.

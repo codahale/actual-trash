@@ -34,7 +34,7 @@ Actual Trash is a public-key protocol for encrypting and signing files. The comm
 
 ## 2. Security properties
 
-These are the security targets for the multi-recipient signcryption tag-KEM in §5 and its use for file encryption. Sender and recipient identities are public keys. One person can control several identities.
+These are the security targets for the multi-recipient signcryption tag-KEM in §5 and its use for file encryption. Sender and recipient identities are the public key bytes `pk = ek ‖ vk`, excluding the self-signature (§4.2). One person can control several identities.
 
 | Property | Target |
 |---|---|
@@ -43,7 +43,7 @@ These are the security targets for the multi-recipient signcryption tag-KEM in �
 | Sender anonymity | For the same body and recipient keys, an outsider cannot distinguish which of two candidate senders encrypted the message. An accepting recipient learns the sender's public key. |
 | Recipient anonymity | For the same sender, body and block count, an outsider cannot distinguish two sets of recipient keys. |
 | Recipient privacy | For the same sender, body and block count, even a recipient cannot distinguish two recipient sets that agree on the membership of every key it controls. |
-| Key binding | Each recipient commitment binds its block to the recipient's full public key. The message commitment and signature bind the message to the sender's full public key. Sharing only one component of a public key does not confer its identity. |
+| Key binding | Each recipient commitment binds its block to the recipient's full public key. The message commitment and signature bind the message to the sender's full public key. Neither binding proves possession of both corresponding secret keys. |
 | Multi-recipient consistency | Even for a malicious sender, all recipients who accept the same bytes agree on the sender, master secret and body. The sender may cause some recipients to reject. |
 
 Confidentiality assumes honestly generated recipient keys and secret recipient decryption keys. The sender's seed yields both the signing key and the decryption key. Disclosure of the seed therefore also exposes messages addressed to the sender.
@@ -55,7 +55,7 @@ Authenticity assumes an honest sender key. Consistency allows any well-formed ke
 ### 2.1 Assumptions
 
 - **ML-KEM-1024.** Assume IND-CCA security. Recipient anonymity and privacy additionally require anonymity under chosen-ciphertext attack, including when a recipient knows the wrapped secret. [CRYPTREC, §4] discusses the underlying anonymity and robustness assumptions.
-- **ML-DSA-87.** Assume strong unforgeability under chosen-message attack with strict verification and distinct contexts for the two operations. For detached signatures (§6.4), also assume exclusive ownership and message binding. Both properties rely on collision resistance of ML-DSA's internal SHAKE256 hashes [RFC9881, §9].
+- **ML-DSA-87.** Assume strong unforgeability under chosen-message attack with strict verification and distinct contexts for self-signatures, signcryption and detached signatures. For detached signatures (§6.4), also assume exclusive ownership and message binding. Both properties rely on collision resistance of ML-DSA's internal SHAKE256 hashes [RFC9881, §9].
 - **AES-256-GCM.** Assume confidentiality and ciphertext integrity, including authentication of associated data, for fresh secret keys. Agreement and recipient binding rely on the commitments in §5.4 and require neither GCM key commitment nor full commitment [RFC9771, §4.3].
 - **SHA-512 and HKDF.** Assume collision resistance of SHA-512 and pseudorandomness of HKDF-SHA-512 on secret inputs. Revealing `cm` must leave `k` and `a` jointly pseudorandom. Revealing `rcm_i` must leave `w_i` pseudorandom. With empty salt, this assumes HKDF-Extract produces pseudorandom output with a fixed HMAC key and the secret in the message input. The binding argument for both commitments is separate (§5.4).
 - **AES-256-CTR.** Assume AES-256 is a secure permutation and HKDF outputs for distinct segment indices are jointly pseudorandom. Rekeying every 1 MiB limits each segment key to 2^16 AES blocks. With independent uniform segment keys, the permutation-to-function switching term for at most 2^28 segments is bounded by `2^28 · (2^16)² / 2^129 = 2^−69` per message. This term accumulates across messages and excludes the cost of replacing the derived keys with uniform keys.
@@ -78,6 +78,7 @@ Authenticity assumes an honest sender key. Consistency allows any well-formed ke
 |---|---|---|
 | KEM | ML-KEM-1024 | [FIPS203] |
 | Signatures (message and detached) | ML-DSA-87, pure, default hedged mode | [FIPS204] |
+| Public key self-signature | ML-DSA-87, pure, deterministic mode | [FIPS204] |
 | AEAD (recipient blocks, signature, secret key at rest) | AES-256-GCM, 96-bit nonce, 128-bit tag | [SP800-38D] |
 | Stream cipher (payload) | AES-256-CTR with HKDF-SHA-512 rekeying every 1 MiB | [FIPS197], [SP800-38A], [RFC5869] |
 | Hash | SHA-512 | [FIPS180-4] |
@@ -87,7 +88,7 @@ Authenticity assumes an honest sender key. Consistency allows any well-formed ke
 | Text encoding of keys | URL-safe base64, unpadded | [RFC4648] §5 |
 | Randomness | The operating system's RBG | [SP800-90A] |
 
-Both signature operations use pure ML-DSA over an application-level digest with distinct contexts. Verification MUST follow final FIPS 204, including rejection of non-canonical hints.
+Message and detached signatures cover an application-level digest. The self-signature covers `pk` directly. Verification MUST follow final FIPS 204, including rejection of non-canonical hints.
 
 The fixed GCM nonce and initial CTR counter require a fresh key for each GCM encryption and each CTR segment (§7).
 
@@ -103,7 +104,7 @@ SEGMENT_SIZE = 2^20 bytes            ; 1 MiB
 ARGON2       = Argon2id v0x13, t=3, m=65536 KiB, p=4, 16-byte salt, 32-byte tag,
                no secret, empty associated data     ; RFC 9106 second recommended option
 
-P(purpose)   = PROTO ‖ " " ‖ purpose ; message and signature labels (version-bound)
+P(purpose)   = PROTO ‖ " " ‖ purpose ; message and detached signature labels (version-bound)
 K(purpose)   = NAME  ‖ " " ‖ purpose ; key labels (version-independent, §4)
 
 pkh(pk)      = SHA-512(pk)           ; pk = ek ‖ vk
@@ -137,7 +138,7 @@ Within each operation the prefix boundary is unambiguous. The remaining bytes of
 
 **AES-256-CTR.** For segment key `k_j`, keystream byte `t` within the segment is byte `t mod 16` of `AES(k_j, u128(⌊t/16⌋))`. The counter spans the full 128-bit block and starts at zero in each segment.
 
-**ML-DSA.** `ML-DSA-87.Sign(sk, M, ctx)` and `ML-DSA-87.Verify(vk, M, σ, ctx)` are FIPS 204 Algorithms 2 and 3.
+**ML-DSA.** `ML-DSA-87.Sign(sk, M, ctx)` and `ML-DSA-87.Verify(vk, M, σ, ctx)` are FIPS 204 Algorithms 2 and 3. `ML-DSA-87.SignDeterministic` uses the deterministic variant of Algorithm 2 with `rnd` set to 32 zero bytes.
 
 ### 3.2 Sizes
 
@@ -145,7 +146,8 @@ Within each operation the prefix boundary is unambiguous. The remaining bytes of
 |---|---|
 | ML-KEM-1024 encapsulation key / ciphertext / shared secret | 1568 / 1568 / 32 |
 | ML-DSA-87 public key / signature | 2592 / 4627 |
-| Public key | 4160 (5547 base64 characters) |
+| Public key identity `pk = ek ‖ vk` | 4160 |
+| Signed public key `pk ‖ σ_pk` | 8787 (11716 base64 characters) |
 | Encrypted secret key | 64 (86 base64 characters) |
 | Master secret `Z` | 32 |
 | Message commitment `cm` / recipient commitment `rcm_i` / digest `d` | 64 each |
@@ -158,7 +160,7 @@ Within each operation the prefix boundary is unambiguous. The remaining bytes of
 
 ## 4. Keys
 
-Protocol versions that use the same algorithm pair share keys. Changing either algorithm requires a new key format. Protocol labels separate messages and signatures across versions (§8).
+Protocol versions that use the same algorithm pair share keys and self-signatures. Changing either algorithm requires a new key format. Protocol labels separate messages and detached signatures across versions (§8).
 
 ### 4.1 Key generation
 
@@ -175,13 +177,29 @@ d ‖ z  = HKDF-SHA-512(IKM=seed, salt="", info=K("ml-kem-1024"), L=64)
 
 NIST permits storage and import of the individual algorithms' seeds and use of their internal key generation functions for this purpose [PQCFAQ]. Deriving both algorithms' inputs from one 32-byte seed via HKDF is a separate choice of this protocol. This document makes no FIPS compliance claim.
 
-### 4.2 Public key encoding and validation
+### 4.2 Public key self-signature, encoding and validation
 
-The public key encoding is exactly 5547 characters of unpadded URL-safe base64 [RFC4648, §5]. The encoding MUST be canonical, with zero unused bits in the final character. The only permitted file or stdin framing is the encoded key followed by an optional single LF. All other whitespace, including CRLF, is invalid.
+Exporters MUST sign the identity bytes directly using the deterministic variant of ML-DSA-87 and the keys derived in §4.1.
 
-A public key is **well-formed** if it decodes under these rules and `ek` passes the FIPS 203 §7.2 encapsulation-key check. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid.
+```
+pk        = ek ‖ vk
+σ_pk      = ML-DSA-87.SignDeterministic(sk, pk, ctx=K("self-sig"))
+signed_pk = pk ‖ σ_pk
+```
 
-Public keys are equal when their decoded `ek ‖ vk` values are byte-for-byte equal.
+The same seed always produces the same `signed_pk`. For an honestly generated, uncompromised signing key, the self-signature records the signing key holder's endorsement of `ek ‖ vk`. It does not establish possession of `dk` or derivation of both key pairs from a common seed.
+
+The public key encoding is the canonical unpadded URL-safe base64 encoding of `signed_pk` [RFC4648, §5], exactly 11716 characters. The only permitted file or stdin framing is the encoded key followed by an optional single LF. All other whitespace, including CRLF, is invalid.
+
+A public key is **well-formed** if it decodes under these rules into `ek ‖ vk ‖ σ_pk` with the lengths in §3.2, `ek` passes the FIPS 203 §7.2 encapsulation-key check and the self-signature verifies.
+
+```
+ML-DSA-87.Verify(vk, ek ‖ vk, σ_pk, ctx=K("self-sig"))
+```
+
+Verification cannot distinguish deterministic and hedged signatures [RFC9881, §9]. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid, even if another entry has the same identity.
+
+Public keys are equal when their `pk` values are byte-for-byte equal. Equality, duplicate detection, `pkh` and the identities returned by §6 all exclude `σ_pk`.
 
 ### 4.3 Secret key at rest
 
@@ -197,7 +215,7 @@ encrypted_secret_key = salt ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad="", seed) 
 
 Both encryption and decryption MUST normalize the passphrase to NFC using Unicode 18.0.0 [UAX15], reject an empty result and use its UTF-8 encoding as the Argon2id password. Code points unassigned in Unicode 18.0.0 retain their unassigned normalization properties. No other mapping, trimming or case folding applies.
 
-**Stored key.** Each encryption uses a fresh salt. GCM authentication failure rejects the key. The encoding is exactly 86 characters of unpadded URL-safe base64 under the canonical encoding and file framing rules of §4.2. Format 1 has no version marker. A later format MUST differ in encoded length or start with a character outside the URL-safe base64 alphabet.
+**Stored key.** Each encryption uses a fresh salt. GCM authentication failure rejects the key. The encoding is exactly 86 characters of unpadded URL-safe base64 under the canonical encoding and file framing rules of §4.2. Unused bits in the final character MUST be zero. Format 1 has no version marker. A later format MUST differ in encoded length or start with a character outside the URL-safe base64 alphabet.
 
 ## 5. Encrypted message format
 
@@ -339,15 +357,15 @@ Including `pkh(pk)` in the context binds both `ek` and `vk`. Distinct context la
 
 ## 7. Randomness
 
-The operating system's RBG supplies fresh randomness for each seed, Argon2id salt, `Z`, recipient permutation, ML-KEM encapsulation and ML-DSA `rnd`. An RBG failure or short read MUST fail the operation.
+The operating system's RBG supplies fresh randomness for each seed, Argon2id salt, `Z`, recipient permutation, ML-KEM encapsulation and ML-DSA `rnd` for message and detached signatures. Only public key self-signatures use deterministic signing (§4.2). An RBG failure or short read MUST fail the operation.
 
 Reusing `Z` with the same sender repeats `cm`, the CTR keystream at every shared segment index and the trailer GCM key and nonce, regardless of recipient list or body length. Any recipient holding `Z` can derive the keys again. Reusing an encapsulation for the same recipient repeats `rcm_i`, the wrapping key and the GCM nonce. Neither interrupted writes nor retries permit reuse.
 
 ## 8. Versioning
 
-The signed transcript covers the version byte. The `P` labels bind the message key schedule and signature contexts to v1. Detached signatures carry their version only in the context.
+The signed transcript covers the version byte. The `P` labels bind the message key schedule and the signcryption and detached signature contexts to v1. Detached signatures carry their version only in the context.
 
-Keys use version-independent `K` labels (§4). Accepting older versions exposes shared keys to those versions' weaknesses. The at-rest format (§4.3) has its own version.
+Key derivation and public key self-signatures use version-independent `K` labels (§4). Accepting older versions exposes shared keys to those versions' weaknesses. The at-rest format (§4.3) has its own version.
 
 ## 9. References
 
@@ -384,11 +402,14 @@ Each vector gives the operation's inputs and expected result, including rejectio
 | Operation | Inputs |
 |---|---|
 | Key generation | Seed |
+| Public key validation | Encoded signed public key |
 | Secret key at rest | Seed, passphrase bytes and Argon2id salt |
 | Encrypt | Sender seed, recipient keys in shuffled order, body, `Z`, ML-KEM input `m` per block and ML-DSA `rnd` |
 | Decrypt | Ordered receiver seeds, ordered acceptable sender keys and message bytes |
 | Sign | Signer seed, file and ML-DSA `rnd` |
 | Verify | Ordered acceptable signer keys, file and signature |
+
+Key generation vectors include `pk`, `σ_pk` and the encoded signed public key. Validation vectors cover missing and invalid self-signatures and changes to either key component. Encrypt vectors check that two entries with the same `pk` and different valid self-signatures are rejected as duplicate recipients.
 
 Encryption and detached signing vectors include each segment digest `h_j`, the final digest `d` and σ. Both cover input lengths of 0, `SEGMENT_SIZE − 1`, `SEGMENT_SIZE`, `SEGMENT_SIZE + 1` and `2·SEGMENT_SIZE` bytes. The two full segments of `X` in the last case are distinct.
 

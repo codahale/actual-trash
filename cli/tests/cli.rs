@@ -184,7 +184,11 @@ fn invalid_keys_identify_the_failing_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     keypair(dir);
-    fs::write(dir.join("bad.pub"), b"invalid").unwrap();
+    // Same identity as the first recipient, with a damaged self-signature.
+    let mut bad_key = fs::read(dir.join("pub")).unwrap();
+    let last = &mut bad_key[actual_trash::PublicKey::ENCODED_LEN - 1];
+    *last = if *last == b'A' { b'B' } else { b'A' };
+    fs::write(dir.join("bad.pub"), bad_key).unwrap();
     let bad = run(
         dir,
         &[ENCRYPT.as_slice(), &["-r", "bad.pub"]].concat(),
@@ -192,6 +196,7 @@ fn invalid_keys_identify_the_failing_path() {
         false,
     );
     assert_eq!(bad.stderr, b"actual-trash: \"bad.pub\": invalid key\n");
+    assert!(bad.stdout.is_empty());
 
     fs::write(dir.join("pw"), "different").unwrap();
     let bad = run(dir, &ENCRYPT, b"", false);

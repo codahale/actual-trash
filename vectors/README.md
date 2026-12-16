@@ -5,8 +5,11 @@ byte order, except for the ASCII passphrase and the two base64url key encodings.
 Lengths use big-endian u64. Files of length `n` have byte `i % 251` at each
 zero-based offset `i`.
 
-- `keys.txt` gives the seed and resulting public and encrypted keys. The
-  passphrase is already in NFC.
+- `keys.txt` gives the seed, identity `pk = ek ‖ vk`, deterministic
+  `self_signature`, encoded signed key `public` and encrypted key `stored`.
+  The passphrase is already in NFC. Both self-signatures sign `pk` directly
+  with context `actual-trash self-sig`. The deterministic signature uses
+  32 zero bytes for `rnd`. The `alternate_signature` uses bytes 00 through 1f.
 - `sign-<n>.txt` uses that seed, the indicated file length in decimal and the
   supplied ML-DSA randomness. Each vector includes all leaf hashes, the root
   digest and the full detached signature.
@@ -43,6 +46,22 @@ python3 vectors/generate.py --output /tmp/actual-trash-vectors
 `ciphertext-<n>.bin` and `message-<n>.bin` files. The latter are the exact
 input bytes for decryption. Each ML-KEM ciphertext is the first 1568 bytes
 of its 1680-byte block, starting at byte 67 of the message.
+
+## Public key validation
+
+Encode each input below as unpadded base64url. Offsets are zero-based
+and refer to the bytes before encoding.
+
+| Input | Expected result |
+|---|---|
+| `pk ‖ self_signature` | Accept as `pk` and reproduce `public` |
+| `pk ‖ alternate_signature` | Accept as the same identity and preserve the supplied signature |
+| `pk` alone | Reject |
+| `pk ‖ self_signature` with byte 1567, 1568 or 4160 XORed with 01, one at a time | Reject each |
+
+For the duplicate recipient test, use the seed from `keys.txt` as the sender,
+an empty body and both valid encodings as recipients. Encrypt must reject
+the duplicate identity.
 
 ## Verification and decryption
 

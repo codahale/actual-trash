@@ -55,12 +55,12 @@ def keypair(seed):
     return public, kem, private
 
 
-def sign(private, ctx, d, rnd):
+def sign(private, ctx, data, rnd):
     with TemporaryDirectory() as tmp:
         key = Path(tmp) / "key"
         key.write_bytes(private)
-        message = Path(tmp) / "digest"
-        message.write_bytes(d)
+        message = Path(tmp) / "message"
+        message.write_bytes(data)
         return ssl(
             "pkeyutl", "-sign", "-rawin", "-in", message, "-inkey", key,
             "-pkeyopt", "hexcontext-string:" + ctx.hex(),
@@ -108,7 +108,7 @@ def seal(key, aad, plain):
         lib.EVP_CIPHER_CTX_free(ctx)
 
 
-def stored_key(public):
+def keys(public, private):
     salt = bytes(range(16))
     password = "sample"
     key = ssl(
@@ -116,7 +116,11 @@ def stored_key(public):
         "-kdfopt", "hexsalt:" + salt.hex(), "-kdfopt", "lanes:4",
         "-kdfopt", "iter:3", "-kdfopt", "memcost:65536", "ARGON2ID",
     )
-    return dict(seed=SEED, salt=salt, passphrase=password, public=b64(public),
+    ctx = b"actual-trash self-sig"
+    signature = sign(private, ctx, public, bytes(32))
+    return dict(seed=SEED, salt=salt, passphrase=password, pk=public,
+                self_signature=signature, public=b64(public + signature),
+                alternate_signature=sign(private, ctx, public, bytes(range(32))),
                 stored=b64(salt + seal(key, b"", SEED)))
 
 
@@ -181,7 +185,7 @@ def generate(output):
     for seed in (bytes([1]) * 32, bytes([2]) * 32):
         pk, kem, _ = keypair(seed)
         recipients.append((seed, pk, kem))
-    save("keys.txt", stored_key(public))
+    save("keys.txt", keys(public, private))
     ct, _ = transcript(contents(SEGMENT + 33), {}, k=SEED)
     save("dem.txt", dict(k=SEED, k_0=segment_key(SEED, 0), k_1=segment_key(SEED, 1),
                          k_last=segment_key(SEED, 2**28 - 1), first=ct[:33],

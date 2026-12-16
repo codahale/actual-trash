@@ -91,7 +91,7 @@ mod tests {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
         let other = SecretKey::from_seed(&[42; 32]).unwrap().public_key();
-        let mixed = PublicKey::new(other.ek().clone(), pk.vk().clone());
+        let mixed = PublicKey::signed(other.ek().clone(), key.sk()).unwrap();
         let file = b"example".as_slice();
         let sig = key.sign(file).unwrap();
         assert!(verify(&[mixed], file, &sig).is_err());
