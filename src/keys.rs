@@ -240,12 +240,22 @@ impl Passphrase {
     /// Normalize the supplied text without trimming whitespace.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidPassphrase`] for empty text or an initial byte-order mark.
+    /// Returns [`Error::InvalidPassphrase`] for an initial byte-order mark or
+    /// a normalized UTF-8 length outside 1 to `u32::MAX` bytes.
     pub fn new(text: &str) -> Result<Self, Error> {
-        if text.is_empty() || text.starts_with('\u{feff}') {
+        if text.starts_with('\u{feff}') {
             return Err(Error::InvalidPassphrase);
         }
-        Ok(Self(Zeroizing::new(text.nfc().collect())))
+        let normalized = Zeroizing::new(text.nfc().collect::<String>());
+        Self::check_length(normalized.len())?;
+        Ok(Self(normalized))
+    }
+
+    fn check_length(bytes: usize) -> Result<(), Error> {
+        if !(1..=u32::MAX as usize).contains(&bytes) {
+            return Err(Error::InvalidPassphrase);
+        }
+        Ok(())
     }
 
     fn cipher(&self, salt: &[u8; 16]) -> Result<AesGcm, Error> {
@@ -281,6 +291,18 @@ mod tests {
 
         let unchanged = " A\u{a0}ﬁ\u{378} ";
         assert_eq!(Passphrase::new(unchanged).unwrap().0.as_str(), unchanged);
+    }
+
+    #[test]
+    fn passphrase_length_limits() {
+        assert!(matches!(Passphrase::new(""), Err(Error::InvalidPassphrase)));
+        assert!(Passphrase::new("a").is_ok());
+        assert!(Passphrase::check_length(u32::MAX as usize).is_ok());
+        #[cfg(target_pointer_width = "64")]
+        assert!(matches!(
+            Passphrase::check_length(u32::MAX as usize + 1),
+            Err(Error::InvalidPassphrase)
+        ));
     }
 
     #[test]
@@ -428,7 +450,6 @@ mod tests {
                 Err(Error::InvalidKey)
             ));
         }
-        assert!(Passphrase::new("").is_err());
         assert!(Passphrase::new("\u{feff}sample").is_err());
     }
 }

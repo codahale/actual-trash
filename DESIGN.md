@@ -209,7 +209,7 @@ ML-DSA-87.Verify(vk, ek ‖ vk, σ_pk, ctx=K("self-sig"))
 
 Verification cannot distinguish deterministic and hedged signatures [RFC9881, §9]. When re-encoding an imported public key, implementations MUST preserve the supplied `σ_pk`. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid, even if another entry has the same identity.
 
-Public keys are equal when their `pk` values are byte-for-byte equal. Equality, duplicate detection, `pkh` and the identities returned by §6 all exclude `σ_pk`.
+Public keys are equal when their `pk` values are byte-for-byte equal. Equality, duplicate detection and `pkh` exclude `σ_pk`. Decrypt and Verify may return a complete signed public key object. Only `ek ‖ vk` determines the identity it represents.
 
 ### 4.3 Secret key at rest
 
@@ -335,15 +335,19 @@ The sender key pair is derived from the seed (§4.1). Encrypt returns the messag
 
 Decrypt requires a message framed according to §5, at least one receiver identity and at least one acceptable sender. Each identity is the key pair derived from a supplied seed (§4.1). Every acceptable sender key MUST be well-formed (§4.2).
 
-The caller MUST supply a seekable input and keep its contents and length unchanged throughout decryption. Decrypt authenticates the message on the first pass and relies on the same ciphertext being available on the second. If the input changes between passes, decryption can succeed and return unauthenticated plaintext.
+The caller MUST supply a seekable input and keep its contents and length unchanged throughout decryption. For a stream, the message extends from the current position to the end of the supplied input. Decrypt authenticates the message on the first pass and relies on the same ciphertext being available on the second. If the input changes between passes, decryption can succeed and return unauthenticated plaintext.
 
 Among the matches defined in §5.3, the earliest block in wire order takes precedence, followed by identity order and then acceptable sender order in the supplied lists. Duplicate identities or acceptable keys have no effect.
 
 Decrypt MUST reject if there is no match or if Decap fails for the selected match. By §5.4 all matches give the same verification inputs. On success Decrypt returns `body = DEM(k, C)` (§5.2), the sender's public key `pk_S` and the matching identity's public key `pk_R`.
 
-Decrypt MUST authenticate the entire message before decrypting the payload `C`. Decrypt MUST NOT release plaintext, the claimed sender, the matching identity or the block position before acceptance. All rejections visible to a potential attacker MUST give the same opaque error.
+Decrypt MUST authenticate the entire message before decrypting the payload `C`. Decrypt MUST NOT release plaintext, the claimed sender, the matching identity or the block position before acceptance.
+
+All message rejections visible to a potential attacker MUST give the same opaque error. This includes malformed or truncated messages, empty key lists, missing matches and failed authentication. Implementations may report operational I/O failures separately, including read, seek, write and flush errors.
 
 ### 6.3 Sign(seed, file)
+
+Sign requires `|file| ≤ 2^64 − 1` bytes. The smaller `MAX_LENGTH` limit applies only to encrypted bodies.
 
 ```
 pk  = ek ‖ vk, re-derived from seed (§4.1)
@@ -357,7 +361,7 @@ FIPS 204 §5.4 permits hashing at the application level. The digest commits to t
 
 ### 6.4 Verify(acceptable signer public keys, file, signature)
 
-Verify requires a nonempty ordered list of well-formed public keys (§4.2) and a signature `σ` of exactly 4627 bytes. It returns the first key `pk = ek ‖ vk` for which the following holds, or rejects if none qualifies.
+Verify requires `|file| ≤ 2^64 − 1` bytes, a nonempty ordered list of well-formed public keys (§4.2) and a signature `σ` of exactly 4627 bytes. It returns the first key `pk = ek ‖ vk` for which the following holds, or rejects if none qualifies.
 
 ```
 ML-DSA-87.Verify(vk, Digest("", file), σ, P("detached-sig") ‖ pkh(pk))
@@ -417,12 +421,15 @@ Each vector gives the operation's inputs and expected result, including rejectio
 | Key generation | Seed |
 | Public key validation | Encoded signed public key |
 | Secret key at rest | Seed, passphrase bytes and Argon2id salt |
+| DEM | Payload key `k` and body |
 | Encrypt | Sender seed, recipient keys in shuffled order, body, `Z`, ML-KEM input `m` per block and ML-DSA `rnd` |
 | Decrypt | Ordered receiver seeds, ordered acceptable sender keys and message bytes |
 | Sign | Signer seed, file and ML-DSA `rnd` |
 | Verify | Ordered acceptable signer keys, file and signature |
 
 Key generation vectors include `pk`, `σ_pk` and the encoded signed public key. Validation vectors cover missing and invalid self-signatures and changes to either key component. Encrypt vectors check that two entries with the same `pk` and different valid self-signatures are rejected as duplicate recipients.
+
+The [standalone DEM vector](vectors/dem.txt) uses a body of `SEGMENT_SIZE + 33` bytes. It records the first two segment keys, the first 33 ciphertext bytes of each segment and the SHA-512 checksum of the complete ciphertext. It also gives the key for the last permitted segment index, `2^28 − 1`.
 
 Encryption and detached signing vectors include each segment digest `h_j`, the final digest `d` and σ. Both cover input lengths of 0, `SEGMENT_SIZE − 1`, `SEGMENT_SIZE`, `SEGMENT_SIZE + 1` and `2·SEGMENT_SIZE` bytes. The two full segments of `X` in the last case are distinct.
 

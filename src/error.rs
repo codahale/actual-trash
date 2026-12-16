@@ -9,7 +9,8 @@ pub enum Error {
     InvalidMessage,
     /// Encryption requires 1 to 1024 distinct recipient keys.
     InvalidRecipients,
-    /// The passphrase is empty or starts with a byte-order mark.
+    /// The passphrase starts with a byte-order mark or its normalized UTF-8
+    /// encoding is empty or exceeds `u32::MAX` bytes.
     InvalidPassphrase,
     /// The payload exceeds the supported length.
     InvalidLength,
