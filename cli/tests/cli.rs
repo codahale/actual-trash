@@ -198,6 +198,45 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
 }
 
 #[test]
+fn verify_reports_the_malformed_signature_before_opening_later_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let key = actual_trash::SecretKey::generate().unwrap();
+    fs::write(dir.join("pub"), key.public_key().encode()).unwrap();
+    let sig = key.sign(b"release".as_slice()).unwrap();
+    fs::write(dir.join("valid.sig"), sig).unwrap();
+    for size in [0, sig.len() - 1, sig.len() + 1] {
+        fs::write(dir.join("bad.sig"), vec![0; size]).unwrap();
+        let result = run(
+            dir,
+            &[
+                "verify",
+                "-s",
+                "pub",
+                "-S",
+                "valid.sig",
+                "-S",
+                "bad.sig",
+                "-S",
+                "missing.sig",
+                "--threshold",
+                "1",
+                "-o",
+                "out",
+                "missing.body",
+            ],
+            b"",
+            false,
+        );
+        assert_eq!(
+            result.stderr,
+            b"actual-trash: \"bad.sig\": expected a 4627-byte signature\n"
+        );
+        assert!(!dir.join("out").exists());
+    }
+}
+
+#[test]
 fn verify_publishes_only_the_verified_bytes_from_a_pipe() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

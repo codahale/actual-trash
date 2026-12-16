@@ -309,6 +309,12 @@ fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+fn read_signature(path: &Path) -> Result<[u8; SIGNATURE_SIZE]> {
+    read_bytes(path, SIGNATURE_SIZE)?
+        .try_into()
+        .map_err(|_| format!("{path:?}: expected a {SIGNATURE_SIZE}-byte signature").into())
+}
+
 fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
     paths
         .iter()
@@ -497,7 +503,7 @@ fn run(command: Command) -> Result<()> {
             let signers = read_public_keys(&signer)?;
             let signatures = signature
                 .iter()
-                .map(|path| read_bytes(path, SIGNATURE_SIZE))
+                .map(|path| read_signature(path))
                 .collect::<Result<Vec<_>>>()?;
             let body = open_input(&input)?;
             let matched = if let Some(output) = output {
