@@ -8,6 +8,8 @@ publish.workspace = true
 [[bin]]
 name = "actual-trash"
 path = "src/main.rs"
+# The binary and library share a rustdoc output path.
+doc = false
 
 [dependencies]
 actual-trash = { path = ".." }
