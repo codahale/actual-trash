@@ -41,7 +41,7 @@ impl Vector {
     pub fn sign(&self, key: &crate::SecretKey, ctx: &[u8]) -> [u8; crate::SIGNATURE_SIZE] {
         use verified_garbage::hashes::sha3::Shake256;
         let mut tr = [0; 64];
-        Shake256::digest(key.sk.verifying_key().as_bytes(), &mut tr);
+        Shake256::digest(key.sk().verifying_key().as_bytes(), &mut tr);
         let mut h = Shake256::new();
         h.update(&tr);
         h.update(&[0, ctx.len() as u8]);
@@ -49,7 +49,7 @@ impl Vector {
         h.update(&self.bytes::<64>("d"));
         let mut mu = [0; 64];
         h.finalize(&mut mu);
-        key.sk.sign_mu(&mu, &self.bytes("rnd")).unwrap()
+        key.sk().sign_mu(&mu, &self.bytes("rnd")).unwrap()
     }
 
     pub fn file(&self) -> Vec<u8> {

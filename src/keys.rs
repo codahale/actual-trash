@@ -25,6 +25,13 @@ fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
+fn hash_public_key(ek: &EncapsulationKey1024, vk: &VerifyingKey87) -> [u8; 64] {
+    let mut h = Sha512::default();
+    h.update(ek.as_bytes());
+    h.update(vk.as_bytes());
+    h.finalize()
+}
+
 /// A validated ML-KEM encapsulation key and ML-DSA verification key.
 #[derive(Clone, Debug)]
 pub struct PublicKey {
@@ -82,20 +89,17 @@ impl PublicKey {
     }
 
     pub(crate) fn hash(&self) -> &[u8; 64] {
-        self.hash.get_or_init(|| {
-            let mut h = Sha512::default();
-            h.update(self.ek.as_bytes());
-            h.update(self.vk.as_bytes());
-            h.finalize()
-        })
+        self.hash
+            .get_or_init(|| hash_public_key(&self.ek, &self.vk))
     }
 }
 
 /// A seed and the two private keys derived from it (§4.1).
 pub struct SecretKey {
     seed: Zeroizing<[u8; 32]>,
-    pub(crate) dk: DecapsulationKey1024,
-    pub(crate) sk: SigningKey87,
+    dk: DecapsulationKey1024,
+    sk: SigningKey87,
+    public_key_hash: OnceLock<[u8; 64]>,
 }
 
 impl SecretKey {
@@ -123,14 +127,29 @@ impl SecretKey {
             seed,
             dk: DecapsulationKey1024::from_seed(&kem).map_err(|_| Error::Cryptography)?,
             sk: SigningKey87::from_seed(&dsa).map_err(|_| Error::Cryptography)?,
+            public_key_hash: OnceLock::new(),
         })
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey::new(
-            self.dk.encapsulation_key().clone(),
-            self.sk.verifying_key().clone(),
-        )
+        PublicKey {
+            ek: self.dk.encapsulation_key().clone(),
+            vk: self.sk.verifying_key().clone(),
+            hash: self.public_key_hash.clone(),
+        }
+    }
+
+    pub(crate) fn dk(&self) -> &DecapsulationKey1024 {
+        &self.dk
+    }
+
+    pub(crate) fn sk(&self) -> &SigningKey87 {
+        &self.sk
+    }
+
+    pub(crate) fn public_key_hash(&self) -> &[u8; 64] {
+        self.public_key_hash
+            .get_or_init(|| hash_public_key(self.dk.encapsulation_key(), self.sk.verifying_key()))
     }
 
     /// Encrypt the seed in at-rest format 1, using a fresh salt.
@@ -243,6 +262,19 @@ mod tests {
         assert!(other.hash.get().is_none());
         assert_eq!(pk.encode(), encoded);
         assert_eq!(pk.clone().hash.get(), Some(hash));
+    }
+
+    #[test]
+    fn secret_key_caches_the_public_key_hash() {
+        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
+        let pk = key.public_key();
+        assert!(key.public_key_hash.get().is_none());
+        assert!(pk.hash.get().is_none());
+
+        let hash = key.public_key_hash();
+        assert_eq!(hash, pk.hash());
+        assert!(std::ptr::eq(hash, key.public_key_hash()));
+        assert_eq!(key.public_key().hash.get(), Some(hash));
     }
 
     #[test]

@@ -7,11 +7,11 @@ use crate::{Error, PublicKey, SecretKey, digest::digest};
 
 pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
-fn context(pk: &PublicKey) -> [u8; 92] {
+fn context(pk_hash: &[u8; 64]) -> [u8; 92] {
     let label = b"actual-trash-v1 detached-sig";
     let mut ctx = [0; 92];
     ctx[..label.len()].copy_from_slice(label);
-    ctx[label.len()..].copy_from_slice(pk.hash());
+    ctx[label.len()..].copy_from_slice(pk_hash);
     ctx
 }
 
@@ -19,8 +19,8 @@ impl SecretKey {
     /// Sign the complete file with hedged ML-DSA-87.
     pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
         let d = digest(b"", file)?;
-        self.sk
-            .sign(&d, &context(&self.public_key()))
+        self.sk()
+            .sign(&d, &context(self.public_key_hash()))
             .map_err(|err| match err {
                 MlDsaError::Randomness => Error::Randomness,
                 _ => Error::Cryptography,
@@ -41,7 +41,7 @@ pub fn verify<'a>(
     let d = digest(b"", file)?;
     signers
         .iter()
-        .find(|pk| pk.vk().verify(&d, &context(pk), signature).is_ok())
+        .find(|pk| pk.vk().verify(&d, &context(pk.hash()), signature).is_ok())
         .ok_or(Error::InvalidSignature)
 }
 
@@ -54,7 +54,7 @@ mod tests {
     fn detached_vectors() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
-        let ctx = context(&pk);
+        let ctx = context(key.public_key_hash());
         let other = SecretKey::from_seed(&ENCRYPTION[0].bytes("recipient_0")).unwrap();
         let signers = [other.public_key(), pk.clone(), pk.clone()];
         for vector in SIGNATURES {
@@ -85,7 +85,7 @@ mod tests {
         let sig = key.sign(file).unwrap();
         assert!(verify(&[mixed], file, &sig).is_err());
         let d = digest(b"", file).unwrap();
-        let sig = key.sk.sign(&d, b"actual-trash-v1 signcryption").unwrap();
+        let sig = key.sk().sign(&d, b"actual-trash-v1 signcryption").unwrap();
         assert!(verify(&[pk], file, &sig).is_err());
     }
 }

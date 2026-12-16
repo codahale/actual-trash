@@ -37,10 +37,10 @@ pub struct Identities {
 
 type RecipientInfo = [u8; RECIPIENT.len() + 64];
 
-fn recipient_info(pk: &PublicKey) -> RecipientInfo {
+fn recipient_info(pk_hash: &[u8; 64]) -> RecipientInfo {
     let mut info = [0; RECIPIENT.len() + 64];
     info[..RECIPIENT.len()].copy_from_slice(RECIPIENT);
-    info[RECIPIENT.len()..].copy_from_slice(pk.hash());
+    info[RECIPIENT.len()..].copy_from_slice(pk_hash);
     info
 }
 
@@ -60,14 +60,14 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive(z: &[u8; 32], sender: &PublicKey) -> Self {
-        Self::expand(&Hkdf::new(None, z), sender)
+    fn derive(z: &[u8; 32], sender_hash: &[u8; 64]) -> Self {
+        Self::expand(&Hkdf::new(None, z), sender_hash)
     }
 
-    fn expand(hkdf: &Hkdf<Sha512>, sender: &PublicKey) -> Self {
+    fn expand(hkdf: &Hkdf<Sha512>, sender_hash: &[u8; 64]) -> Self {
         let mut info = [0; MESSAGE.len() + 64];
         info[..MESSAGE.len()].copy_from_slice(MESSAGE);
-        info[MESSAGE.len()..].copy_from_slice(sender.hash());
+        info[MESSAGE.len()..].copy_from_slice(sender_hash);
         let mut material = Zeroizing::new([0; 128]);
         hkdf.expand(&info, &mut *material).unwrap();
         Self {
@@ -116,7 +116,7 @@ fn write_block(
     ss: &[u8; 32],
     ct: &[u8; CT],
 ) -> Result<(), Error> {
-    let keys = recipient_keys(ss, &recipient_info(pk));
+    let keys = recipient_keys(ss, &recipient_info(pk.hash()));
     let (rcm, w) = keys.split_at(64);
     let aad = wrap_aad(cm, rcm);
     let mut wrapped = Zeroizing::new(*z);
@@ -143,7 +143,7 @@ pub fn encrypt(
     let recipients = shuffled(recipients)?;
     let mut z = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = MessageKeys::derive(&z, &sender.public_key());
+    let keys = MessageKeys::derive(&z, sender.public_key_hash());
     let mut header = vec![0; FIXED + BLOCK * recipients.len()];
     header[0] = 1;
     header[1..3].copy_from_slice(&(recipients.len() as u16).to_be_bytes());
@@ -180,7 +180,7 @@ pub fn encrypt(
     // One excess byte is enough for the DEM to reject an oversized body.
     let body = body.take(MAX_LENGTH + 1);
     let d = transcript(&header, body, Some(&dem), &mut output)?;
-    let mut sig = Zeroizing::new(sender.sk.sign(&d, CONTEXT).map_err(|err| match err {
+    let mut sig = Zeroizing::new(sender.sk().sign(&d, CONTEXT).map_err(|err| match err {
         MlDsaError::Randomness => Error::Randomness,
         _ => Error::Cryptography,
     })?);
@@ -215,7 +215,7 @@ fn find_match(
     let cm = &header[3..FIXED];
     let recipient_infos: Vec<_> = identities
         .iter()
-        .map(|key| recipient_info(&key.public_key()))
+        .map(|key| recipient_info(key.public_key_hash()))
         .collect();
     for block in header[FIXED..].as_chunks::<BLOCK>().0 {
         let (ct, rest) = block.split_first_chunk::<CT>().unwrap();
@@ -223,7 +223,7 @@ fn find_match(
         for (receiver, info) in identities.iter().zip(&recipient_infos) {
             let ss = Zeroizing::new(
                 receiver
-                    .dk
+                    .dk()
                     .decapsulate(ct)
                     .map_err(|_| Error::InvalidMessage)?,
             );
@@ -247,7 +247,7 @@ fn find_match(
             }
             let hkdf = Hkdf::new(None, &*z);
             for sender in senders {
-                let message = MessageKeys::expand(&hkdf, sender);
+                let message = MessageKeys::expand(&hkdf, sender.hash());
                 if bool::from(message.commitment.ct_eq(cm)) {
                     return Ok((
                         Identities {
@@ -358,7 +358,7 @@ mod tests {
             let key = |id| SecretKey::from_seed(&[id; 32]).unwrap();
             let sender = key(0).public_key();
             let z = [42; 32];
-            let message = MessageKeys::derive(&z, &sender);
+            let message = MessageKeys::derive(&z, sender.hash());
             // Construct the blocks in the generated order, bypassing encrypt's shuffle.
             let mut header = vec![1, 0, wire.len() as u8];
             header.extend_from_slice(&message.commitment);
@@ -431,7 +431,7 @@ mod tests {
         for v in ENCRYPTION {
             let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
             let z = v.bytes("z");
-            let keys = MessageKeys::derive(&z, &sender.public_key());
+            let keys = MessageKeys::derive(&z, sender.public_key_hash());
             assert_eq!(keys.commitment, v.bytes("cm"));
             assert_eq!(*keys.payload_key, v.bytes("k"));
             assert_eq!(*keys.trailer_key, v.bytes("a"));
@@ -446,7 +446,7 @@ mod tests {
                     .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                     .unwrap();
                 assert_eq!(ss, v.bytes(&format!("ss_{i}")));
-                let wrapping = recipient_keys(&ss, &recipient_info(&pk));
+                let wrapping = recipient_keys(&ss, &recipient_info(pk.hash()));
                 assert_eq!(wrapping[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(wrapping[64..], v.bytes::<32>(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
