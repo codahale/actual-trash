@@ -12,6 +12,14 @@ cargo test --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
+The workspace builds and tests both the library and the CLI by default.
+To install the `actual-trash` command from the `actual-trash-cli` package, run
+`cargo install --locked --path cli`.
+
+For the library alone, run `cargo build --locked -p actual-trash` or point a
+Cargo path dependency at the repository root. Library users do not pull in
+`clap`, `rpassword`, or `tempfile`.
+
 ## Keys
 
 ```sh

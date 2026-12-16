@@ -7,15 +7,24 @@ name = "actual-trash"
 version = "0.1.0"
 dependencies = [
  "base64",
- "clap",
  "getrandom",
  "proptest",
  "rayon",
- "rpassword",
  "subtle",
  "tempfile",
  "unicode-normalization",
  "verified-garbage",
+ "zeroize",
+]
+
+[[package]]
+name = "actual-trash-cli"
+version = "0.1.0"
+dependencies = [
+ "actual-trash",
+ "clap",
+ "rpassword",
+ "tempfile",
  "zeroize",
 ]
 

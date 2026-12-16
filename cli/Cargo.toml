@@ -1,0 +1,17 @@
+[package]
+name = "actual-trash-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "actual-trash"
+path = "src/main.rs"
+
+[dependencies]
+actual-trash = { path = ".." }
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+tempfile.workspace = true
+zeroize.workspace = true

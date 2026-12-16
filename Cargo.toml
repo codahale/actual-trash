@@ -1,24 +1,36 @@
-[package]
-name = "actual-trash"
+[workspace]
+members = ["cli"]
+default-members = [".", "cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[workspace.dependencies]
+tempfile = "3"
+zeroize = "1"
+
+[package]
+name = "actual-trash"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
 [dependencies]
 base64 = "0.22"
-clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 rayon = "1"
-rpassword = "7"
 subtle = "2"
-tempfile = "3"
 unicode-normalization = "=0.1.26"
 verified-garbage = "=0.1.1"
-zeroize = "1"
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile.workspace = true
 
 [[bench]]
 name = "protocol"

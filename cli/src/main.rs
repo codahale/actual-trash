@@ -18,6 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
 #[command(
+    name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash v1 (experimental)",
     after_help = "Use - for stdin or stdout."
