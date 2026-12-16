@@ -127,6 +127,27 @@ fn commands_files_pipes_and_atomic_outputs() {
 }
 
 #[test]
+fn existing_outputs_are_rejected_before_opening_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("out"), b"keep").unwrap();
+    for args in [
+        ["keygen", "--passphrase-file", "missing"].as_slice(),
+        &["public-key", "-i", "key", "--passphrase-file", "missing"],
+        &ENCRYPT,
+        &DECRYPT,
+        &["sign", "-i", "key", "--passphrase-file", "missing"],
+    ] {
+        let result = run(dir, &[args, &["-o", "out"]].concat(), b"", false);
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("\"out\""),
+            "{args:?}"
+        );
+    }
+    assert_eq!(fs::read(dir.join("out")).unwrap(), b"keep");
+}
+
+#[test]
 fn filesystem_errors_identify_the_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

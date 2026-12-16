@@ -166,6 +166,20 @@ struct Output {
 }
 
 impl Output {
+    // Fail before prompting for a passphrase or processing input. Publication
+    // still uses persist_noclobber in case the path appears after this check.
+    fn check(&self) -> io::Result<()> {
+        let path = &self.output;
+        if path == Path::new("-") {
+            return Ok(());
+        }
+        match path.symlink_metadata() {
+            Ok(_) => Err(file_error(path, io::ErrorKind::AlreadyExists.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(file_error(path, e)),
+        }
+    }
+
     fn write<T>(&self, f: impl FnOnce(&mut dyn Write) -> Result<T>) -> Result<T> {
         if self.output == Path::new("-") {
             let mut out = io::stdout().lock();
@@ -327,6 +341,14 @@ fn run(command: Command) -> Result<()> {
     {
         return Err(STDIN_CONFLICT.into());
     }
+    match &command {
+        Command::Keygen { output, .. }
+        | Command::PublicKey { output, .. }
+        | Command::Encrypt { output, .. }
+        | Command::Decrypt { output, .. }
+        | Command::Sign { output, .. } => output.check()?,
+        Command::Verify { .. } => {}
+    }
     let mut inputs = Inputs::default();
     match command {
         Command::Keygen { password, output } => {
@@ -438,4 +460,20 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn output_created_after_check_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Output {
+        output: dir.path().join("out"),
+    };
+    output.check().unwrap();
+    let result = output.write(|out| {
+        out.write_all(b"new")?;
+        std::fs::write(&output.output, b"keep")?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&output.output).unwrap(), b"keep");
 }
