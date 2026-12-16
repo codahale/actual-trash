@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::HashMap,
     error::Error,
     fmt::{self, Display},
     fs::File,
@@ -10,7 +11,7 @@ use std::{
     process::ExitCode,
 };
 
-use actual_trash::{Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey};
+use actual_trash::{MAX_RECIPIENTS, Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey};
 use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -326,6 +327,24 @@ fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
         .collect()
 }
 
+fn read_recipients(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
+    if paths.len() > MAX_RECIPIENTS {
+        return Err(format!("at most {MAX_RECIPIENTS} recipients are allowed").into());
+    }
+    let keys = read_public_keys(paths)?;
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "PublicKey only mutates its digest cache"
+    )]
+    let mut seen = HashMap::new();
+    for (key, path) in keys.iter().zip(paths) {
+        if let Some(first) = seen.insert(key, path) {
+            return Err(format!("{path:?} duplicates recipient {first:?}").into());
+        }
+    }
+    Ok(keys)
+}
+
 fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<SecretKey> {
     SecretKey::decrypt(encoded, passphrase).map_err(|e| format!("{path:?}: {e}").into())
 }
@@ -469,7 +488,7 @@ fn run(command: Command) -> Result<()> {
             output,
             input,
         } => {
-            let recipients = read_public_keys(&recipient)?;
+            let recipients = read_recipients(&recipient)?;
             let body = open_input(&input)?;
             let sk = signer.unlock()?;
             output.write(|out| Ok(actual_trash::encrypt(&sk, &recipients, body, out)?))

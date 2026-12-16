@@ -341,6 +341,37 @@ fn invalid_keys_identify_the_failing_path() {
 }
 
 #[test]
+fn duplicate_recipients_name_both_files_before_unlocking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let pk = actual_trash::SecretKey::generate()
+        .unwrap()
+        .public_key()
+        .encode();
+    fs::write(dir.join("bob.pub"), &pk).unwrap();
+    fs::write(dir.join("robert.pub"), format!("{pk}\n")).unwrap();
+    let bad = run(
+        dir,
+        &[
+            "encrypt",
+            "-i",
+            "missing.key",
+            "-r",
+            "bob.pub",
+            "-r",
+            "robert.pub",
+        ],
+        b"",
+        false,
+    );
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: \"robert.pub\" duplicates recipient \"bob.pub\"\n"
+    );
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
 fn all_secret_key_files_are_read_before_the_passphrase() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
