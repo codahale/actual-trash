@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    ops::Range,
     str::FromStr,
     sync::{Arc, OnceLock},
 };
@@ -20,7 +21,11 @@ use crate::{Error, SIGNATURE_SIZE};
 const IDENTITY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
 const PUBLIC_KEY_SIZE: usize = IDENTITY_SIZE + SIGNATURE_SIZE;
 const SELF_SIG_CONTEXT: &[u8] = b"actual-trash self-sig";
-const STORED_KEY_SIZE: usize = 16 + 32 + 16; // Salt, encrypted seed, tag.
+
+const SALT: Range<usize> = 0..16;
+const ENCRYPTED_SEED: Range<usize> = SALT.end..SALT.end + 32;
+const SEED_TAG: Range<usize> = ENCRYPTED_SEED.end..ENCRYPTED_SEED.end + AesGcm::TAG_SIZE;
+const STORED_KEY_SIZE: usize = SEED_TAG.end;
 
 fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     let encoded = encoded.strip_suffix(b"\n").unwrap_or(encoded);
@@ -239,12 +244,12 @@ impl SecretKey {
     fn encrypt_with_salt(&self, passphrase: &Passphrase, salt: &[u8; 16]) -> Result<String, Error> {
         let cipher = passphrase.cipher(salt)?;
         let mut bytes = Zeroizing::new([0; STORED_KEY_SIZE]);
-        bytes[..16].copy_from_slice(salt);
-        bytes[16..48].copy_from_slice(&*self.seed);
+        bytes[SALT].copy_from_slice(salt);
+        bytes[ENCRYPTED_SEED].copy_from_slice(&*self.seed);
         let tag = cipher
-            .encrypt_in_place(&[0; 12], b"", &mut bytes[16..48])
+            .encrypt_in_place(&[0; 12], b"", &mut bytes[ENCRYPTED_SEED])
             .map_err(|_| Error::Cryptography)?;
-        bytes[48..].copy_from_slice(&tag);
+        bytes[SEED_TAG].copy_from_slice(&tag);
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
     }
 
@@ -256,11 +261,12 @@ impl SecretKey {
     /// derivation or self-signing fails.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
-        let cipher = passphrase.cipher(bytes[..16].try_into().unwrap())?;
+        let cipher = passphrase.cipher(bytes[SALT].try_into().unwrap())?;
         let mut seed = Zeroizing::new([0; 32]);
-        seed.copy_from_slice(&bytes[16..48]);
+        seed.copy_from_slice(&bytes[ENCRYPTED_SEED]);
+        let tag = bytes[SEED_TAG].try_into().unwrap();
         cipher
-            .decrypt_in_place(&[0; 12], b"", &mut *seed, bytes[48..].try_into().unwrap())
+            .decrypt_in_place(&[0; 12], b"", &mut *seed, tag)
             .map_err(|_| Error::InvalidKey)?;
         Self::expand(seed)
     }

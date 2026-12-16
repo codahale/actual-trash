@@ -1,13 +1,11 @@
 //! Multi-recipient signcryption (§5–6).
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 
 use rayon::prelude::*;
 use subtle::ConstantTimeEq;
 use verified_garbage::{
-    aead::aes_gcm::AesGcm,
-    error::{MlDsaError, MlKemError},
-    hashes::sha512::Sha512,
-    kdf::hkdf::Hkdf,
+    aead::aes_gcm::AesGcm, error::MlKemError, hashes::sha512::Sha512, kdf::hkdf::Hkdf,
     mlkem1024::EncapsulationKey1024,
 };
 use zeroize::Zeroizing;
@@ -18,14 +16,27 @@ use crate::{
     digest::{batches, digest, transcript},
 };
 
-const CT: usize = EncapsulationKey1024::CIPHERTEXT_SIZE;
-const BLOCK: usize = CT + 64 + 32 + 16;
-const FIXED: usize = 1 + 2 + 64;
-const TRAILER: usize = SIGNATURE_SIZE + 16;
+// Fixed header and per-recipient block fields (§5).
+const VERSION: u8 = 1;
+const COUNT: Range<usize> = 1..1 + size_of::<u16>();
+const MESSAGE_COMMITMENT: Range<usize> = COUNT.end..COUNT.end + 64;
+const FIXED: usize = MESSAGE_COMMITMENT.end;
+
+const CIPHERTEXT: Range<usize> = 0..EncapsulationKey1024::CIPHERTEXT_SIZE;
+const RECIPIENT_COMMITMENT: Range<usize> = CIPHERTEXT.end..CIPHERTEXT.end + 64;
+const WRAPPED_SECRET: Range<usize> = RECIPIENT_COMMITMENT.end..RECIPIENT_COMMITMENT.end + 32;
+const WRAP_TAG: Range<usize> = WRAPPED_SECRET.end..WRAPPED_SECRET.end + AesGcm::TAG_SIZE;
+const BLOCK: usize = WRAP_TAG.end;
+const TRAILER: usize = SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+
 const MESSAGE: &[u8] = b"actual-trash-v1 message";
 const RECIPIENT: &[u8] = b"actual-trash-v1 recipient";
 const CONTEXT: &[u8] = b"actual-trash-v1 signcryption";
 const NONCE: &[u8; 12] = &[0; 12];
+
+const fn header_len(count: usize) -> usize {
+    FIXED + count * BLOCK
+}
 
 /// The authenticated sender and the first matching recipient in wire order.
 #[derive(Debug, PartialEq, Eq)]
@@ -126,7 +137,7 @@ fn write_block(
     pk: &PublicKey,
     z: &[u8; 32],
     ss: &[u8; 32],
-    ct: &[u8; CT],
+    ct: &[u8; EncapsulationKey1024::CIPHERTEXT_SIZE],
 ) -> Result<(), Error> {
     let keys = RecipientKeys::derive(ss, &recipient_info(pk.hash()));
     let aad = wrap_aad(cm, &*keys.commitment);
@@ -135,12 +146,10 @@ fn write_block(
         .unwrap()
         .encrypt_in_place(NONCE, &aad, &mut *wrapped)
         .map_err(|_| Error::Cryptography)?;
-    let (ciphertext, rest) = block.split_at_mut(CT);
-    let (commitment, wrap) = rest.split_at_mut(64);
-    ciphertext.copy_from_slice(ct);
-    commitment.copy_from_slice(&*keys.commitment);
-    wrap[..32].copy_from_slice(&*wrapped);
-    wrap[32..].copy_from_slice(&tag);
+    block[CIPHERTEXT].copy_from_slice(ct);
+    block[RECIPIENT_COMMITMENT].copy_from_slice(&*keys.commitment);
+    block[WRAPPED_SECRET].copy_from_slice(&*wrapped);
+    block[WRAP_TAG].copy_from_slice(&tag);
     Ok(())
 }
 
@@ -161,10 +170,10 @@ pub fn encrypt(
     let mut z = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
     let keys = MessageKeys::derive(&z, sender.public_key_hash());
-    let mut header = vec![0; FIXED + BLOCK * recipients.len()];
-    header[0] = 1;
-    header[1..3].copy_from_slice(&(recipients.len() as u16).to_be_bytes());
-    header[3..FIXED].copy_from_slice(&keys.commitment);
+    let mut header = vec![0; header_len(recipients.len())];
+    header[0] = VERSION;
+    header[COUNT].copy_from_slice(&(recipients.len() as u16).to_be_bytes());
+    header[MESSAGE_COMMITMENT].copy_from_slice(&keys.commitment);
 
     // Assign slots in shuffled order. Splitting below 16 recipients costs
     // more than it saves, and a single worker never needs to split.
@@ -197,10 +206,7 @@ pub fn encrypt(
     // One excess byte is enough for the DEM to reject an oversized body.
     let body = body.take(MAX_PAYLOAD_LEN + 1);
     let d = transcript(&header, body, Some(&dem), &mut output)?;
-    let mut sig = Zeroizing::new(sender.sk().sign(&d, CONTEXT).map_err(|err| match err {
-        MlDsaError::Randomness => Error::Randomness,
-        _ => Error::Cryptography,
-    })?);
+    let mut sig = Zeroizing::new(sender.sign_digest(&d, CONTEXT)?);
     let tag = AesGcm::new(&*keys.trailer_key)
         .unwrap()
         .encrypt_in_place(NONCE, &d, &mut *sig)
@@ -212,15 +218,15 @@ pub fn encrypt(
 }
 
 fn read_header(input: &mut impl Read) -> Result<Vec<u8>, Error> {
-    let mut prefix = [0; 3];
+    let mut prefix = [0; COUNT.end];
     input.read_exact(&mut prefix)?;
-    let count = u16::from_be_bytes([prefix[1], prefix[2]]) as usize;
-    if prefix[0] != 1 || !(1..=MAX_RECIPIENTS).contains(&count) {
+    let count = u16::from_be_bytes(prefix[COUNT].try_into().unwrap()) as usize;
+    if prefix[0] != VERSION || !(1..=MAX_RECIPIENTS).contains(&count) {
         return Err(Error::InvalidMessage);
     }
-    let mut header = vec![0; FIXED + count * BLOCK];
-    header[..3].copy_from_slice(&prefix);
-    input.read_exact(&mut header[3..])?;
+    let mut header = vec![0; header_len(count)];
+    header[..prefix.len()].copy_from_slice(&prefix);
+    input.read_exact(&mut header[prefix.len()..])?;
     Ok(header)
 }
 
@@ -230,8 +236,8 @@ fn unwrap_secret(
     receiver: &SecretKey,
     info: &RecipientInfo,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, Error> {
-    let (ct, rest) = block.split_first_chunk::<CT>().unwrap();
-    let (rcm, wrapped) = rest.split_at(64);
+    let ct = block[CIPHERTEXT].try_into().unwrap();
+    let rcm = &block[RECIPIENT_COMMITMENT];
     let ss = Zeroizing::new(
         receiver
             .dk()
@@ -243,14 +249,14 @@ fn unwrap_secret(
         return Ok(None);
     }
     let mut z = Zeroizing::new([0; 32]);
-    z.copy_from_slice(&wrapped[..32]);
+    z.copy_from_slice(&block[WRAPPED_SECRET]);
     if AesGcm::new(&*keys.wrapping_key)
         .unwrap()
         .decrypt_in_place(
             NONCE,
             &wrap_aad(cm, rcm),
             &mut *z,
-            wrapped[32..].try_into().unwrap(),
+            block[WRAP_TAG].try_into().unwrap(),
         )
         .is_err()
     {
@@ -264,7 +270,7 @@ fn find_match(
     identities: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<(Identities, MessageKeys), Error> {
-    let cm = &header[3..FIXED];
+    let cm = &header[MESSAGE_COMMITMENT];
     let recipient_infos: Vec<_> = identities
         .iter()
         .map(|key| recipient_info(key.public_key_hash()))
@@ -594,7 +600,7 @@ mod tests {
         let vector = &ENCRYPTION[0];
         let receiver = SecretKey::from_seed(&vector.bytes("recipient_0")).unwrap();
         let sender = SecretKey::from_seed(&vector.bytes("sender")).unwrap();
-        let mut message = vector.bytes::<{ FIXED + 2 * BLOCK }>("header").to_vec();
+        let mut message = vector.bytes::<{ header_len(2) }>("header").to_vec();
         let trailer = REJECT.bytes::<TRAILER>("trailer");
         message.extend_from_slice(&trailer);
         // Confirm that only the ML-DSA context is wrong.
@@ -643,11 +649,14 @@ mod tests {
                 assert_eq!(*wrapping.wrapping_key, v.bytes(&format!("w_{i}")));
                 let mut block = [0; BLOCK];
                 write_block(&mut block, &keys.commitment, &pk, &z, &ss, &ct).unwrap();
-                assert_eq!(block[BLOCK - 48..], v.bytes::<48>(&format!("wrapped_{i}")));
+                assert_eq!(
+                    block[WRAPPED_SECRET.start..],
+                    v.bytes::<48>(&format!("wrapped_{i}"))
+                );
                 header.extend_from_slice(&block);
                 identities.push(receiver);
             }
-            assert_eq!(header, v.bytes::<{ FIXED + 2 * BLOCK }>("header"));
+            assert_eq!(header, v.bytes::<{ header_len(2) }>("header"));
             let file = v.file();
             let dem = Dem::new(&keys.payload_key);
             let mut ciphertext = Vec::new();

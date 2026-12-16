@@ -3,6 +3,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    sync::LazyLock,
     thread,
 };
 
@@ -57,7 +58,7 @@ fn subcommand_help_includes_examples_and_stream_defaults() {
 }
 
 #[test]
-fn commands_files_pipes_and_atomic_outputs() {
+fn generated_keys_and_multiple_recipients_round_trip_through_files() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("pw"), "cafe\u{301}\r\nignored\n").unwrap();
@@ -110,30 +111,16 @@ fn commands_files_pipes_and_atomic_outputs() {
         "alice.pub",
         "message",
     ];
-    fs::write(dir.join("message"), &enc.stdout).unwrap();
+    fs::write(dir.join("message"), enc.stdout).unwrap();
     let recovered = run(dir, &decrypt, b"", true);
     assert_eq!(recovered.stdout, body);
+    assert_eq!(
+        recovered.stderr,
+        b"Authenticated \"alice.pub\" for \"bob\"\n"
+    );
     let quiet = run(dir, &[decrypt.as_slice(), &["-q"]].concat(), b"", true);
     assert!(quiet.stderr.is_empty());
     assert_eq!(quiet.stdout, body);
-    let check = [decrypt.as_slice(), &["--check"]].concat();
-    let checked = run(dir, &check, b"", true);
-    assert!(checked.stdout.is_empty());
-    let quiet_check = [check.as_slice(), &["--quiet"]].concat();
-    let quiet = run(dir, &quiet_check, b"", true);
-    assert!(quiet.stderr.is_empty() && quiet.stdout.is_empty());
-    assert_eq!(
-        checked.stderr,
-        b"Authenticated \"alice.pub\" for \"bob\"\nPayload: 11 bytes\n"
-    );
-    run(
-        dir,
-        &[check.as_slice(), &["-o", "out"]].concat(),
-        b"",
-        false,
-    );
-    assert!(!dir.join("out").exists());
-    assert!(String::from_utf8_lossy(&recovered.stderr).contains("alice.pub"));
     let mut file_args = decrypt.to_vec();
     file_args.extend(["-i", "alice", "-s", "bob.pub", "-o", "out"]);
     run(dir, &file_args, b"", true);
@@ -142,39 +129,75 @@ fn commands_files_pipes_and_atomic_outputs() {
     let exists = run(dir, &file_args, b"", false);
     assert!(String::from_utf8_lossy(&exists.stderr).contains("\"out\""));
     assert_eq!(fs::read(dir.join("out")).unwrap(), b"keep");
+}
 
-    let mut invalid = enc.stdout;
-    *invalid.last_mut().unwrap() ^= 1;
-    fs::write(dir.join("message"), &invalid).unwrap();
-    let rejected = run(dir, &decrypt, b"", false);
-    assert!(rejected.stdout.is_empty());
-    assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
-    let checked = run(dir, &check, b"", false);
-    assert_eq!(run(dir, &quiet_check, b"", false).stderr, rejected.stderr);
+#[test]
+fn check_reports_authenticated_size_without_writing_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let enc = run(dir, &ENCRYPT, b"contents\0\xff\n", true);
+    fs::write(dir.join("message"), enc.stdout).unwrap();
+    let check = [DECRYPT.as_slice(), &["message", "--check"]].concat();
+    let checked = run(dir, &check, b"", true);
     assert!(checked.stdout.is_empty());
-    assert_eq!(checked.stderr, rejected.stderr);
-    let mut with_output = decrypt.to_vec();
-    with_output.extend(["-o", "rejected"]);
-    run(dir, &with_output, b"", false);
-    assert!(!dir.join("rejected").exists());
-
+    let quiet_check = [check.as_slice(), &["--quiet"]].concat();
+    let quiet = run(dir, &quiet_check, b"", true);
+    assert!(quiet.stderr.is_empty() && quiet.stdout.is_empty());
+    assert_eq!(
+        checked.stderr,
+        b"Authenticated \"pub\" for \"key\"\nPayload: 11 bytes\n"
+    );
     run(
         dir,
-        &[
-            "sign",
-            "-i",
-            "alice",
-            "--passphrase-file",
-            "pw",
-            "-o",
-            "sig",
-        ],
+        &[check.as_slice(), &["-o", "out"]].concat(),
+        b"",
+        false,
+    );
+    assert!(!dir.join("out").exists());
+}
+
+#[test]
+fn rejected_messages_produce_no_output_even_in_quiet_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let decrypt = [DECRYPT.as_slice(), &["message"]].concat();
+    let mut invalid = run(dir, &ENCRYPT, b"contents", true).stdout;
+    *invalid.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("message"), invalid).unwrap();
+    for flags in [
+        [].as_slice(),
+        &["--quiet"],
+        &["--check"],
+        &["--check", "--quiet"],
+        &["-o", "rejected"],
+    ] {
+        let args = [decrypt.as_slice(), flags].concat();
+        let rejected = run(dir, &args, b"", false);
+        assert!(rejected.stdout.is_empty());
+        assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
+    }
+    assert!(!dir.join("rejected").exists());
+}
+
+#[test]
+fn signing_and_verification_report_the_matching_signer_unless_quiet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    keypair(dir);
+    let other = actual_trash::SecretKey::generate().unwrap().public_key();
+    fs::write(dir.join("other.pub"), other.encode()).unwrap();
+    let body = b"contents\0\xff\n";
+    run(
+        dir,
+        &["sign", "-i", "key", "--passphrase-file", "pw", "-o", "sig"],
         body,
         true,
     );
-    let verify = ["verify", "-s", "bob.pub", "-s", "alice.pub", "-S", "sig"];
+    let verify = ["verify", "-s", "other.pub", "-s", "pub", "-S", "sig"];
     let ok = run(dir, &verify, body, true);
-    assert!(String::from_utf8_lossy(&ok.stderr).contains("alice.pub"));
+    assert_eq!(ok.stderr, b"Verified signature from \"pub\"\n");
     let quiet = [verify.as_slice(), &["-q"]].concat();
     assert!(run(dir, &quiet, body, true).stderr.is_empty());
     assert_eq!(
@@ -533,21 +556,17 @@ fn rejects_empty_bom_and_invalid_utf8_passphrases() {
 }
 
 fn keypair(dir: &Path) {
-    fs::write(dir.join("pw"), "password").unwrap();
-    for args in [
-        ["keygen", "--passphrase-file", "pw", "-o", "key"].as_slice(),
-        &[
-            "public-key",
-            "-i",
-            "key",
-            "--passphrase-file",
-            "pw",
-            "-o",
-            "pub",
-        ],
-    ] {
-        run(dir, args, b"", true);
-    }
+    const PASSWORD: &str = "password";
+    static PAIR: LazyLock<(String, String)> = LazyLock::new(|| {
+        let key = actual_trash::SecretKey::generate().unwrap();
+        let pw = actual_trash::Passphrase::new(PASSWORD).unwrap();
+        let encrypted = key.encrypt(&pw).unwrap();
+        (format!("{encrypted}\n"), format!("{}\n", key.public_key()))
+    });
+    let (encrypted, public) = &*PAIR;
+    fs::write(dir.join("pw"), PASSWORD).unwrap();
+    fs::write(dir.join("key"), encrypted).unwrap();
+    fs::write(dir.join("pub"), public).unwrap();
 }
 
 const ENCRYPT: [&str; 7] = [

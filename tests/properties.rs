@@ -163,14 +163,23 @@ fn check_encryption(
     assert!(matched.recipient == public[0]);
 }
 
-fn check_decryption(body: &[u8], offset: usize) {
-    let (keys, public) = keys();
+fn prefixed_message(
+    sender: &SecretKey,
+    recipients: &[PublicKey],
+    body: &[u8],
+    offset: usize,
+) -> Cursor<Vec<u8>> {
     let mut msg = vec![0; offset];
-    encrypt(&keys[0], &public, body, &mut msg).unwrap();
-
-    let mut out = Vec::new();
+    encrypt(sender, recipients, body, &mut msg).unwrap();
     let mut input = Cursor::new(msg);
     input.set_position(offset as u64);
+    input
+}
+
+fn check_decryption(body: &[u8], offset: usize) {
+    let (keys, public) = keys();
+    let mut input = prefixed_message(&keys[0], &public, body, offset);
+    let mut out = Vec::new();
     decrypt(&keys, &public, &mut input, &mut out).unwrap();
     assert_eq!(input.position(), input.get_ref().len() as u64);
     assert!(out == body);
@@ -178,14 +187,12 @@ fn check_decryption(body: &[u8], offset: usize) {
 
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let (keys, public) = keys();
-    let mut msg = vec![0; offset];
-    encrypt(&keys[0], &public, body, &mut msg).unwrap();
-    let i = offset + (bit / 8) % (msg.len() - offset);
+    let mut input = prefixed_message(&keys[0], &public, body, offset);
+    let msg = &mut input.get_mut()[offset..];
+    let i = (bit / 8) % msg.len();
     msg[i] ^= 1 << (bit % 8);
 
     let mut out = Vec::new();
-    let mut input = Cursor::new(msg);
-    input.set_position(offset as u64);
     let result = decrypt(&keys, &public, input, &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
     assert!(out.is_empty());

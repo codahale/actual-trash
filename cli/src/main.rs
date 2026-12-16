@@ -71,34 +71,7 @@ enum Command {
     #[command(
         after_help = "Example\n  actual-trash decrypt -i bob.key -s alice.pub -o note.txt note.at"
     )]
-    Decrypt {
-        /// Encrypted recipient secret key. Repeat for additional identities.
-        #[arg(short, long, required = true, value_name = "FILE")]
-        identity: Vec<PathBuf>,
-        /// Acceptable sender public key. Repeat to accept more senders.
-        #[arg(short, long, required = true, value_name = "FILE")]
-        sender: Vec<PathBuf>,
-        /// Suppress successful authentication and payload size messages.
-        #[arg(short, long)]
-        quiet: bool,
-        /// Authenticate and report the identities and payload size without decrypting.
-        #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
-        check: bool,
-        /// Start at this zero-based plaintext byte offset (default 0).
-        #[arg(long, value_name = "BYTES")]
-        offset: Option<u64>,
-        /// Extract exactly this many bytes (default through the end of the payload).
-        #[arg(long, value_name = "BYTES")]
-        length: Option<u64>,
-        #[command(flatten)]
-        password: Password,
-        #[command(flatten)]
-        output: Output,
-        /// Ciphertext file or - for a file redirected to stdin. Pipes are unsupported.
-        /// Keep the file unchanged throughout decryption.
-        #[arg(default_value = "-")]
-        input: PathBuf,
-    },
+    Decrypt(DecryptArgs),
     /// Create a detached signature.
     #[command(after_help = "Example\n  actual-trash sign -i alice.key -o note.sig note.txt")]
     Sign {
@@ -112,60 +85,70 @@ enum Command {
     },
     /// Check detached signatures against one or more public keys.
     #[command(after_help = "Example\n  actual-trash verify -s alice.pub -S note.sig note.txt")]
-    Verify {
-        /// Acceptable signer public key. Repeat to accept more signers.
-        #[arg(short, long, required = true, value_name = "FILE")]
-        signer: Vec<PathBuf>,
-        /// Detached signature. Repeat for additional signatures.
-        #[arg(short = 'S', long, required = true, value_name = "FILE")]
-        signature: Vec<PathBuf>,
-        /// Require N distinct signers. Defaults to the number of signatures.
-        #[arg(long, value_name = "N")]
-        threshold: Option<usize>,
-        /// Suppress successful verification messages.
-        #[arg(short, long)]
-        quiet: bool,
-        /// Publish a verified copy to a new named file. Omit to verify without saving.
-        #[arg(short, long, value_name = "FILE")]
-        output: Option<PathBuf>,
-        /// Signed file or - for stdin.
-        #[arg(default_value = "-")]
-        input: PathBuf,
-    },
+    Verify(VerifyArgs),
 }
 
-impl Command {
-    fn inputs(&self) -> Vec<&PathBuf> {
-        match self {
-            Self::Keygen { password, .. } => password.passphrase_file.iter().collect(),
-            Self::PublicKey { signer, .. } => signer.inputs().collect(),
-            Self::Encrypt {
-                signer,
-                recipient,
-                input,
-                ..
-            } => signer.inputs().chain(recipient).chain([input]).collect(),
-            Self::Decrypt {
-                identity,
-                sender,
-                password,
-                input,
-                ..
-            } => identity
-                .iter()
-                .chain(sender)
-                .chain(&password.passphrase_file)
-                .chain([input])
-                .collect(),
-            Self::Sign { signer, input, .. } => signer.inputs().chain([input]).collect(),
-            Self::Verify {
-                signer,
-                signature,
-                input,
-                ..
-            } => signer.iter().chain(signature).chain([input]).collect(),
-        }
+#[derive(Args)]
+struct DecryptArgs {
+    /// Encrypted recipient secret key. Repeat for additional identities.
+    #[arg(short, long, required = true, value_name = "FILE")]
+    identity: Vec<PathBuf>,
+    /// Acceptable sender public key. Repeat to accept more senders.
+    #[arg(short, long, required = true, value_name = "FILE")]
+    sender: Vec<PathBuf>,
+    /// Suppress successful authentication and payload size messages.
+    #[arg(short, long)]
+    quiet: bool,
+    /// Authenticate and report the identities and payload size without decrypting.
+    #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
+    check: bool,
+    /// Start at this zero-based plaintext byte offset (default 0).
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<u64>,
+    /// Extract exactly this many bytes (default through the end of the payload).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<u64>,
+    #[command(flatten)]
+    password: Password,
+    #[command(flatten)]
+    output: Output,
+    /// Ciphertext file or - for a file redirected to stdin. Pipes are unsupported.
+    /// Keep the file unchanged throughout decryption.
+    #[arg(default_value = "-")]
+    input: PathBuf,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    /// Acceptable signer public key. Repeat to accept more signers.
+    #[arg(short, long, required = true, value_name = "FILE")]
+    signer: Vec<PathBuf>,
+    /// Detached signature. Repeat for additional signatures.
+    #[arg(short = 'S', long, required = true, value_name = "FILE")]
+    signature: Vec<PathBuf>,
+    /// Require N distinct signers. Defaults to the number of signatures.
+    #[arg(long, value_name = "N")]
+    threshold: Option<usize>,
+    /// Suppress successful verification messages.
+    #[arg(short, long)]
+    quiet: bool,
+    /// Publish a verified copy to a new named file. Omit to verify without saving.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Signed file or - for stdin.
+    #[arg(default_value = "-")]
+    input: PathBuf,
+}
+
+fn check_stdin<'a>(inputs: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
+    if inputs
+        .filter(|path| *path == Path::new("-"))
+        .nth(1)
+        .is_some()
+    {
+        return Err("only one input can use stdin".into());
     }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -276,21 +259,31 @@ struct Password {
 }
 
 impl Password {
-    fn read(&self, prompt: &str) -> Result<Passphrase> {
-        let text = if let Some(path) = &self.passphrase_file {
-            let mut text = Zeroizing::new(String::new());
-            BufReader::new(open_input(path)?).read_line(&mut text)?;
-            if text.ends_with('\n') {
-                text.pop();
-            }
-            if text.ends_with('\r') {
-                text.pop();
-            }
-            text
-        } else {
-            Zeroizing::new(rpassword::prompt_password(prompt)?)
+    fn read_file(&self) -> Result<Option<Passphrase>> {
+        let Some(path) = &self.passphrase_file else {
+            return Ok(None);
         };
+        let mut text = Zeroizing::new(String::new());
+        BufReader::new(open_input(path)?).read_line(&mut text)?;
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        if text.ends_with('\r') {
+            text.pop();
+        }
+        Ok(Some(Passphrase::new(&text)?))
+    }
+
+    fn prompt(prompt: &str) -> Result<Passphrase> {
+        let text = Zeroizing::new(rpassword::prompt_password(prompt)?);
         Ok(Passphrase::new(&text)?)
+    }
+
+    fn read(&self, prompt: &str) -> Result<Passphrase> {
+        match self.read_file()? {
+            Some(pw) => Ok(pw),
+            None => Self::prompt(prompt),
+        }
     }
 }
 
@@ -311,7 +304,7 @@ impl Signer {
     }
 
     fn unlock(&self) -> Result<SecretKey> {
-        let encoded = read_bytes(&self.identity, SecretKey::ENCRYPTED_LEN + 1)?;
+        let encoded = read_encrypted_key(&self.identity)?;
         let pw = self.password.read("Passphrase: ")?;
         unlock_key(&self.identity, &encoded, &pw)
     }
@@ -368,6 +361,10 @@ fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
     Ok(keys)
 }
 
+fn read_encrypted_key(path: &Path) -> Result<Vec<u8>> {
+    read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)
+}
+
 fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<SecretKey> {
     SecretKey::decrypt(encoded, passphrase).map_err(|e| format!("{path:?}: {e}").into())
 }
@@ -375,23 +372,18 @@ fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<Se
 fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {
     let encoded = paths
         .iter()
-        .map(|path| read_bytes(path, SecretKey::ENCRYPTED_LEN + 1))
+        .map(|path| read_encrypted_key(path))
         .collect::<Result<Vec<_>>>()?;
-    let shared = password
-        .passphrase_file
-        .as_ref()
-        .map(|_| password.read(""))
-        .transpose()?;
+    let shared = password.read_file()?;
     paths
         .iter()
         .zip(encoded)
         .map(|(path, key)| {
-            if let Some(pw) = &shared {
-                unlock_key(path, &key, pw)
-            } else {
-                let pw = password.read(&format!("Passphrase for {path:?}: "))?;
-                unlock_key(path, &key, &pw)
-            }
+            let pw = match &shared {
+                Some(pw) => pw,
+                None => &Password::prompt(&format!("Passphrase for {path:?}: "))?,
+            };
+            unlock_key(path, &key, pw)
         })
         .collect()
 }
@@ -420,50 +412,50 @@ fn diagnostic(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
-fn run_verify(
-    signer_paths: &[PathBuf],
-    signature_paths: &[PathBuf],
-    threshold: Option<usize>,
-    quiet: bool,
-    output: Option<PathBuf>,
-    input: &Path,
-) -> Result<()> {
-    let output = output.map(|output| Output { output });
-    if let Some(out) = &output {
-        if out.output == Path::new("-") {
-            return Err("verify requires a named output file".into());
+impl VerifyArgs {
+    fn run(self) -> Result<()> {
+        check_stdin(
+            self.signer
+                .iter()
+                .chain(&self.signature)
+                .chain([&self.input]),
+        )?;
+        let output = self.output.map(|output| Output { output });
+        if let Some(out) = &output {
+            if out.output == Path::new("-") {
+                return Err("verify requires a named output file".into());
+            }
+            out.check()?;
         }
-        out.check()?;
-    }
-    let threshold = threshold.unwrap_or(signature_paths.len());
-    if threshold == 0 {
-        return Err("threshold must be positive".into());
-    }
-    for (kind, count) in [
-        ("signature", signature_paths.len()),
-        ("signer", signer_paths.len()),
-    ] {
-        if threshold > count {
-            return Err(format!("threshold {threshold} exceeds {kind} count ({count})").into());
+        let threshold = self.threshold.unwrap_or(self.signature.len());
+        if threshold == 0 {
+            return Err("threshold must be positive".into());
         }
-    }
-    let signers = read_public_keys(signer_paths)?;
-    if threshold > 1 {
-        let distinct = signers.iter().collect::<HashSet<_>>().len();
-        if threshold > distinct {
-            return Err(format!(
-                "threshold {threshold} exceeds distinct signer count ({distinct})"
-            )
-            .into());
+        for (kind, count) in [
+            ("signature", self.signature.len()),
+            ("signer", self.signer.len()),
+        ] {
+            if threshold > count {
+                return Err(format!("threshold {threshold} exceeds {kind} count ({count})").into());
+            }
         }
-    }
-    let signatures = signature_paths
-        .iter()
-        .map(|path| read_signature(path))
-        .collect::<Result<Vec<_>>>()?;
-    let body = open_input(input)?;
-    let matched = if let Some(output) = output {
-        output.write(|out| {
+        let signers = read_public_keys(&self.signer)?;
+        if threshold > 1 {
+            let distinct = signers.iter().collect::<HashSet<_>>().len();
+            if threshold > distinct {
+                return Err(format!(
+                    "threshold {threshold} exceeds distinct signer count ({distinct})"
+                )
+                .into());
+            }
+        }
+        let signatures = self
+            .signature
+            .iter()
+            .map(|path| read_signature(path))
+            .collect::<Result<Vec<_>>>()?;
+        let body = open_input(&self.input)?;
+        let verify = |out: &mut dyn Write| {
             Ok(actual_trash::verify_many_with_staging(
                 &signers,
                 body,
@@ -471,55 +463,117 @@ fn run_verify(
                 threshold,
                 out,
             )?)
-        })?
-    } else {
-        actual_trash::verify_many(&signers, body, &signatures, threshold)?
-    };
-    if quiet {
-        return Ok(());
+        };
+        let matched = match output {
+            Some(output) => output.write(verify)?,
+            None => verify(&mut io::sink())?,
+        };
+        if self.quiet {
+            return Ok(());
+        }
+        for pk in matched {
+            let index = signers
+                .iter()
+                .position(|candidate| candidate == pk)
+                .unwrap();
+            diagnostic(format_args!(
+                "Verified signature from {:?}",
+                self.signer[index]
+            ));
+        }
+        Ok(())
     }
-    for pk in matched {
-        let index = signers
+}
+
+impl DecryptArgs {
+    fn run(self) -> Result<()> {
+        check_stdin(
+            self.identity
+                .iter()
+                .chain(&self.sender)
+                .chain(&self.password.passphrase_file)
+                .chain([&self.input]),
+        )?;
+        self.output.check()?;
+        let mut file = if self.input == Path::new("-") {
+            stdin_file().map_err(|e| file_error(&self.input, e))?
+        } else {
+            open_file(&self.input)?
+        };
+        if file.stream_position().is_err() {
+            return Err(format!(
+                "{:?}: decryption requires a seekable input file",
+                self.input
+            )
+            .into());
+        }
+        let senders = read_public_keys(&self.sender)?;
+        let identities = unlock_identities(&self.identity, &self.password)?;
+        let file = WithPath(&self.input, file);
+        let (matched, checked_length) = if self.check {
+            let result = actual_trash::authenticate(&identities, &senders, file)?;
+            (result.identities, Some(result.payload_len))
+        } else if self.offset.is_some() || self.length.is_some() {
+            let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
+            self.copy_range(reader)?;
+            (matched, None)
+        } else {
+            let matched = self
+                .output
+                .write(|out| Ok(actual_trash::decrypt(&identities, &senders, file, out)?))?;
+            (matched, None)
+        };
+        if self.quiet {
+            return Ok(());
+        }
+        let from = senders.iter().position(|pk| *pk == matched.sender).unwrap();
+        let to = identities
             .iter()
-            .position(|candidate| candidate == pk)
+            .position(|key| key.as_ref() == &matched.recipient)
             .unwrap();
         diagnostic(format_args!(
-            "Verified signature from {:?}",
-            signer_paths[index]
+            "Authenticated {:?} for {:?}",
+            self.sender[from], self.identity[to]
         ));
+        if let Some(length) = checked_length {
+            diagnostic(format_args!("Payload: {length} bytes"));
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn copy_range(&self, mut reader: actual_trash::DecryptReader<impl Read + Seek>) -> Result<()> {
+        let offset = self.offset.unwrap_or(0);
+        let remaining = reader
+            .payload_len()
+            .checked_sub(offset)
+            .ok_or("offset exceeds payload length")?;
+        let length = self.length.unwrap_or(remaining);
+        if length > remaining {
+            return Err("range exceeds payload length".into());
+        }
+        reader.seek(SeekFrom::Start(offset))?;
+        self.output.write(|out| {
+            io::copy(&mut reader.take(length), out)?;
+            Ok(())
+        })
+    }
 }
 
 fn run(command: Command) -> Result<()> {
-    let stdin = Path::new("-");
-    if command
-        .inputs()
-        .iter()
-        .filter(|path| **path == stdin)
-        .count()
-        > 1
-    {
-        return Err("only one input can use stdin".into());
-    }
-    match &command {
-        Command::Keygen { output, .. }
-        | Command::PublicKey { output, .. }
-        | Command::Encrypt { output, .. }
-        | Command::Decrypt { output, .. }
-        | Command::Sign { output, .. } => output.check()?,
-        Command::Verify { .. } => {}
-    }
     match command {
         Command::Keygen { password, output } => {
+            output.check()?;
             let pw = password.read("New passphrase: ")?;
-            if password.passphrase_file.is_none() && pw != password.read("Confirm passphrase: ")? {
+            if password.passphrase_file.is_none() && pw != Password::prompt("Confirm passphrase: ")?
+            {
                 return Err("passphrases differ".into());
             }
             let key = SecretKey::generate()?.encrypt(&pw)?;
             output.write(|out| Ok(writeln!(out, "{key}")?))
         }
         Command::PublicKey { signer, output } => {
+            check_stdin(signer.inputs())?;
+            output.check()?;
             let pk = signer.unlock()?.public_key();
             output.write(|out| Ok(writeln!(out, "{pk}")?))
         }
@@ -530,6 +584,8 @@ fn run(command: Command) -> Result<()> {
             output,
             input,
         } => {
+            check_stdin(signer.inputs().chain(&recipient).chain([&input]))?;
+            output.check()?;
             let mut recipients = read_recipients(&recipient, to_self)?;
             let body = open_input(&input)?;
             let sk = signer.unlock()?;
@@ -541,88 +597,19 @@ fn run(command: Command) -> Result<()> {
             }
             output.write(|out| Ok(actual_trash::encrypt(&sk, &recipients, body, out)?))
         }
-        Command::Decrypt {
-            identity,
-            sender,
-            quiet,
-            check,
-            offset,
-            length,
-            password,
-            output,
-            input,
-        } => {
-            let mut file = if input == stdin {
-                stdin_file().map_err(|e| file_error(&input, e))?
-            } else {
-                open_file(&input)?
-            };
-            if file.stream_position().is_err() {
-                return Err(format!("{input:?}: decryption requires a seekable input file").into());
-            }
-            let senders = read_public_keys(&sender)?;
-            let identities = unlock_identities(&identity, &password)?;
-            let file = WithPath(&input, file);
-            let (matched, checked_length) = if check {
-                let result = actual_trash::authenticate(&identities, &senders, file)?;
-                (result.identities, Some(result.payload_len))
-            } else if offset.is_some() || length.is_some() {
-                let (matched, mut reader) =
-                    actual_trash::decrypt_reader(&identities, &senders, file)?;
-                let offset = offset.unwrap_or(0);
-                let remaining = reader
-                    .payload_len()
-                    .checked_sub(offset)
-                    .ok_or("offset exceeds payload length")?;
-                let length = length.unwrap_or(remaining);
-                if length > remaining {
-                    return Err("range exceeds payload length".into());
-                }
-                reader.seek(SeekFrom::Start(offset))?;
-                output.write(|out| {
-                    io::copy(&mut reader.take(length), out)?;
-                    Ok(())
-                })?;
-                (matched, None)
-            } else {
-                let matched = output
-                    .write(|out| Ok(actual_trash::decrypt(&identities, &senders, file, out)?))?;
-                (matched, None)
-            };
-            if quiet {
-                return Ok(());
-            }
-            let from = senders.iter().position(|pk| *pk == matched.sender).unwrap();
-            let to = identities
-                .iter()
-                .position(|key| key.as_ref() == &matched.recipient)
-                .unwrap();
-            diagnostic(format_args!(
-                "Authenticated {:?} for {:?}",
-                sender[from], identity[to]
-            ));
-            if let Some(length) = checked_length {
-                diagnostic(format_args!("Payload: {length} bytes"));
-            }
-            Ok(())
-        }
+        Command::Decrypt(args) => args.run(),
         Command::Sign {
             signer,
             output,
             input,
         } => {
+            check_stdin(signer.inputs().chain([&input]))?;
+            output.check()?;
             let body = open_input(&input)?;
             let sig = signer.unlock()?.sign(body)?;
             output.write(|out| Ok(out.write_all(&sig)?))
         }
-        Command::Verify {
-            signer,
-            signature,
-            threshold,
-            quiet,
-            output,
-            input,
-        } => run_verify(&signer, &signature, threshold, quiet, output, &input),
+        Command::Verify(args) => args.run(),
     }
 }
 

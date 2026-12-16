@@ -14,11 +14,13 @@ use crate::{
 /// The exact length of a detached signature in bytes.
 pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
-fn context(pk_hash: &[u8; 64]) -> [u8; 92] {
-    let label = b"actual-trash-v1 detached-sig";
-    let mut ctx = [0; 92];
-    ctx[..label.len()].copy_from_slice(label);
-    ctx[label.len()..].copy_from_slice(pk_hash);
+const LABEL: &[u8] = b"actual-trash-v1 detached-sig";
+const CONTEXT_SIZE: usize = LABEL.len() + 64;
+
+fn context(pk_hash: &[u8; 64]) -> [u8; CONTEXT_SIZE] {
+    let mut ctx = [0; CONTEXT_SIZE];
+    ctx[..LABEL.len()].copy_from_slice(LABEL);
+    ctx[LABEL.len()..].copy_from_slice(pk_hash);
     ctx
 }
 
@@ -31,12 +33,18 @@ impl SecretKey {
     /// if signing fails.
     pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
         let d = digest(b"", file)?;
-        self.sk()
-            .sign(&d, &context(self.public_key_hash()))
-            .map_err(|err| match err {
-                MlDsaError::Randomness => Error::Randomness,
-                _ => Error::Cryptography,
-            })
+        self.sign_digest(&d, &context(self.public_key_hash()))
+    }
+
+    pub(crate) fn sign_digest(
+        &self,
+        digest: &[u8; 64],
+        context: &[u8],
+    ) -> Result<[u8; SIGNATURE_SIZE], Error> {
+        self.sk().sign(digest, context).map_err(|err| match err {
+            MlDsaError::Randomness => Error::Randomness,
+            _ => Error::Cryptography,
+        })
     }
 }
 
