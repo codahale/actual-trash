@@ -87,6 +87,20 @@ fn commands_files_pipes_and_atomic_outputs() {
     fs::write(dir.join("message"), &enc.stdout).unwrap();
     let recovered = run(dir, &decrypt, b"", true);
     assert_eq!(recovered.stdout, body);
+    let check = [decrypt.as_slice(), &["--check"]].concat();
+    let checked = run(dir, &check, b"", true);
+    assert!(checked.stdout.is_empty());
+    assert_eq!(
+        checked.stderr,
+        b"Authenticated \"alice.pub\" for \"bob\"\nPayload: 11 bytes\n"
+    );
+    run(
+        dir,
+        &[check.as_slice(), &["-o", "out"]].concat(),
+        b"",
+        false,
+    );
+    assert!(!dir.join("out").exists());
     assert!(String::from_utf8_lossy(&recovered.stderr).contains("alice.pub"));
     let mut file_args = decrypt.to_vec();
     file_args.extend(["-i", "alice", "-s", "bob.pub", "-o", "out"]);
@@ -103,6 +117,9 @@ fn commands_files_pipes_and_atomic_outputs() {
     let rejected = run(dir, &decrypt, b"", false);
     assert!(rejected.stdout.is_empty());
     assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
+    let checked = run(dir, &check, b"", false);
+    assert!(checked.stdout.is_empty());
+    assert_eq!(checked.stderr, rejected.stderr);
     let mut with_output = decrypt.to_vec();
     with_output.extend(["-o", "rejected"]);
     run(dir, &with_output, b"", false);

@@ -73,7 +73,7 @@ mod signcryption;
 pub use error::Error;
 pub use keys::{Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify};
-pub use signcryption::{Identities, decrypt, encrypt};
+pub use signcryption::{Identities, authenticate, decrypt, encrypt};
 
 const SEGMENT_SIZE: usize = 1 << 20;
 

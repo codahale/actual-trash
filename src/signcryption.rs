@@ -293,11 +293,18 @@ fn find_match(
     Err(Error::InvalidMessage)
 }
 
-fn authenticate(
+struct Authenticated {
+    identities: Identities,
+    start: u64,
+    length: u64,
+    payload_key: Zeroizing<[u8; 32]>,
+}
+
+fn authenticate_message(
     identities: &[SecretKey],
     senders: &[PublicKey],
     input: &mut (impl Read + Seek),
-) -> Result<(Identities, Dem, u64), Error> {
+) -> Result<Authenticated, Error> {
     if identities.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
@@ -330,8 +337,12 @@ fn authenticate(
         .verify(&d, CONTEXT, (&*sig).try_into().unwrap())
         .map_err(|_| Error::InvalidMessage)?;
 
-    input.seek(SeekFrom::Start(start))?;
-    Ok((identities, Dem::new(&keys.payload_key), length))
+    Ok(Authenticated {
+        identities,
+        start,
+        length,
+        payload_key: keys.payload_key,
+    })
 }
 
 fn rejection(error: Error) -> Error {
@@ -339,6 +350,23 @@ fn rejection(error: Error) -> Error {
         Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => Error::InvalidMessage,
         other => other,
     }
+}
+
+/// Authenticate from the current position to EOF without decrypting the payload.
+///
+/// Keep the input stable throughout the call. On success the reader is at EOF
+/// and the result contains the matched identities and payload length in bytes.
+///
+/// # Errors
+/// Returns [`Error::InvalidMessage`] on rejection as in [`decrypt`], or
+/// [`Error::Io`] on other read or seek failures.
+pub fn authenticate(
+    identities: &[SecretKey],
+    senders: &[PublicKey],
+    mut input: impl Read + Seek,
+) -> Result<(Identities, u64), Error> {
+    let message = authenticate_message(identities, senders, &mut input).map_err(rejection)?;
+    Ok((message.identities, message.length))
 }
 
 /// Authenticate and decrypt from the current position to EOF.
@@ -358,8 +386,10 @@ pub fn decrypt(
     mut input: impl Read + Seek,
     mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let (matched, dem, length) =
-        authenticate(identities, senders, &mut input).map_err(rejection)?;
+    let message = authenticate_message(identities, senders, &mut input).map_err(rejection)?;
+    input.seek(SeekFrom::Start(message.start))?;
+    let length = message.length;
+    let dem = Dem::new(&message.payload_key);
     let n = batches(input.by_ref().take(length), |base, bytes| {
         bytes
             .par_chunks_mut(SEGMENT_SIZE)
@@ -373,7 +403,7 @@ pub fn decrypt(
     }
     input.seek(SeekFrom::Current(TRAILER as i64))?;
     output.flush()?;
-    Ok(matched)
+    Ok(message.identities)
 }
 
 #[cfg(test)]

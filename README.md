@@ -49,12 +49,17 @@ whose bytes change under NFC require the earlier build to unlock.
 
 ```sh
 actual-trash encrypt -i alice.key -r bob.pub -o note.at note.txt
+actual-trash decrypt --check -i bob.key -s alice.pub note.at
 actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
 ```
 
 Repeat `-r` for more recipients. Include `-r alice.pub` if Alice should also
 be able to decrypt. Decryption accepts repeated `-i` identities and `-s`
 acceptable senders.
+
+`decrypt --check` authenticates the entire message in one pass and reports
+the matching key paths and payload size on stderr. It skips payload
+decryption, writes nothing to stdout and cannot be combined with `-o`.
 
 **Decryption requires a stable, seekable input.** Pass a file path or redirect
 a file to stdin on Unix or Windows. Save piped ciphertext to a file first.

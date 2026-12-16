@@ -1,6 +1,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use actual_trash::{Error, Passphrase, PublicKey, SecretKey, decrypt, encrypt, verify};
+use actual_trash::{
+    Error, Passphrase, PublicKey, SecretKey, authenticate, decrypt, encrypt, verify,
+};
 
 #[test]
 fn generated_key_round_trip() {
@@ -117,6 +119,37 @@ fn reject_invalid_recipient_lists_before_output() {
 }
 
 #[test]
+fn authentication_reads_the_message_once_and_stops_at_eof() {
+    struct Counted(Cursor<Vec<u8>>, usize);
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    let sender = SecretKey::generate().unwrap();
+    let keys = [SecretKey::generate().unwrap()];
+    let senders = [sender.public_key()];
+    let mut msg = b"prefix".to_vec();
+    encrypt(&sender, &[keys[0].public_key()], &b"data"[..], &mut msg).unwrap();
+    let end = msg.len();
+    let mut input = Counted(Cursor::new(msg), 0);
+    input.0.set_position(6);
+    let (matched, length) = authenticate(&keys, &senders, &mut input).unwrap();
+    assert_eq!(matched.sender, senders[0]);
+    assert_eq!(matched.recipient, keys[0].public_key());
+    assert_eq!(length, 4);
+    assert_eq!(input.1, end - 6);
+    assert_eq!(input.0.position(), end as u64);
+}
+
+#[test]
 fn authentication_failures_are_opaque_and_release_nothing() {
     let sender = SecretKey::generate().unwrap();
     let receivers = [SecretKey::generate().unwrap()];
@@ -125,6 +158,10 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     let mut msg = Vec::new();
     encrypt(&sender, &recipients, b"payload".as_slice(), &mut msg).unwrap();
     let reject = |keys: &[SecretKey], acceptable: &[PublicKey], data: &[u8]| {
+        assert!(matches!(
+            authenticate(keys, acceptable, Cursor::new(data)),
+            Err(Error::InvalidMessage)
+        ));
         let mut output = Vec::new();
         assert!(matches!(
             decrypt(keys, acceptable, Cursor::new(data), &mut output),

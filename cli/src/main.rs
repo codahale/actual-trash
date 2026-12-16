@@ -65,6 +65,9 @@ enum Command {
         /// Acceptable sender public key. Repeat to accept more senders.
         #[arg(short, long, required = true, value_name = "FILE")]
         sender: Vec<PathBuf>,
+        /// Authenticate and report the identities and payload size without decrypting.
+        #[arg(long, conflicts_with = "output")]
+        check: bool,
         #[command(flatten)]
         password: Password,
         #[command(flatten)]
@@ -393,6 +396,7 @@ fn run(command: Command) -> Result<()> {
         Command::Decrypt {
             identity,
             sender,
+            check,
             password,
             output,
             input,
@@ -407,14 +411,15 @@ fn run(command: Command) -> Result<()> {
             }
             let senders = read_public_keys(&sender)?;
             let identities = unlock_identities(&identity, &password)?;
-            let matched = output.write(|out| {
-                Ok(actual_trash::decrypt(
-                    &identities,
-                    &senders,
-                    WithPath(&input, file),
-                    out,
-                )?)
-            })?;
+            let file = WithPath(&input, file);
+            let (matched, length) = if check {
+                let (matched, length) = actual_trash::authenticate(&identities, &senders, file)?;
+                (matched, Some(length))
+            } else {
+                let matched = output
+                    .write(|out| Ok(actual_trash::decrypt(&identities, &senders, file, out)?))?;
+                (matched, None)
+            };
             let from = senders.iter().position(|pk| *pk == matched.sender).unwrap();
             let to = identities
                 .iter()
@@ -424,6 +429,9 @@ fn run(command: Command) -> Result<()> {
                 "Authenticated {:?} for {:?}",
                 sender[from], identity[to]
             ));
+            if let Some(length) = length {
+                diagnostic(format_args!("Payload: {length} bytes"));
+            }
             Ok(())
         }
         Command::Sign {
