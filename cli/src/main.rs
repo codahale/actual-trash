@@ -293,11 +293,22 @@ impl Password {
         Ok(Passphrase::new(&text)?)
     }
 
-    fn read(&self, prompt: &str) -> Result<Passphrase> {
+    fn read(&self) -> Result<Passphrase> {
         match self.read_file()? {
             Some(pw) => Ok(pw),
-            None => Self::prompt(prompt),
+            None => Self::prompt("Passphrase: "),
         }
+    }
+
+    fn read_new(&self) -> Result<Passphrase> {
+        if let Some(pw) = self.read_file()? {
+            return Ok(pw);
+        }
+        let pw = Self::prompt("New passphrase: ")?;
+        if pw != Self::prompt("Confirm passphrase: ")? {
+            return Err("passphrases differ".into());
+        }
+        Ok(pw)
     }
 }
 
@@ -319,7 +330,7 @@ impl Signer {
 
     fn unlock(&self) -> Result<SecretKey> {
         let encoded = read_encrypted_key(&self.identity)?;
-        let pw = self.password.read("Passphrase: ")?;
+        let pw = self.password.read()?;
         unlock_key(&self.identity, &encoded, &pw)
     }
 }
@@ -594,11 +605,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let params = Argon2Params::new(memory_kib, iterations, lanes)?;
             output.check()?;
-            let pw = password.read("New passphrase: ")?;
-            if password.passphrase_file.is_none() && pw != Password::prompt("Confirm passphrase: ")?
-            {
-                return Err("passphrases differ".into());
-            }
+            let pw = password.read_new()?;
             let key = SecretKey::generate()?.encrypt_with_params(&pw, params)?;
             output.write(|out| writeln!(out, "{key}"))
         }
