@@ -1,48 +1,155 @@
 # Actual Trash
 
-Experimental Rust implementation of the [Actual Trash v1 draft](DESIGN.md).
-It encrypts files for one or more recipients and signs files with detached
-signatures. Every encrypted message is signed.
+Actual Trash is an experiment in post-quantum file encryption and signing.
+This repository contains a [draft protocol](DESIGN.md), a Rust library, and
+the `actual-trash` command line tool.
 
-Build with Rust 1.95 or later.
+> **Neither the protocol nor the implementation has been reviewed or audited.**
+> Use disposable keys and test data. Do not rely on Actual Trash to protect
+> sensitive files, recover a backup, authenticate a software release, or keep
+> anyone's identity private. The protocol combines standard primitives in a
+> custom construction. The test vectors check that implementations agree on
+> specific inputs. They cannot establish that the construction is secure.
+
+## What the experiment explores
+
+Actual Trash combines signing and encryption in one operation called
+*signcryption*. Alice encrypts a file once for up to 1,024 recipients.
+Every message carries her signature. The design aims to let Bob identify
+Alice while keeping her identity private from outside observers and the
+other recipients' identities private from Bob.
+
+The message carries no public keys or key IDs. Bob supplies his own secret
+key and a list of public keys for senders he's willing to accept. He tries
+the recipient blocks until he finds his, then uses the recovered secret
+to match the sender against his list and verify the signature.
+
+The [v1 file format](DESIGN.md#5-encrypted-message-format) has three parts.
+
+- **Header.** The sender uses ML-KEM-1024 and AES-256-GCM to wrap the same
+  random secret separately for each recipient. The resulting 1,680-byte
+  blocks appear in random order.
+- **Payload.** The sender reads the plaintext once, without needing its
+  length in advance. Each 1 MiB segment uses AES-256-CTR with a fresh key
+  derived using HKDF-SHA-512. The payload limit is 256 TiB.
+- **Trailer.** The sender signs a digest of the header and ciphertext with
+  ML-DSA-87 and encrypts the signature with AES-256-GCM. A recipient can
+  check the entire message without decrypting the payload.
+
+The same identity can also sign a file without encrypting it. These
+detached signatures use a separate ML-DSA context. The verifier can check
+several signatures in one pass over the file and require a minimum number
+of distinct signing keys.
+
+## Limits of the design
+
+The [v1 draft](DESIGN.md#2-security-properties) describes the security
+goals and the assumptions behind them. Several limits apply by design.
+
+- **Key ownership.** A self-signed public key pairs an encryption key with a
+  verification key. You have to establish who owns it independently. The
+  protocol has no key distribution, expiry, or revocation mechanism.
+- **Key compromise.** One 32-byte seed determines both private keys. Anyone
+  who obtains it can sign as that identity and decrypt past messages sent
+  to it. There is no forward secrecy.
+- **Privacy.** The format exposes the version, recipient block count, and
+  exact plaintext length. Timing and responses to replayed messages can
+  reveal which keys a receiver holds or which senders it accepts.
+- **Replay.** Old messages remain valid. Detached signatures cover only
+  the file bytes. They say nothing about the filename, release version,
+  or signing time, so an older signed file can still pass verification.
+
+## Try it locally
+
+Build from the repository root with Rust 1.95 or later. The default workspace
+members are the `actual-trash` library and the `actual-trash-cli` package.
 
 ```sh
 cargo build --release --locked
-cargo test --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
-The workspace builds and tests both the library and the CLI by default.
-To install the `actual-trash` command from the `actual-trash-cli` package, run
-`cargo install --locked --path cli`.
+To install the command locally, run `cargo install --locked --path cli`.
 
-For the library alone, run `cargo build --locked -p actual-trash` or point a
-Cargo path dependency at the repository root. Library users do not pull in
-`clap`, `rpassword`, or `tempfile`.
+### Create two test identities
 
-## Keys
+Run the examples in an empty directory. The CLI prompts on the terminal
+for a passphrase when creating or unlocking each secret key.
 
 ```sh
+printf 'Hello, Bob.\n' > note.txt
 actual-trash keygen -o alice.key
 actual-trash public-key -i alice.key -o alice.pub
 actual-trash keygen -o bob.key
 actual-trash public-key -i bob.key -o bob.pub
 ```
 
-Keep the encrypted `.key` files private. Check the provenance of a public
-key before accepting it as a sender or using it as a recipient.
-
-**Key format change.** Encrypted secret keys now contain 102 base64url
-characters. This build cannot read older 86-character keys. Keep the
-earlier build if you need to unlock those keys. Public key, signature and
-message formats are unchanged by this update.
-
-Each `.key` file stores its Argon2id costs. Set any of these options at
-generation time. Commands that unlock the key read the settings automatically.
+### Encrypt as Alice and decrypt as Bob
 
 ```sh
-actual-trash keygen --memory-kib 262144 --iterations 4 --lanes 4 -o carol.key
+actual-trash encrypt -i alice.key -r bob.pub -o note.at note.txt
+actual-trash decrypt --check -i bob.key -s alice.pub note.at
+actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
+cmp note.txt received.txt
 ```
+
+Alice signs the message but only Bob can open it with these keys. Repeat
+`-r` for additional recipients or add `--to-self` to include Alice. Each
+recipient must appear exactly once. On decryption, repeat `-i` to try
+several identities and `-s` to accept several senders.
+
+Encryption accepts a pipe. Decryption needs a seekable file that stays
+unchanged while the command authenticates it and rereads the ciphertext.
+`--check` stops after authentication and reports the matching key paths and
+payload size on stderr without writing plaintext.
+
+For a byte range, use `--offset` (zero-based), `--length`, or both. The CLI
+authenticates the whole message, then decrypts only the segments containing
+the requested bytes. The range must fit within the payload.
+
+```sh
+actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 note.at
+```
+
+This prints `Bob`.
+
+### Sign and verify the same file
+
+```sh
+actual-trash sign -i alice.key -o note.sig note.txt
+actual-trash verify -s alice.pub -S note.sig note.txt
+actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
+```
+
+Repeat `-s` for acceptable signers and `-S` for detached signatures. By
+default, every signature must verify under a distinct key. With
+`--threshold N`, at least N distinct keys must match. Repeated keys and
+multiple signatures from one key count once. Every signature file must
+be readable and exactly 4,627 bytes.
+
+`verify -o FILE` stages a copy in the destination directory as it reads
+the input. It publishes the exact bytes verified only on success. Omit
+`-o` to verify without saving a copy.
+
+### Files and streams
+
+Use `-` for stdin or stdout. Only one input can use stdin. Named outputs
+must be new files. The CLI publishes them on success and never overwrites
+existing files. Discard partial stdout on a nonzero exit.
+
+`decrypt` and `verify` report matching key paths on stderr. Use `--quiet`
+to suppress success messages, including the `--check` size report.
+Run `actual-trash <command> --help` for the full options.
+
+### Secret key storage
+
+The `.key` file contains the seed encrypted with AES-256-GCM under a key
+derived from the passphrase with Argon2id. The CLI normalizes passphrases
+to Unicode 18.0.0 NFC and preserves case and spaces. `--passphrase-file PATH`
+uses the first line for every secret key in the invocation.
+
+`keygen` stores the following costs in each key file. Unlocking reads them
+back automatically.
 
 | Option | Default | Accepted range |
 |---|---:|---:|
@@ -50,89 +157,35 @@ actual-trash keygen --memory-kib 262144 --iterations 4 --lanes 4 -o carol.key
 | `--iterations` | 3 | 1–16 |
 | `--lanes` | 4 | 1–16 |
 
-Memory is the total across all lanes. This implementation processes lanes
-serially. Unlocking a key can require up to 2 GiB of Argon2id memory and
-16 passes before the key can be authenticated.
+Memory is the total across all lanes, which run serially. An untrusted key
+file can request up to 2 GiB and 16 passes before authentication.
 
-Actual Trash normalizes passphrases to Unicode 18.0.0 NFC. For example,
-`é` and `e` followed by a combining acute accent are equivalent. Case and
-leading and trailing spaces matter. The CLI prompts on the terminal.
-For automation, `--passphrase-file PATH`
-reads the first line and uses it for all secret keys in that invocation.
+## Rust library
 
-## Sign and encrypt
+Use the repository root as a Cargo path dependency. The library uses
+`verified-garbage` for the cryptographic primitives and Rayon to process
+segments in parallel. The [library examples](src/lib.rs) cover key storage,
+encryption, decryption, and detached signatures.
+`authenticate` returns the matched identities and payload length.
+`decrypt_reader` provides a seekable plaintext view after authentication.
+`verify_many` checks a threshold of distinct signing keys.
 
-```sh
-actual-trash encrypt -i alice.key -r bob.pub -o note.at note.txt
-actual-trash decrypt --check -i bob.key -s alice.pub note.at
-actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
-```
+Run `cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
 
-Repeat `-r` for more recipients. Add `--to-self` if Alice should also be able
-to decrypt, or use it alone to encrypt only to Alice. Each recipient must
-appear once, so omit `-r alice.pub` when using `--to-self`. Decryption
-accepts repeated `-i` identities and `-s` acceptable senders.
+## Tests and benchmarks
 
-`decrypt --check` authenticates the entire message in one pass and reports
-the matching key paths and payload size on stderr. It skips payload
-decryption, writes nothing to stdout and cannot be combined with `-o`.
+`cargo test --locked` runs the library and CLI tests. The
+[reference vectors](vectors/README.md) compare the Rust implementation
+with values generated separately using Python and OpenSSL. They check
+byte encodings, cryptographic operations, and rejection cases. The suite
+also exercises corrupted messages, segment boundaries, short reads,
+interrupted I/O, and random access.
 
-To extract a byte range, specify a zero-based plaintext offset, a length,
-or both. The defaults are offset zero and all remaining bytes. The range
-must fit entirely within the payload. The command authenticates the whole
-message first, then decrypts only the 1 MiB segments overlapping the range.
-
-```sh
-actual-trash decrypt -i bob.key -s alice.pub --offset 1048576 --length 4096 archive.at
-```
-
-**Decryption requires a stable, seekable input.** Pass a file path or redirect
-a file to stdin on Unix or Windows. Save piped ciphertext to a file first.
-Keep the file unchanged until decryption finishes. The first pass authenticates
-the whole message, and the second decrypts the ciphertext without checking
-it again. Concurrent changes can produce unauthenticated plaintext even if
-the command succeeds.
-
-Encryption still accepts pipes and reads the plaintext once. Both commands
-can write to stdout.
-
-## Detached signatures
-
-```sh
-actual-trash sign -i alice.key -o note.sig note.txt
-actual-trash verify -s alice.pub -S note.sig note.txt
-```
-
-Repeat `-s` to accept more signers. Verification and decryption report
-matching key paths on stderr. Use `-q` or `--quiet` with `verify` or
-`decrypt` to suppress success messages, including the `--check` size report.
-Errors and passphrase prompts still appear.
-
-Repeat `-S` to verify multiple independent signatures in one pass. By
-default, each signature must verify under a distinct acceptable key.
-Use `--threshold N` to require at least N distinct matches instead.
-Repeated keys and multiple signatures from the same key count once.
-Every signature file must be readable and exactly 4627 bytes.
-
-```sh
-actual-trash verify -s alice.pub -s bob.pub -s carol.pub \
-    -S alice.sig -S bob.sig -S carol.sig --threshold 2 release.tar
-```
-
-Use `verify -o FILE` to save the exact bytes verified, including from a pipe.
-The CLI stages the input in a temporary file in the output directory and
-publishes it only after verification succeeds. The destination must be a
-new named file. Omit `-o` to verify without saving a copy.
-
-```sh
-actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
-```
-
-## Input and output
-
-File data defaults to stdin and stdout. Use `-` for a standard stream.
-Only one input can use stdin. Named outputs are published on success and
-never overwrite existing files. Discard partial stdout on a nonzero exit.
+`cargo bench --locked --bench protocol` measures latency, throughput, and
+peak resident memory with one and four Rayon workers. It covers payloads
+from 1 KiB to 64 MiB, encryption for up to 1,024 recipients, and key
+unlocking. It requires `/usr/bin/time` on macOS or GNU time on Linux and
+about 64 MiB of temporary space.
 
 ## Recipes
 
@@ -194,24 +247,3 @@ Publish a local copy only after both signatures verify under distinct keys.
 actual-trash verify -s alice.pub -s bob.pub -S alice.sig -S bob.sig \
     --threshold 2 -o verified.tar release.tar
 ```
-
-## Conformance and benchmarks
-
-`cargo test --locked` checks the [independent reference vectors](vectors/README.md),
-including rejection cases. The test suite also exercises generated inputs,
-short and interrupted I/O, and decryption from nonzero file offsets.
-
-Run `cargo bench --locked --bench protocol` on macOS or Linux with
-`/usr/bin/time` (GNU time on Linux). It compares one and four Rayon workers
-at 1 KiB, 1 MiB and 64 MiB. Each row reports the latency and peak resident
-memory of a single operation in a fresh process. This first timing starts
-with empty public key hash caches and includes any Rayon startup cost.
-It can vary considerably. A separate process runs one warmup and then
-measures mean latency and payload throughput, reusing the same keys and
-cached hashes. Key unlocking has its own row using the default Argon2id costs.
-
-Signing, verification and encryption read synthetic bytes. For 1 KiB
-messages the benchmark also measures encryption for up to 1024 recipients.
-The timing excludes key generation and decoding. Peak memory includes the
-recipient keys. Decryption reads a temporary file twice. Output goes to a
-sink. Allow about 64 MiB of temporary space for the largest case.

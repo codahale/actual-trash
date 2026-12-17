@@ -640,9 +640,9 @@ mod tests {
             Err(Error::InvalidKey)
         ));
         let bytes = decode::<STORED_KEY_SIZE>(stored).unwrap();
-        let old_length = URL_SAFE_NO_PAD.encode(&bytes[SALT.start..]);
+        let without_argon2_params = URL_SAFE_NO_PAD.encode(&bytes[SALT.start..]);
         assert!(matches!(
-            SecretKey::decrypt(old_length.as_bytes(), &pw),
+            SecretKey::decrypt(without_argon2_params.as_bytes(), &pw),
             Err(Error::InvalidKey)
         ));
         for index in [
