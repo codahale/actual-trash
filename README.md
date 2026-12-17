@@ -4,12 +4,21 @@ Actual Trash is an experiment in post-quantum file encryption and signing.
 This repository contains a [draft protocol](DESIGN.md), a Rust library, and
 the `actual-trash` command line tool.
 
-> **Neither the protocol nor the implementation has been reviewed or audited.**
+> [!CAUTION]
+> **Neither the protocol nor the implementation has been independently
+> reviewed or audited.**
 > Use disposable keys and test data. Do not rely on Actual Trash to protect
 > sensitive files, recover a backup, authenticate a software release, or keep
 > anyone's identity private. The protocol combines standard primitives in a
 > custom construction. The test vectors check that implementations agree on
 > specific inputs. They cannot establish that the construction is secure.
+
+> [!IMPORTANT]
+> **AI disclosure**
+>
+> I developed the protocol design using ChatGPT Astra-6.3 for analysis and
+> review. All contents of this repository were generated using ChatGPT
+> Astra-6.3.
 
 ## What the experiment explores
 
