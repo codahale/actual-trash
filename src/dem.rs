@@ -1,4 +1,5 @@
 //! Internal payload transform (§5.2). Authentication belongs to signcryption.
+use rayon::prelude::*;
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
@@ -30,11 +31,11 @@ impl Dem {
             .apply_keystream_final(segment);
     }
 
-    #[cfg(test)]
-    fn apply(&self, body: &mut [u8]) {
-        for (index, segment) in body.chunks_mut(SEGMENT_SIZE).enumerate() {
-            self.apply_segment(index as u64, segment);
-        }
+    pub(crate) fn apply_batch(&self, base: u64, bytes: &mut [u8]) {
+        bytes
+            .par_chunks_mut(SEGMENT_SIZE)
+            .enumerate()
+            .for_each(|(i, segment)| self.apply_segment(base + i as u64, segment));
     }
 }
 
@@ -50,11 +51,11 @@ mod tests {
             assert_eq!(*dem.segment_key(i), DEM.bytes(name));
         }
         let mut data = contents(SEGMENT_SIZE + 33);
-        dem.apply(&mut data);
+        dem.apply_batch(0, &mut data);
         assert_eq!(&data[..33], &DEM.bytes::<33>("first"));
         assert_eq!(&data[SEGMENT_SIZE..], &DEM.bytes::<33>("second"));
         assert_eq!(Sha512::digest(&data), DEM.bytes("ciphertext_sha512"));
-        dem.apply(&mut data);
+        dem.apply_batch(0, &mut data);
         assert_eq!(data, contents(data.len()));
     }
 
@@ -62,7 +63,7 @@ mod tests {
     fn block_and_segment_boundaries() {
         let dem = Dem::new(&DEM.bytes("k"));
         let mut expected = contents(SEGMENT_SIZE + 33);
-        dem.apply(&mut expected);
+        dem.apply_batch(0, &mut expected);
         for n in [
             0,
             1,
@@ -77,7 +78,7 @@ mod tests {
             SEGMENT_SIZE + 1,
         ] {
             let mut bytes = contents(n);
-            dem.apply(&mut bytes);
+            dem.apply_batch(0, &mut bytes);
             assert_eq!(bytes, &expected[..n]);
         }
         dem.apply_segment((1 << 28) - 1, &mut [0]);

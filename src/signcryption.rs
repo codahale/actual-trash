@@ -532,10 +532,7 @@ pub fn decrypt(
     let length = message.length;
     let dem = Dem::new(&message.payload_key);
     let n = batches(input.by_ref().take(length), length, |base, bytes| {
-        bytes
-            .par_chunks_mut(SEGMENT_SIZE)
-            .enumerate()
-            .for_each(|(i, segment)| dem.apply_segment(base + i as u64, segment));
+        dem.apply_batch(base, bytes);
         output.write_all(bytes)
     })?;
     if n != length {
