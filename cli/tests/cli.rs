@@ -194,9 +194,8 @@ fn generated_keys_and_multiple_recipients_round_trip_through_files() {
 
 #[test]
 fn check_reports_authenticated_size_without_writing_output() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let enc = run(dir, &ENCRYPT, b"contents\0\xff\n", true);
     fs::write(dir.join("message"), enc.stdout).unwrap();
     let check = [DECRYPT.as_slice(), &["message", "--check"]].concat();
@@ -220,9 +219,8 @@ fn check_reports_authenticated_size_without_writing_output() {
 
 #[test]
 fn rejected_messages_produce_no_output_even_in_quiet_mode() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let decrypt = [DECRYPT.as_slice(), &["message"]].concat();
     let mut invalid = run(dir, &ENCRYPT, b"contents", true).stdout;
     *invalid.last_mut().unwrap() ^= 1;
@@ -244,9 +242,8 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
 
 #[test]
 fn signing_and_verification_report_the_matching_signer_unless_quiet() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let other = actual_trash::SecretKey::generate().unwrap().public_key();
     fs::write(dir.join("other.pub"), other.encode()).unwrap();
     let body = b"contents\0\xff\n";
@@ -473,9 +470,8 @@ fn filesystem_errors_identify_the_path() {
 
 #[test]
 fn invalid_keys_identify_the_failing_path() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     // Same identity as the first recipient, with a damaged self-signature.
     let mut bad_key = fs::read(dir.join("pub")).unwrap();
     let last = &mut bad_key[actual_trash::PublicKey::ENCODED_LEN - 1];
@@ -497,9 +493,8 @@ fn invalid_keys_identify_the_failing_path() {
 
 #[test]
 fn encrypt_to_self_alone_and_with_other_recipients() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let bob = actual_trash::SecretKey::generate().unwrap();
     fs::write(dir.join("bob.pub"), bob.public_key().encode()).unwrap();
     let args = ["encrypt", "-i", "key", "--passphrase-file", "pw"];
@@ -569,9 +564,8 @@ fn duplicate_recipients_name_both_files_before_unlocking() {
 
 #[test]
 fn all_secret_key_files_are_read_before_the_passphrase() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     fs::write(dir.join("msg"), b"").unwrap();
     for args in [
         ["public-key"].as_slice(),
@@ -594,9 +588,8 @@ fn all_secret_key_files_are_read_before_the_passphrase() {
 
 #[test]
 fn missing_body_is_reported_before_reading_the_passphrase() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     for args in [
         ["sign", "-i", "key"].as_slice(),
         &["encrypt", "-i", "key", "-r", "pub"],
@@ -619,7 +612,7 @@ fn rejects_empty_bom_and_invalid_utf8_passphrases() {
     }
 }
 
-fn keypair(dir: &Path) {
+fn keypair_dir() -> tempfile::TempDir {
     const PASSWORD: &str = "password";
     static PAIR: LazyLock<(String, String)> = LazyLock::new(|| {
         let key = actual_trash::SecretKey::generate().unwrap();
@@ -627,10 +620,13 @@ fn keypair(dir: &Path) {
         let encrypted = key.encrypt(&pw).unwrap();
         (format!("{encrypted}\n"), format!("{}\n", key.public_key()))
     });
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let (encrypted, public) = &*PAIR;
     fs::write(dir.join("pw"), PASSWORD).unwrap();
     fs::write(dir.join("key"), encrypted).unwrap();
     fs::write(dir.join("pub"), public).unwrap();
+    tmp
 }
 
 const ENCRYPT: [&str; 7] = [
@@ -662,9 +658,8 @@ fn decryption_rejects_piped_input_before_opening_keys() {
 
 #[test]
 fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let body = b"0123456789";
     let mut msg = run(dir, &ENCRYPT, body, true).stdout;
     fs::write(dir.join("message"), &msg).unwrap();
@@ -699,9 +694,8 @@ fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
 
 #[test]
 fn range_output_spans_partial_and_full_segments() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let segment = 1 << 20;
     let body: Vec<_> = (0..=250u8).cycle().take(2 * segment + 17).collect();
     let message = run(dir, &ENCRYPT, &body, true).stdout;
@@ -724,9 +718,8 @@ fn range_output_spans_partial_and_full_segments() {
 
 #[test]
 fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let body = vec![7; 9 << 20];
     let enc = run(dir, &ENCRYPT, &body, true);
     fs::write(dir.join("message"), &enc.stdout).unwrap();
@@ -739,9 +732,8 @@ fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
 fn redirected_file_preserves_the_starting_offset() {
     use std::io::{Seek, SeekFrom};
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     let body = vec![7; (1 << 20) + 1];
     let enc = run(dir, &ENCRYPT, &body, true);
     let mut file = fs::File::create_new(dir.join("message")).unwrap();
@@ -798,9 +790,8 @@ fn rejects_stdin_conflicts_before_reading() {
 
 #[test]
 fn closed_stderr_does_not_change_the_exit_status() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = keypair_dir();
     let dir = tmp.path();
-    keypair(dir);
     fs::write(dir.join("body"), b"contents").unwrap();
     let enc = run(dir, &ENCRYPT, b"contents", true);
     fs::write(dir.join("message"), &enc.stdout).unwrap();
