@@ -349,7 +349,14 @@ fn open_seekable_input(path: &Path) -> Result<WithPath<'_, File>> {
     } else {
         open_file(path)?
     };
-    if file.stream_position().is_err() {
+    // On Windows, querying the current position can succeed on a pipe.
+    #[cfg(windows)]
+    let is_pipe = winapi_util::file::typ(&file)
+        .map_err(|e| file_error(path, e))?
+        .is_pipe();
+    #[cfg(not(windows))]
+    let is_pipe = false;
+    if is_pipe || file.stream_position().is_err() {
         return Err(format!("{path:?}: decryption requires a seekable input file").into());
     }
     Ok(WithPath(path, file))

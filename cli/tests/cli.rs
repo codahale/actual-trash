@@ -653,7 +653,8 @@ fn decryption_rejects_piped_input_before_opening_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let result = run(tmp.path(), &DECRYPT, b"", false);
     assert!(result.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("seekable input file"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("seekable input file"), "{stderr}");
 }
 
 #[test]
