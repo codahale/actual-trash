@@ -241,7 +241,9 @@ impl Default for Argon2Params {
 }
 
 /// A seed and the two private keys derived from it (§4.1).
-pub struct SecretKey {
+pub struct SecretKey(Box<SecretKeyInner>);
+
+struct SecretKeyInner {
     seed: Zeroizing<[u8; 32]>,
     dk: DecapsulationKey1024,
     sk: SigningKey87,
@@ -250,7 +252,7 @@ pub struct SecretKey {
 
 impl AsRef<PublicKey> for SecretKey {
     fn as_ref(&self) -> &PublicKey {
-        &self.public
+        &self.0.public
     }
 }
 
@@ -284,25 +286,25 @@ impl SecretKey {
         let dk = DecapsulationKey1024::from_seed(&kem).map_err(|_| Error::Cryptography)?;
         let sk = SigningKey87::from_seed(&dsa).map_err(|_| Error::Cryptography)?;
         let public = PublicKey::signed(dk.encapsulation_key().clone(), &sk)?;
-        Ok(Self {
+        Ok(Self(Box::new(SecretKeyInner {
             seed,
             dk,
             sk,
             public,
-        })
+        })))
     }
 
     /// Return the deterministically self-signed public key for encryption and verification.
     pub fn public_key(&self) -> PublicKey {
-        self.public.clone()
+        self.0.public.clone()
     }
 
     pub(crate) fn dk(&self) -> &DecapsulationKey1024 {
-        &self.dk
+        &self.0.dk
     }
 
     pub(crate) fn sk(&self) -> &SigningKey87 {
-        &self.sk
+        &self.0.sk
     }
 
     /// Encrypt the seed with the default [`Argon2Params`] and a fresh salt.
@@ -342,7 +344,7 @@ impl SecretKey {
         params.write_to(header);
         header[SALT].copy_from_slice(salt);
         let (seed, tag_bytes) = body.split_at_mut(ENCRYPTED_SEED.len());
-        seed.copy_from_slice(&*self.seed);
+        seed.copy_from_slice(&*self.0.seed);
         let tag = cipher.encrypt_in_place(&[0; 12], header, seed).unwrap();
         tag_bytes.copy_from_slice(&tag);
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
@@ -468,7 +470,7 @@ mod tests {
                 .unwrap();
             assert_eq!(stored, KEYS.field(field));
             let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
-            assert_eq!(*restored.seed, *key.seed);
+            assert_eq!(*restored.0.seed, *key.0.seed);
             assert_eq!(restored.public_key(), pk);
         }
     }
@@ -583,7 +585,7 @@ mod tests {
     fn secret_key_caches_the_public_key_hash() {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
-        assert!(key.public.0.hash.get().is_none());
+        assert!(key.as_ref().0.hash.get().is_none());
         assert!(pk.0.hash.get().is_none());
 
         let hash = key.as_ref().hash();
