@@ -14,6 +14,7 @@ use crate::{
     Error, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, PublicKey, SEGMENT_SIZE, SIGNATURE_SIZE, SecretKey,
     dem::Dem,
     digest::{batches, digest, transcript},
+    keys::hkdf_expand,
 };
 
 // Fixed header and per-recipient block fields (§5).
@@ -65,10 +66,7 @@ struct RecipientKeys {
 
 impl RecipientKeys {
     fn derive(ss: &[u8; 32], info: &RecipientInfo) -> Self {
-        let mut material = Zeroizing::new([0; 96]);
-        Hkdf::<Sha512>::new(None, ss)
-            .expand(info, &mut *material)
-            .unwrap();
+        let material = hkdf_expand::<96>(&Hkdf::new(None, ss), info);
         Self {
             commitment: Zeroizing::new(material[..64].try_into().unwrap()),
             wrapping_key: Zeroizing::new(material[64..].try_into().unwrap()),
@@ -99,8 +97,7 @@ impl MessageKeys {
         let mut info = [0; MESSAGE.len() + 64];
         info[..MESSAGE.len()].copy_from_slice(MESSAGE);
         info[MESSAGE.len()..].copy_from_slice(sender.hash());
-        let mut material = Zeroizing::new([0; 128]);
-        hkdf.expand(&info, &mut *material).unwrap();
+        let material = hkdf_expand::<128>(hkdf, &info);
         Self {
             commitment: material[..64].try_into().unwrap(),
             payload_key: Zeroizing::new(material[64..96].try_into().unwrap()),

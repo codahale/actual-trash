@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
-use crate::{MAX_PAYLOAD_LEN, SEGMENT_SIZE};
+use crate::{MAX_PAYLOAD_LEN, SEGMENT_SIZE, keys::hkdf_expand};
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
@@ -17,9 +17,7 @@ impl Dem {
         let mut info = [0; LABEL.len() + 8];
         info[..LABEL.len()].copy_from_slice(LABEL);
         info[LABEL.len()..].copy_from_slice(&index.to_be_bytes());
-        let mut key = Zeroizing::new([0; 32]);
-        self.0.expand(&info, &mut *key).unwrap();
-        key
+        hkdf_expand(&self.0, &info)
     }
 
     pub(crate) fn apply_segment(&self, index: u64, segment: &mut [u8]) {

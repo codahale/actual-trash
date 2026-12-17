@@ -32,6 +32,13 @@ const ENCRYPTED_SEED: Range<usize> = SALT.end..SALT.end + 32;
 const SEED_TAG: Range<usize> = ENCRYPTED_SEED.end..ENCRYPTED_SEED.end + AesGcm::TAG_SIZE;
 const STORED_KEY_SIZE: usize = SEED_TAG.end;
 
+pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Zeroizing<[u8; N]> {
+    const { assert!(N <= 255 * Sha512::OUTPUT_SIZE) };
+    let mut material = Zeroizing::new([0; N]);
+    hkdf.expand(info, &mut *material).unwrap();
+    material
+}
+
 fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     let encoded = encoded.strip_suffix(b"\n").unwrap_or(encoded);
     let mut bytes = [0; N];
@@ -269,10 +276,8 @@ impl SecretKey {
 
     fn expand(seed: Zeroizing<[u8; 32]>) -> Result<Self, Error> {
         let hkdf = Hkdf::<Sha512>::new(None, &*seed);
-        let mut kem = Zeroizing::new([0; 64]);
-        let mut dsa = Zeroizing::new([0; 32]);
-        hkdf.expand(b"actual-trash ml-kem-1024", &mut *kem).unwrap();
-        hkdf.expand(b"actual-trash ml-dsa-87", &mut *dsa).unwrap();
+        let kem = hkdf_expand(&hkdf, b"actual-trash ml-kem-1024");
+        let dsa = hkdf_expand(&hkdf, b"actual-trash ml-dsa-87");
         let dk = DecapsulationKey1024::from_seed(&kem).map_err(|_| Error::Cryptography)?;
         let sk = SigningKey87::from_seed(&dsa).map_err(|_| Error::Cryptography)?;
         let public = PublicKey::signed(dk.encapsulation_key().clone(), &sk)?;
