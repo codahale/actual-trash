@@ -207,6 +207,21 @@ impl Argon2Params {
     pub fn lanes(self) -> u32 {
         self.0.lanes
     }
+
+    fn write_to(self, header: &mut [u8]) {
+        header[MEMORY_KIB].copy_from_slice(&self.memory_kib().to_be_bytes());
+        header[ITERATIONS].copy_from_slice(&self.iterations().to_be_bytes());
+        header[LANES].copy_from_slice(&self.lanes().to_be_bytes());
+    }
+
+    fn read_from(header: &[u8]) -> Result<Self, Error> {
+        Self::new(
+            u32::from_be_bytes(header[MEMORY_KIB].try_into().unwrap()),
+            u32::from_be_bytes(header[ITERATIONS].try_into().unwrap()),
+            u32::from_be_bytes(header[LANES].try_into().unwrap()),
+        )
+        .map_err(|_| Error::InvalidKey)
+    }
 }
 
 impl Default for Argon2Params {
@@ -316,9 +331,7 @@ impl SecretKey {
         let cipher = passphrase.cipher(params, salt)?;
         let mut bytes = Zeroizing::new([0; STORED_KEY_SIZE]);
         let (header, body) = bytes.split_at_mut(SALT.end);
-        header[MEMORY_KIB].copy_from_slice(&params.memory_kib().to_be_bytes());
-        header[ITERATIONS].copy_from_slice(&params.iterations().to_be_bytes());
-        header[LANES].copy_from_slice(&params.lanes().to_be_bytes());
+        params.write_to(header);
         header[SALT].copy_from_slice(salt);
         let (seed, tag_bytes) = body.split_at_mut(ENCRYPTED_SEED.len());
         seed.copy_from_slice(&*self.seed);
@@ -337,18 +350,14 @@ impl SecretKey {
     /// derivation or self-signing fails.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
-        let params = Argon2Params::new(
-            u32::from_be_bytes(bytes[MEMORY_KIB].try_into().unwrap()),
-            u32::from_be_bytes(bytes[ITERATIONS].try_into().unwrap()),
-            u32::from_be_bytes(bytes[LANES].try_into().unwrap()),
-        )
-        .map_err(|_| Error::InvalidKey)?;
-        let cipher = passphrase.cipher(params, bytes[SALT].try_into().unwrap())?;
+        let header = &bytes[..SALT.end];
+        let params = Argon2Params::read_from(header)?;
+        let cipher = passphrase.cipher(params, header[SALT].try_into().unwrap())?;
         let mut seed = Zeroizing::new([0; 32]);
         seed.copy_from_slice(&bytes[ENCRYPTED_SEED]);
         let tag = bytes[SEED_TAG].try_into().unwrap();
         cipher
-            .decrypt_in_place(&[0; 12], &bytes[..SALT.end], &mut *seed, tag)
+            .decrypt_in_place(&[0; 12], header, &mut *seed, tag)
             .map_err(|_| Error::InvalidKey)?;
         Self::expand(seed)
     }
