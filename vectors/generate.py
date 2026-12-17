@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 SEGMENT = 1 << 20
+SPKI_PREFIX_LEN = 22
 SEED = bytes(range(32))
 LENGTHS = (0, SEGMENT - 1, SEGMENT, SEGMENT + 1, 2 * SEGMENT)
 OPENSSL = os.environ.get("OPENSSL", "openssl")
@@ -41,18 +42,20 @@ def hkdf(secret, info, length):
     return first + digest(prk, first + info + b"\x02", "sha512")[:length - 64]
 
 
+def derive_keypair(seed, name, seed_size, public_size):
+    expanded = hkdf(seed, b"actual-trash " + name.lower().encode(), seed_size)
+    private = ssl("genpkey", "-algorithm", name, "-pkeyopt", "hexseed:" + expanded.hex())
+    der = ssl("pkey", "-pubout", "-outform", "DER", data=private)
+    if len(der) != SPKI_PREFIX_LEN + public_size:
+        raise ValueError("unexpected SubjectPublicKeyInfo length")
+    return der, private
+
+
 def keypair(seed):
-    public = b""
-    for name, size, length in (("ML-KEM-1024", 64, 1568), ("ML-DSA-87", 32, 2592)):
-        expanded = hkdf(seed, b"actual-trash " + name.lower().encode(), size)
-        private = ssl("genpkey", "-algorithm", name, "-pkeyopt", "hexseed:" + expanded.hex())
-        der = ssl("pkey", "-pubout", "-outform", "DER", data=private)
-        if len(der) != 22 + length:
-            raise ValueError("unexpected SubjectPublicKeyInfo length")
-        public += der[22:]
-        if name == "ML-KEM-1024":
-            kem = der
-    return public, kem, private
+    kem, _ = derive_keypair(seed, "ML-KEM-1024", 64, 1568)
+    dsa, signing_key = derive_keypair(seed, "ML-DSA-87", 32, 2592)
+    public = kem[SPKI_PREFIX_LEN:] + dsa[SPKI_PREFIX_LEN:]
+    return public, kem, signing_key
 
 
 def sign(private, ctx, data, rnd):
