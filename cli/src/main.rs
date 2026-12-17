@@ -241,7 +241,10 @@ impl Output {
         }
     }
 
-    fn write<T>(&self, f: impl FnOnce(&mut dyn Write) -> Result<T>) -> Result<T> {
+    fn write<T, E: Error + 'static>(
+        &self,
+        f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
+    ) -> Result<T> {
         if self.output == Path::new("-") {
             let mut out = io::stdout().lock();
             let result = f(&mut out)?;
@@ -468,13 +471,7 @@ impl VerifyArgs {
             .collect::<Result<Vec<_>>>()?;
         let body = open_input(&self.input)?;
         let verify = |out: &mut dyn Write| {
-            Ok(actual_trash::verify_many_with_staging(
-                &signers,
-                body,
-                &signatures,
-                threshold,
-                out,
-            )?)
+            actual_trash::verify_many_with_staging(&signers, body, &signatures, threshold, out)
         };
         let matched = match output {
             Some(output) => output.write(verify)?,
@@ -532,7 +529,7 @@ impl DecryptArgs {
         } else {
             let matched = self
                 .output
-                .write(|out| Ok(actual_trash::decrypt(&identities, &senders, file, out)?))?;
+                .write(|out| actual_trash::decrypt(&identities, &senders, file, out))?;
             (matched, None)
         };
         if self.quiet {
@@ -571,7 +568,7 @@ impl DecryptArgs {
                     Ok([]) => break,
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(e),
                 };
                 let n = bytes.len();
                 out.write_all(bytes)?;
@@ -599,13 +596,13 @@ fn run(command: Command) -> Result<()> {
                 return Err("passphrases differ".into());
             }
             let key = SecretKey::generate()?.encrypt_with_params(&pw, params)?;
-            output.write(|out| Ok(writeln!(out, "{key}")?))
+            output.write(|out| writeln!(out, "{key}"))
         }
         Command::PublicKey { signer, output } => {
             check_stdin(signer.inputs())?;
             output.check()?;
             let pk = signer.unlock()?.public_key();
-            output.write(|out| Ok(writeln!(out, "{pk}")?))
+            output.write(|out| writeln!(out, "{pk}"))
         }
         Command::Encrypt {
             signer,
@@ -625,7 +622,7 @@ fn run(command: Command) -> Result<()> {
                 }
                 recipients.push(sk.public_key());
             }
-            output.write(|out| Ok(actual_trash::encrypt(&sk, &recipients, body, out)?))
+            output.write(|out| actual_trash::encrypt(&sk, &recipients, body, out))
         }
         Command::Decrypt(args) => args.run(),
         Command::Sign {
@@ -637,7 +634,7 @@ fn run(command: Command) -> Result<()> {
             output.check()?;
             let body = open_input(&input)?;
             let sig = signer.unlock()?.sign(body)?;
-            output.write(|out| Ok(out.write_all(&sig)?))
+            output.write(|out| out.write_all(&sig))
         }
         Command::Verify(args) => args.run(),
     }
@@ -672,8 +669,7 @@ fn output_created_after_check_is_preserved() {
     output.check().unwrap();
     let result = output.write(|out| {
         out.write_all(b"new")?;
-        std::fs::write(&output.output, b"keep")?;
-        Ok(())
+        std::fs::write(&output.output, b"keep")
     });
     assert!(result.is_err());
     assert_eq!(std::fs::read(&output.output).unwrap(), b"keep");
