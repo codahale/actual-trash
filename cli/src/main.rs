@@ -343,6 +343,18 @@ fn open_input(path: &Path) -> Result<Box<dyn Read + '_>> {
     }
 }
 
+fn open_seekable_input(path: &Path) -> Result<WithPath<'_, File>> {
+    let mut file = if path == Path::new("-") {
+        stdin_file().map_err(|e| file_error(path, e))?
+    } else {
+        open_file(path)?
+    };
+    if file.stream_position().is_err() {
+        return Err(format!("{path:?}: decryption requires a seekable input file").into());
+    }
+    Ok(WithPath(path, file))
+}
+
 fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     // Read one extra byte so oversized inputs fail decoding.
     let max_read = limit + 1;
@@ -521,21 +533,9 @@ impl DecryptArgs {
                 .chain([&self.input]),
         )?;
         self.output.check()?;
-        let mut file = if self.input == Path::new("-") {
-            stdin_file().map_err(|e| file_error(&self.input, e))?
-        } else {
-            open_file(&self.input)?
-        };
-        if file.stream_position().is_err() {
-            return Err(format!(
-                "{:?}: decryption requires a seekable input file",
-                self.input
-            )
-            .into());
-        }
+        let file = open_seekable_input(&self.input)?;
         let senders = read_public_keys(&self.sender)?;
         let identities = unlock_identities(&self.identity, &self.password)?;
-        let file = WithPath(&self.input, file);
         let (matched, checked_length) = if self.check {
             let result = actual_trash::authenticate(&identities, &senders, file)?;
             (result.identities, Some(result.payload_len))
