@@ -112,17 +112,25 @@ impl PublicKey {
     /// Length in bytes of the encoded public key, excluding the optional LF.
     pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
 
+    fn from_parts(
+        ek: EncapsulationKey1024,
+        vk: VerifyingKey87,
+        signature: [u8; SIGNATURE_SIZE],
+    ) -> Self {
+        Self(Arc::new(PublicKeyInner {
+            ek,
+            vk,
+            signature,
+            hash: OnceLock::new(),
+        }))
+    }
+
     pub(crate) fn signed(ek: EncapsulationKey1024, sk: &SigningKey87) -> Result<Self, Error> {
         let vk = sk.verifying_key();
         let signature = sk
             .sign_deterministic(&identity(&ek, vk), SELF_SIG_CONTEXT)
             .map_err(|_| Error::Cryptography)?;
-        Ok(Self(Arc::new(PublicKeyInner {
-            ek,
-            vk: vk.clone(),
-            signature,
-            hash: OnceLock::new(),
-        })))
+        Ok(Self::from_parts(ek, vk.clone(), signature))
     }
 
     /// Decode a canonical key, optionally followed by a single LF.
@@ -140,12 +148,7 @@ impl PublicKey {
         let vk = VerifyingKey87::from_bytes(vk.try_into().unwrap());
         vk.verify(pk, SELF_SIG_CONTEXT, signature)
             .map_err(|_| Error::InvalidKey)?;
-        Ok(Self(Arc::new(PublicKeyInner {
-            ek,
-            vk,
-            signature: *signature,
-            hash: OnceLock::new(),
-        })))
+        Ok(Self::from_parts(ek, vk, *signature))
     }
 
     /// Encode the key and its self-signature as unpadded URL-safe base64 without a trailing LF.
