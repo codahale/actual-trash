@@ -259,6 +259,9 @@ fn signing_and_verification_report_the_matching_signer_unless_quiet() {
     let verify = ["verify", "-s", "other.pub", "-s", "pub", "-S", "sig"];
     let ok = run(dir, &verify, body, true);
     assert_eq!(ok.stderr, b"Verified signature from \"pub\"\n");
+    fs::copy(dir.join("pub"), dir.join("alias.pub")).unwrap();
+    let duplicate = [verify.as_slice(), &["-s", "alias.pub"]].concat();
+    assert_eq!(run(dir, &duplicate, body, true).stderr, ok.stderr);
     let quiet = [verify.as_slice(), &["-q"]].concat();
     assert!(run(dir, &quiet, body, true).stderr.is_empty());
     assert_eq!(

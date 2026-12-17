@@ -427,6 +427,18 @@ fn diagnostic(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
+fn key_path<'a, 'k>(
+    paths: &'a [PathBuf],
+    keys: impl IntoIterator<Item = &'k PublicKey>,
+    matched: &PublicKey,
+) -> &'a Path {
+    paths
+        .iter()
+        .zip(keys)
+        .find_map(|(path, key)| (key == matched).then_some(path.as_path()))
+        .unwrap()
+}
+
 impl VerifyArgs {
     fn run(self) -> Result<()> {
         check_stdin(
@@ -481,14 +493,8 @@ impl VerifyArgs {
             return Ok(());
         }
         for pk in matched {
-            let index = signers
-                .iter()
-                .position(|candidate| candidate == pk)
-                .unwrap();
-            diagnostic(format_args!(
-                "Verified signature from {:?}",
-                self.signer[index]
-            ));
+            let path = key_path(&self.signer, &signers, pk);
+            diagnostic(format_args!("Verified signature from {path:?}"));
         }
         Ok(())
     }
@@ -535,15 +541,13 @@ impl DecryptArgs {
         if self.quiet {
             return Ok(());
         }
-        let from = senders.iter().position(|pk| *pk == matched.sender).unwrap();
-        let to = identities
-            .iter()
-            .position(|key| key.as_ref() == &matched.recipient)
-            .unwrap();
-        diagnostic(format_args!(
-            "Authenticated {:?} for {:?}",
-            self.sender[from], self.identity[to]
-        ));
+        let from = key_path(&self.sender, &senders, &matched.sender);
+        let to = key_path(
+            &self.identity,
+            identities.iter().map(AsRef::as_ref),
+            &matched.recipient,
+        );
+        diagnostic(format_args!("Authenticated {from:?} for {to:?}"));
         if let Some(length) = checked_length {
             diagnostic(format_args!("Payload: {length} bytes"));
         }
