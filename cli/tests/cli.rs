@@ -58,6 +58,67 @@ fn subcommand_help_includes_examples_and_stream_defaults() {
 }
 
 #[test]
+fn keygen_stores_the_selected_argon2_costs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("pw"), "password").unwrap();
+    // The first 16 base64url characters encode m, t and p as big-endian u32s.
+    for (flags, prefix) in [
+        (&[][..], "AAEAAAAAAAMAAAAE"),
+        (&["--memory-kib", "8192"], "AAAgAAAAAAMAAAAE"),
+        (
+            &["--memory-kib", "8192", "--iterations", "1", "--lanes", "2"],
+            "AAAgAAAAAAEAAAAC",
+        ),
+    ] {
+        let args = [&["keygen", "--passphrase-file", "pw"][..], flags].concat();
+        let stored = run(dir, &args, b"", true).stdout;
+        assert!(stored.starts_with(prefix.as_bytes()));
+        assert_eq!(stored.len(), actual_trash::SecretKey::ENCRYPTED_LEN + 1);
+        let public = run(
+            dir,
+            &["public-key", "-i", "-", "--passphrase-file", "pw"],
+            &stored,
+            true,
+        );
+        actual_trash::PublicKey::decode(&public.stdout).unwrap();
+    }
+}
+
+#[test]
+fn keygen_rejects_invalid_costs_before_reading_the_passphrase() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (flag, value) in [
+        ("--memory-kib", "8191"),
+        ("--memory-kib", "2097153"),
+        ("--iterations", "0"),
+        ("--iterations", "17"),
+        ("--lanes", "0"),
+        ("--lanes", "17"),
+    ] {
+        let bad = run(
+            tmp.path(),
+            &[
+                "keygen",
+                flag,
+                value,
+                "--passphrase-file",
+                "missing",
+                "-o",
+                "key",
+            ],
+            b"",
+            false,
+        );
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("Argon2id"),
+            "{flag} {value}"
+        );
+        assert!(!tmp.path().join("key").exists());
+    }
+}
+
+#[test]
 fn generated_keys_and_multiple_recipients_round_trip_through_files() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

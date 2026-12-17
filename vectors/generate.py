@@ -108,20 +108,26 @@ def seal(key, aad, plain):
         lib.EVP_CIPHER_CTX_free(ctx)
 
 
+def stored_key(password, salt, memory_kib, iterations, lanes):
+    header = b"".join(n.to_bytes(4, "big") for n in (memory_kib, iterations, lanes)) + salt
+    key = ssl(
+        "kdf", "-binary", "-keylen", "32", "-kdfopt", "pass:" + password,
+        "-kdfopt", "hexsalt:" + salt.hex(), "-kdfopt", f"lanes:{lanes}",
+        "-kdfopt", f"iter:{iterations}", "-kdfopt", f"memcost:{memory_kib}", "ARGON2ID",
+    )
+    return b64(header + seal(key, header, SEED))
+
+
 def keys(public, private):
     salt = bytes(range(16))
     password = "sample"
-    key = ssl(
-        "kdf", "-binary", "-keylen", "32", "-kdfopt", "pass:" + password,
-        "-kdfopt", "hexsalt:" + salt.hex(), "-kdfopt", "lanes:4",
-        "-kdfopt", "iter:3", "-kdfopt", "memcost:65536", "ARGON2ID",
-    )
     ctx = b"actual-trash self-sig"
     signature = sign(private, ctx, public, bytes(32))
     return dict(seed=SEED, salt=salt, passphrase=password, pk=public,
                 self_signature=signature, public=b64(public + signature),
                 alternate_signature=sign(private, ctx, public, bytes(range(32))),
-                stored=b64(salt + seal(key, b"", SEED)))
+                stored=stored_key(password, salt, 65536, 3, 4),
+                stored_custom=stored_key(password, salt, 81921, 2, 3))
 
 
 def segment_key(k, i):

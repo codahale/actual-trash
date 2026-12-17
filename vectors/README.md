@@ -1,12 +1,17 @@
 # Actual Trash v1 reference vectors
 
 All keys and randomness here are public test data. Values are hexadecimal in
-byte order, except for the ASCII passphrase and the two base64url key encodings.
+byte order, except for the ASCII passphrase and the base64url key encodings.
 Lengths use big-endian u64. Files of length `n` have byte `i % 251` at each
 zero-based offset `i`.
 
 - `keys.txt` gives the seed, identity `pk = ek ‖ vk`, deterministic
-  `self_signature`, encoded signed key `public` and encrypted key `stored`.
+  `self_signature`, encoded signed key `public` and two encrypted keys.
+  `stored` uses the defaults (65536 KiB, 3 passes, 4 lanes).
+  `stored_custom` uses 81921 KiB, 2 passes and 3 lanes to exercise a memory
+  cost above 64 MiB that is not a multiple of four times the lane count.
+  Both vectors authenticate the three big-endian u32 costs and the salt
+  as the 28-byte GCM header.
   The passphrase is already in NFC. Both self-signatures sign `pk` directly
   with context `actual-trash self-sig`. The deterministic signature uses
   32 zero bytes for `rnd`. The `alternate_signature` uses bytes 00 through 1f.

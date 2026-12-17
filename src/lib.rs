@@ -49,16 +49,19 @@
 //! # Store and reload keys
 //!
 //! The caller supplies `password` as a `&str`. Keep the encrypted secret key
-//! and its passphrase private.
+//! and its passphrase private. [`SecretKey::encrypt`] uses the default
+//! [`Argon2Params`]. To select different costs, use [`SecretKey::encrypt_with_params`].
+//! [`SecretKey::decrypt`] reads the costs from the stored key.
 //!
 //! ```
-//! use actual_trash::{Passphrase, PublicKey, SecretKey};
+//! use actual_trash::{Argon2Params, Passphrase, PublicKey, SecretKey};
 //!
 //! # let password = "example only";
 //! let passphrase = Passphrase::new(password)?;
 //! let key = SecretKey::generate()?;
 //! let public = key.public_key().encode();
-//! let stored = key.encrypt(&passphrase)?;
+//! let params = Argon2Params::new(65536, 4, 4)?;
+//! let stored = key.encrypt_with_params(&passphrase, params)?;
 //!
 //! let restored = SecretKey::decrypt(stored.as_bytes(), &passphrase)?;
 //! assert_eq!(restored.public_key(), PublicKey::decode(public.as_bytes())?);
@@ -74,7 +77,7 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use keys::{Passphrase, PublicKey, SecretKey};
+pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify, verify_many, verify_many_with_staging};
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,

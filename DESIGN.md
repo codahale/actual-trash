@@ -111,8 +111,8 @@ VERSION      = 0x01
 MAX_BLOCKS   = 1024
 MAX_LENGTH   = 2^48 bytes            ; maximum body length
 SEGMENT_SIZE = 2^20 bytes            ; 1 MiB
-ARGON2       = Argon2id v0x13, t=3, m=65536 KiB, p=4, 16-byte salt, 32-byte tag,
-               no secret, empty associated data     ; RFC 9106 second recommended option
+ARGON2       = Argon2id v0x13, 16-byte salt, 32-byte tag, no secret,
+               empty associated data, costs m, t and p from §4.3
 
 P(purpose)   = PROTO ‖ " " ‖ purpose ; message and detached signature labels (version-bound)
 K(purpose)   = NAME  ‖ " " ‖ purpose ; key labels (version-independent, §4)
@@ -123,7 +123,7 @@ pkh(pk)      = SHA-512(pk)           ; pk = ek ‖ vk
 Quoted strings in cryptographic expressions denote ASCII bytes.
 
 - `|x|` is the length of `x` in bytes. In particular, `|msg|` is the total length of a message and `|body|` the length of its plaintext.
-- `u8`, `u16`, `u64`, `u96` and `u128` are big-endian unsigned integers.
+- `u8`, `u16`, `u32`, `u64`, `u96` and `u128` are big-endian unsigned integers.
 - `‖` denotes concatenation.
 - Lengths and offsets use exact integer arithmetic.
 - `HKDF` denotes HKDF-SHA-512 [RFC5869] with an empty salt in all calls.
@@ -158,7 +158,7 @@ Within each operation the prefix boundary is unambiguous. The remaining bytes of
 | ML-DSA-87 public key / signature | 2592 / 4627 |
 | Public key identity `pk = ek ‖ vk` | 4160 |
 | Signed public key `pk ‖ σ_pk` | 8787 (11716 base64 characters) |
-| Encrypted secret key | 64 (86 base64 characters) |
+| Encrypted secret key | 76 (102 base64 characters) |
 | Master secret `Z` | 32 |
 | Message commitment `cm` / recipient commitment `rcm_i` / digest `d` | 64 each |
 | Recipient block | 1680 (1568 + 64 + 32 + 16) |
@@ -215,17 +215,26 @@ Public keys are equal when their `pk` values are byte-for-byte equal. Equality, 
 
 At-rest format 1 protects the seed locally and is versioned independently of the protocol.
 
+| Argon2id parameter | Minimum | Default | Maximum |
+|---|---:|---:|---:|
+| Memory in KiB (`m`) | 8192 | 65536 | 2097152 |
+| Iterations (`t`) | 1 | 3 | 16 |
+| Lanes (`p`) | 1 | 4 | 16 |
+
+The defaults follow the second recommended option in [RFC9106, §4]. Encryption stores the selected costs. Decryption reads the costs from the header. Both operations MUST reject values outside the inclusive bounds above before allocating Argon2id memory or starting key derivation. Use the requested `m` as the Argon2id input, including when the algorithm rounds the number of memory blocks down [RFC9106, §3.1].
+
 ```
-salt ← RBG(16)
-kw   = Argon2id(password=UTF-8(NFC(passphrase)), salt, ARGON2)
-encrypted_secret_key = salt ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad="", seed)   ; 16 + 32 + 16 = 64 bytes
+salt   ← RBG(16)
+header = u32(m) ‖ u32(t) ‖ u32(p) ‖ salt
+kw     = Argon2id(password=UTF-8(NFC(passphrase)), salt, m, t, p, ARGON2)
+encrypted_secret_key = header ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad=header, seed)
 ```
 
 **Passphrase.** For file or stdin input, the passphrase consists of the bytes before the first LF or the entire input if there is no LF. One trailing CR, if present, is excluded. The result MUST be valid UTF-8 without an initial byte-order mark (EF BB BF).
 
 Both encryption and decryption MUST normalize the passphrase to NFC using Unicode 18.0.0 [UAX15] and use its UTF-8 encoding as the Argon2id password. They MUST reject the normalized UTF-8 encoding if it is empty or exceeds `2^32 − 1` bytes [RFC9106, §3.1]. Code points unassigned in Unicode 18.0.0 retain their unassigned normalization properties. No other mapping, trimming or case folding applies.
 
-**Stored key.** Each encryption uses a fresh salt. GCM authentication failure rejects the key. The encoding is exactly 86 characters of unpadded URL-safe base64 under the canonical encoding and file framing rules of §4.2. Unused bits in the final character MUST be zero. Format 1 has no version marker. A later format MUST differ in encoded length or start with a character outside the URL-safe base64 alphabet.
+**Stored key.** Each encryption uses a fresh salt. The 28-byte header is public and authenticated as GCM associated data. The encrypted seed occupies 32 bytes followed by a 16-byte tag. GCM authentication failure rejects the key. The encoding is exactly 102 characters of unpadded URL-safe base64 under the canonical encoding and file framing rules of §4.2. Unused bits in the final character MUST be zero. Format 1 has no version marker. A later format MUST differ in encoded length or start with a character outside the URL-safe base64 alphabet.
 
 ## 5. Encrypted message format
 
@@ -420,7 +429,7 @@ Each vector gives the operation's inputs and expected result, including rejectio
 |---|---|
 | Key generation | Seed |
 | Public key validation | Encoded signed public key |
-| Secret key at rest | Seed, passphrase bytes and Argon2id salt |
+| Secret key at rest | Seed, passphrase bytes, Argon2id costs and salt |
 | DEM | Payload key `k` and body |
 | Encrypt | Sender seed, recipient keys in shuffled order, body, `Z`, ML-KEM input `m` per block and ML-DSA `rnd` |
 | Decrypt | Ordered receiver seeds, ordered acceptable sender keys and message bytes |

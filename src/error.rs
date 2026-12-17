@@ -12,6 +12,8 @@ pub enum Error {
     /// The passphrase starts with a byte-order mark or its normalized UTF-8
     /// encoding is empty or exceeds `u32::MAX` bytes.
     InvalidPassphrase,
+    /// A requested Argon2id cost is outside the stored key format's limits.
+    InvalidArgon2Params,
     /// The payload exceeds the supported length.
     InvalidLength,
     /// A detached signature has the wrong length or the signer threshold is invalid or unmet.
@@ -31,6 +33,9 @@ impl fmt::Display for Error {
             Self::InvalidRecipients => f.write_str("expected 1 to 1024 distinct recipient keys"),
             Self::InvalidKey => f.write_str("invalid key"),
             Self::InvalidPassphrase => f.write_str("invalid passphrase"),
+            Self::InvalidArgon2Params => f.write_str(
+                "Argon2id requires 8192 to 2097152 KiB, 1 to 16 iterations and 1 to 16 lanes",
+            ),
             Self::InvalidLength => f.write_str("invalid payload length"),
             Self::InvalidSignature => f.write_str("invalid signature"),
             Self::Randomness => f.write_str("operating system randomness unavailable"),

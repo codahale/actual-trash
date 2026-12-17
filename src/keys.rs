@@ -24,7 +24,10 @@ const PUBLIC_KEY_SIZE: usize = IDENTITY_SIZE + SIGNATURE_SIZE;
 const SELF_SIG_CONTEXT: &[u8] = b"actual-trash self-sig";
 const _: () = assert!(SELF_SIG_CONTEXT.len() <= u8::MAX as usize);
 
-const SALT: Range<usize> = 0..16;
+const MEMORY_KIB: Range<usize> = 0..4;
+const ITERATIONS: Range<usize> = MEMORY_KIB.end..MEMORY_KIB.end + 4;
+const LANES: Range<usize> = ITERATIONS.end..ITERATIONS.end + 4;
+const SALT: Range<usize> = LANES.end..LANES.end + 16;
 const ENCRYPTED_SEED: Range<usize> = SALT.end..SALT.end + 32;
 const SEED_TAG: Range<usize> = ENCRYPTED_SEED.end..ENCRYPTED_SEED.end + AesGcm::TAG_SIZE;
 const STORED_KEY_SIZE: usize = SEED_TAG.end;
@@ -164,6 +167,54 @@ impl PublicKey {
     }
 }
 
+/// Argon2id costs stored with an encrypted secret key. The defaults are
+/// 65536 KiB of memory, three passes and four lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Argon2Params(argon2::Params);
+
+impl Argon2Params {
+    /// Select the memory cost in KiB, number of passes, and lane count.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgon2Params`] unless memory is 8192 to 2097152
+    /// KiB and iterations and lanes are each 1 to 16, inclusive.
+    pub fn new(memory_kib: u32, iterations: u32, lanes: u32) -> Result<Self, Error> {
+        if !(8192..=2_097_152).contains(&memory_kib)
+            || !(1..=16).contains(&iterations)
+            || !(1..=16).contains(&lanes)
+        {
+            return Err(Error::InvalidArgon2Params);
+        }
+        Ok(Self(argon2::Params {
+            variant: argon2::Variant::Argon2id,
+            memory_kib,
+            iterations,
+            lanes,
+        }))
+    }
+
+    /// Requested memory cost in KiB across all lanes.
+    pub fn memory_kib(self) -> u32 {
+        self.0.memory_kib
+    }
+
+    /// Number of passes over memory.
+    pub fn iterations(self) -> u32 {
+        self.0.iterations
+    }
+
+    /// Argon2id lane count. The current implementation processes lanes serially.
+    pub fn lanes(self) -> u32 {
+        self.0.lanes
+    }
+}
+
+impl Default for Argon2Params {
+    fn default() -> Self {
+        Self::new(65536, 3, 4).unwrap()
+    }
+}
+
 /// A seed and the two private keys derived from it (§4.1).
 pub struct SecretKey {
     seed: Zeroizing<[u8; 32]>,
@@ -231,30 +282,54 @@ impl SecretKey {
         &self.sk
     }
 
-    /// Encrypt the seed in at-rest format 1, using a fresh salt.
+    /// Encrypt the seed with the default [`Argon2Params`] and a fresh salt.
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if salt generation fails or
     /// [`Error::Cryptography`] if key derivation fails.
     pub fn encrypt(&self, passphrase: &Passphrase) -> Result<String, Error> {
-        let mut salt = [0; 16];
-        getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
-        self.encrypt_with_salt(passphrase, &salt)
+        self.encrypt_with_params(passphrase, Argon2Params::default())
     }
 
-    fn encrypt_with_salt(&self, passphrase: &Passphrase, salt: &[u8; 16]) -> Result<String, Error> {
-        let cipher = passphrase.cipher(salt)?;
+    /// Encrypt the seed with the supplied Argon2id costs and a fresh salt.
+    /// The encoded key includes the costs needed by [`Self::decrypt`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Randomness`] if salt generation fails or
+    /// [`Error::Cryptography`] if key derivation fails.
+    pub fn encrypt_with_params(
+        &self,
+        passphrase: &Passphrase,
+        params: Argon2Params,
+    ) -> Result<String, Error> {
+        let mut salt = [0; 16];
+        getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
+        self.encrypt_with_salt(passphrase, params, &salt)
+    }
+
+    fn encrypt_with_salt(
+        &self,
+        passphrase: &Passphrase,
+        params: Argon2Params,
+        salt: &[u8; 16],
+    ) -> Result<String, Error> {
+        let cipher = passphrase.cipher(params, salt)?;
         let mut bytes = Zeroizing::new([0; STORED_KEY_SIZE]);
-        bytes[SALT].copy_from_slice(salt);
-        bytes[ENCRYPTED_SEED].copy_from_slice(&*self.seed);
-        let tag = cipher
-            .encrypt_in_place(&[0; 12], b"", &mut bytes[ENCRYPTED_SEED])
-            .unwrap();
-        bytes[SEED_TAG].copy_from_slice(&tag);
+        let (header, body) = bytes.split_at_mut(SALT.end);
+        header[MEMORY_KIB].copy_from_slice(&params.memory_kib().to_be_bytes());
+        header[ITERATIONS].copy_from_slice(&params.iterations().to_be_bytes());
+        header[LANES].copy_from_slice(&params.lanes().to_be_bytes());
+        header[SALT].copy_from_slice(salt);
+        let (seed, tag_bytes) = body.split_at_mut(ENCRYPTED_SEED.len());
+        seed.copy_from_slice(&*self.seed);
+        let tag = cipher.encrypt_in_place(&[0; 12], header, seed).unwrap();
+        tag_bytes.copy_from_slice(&tag);
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
     }
 
     /// Authenticate the stored seed before deriving either private key.
+    /// Reads and validates the stored costs before running Argon2id. Even
+    /// an unauthenticated input can request up to 2 GiB and 16 passes.
     ///
     /// # Errors
     /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
@@ -262,12 +337,18 @@ impl SecretKey {
     /// derivation or self-signing fails.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
-        let cipher = passphrase.cipher(bytes[SALT].try_into().unwrap())?;
+        let params = Argon2Params::new(
+            u32::from_be_bytes(bytes[MEMORY_KIB].try_into().unwrap()),
+            u32::from_be_bytes(bytes[ITERATIONS].try_into().unwrap()),
+            u32::from_be_bytes(bytes[LANES].try_into().unwrap()),
+        )
+        .map_err(|_| Error::InvalidKey)?;
+        let cipher = passphrase.cipher(params, bytes[SALT].try_into().unwrap())?;
         let mut seed = Zeroizing::new([0; 32]);
         seed.copy_from_slice(&bytes[ENCRYPTED_SEED]);
         let tag = bytes[SEED_TAG].try_into().unwrap();
         cipher
-            .decrypt_in_place(&[0; 12], b"", &mut *seed, tag)
+            .decrypt_in_place(&[0; 12], &bytes[..SALT.end], &mut *seed, tag)
             .map_err(|_| Error::InvalidKey)?;
         Self::expand(seed)
     }
@@ -301,19 +382,13 @@ impl Passphrase {
         Ok(())
     }
 
-    fn cipher(&self, salt: &[u8; 16]) -> Result<AesGcm, Error> {
-        let params = argon2::Params {
-            variant: argon2::Variant::Argon2id,
-            iterations: 3,
-            memory_kib: 65536,
-            lanes: 4,
-        };
+    fn cipher(&self, params: Argon2Params, salt: &[u8; 16]) -> Result<AesGcm, Error> {
         let mut key = Zeroizing::new([0; 32]);
         argon2::derive(
-            &params,
+            &params.0,
             self.0.as_bytes(),
             salt,
-            64 * 1024 * 1024,
+            params.memory_kib() as usize * 1024,
             &mut *key,
         )
         .map_err(|err| {
@@ -367,11 +442,53 @@ mod tests {
         assert_eq!(key.as_ref(), &pk);
         assert_eq!(pk.encode(), KEYS.field("public"));
         let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
-        let stored = key.encrypt_with_salt(&pw, &KEYS.bytes("salt")).unwrap();
-        assert_eq!(stored, KEYS.field("stored"));
-        let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
-        assert_eq!(*restored.seed, *key.seed);
-        assert_eq!(restored.public_key(), pk);
+        for (field, params) in [
+            ("stored", Argon2Params::default()),
+            ("stored_custom", Argon2Params::new(81921, 2, 3).unwrap()),
+        ] {
+            let stored = key
+                .encrypt_with_salt(&pw, params, &KEYS.bytes("salt"))
+                .unwrap();
+            assert_eq!(stored, KEYS.field(field));
+            let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
+            assert_eq!(*restored.seed, *key.seed);
+            assert_eq!(restored.public_key(), pk);
+        }
+    }
+
+    #[test]
+    fn argon2_cost_bounds() {
+        for (m, t, p) in [(8192, 1, 1), (2_097_152, 16, 16)] {
+            let params = Argon2Params::new(m, t, p).unwrap();
+            assert_eq!(
+                (params.memory_kib(), params.iterations(), params.lanes()),
+                (m, t, p)
+            );
+        }
+        let pw = Passphrase::new("sample").unwrap();
+        for (m, t, p) in [
+            (8191, 1, 1),
+            (2_097_153, 1, 1),
+            (8192, 0, 1),
+            (8192, 17, 1),
+            (8192, 1, 0),
+            (8192, 1, 17),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert!(matches!(
+                Argon2Params::new(m, t, p),
+                Err(Error::InvalidArgon2Params)
+            ));
+            let mut bytes = [0; STORED_KEY_SIZE];
+            bytes[MEMORY_KIB].copy_from_slice(&m.to_be_bytes());
+            bytes[ITERATIONS].copy_from_slice(&t.to_be_bytes());
+            bytes[LANES].copy_from_slice(&p.to_be_bytes());
+            let encoded = URL_SAFE_NO_PAD.encode(bytes);
+            assert!(matches!(
+                SecretKey::decrypt(encoded.as_bytes(), &pw),
+                Err(Error::InvalidKey)
+            ));
+        }
     }
 
     #[test]
@@ -505,7 +622,20 @@ mod tests {
             SecretKey::decrypt(stored, &wrong),
             Err(Error::InvalidKey)
         ));
-        for index in [0, 16, 48] {
+        let bytes = decode::<STORED_KEY_SIZE>(stored).unwrap();
+        let old_length = URL_SAFE_NO_PAD.encode(&bytes[SALT.start..]);
+        assert!(matches!(
+            SecretKey::decrypt(old_length.as_bytes(), &pw),
+            Err(Error::InvalidKey)
+        ));
+        for index in [
+            MEMORY_KIB.end - 1,
+            ITERATIONS.end - 1,
+            LANES.end - 1,
+            SALT.start,
+            ENCRYPTED_SEED.start,
+            SEED_TAG.start,
+        ] {
             let mut bytes = decode::<STORED_KEY_SIZE>(stored).unwrap();
             bytes[index] ^= 1;
             let encoded = URL_SAFE_NO_PAD.encode(bytes);

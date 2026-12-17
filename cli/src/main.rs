@@ -11,7 +11,9 @@ use std::{
     process::ExitCode,
 };
 
-use actual_trash::{MAX_RECIPIENTS, Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey};
+use actual_trash::{
+    Argon2Params, MAX_RECIPIENTS, Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey,
+};
 use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -35,6 +37,15 @@ enum Command {
     /// Generate an encrypted secret key.
     #[command(after_help = "Example\n  actual-trash keygen -o alice.key")]
     Keygen {
+        /// Total Argon2id memory in KiB (8192 to 2097152).
+        #[arg(long, default_value_t = Argon2Params::default().memory_kib())]
+        memory_kib: u32,
+        /// Argon2id passes over memory (1 to 16).
+        #[arg(long, default_value_t = Argon2Params::default().iterations())]
+        iterations: u32,
+        /// Argon2id lanes (1 to 16). Lanes are processed serially.
+        #[arg(long, default_value_t = Argon2Params::default().lanes())]
+        lanes: u32,
         #[command(flatten)]
         password: Password,
         #[command(flatten)]
@@ -573,14 +584,21 @@ impl DecryptArgs {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Keygen { password, output } => {
+        Command::Keygen {
+            memory_kib,
+            iterations,
+            lanes,
+            password,
+            output,
+        } => {
+            let params = Argon2Params::new(memory_kib, iterations, lanes)?;
             output.check()?;
             let pw = password.read("New passphrase: ")?;
             if password.passphrase_file.is_none() && pw != Password::prompt("Confirm passphrase: ")?
             {
                 return Err("passphrases differ".into());
             }
-            let key = SecretKey::generate()?.encrypt(&pw)?;
+            let key = SecretKey::generate()?.encrypt_with_params(&pw, params)?;
             output.write(|out| Ok(writeln!(out, "{key}")?))
         }
         Command::PublicKey { signer, output } => {

@@ -19,7 +19,8 @@ fn generated_key_round_trip() {
     let passphrase = Passphrase::new("café").unwrap();
     let first = key.encrypt(&passphrase).unwrap();
     let second = key.encrypt(&passphrase).unwrap();
-    assert_eq!(first.len(), 86);
+    assert_eq!(SecretKey::ENCRYPTED_LEN, 102);
+    assert_eq!(first.len(), SecretKey::ENCRYPTED_LEN);
     assert_ne!(first, second);
     let equivalent = Passphrase::new("cafe\u{301}").unwrap();
     let restored = SecretKey::decrypt(format!("{first}\n").as_bytes(), &equivalent).unwrap();

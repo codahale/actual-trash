@@ -32,18 +32,33 @@ actual-trash public-key -i bob.key -o bob.pub
 Keep the encrypted `.key` files private. Check the provenance of a public
 key before accepting it as a sender or using it as a recipient.
 
-Public keys now include a deterministic ML-DSA self-signature. To replace
-an older unsigned `.pub` file, run `actual-trash public-key` with the
-existing secret key and a new output path. The identity is unchanged.
+**Key format change.** Encrypted secret keys now contain 102 base64url
+characters. This build cannot read older 86-character keys. Keep the
+earlier build if you need to unlock those keys. Public key, signature and
+message formats are unchanged by this update.
+
+Each `.key` file stores its Argon2id costs. Set any of these options at
+generation time. Commands that unlock the key read the settings automatically.
+
+```sh
+actual-trash keygen --memory-kib 262144 --iterations 4 --lanes 4 -o carol.key
+```
+
+| Option | Default | Accepted range |
+|---|---:|---:|
+| `--memory-kib` | 65536 | 8192–2097152 |
+| `--iterations` | 3 | 1–16 |
+| `--lanes` | 4 | 1–16 |
+
+Memory is the total across all lanes. This implementation processes lanes
+serially. Unlocking a key can require up to 2 GiB of Argon2id memory and
+16 passes before the key can be authenticated.
 
 Actual Trash normalizes passphrases to Unicode 18.0.0 NFC. For example,
 `é` and `e` followed by a combining acute accent are equivalent. Case and
 leading and trailing spaces matter. The CLI prompts on the terminal.
 For automation, `--passphrase-file PATH`
 reads the first line and uses it for all secret keys in that invocation.
-
-Earlier builds used the original UTF-8 bytes. Keys created with a passphrase
-whose bytes change under NFC require the earlier build to unlock.
 
 ## Sign and encrypt
 
@@ -193,7 +208,7 @@ memory of a single operation in a fresh process. This first timing starts
 with empty public key hash caches and includes any Rayon startup cost.
 It can vary considerably. A separate process runs one warmup and then
 measures mean latency and payload throughput, reusing the same keys and
-cached hashes. Key unlocking, including Argon2id, has its own row.
+cached hashes. Key unlocking has its own row using the default Argon2id costs.
 
 Signing, verification and encryption read synthetic bytes. For 1 KiB
 messages the benchmark also measures encryption for up to 1024 recipients.

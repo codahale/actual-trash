@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actual_trash::{Passphrase, PublicKey, SecretKey, decrypt, encrypt, verify};
+use actual_trash::{Argon2Params, Passphrase, PublicKey, SecretKey, decrypt, encrypt, verify};
 
 const MIB: u64 = 1 << 20;
 const SEED: [u8; 32] = [42; 32];
@@ -159,8 +159,17 @@ fn main() {
     let dir = temp.path();
     let key = SecretKey::from_seed(&SEED).unwrap();
     let public = [key.public_key()];
-    let stored = key.encrypt(&Passphrase::new("sample").unwrap()).unwrap();
+    let params = Argon2Params::default();
+    let stored = key
+        .encrypt_with_params(&Passphrase::new("sample").unwrap(), params)
+        .unwrap();
     fs::write(dir.join("key"), stored).unwrap();
+    println!(
+        "Argon2id unlock with {} KiB, {} iterations, {} lanes",
+        params.memory_kib(),
+        params.iterations(),
+        params.lanes()
+    );
     println!("operation      bytes recipients workers   first ms    warm ms      MiB/s   peak MiB");
     report("unlock", 0, 1, dir, 0);
     for n in [1024, MIB, 64 * MIB] {
