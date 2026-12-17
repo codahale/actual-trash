@@ -4,6 +4,7 @@ default-members = [".", "cli"]
 
 [workspace.package]
 version = "0.1.0"
+license = "MIT OR Apache-2.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -15,6 +16,7 @@ zeroize = "1"
 [package]
 name = "actual-trash"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

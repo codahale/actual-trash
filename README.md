@@ -187,6 +187,16 @@ from 1 KiB to 64 MiB, encryption for up to 1,024 recipients, and key
 unlocking. It requires `/usr/bin/time` on macOS or GNU time on Linux and
 about 64 MiB of temporary space.
 
+## License and contributions
+
+You may use the code, documentation, protocol specification, and test
+vectors under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
+
+Unless you explicitly state otherwise, any contribution you intentionally
+submit for inclusion in Actual Trash is licensed under both licenses,
+without additional terms or conditions.
+
 ## Recipes
 
 ### Encrypt a directory without writing a plaintext archive
