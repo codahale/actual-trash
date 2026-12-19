@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../tests/support/fail_read_after.rs"]
+mod fail_read_after;
+pub use fail_read_after::FailReadAfter;
 #[path = "../../tests/support/scheduled.rs"]
 mod scheduled;
 pub use scheduled::Scheduled;

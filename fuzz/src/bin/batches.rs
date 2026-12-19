@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::io;
+use std::io::{self, Cursor};
 
 use actual_trash::Error;
-use actual_trash_fuzz::{Scheduled, run};
+use actual_trash_fuzz::{FailReadAfter, Scheduled, run};
 
 // Compile the library's private batch loop with an explicit capacity.
 #[path = "../../../src/digest/batch.rs"]
@@ -24,16 +24,23 @@ fn target() -> impl Fn(&[u8]) {
         let capacity = segments * SEGMENT_SIZE;
         let len = u32::from_le_bytes(*bytes) as usize % (body.len() + 1);
         let body = &body[..len];
-        // Optional byte limit and one-based callback failure. Zero disables failure.
-        let (limit, fail_at) = match controls.split_first_chunk::<4>() {
+        // The high bit selects a read failure instead of a byte limit and
+        // optional one-based callback failure. Include the EOF read.
+        let (limit, fail_at, read_after) = match controls.split_first_chunk::<4>() {
+            Some((offset, _)) if width & 0x80 != 0 => {
+                (len, 0, u32::from_le_bytes(*offset) as usize % (len + 1))
+            }
             Some((limit, rest)) => (
                 u32::from_le_bytes(*limit) as usize,
                 rest.first().copied().unwrap_or(0) as usize % 11,
+                usize::MAX,
             ),
-            None => (len, 0),
+            None => (len, 0, usize::MAX),
         };
-        // A chunk crossing the limit is rejected before the callback runs.
-        let eligible = if limit < len {
+        // A partial batch needs successful EOF before it can be delivered.
+        let eligible = if read_after <= len {
+            read_after / capacity
+        } else if limit < len {
             limit / capacity
         } else {
             len.div_ceil(capacity)
@@ -44,7 +51,7 @@ fn target() -> impl Fn(&[u8]) {
         let steps = [*a as usize, *b as usize * 4096, 4096];
         let result = batch::batches(
             capacity,
-            Scheduled::new(body, &steps),
+            Scheduled::new(FailReadAfter(Cursor::new(body), read_after), &steps),
             limit as u64,
             |base, data| {
                 let (i, chunk) = expected.next().unwrap();
@@ -57,7 +64,7 @@ fn target() -> impl Fn(&[u8]) {
             },
         );
         assert!(expected.next().is_none());
-        if fail {
+        if fail || read_after <= len {
             assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
         } else if limit < len {
             assert!(matches!(result, Err(Error::InvalidLength)));

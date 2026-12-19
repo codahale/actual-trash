@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, Write};
 
 use actual_trash::{
     Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_reader, encrypt, verify,
@@ -9,6 +9,9 @@ use actual_trash::{
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
 
+#[path = "support/fail_read_after.rs"]
+mod fail_read_after;
+use fail_read_after::FailReadAfter;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
@@ -39,28 +42,6 @@ fn payload(seed: u64, len: usize) -> Vec<u8> {
 fn schedule() -> impl Strategy<Value = Vec<usize>> {
     prop::collection::vec(prop_oneof![1 => Just(0), 3 => 1usize..=4096], 1..=8)
         .prop_filter("must make progress", |steps| steps.iter().any(|&n| n > 0))
-}
-
-// Fail once, counting bytes across seeks so the error can occur on either pass.
-struct FailReadAfter<'a>(Cursor<&'a [u8]>, usize);
-
-impl Read for FailReadAfter<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.1 == 0 && !buf.is_empty() {
-            self.1 = usize::MAX;
-            return Err(io::Error::other("read failed"));
-        }
-        let limit = self.1.min(buf.len());
-        let n = self.0.read(&mut buf[..limit])?;
-        self.1 -= n;
-        Ok(n)
-    }
-}
-
-impl Seek for FailReadAfter<'_> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
-    }
 }
 
 struct FailAfter(usize);
