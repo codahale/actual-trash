@@ -138,13 +138,14 @@ fn check_signature(body: &[u8], sign: &[usize], check: &[usize]) {
 
 fn check_encryption(
     body: &[u8],
+    offset: usize,
     read: &[usize],
     write: &[usize],
     reread: &[usize],
     output: &[usize],
 ) {
     let (keys, public) = keys();
-    let mut msg = Vec::new();
+    let mut msg = vec![0; offset];
     encrypt(
         &keys[0],
         &public,
@@ -152,14 +153,17 @@ fn check_encryption(
         Choppy::new(&mut msg, write),
     )
     .unwrap();
+    let mut input = Cursor::new(msg);
+    input.set_position(offset as u64);
     let mut out = Vec::new();
     let matched = decrypt(
         &keys,
         &public,
-        Choppy::new(Cursor::new(&msg), reread),
+        Choppy::new(&mut input, reread),
         Choppy::new(&mut out, output),
     )
     .unwrap();
+    assert_eq!(input.position(), input.get_ref().len() as u64);
     assert!(out == body);
     assert!(matched.sender == public[0]);
     assert!(matched.recipient == public[0]);
@@ -176,15 +180,6 @@ fn prefixed_message(
     let mut input = Cursor::new(msg);
     input.set_position(offset as u64);
     input
-}
-
-fn check_decryption(body: &[u8], offset: usize) {
-    let (keys, public) = keys();
-    let mut input = prefixed_message(&keys[0], &public, body, offset);
-    let mut out = Vec::new();
-    decrypt(&keys, &public, &mut input, &mut out).unwrap();
-    assert_eq!(input.position(), input.get_ref().len() as u64);
-    assert!(out == body);
 }
 
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
@@ -321,8 +316,8 @@ fn streaming_round_trips_survive_different_batch_and_io_boundaries() {
             .build()
             .unwrap();
         pool.install(|| {
-            check_encryption(&body, small, large, large, small);
-            check_encryption(&body, large, small, small, large);
+            check_encryption(&body, 0, small, large, large, small);
+            check_encryption(&body, 0, large, small, small, large);
         });
     }
 }
@@ -333,8 +328,9 @@ fn block_and_segment_boundaries() {
     for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
         let body = payload(2, len);
         check_signature(&body, steps, steps);
-        check_encryption(&body, steps, steps, steps, steps);
-        check_decryption(&body, 17);
+        for offset in [0, 17] {
+            check_encryption(&body, offset, steps, steps, steps, steps);
+        }
         check_corruption(&body, 17, len * 8);
     }
 }
@@ -486,15 +482,10 @@ proptest! {
 
     #[test]
     fn encryption_survives_short_and_interrupted_io(
-        seed in any::<u64>(), len in lengths(),
+        seed in any::<u64>(), len in lengths(), offset in 0usize..256,
         read in schedule(), write in schedule(), reread in schedule(), output in schedule(),
     ) {
-        check_encryption(&payload(seed, len), &read, &write, &reread, &output);
-    }
-
-    #[test]
-    fn decryption_starts_at_current_position_and_ends_at_eof(seed in any::<u64>(), len in lengths(), offset in 1usize..256) {
-        check_decryption(&payload(seed, len), offset);
+        check_encryption(&payload(seed, len), offset, &read, &write, &reread, &output);
     }
 
     #[test]
