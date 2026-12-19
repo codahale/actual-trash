@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 actual-trash = { path = ".." }
+zeroize = "1"
 
 [target.'cfg(fuzzing)'.dependencies]
 afl = "0.19"

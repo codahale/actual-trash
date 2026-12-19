@@ -22,6 +22,7 @@ dependencies = [
  "actual-trash",
  "afl",
  "rayon",
+ "zeroize",
 ]
 
 [[package]]
