@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::Path,
@@ -696,7 +697,7 @@ fn decrypted_ranges_match_plaintext_slices() {
 
     for offset in [0, segment - 1, segment, segment + 1, body.len() - 1] {
         let remaining = body.len() - offset;
-        for length in [0, 2, remaining, remaining + 1] {
+        for length in BTreeSet::from([0, 2, remaining, remaining + 1]) {
             let expected = body.get(offset..offset + length);
             let start = offset.to_string();
             let count = length.to_string();
