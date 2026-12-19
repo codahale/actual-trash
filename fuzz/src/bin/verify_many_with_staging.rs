@@ -33,10 +33,10 @@ fn target() -> impl Fn(&[u8]) {
         let mut staged = Vec::new();
         let result = verify_many_with_staging(
             &signers,
-            Scheduled::new(&body[..], schedule(*read)),
+            Scheduled::new(&body[..], &schedule(*read)),
             &signatures,
             threshold,
-            Scheduled::new(&mut staged, schedule(*write)),
+            Scheduled::new(&mut staged, &schedule(*write)),
         );
         if signers.is_empty() {
             assert!(matches!(result, Err(Error::InvalidKey)));

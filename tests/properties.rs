@@ -9,6 +9,10 @@ use actual_trash::{
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
 
+#[path = "support/scheduled.rs"]
+mod scheduled;
+use scheduled::Scheduled;
+
 const SEGMENT: usize = 1 << 20;
 
 fn lengths() -> impl Strategy<Value = usize> {
@@ -32,51 +36,6 @@ fn payload(seed: u64, len: usize) -> Vec<u8> {
 fn schedule() -> impl Strategy<Value = Vec<usize>> {
     prop::collection::vec(prop_oneof![1 => Just(0), 3 => 1usize..=4096], 1..=8)
         .prop_filter("must make progress", |steps| steps.iter().any(|&n| n > 0))
-}
-
-struct Choppy<'a, T> {
-    inner: T,
-    steps: std::iter::Cycle<std::slice::Iter<'a, usize>>,
-}
-
-impl<'a, T> Choppy<'a, T> {
-    fn new(inner: T, schedule: &'a [usize]) -> Self {
-        Self {
-            inner,
-            steps: schedule.iter().cycle(),
-        }
-    }
-
-    fn next(&mut self, len: usize) -> io::Result<usize> {
-        match *self.steps.next().unwrap() {
-            0 => Err(io::ErrorKind::Interrupted.into()),
-            limit => Ok(len.min(limit)),
-        }
-    }
-}
-
-impl<T: Read> Read for Choppy<'_, T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.next(buf.len())?;
-        self.inner.read(&mut buf[..n])
-    }
-}
-
-impl<T: Seek> Seek for Choppy<'_, T> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
-impl<T: Write> Write for Choppy<'_, T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.next(buf.len())?;
-        self.inner.write(&buf[..n])
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 // Fail once, counting bytes across seeks so the error can occur on either pass.
@@ -131,8 +90,8 @@ fn keys() -> ([SecretKey; 1], [PublicKey; 1]) {
 
 fn check_signature(body: &[u8], sign: &[usize], check: &[usize]) {
     let (keys, public) = keys();
-    let sig = keys[0].sign(Choppy::new(body, sign)).unwrap();
-    verify(&public, Choppy::new(body, check), &sig).unwrap();
+    let sig = keys[0].sign(Scheduled::new(body, sign)).unwrap();
+    verify(&public, Scheduled::new(body, check), &sig).unwrap();
     verify(&public, body, &sig).unwrap();
 }
 
@@ -149,8 +108,8 @@ fn check_encryption(
     encrypt(
         &keys[0],
         &public,
-        Choppy::new(body, read),
-        Choppy::new(&mut msg, write),
+        Scheduled::new(body, read),
+        Scheduled::new(&mut msg, write),
     )
     .unwrap();
     let mut input = Cursor::new(msg);
@@ -159,8 +118,8 @@ fn check_encryption(
     let matched = decrypt(
         &keys,
         &public,
-        Choppy::new(&mut input, reread),
-        Choppy::new(&mut out, output),
+        Scheduled::new(&mut input, reread),
+        Scheduled::new(&mut out, output),
     )
     .unwrap();
     assert_eq!(input.position(), input.get_ref().len() as u64);
@@ -205,7 +164,7 @@ fn reader_recovers_after_a_partial_segment_read() {
     for rewind in [false, true] {
         // Read the entire message for authentication, then one segment and seven bytes.
         let input = FailReadAfter(Cursor::new(&msg), msg.len() + SEGMENT + 7);
-        let input = Choppy::new(input, &[0, 307, 4096]);
+        let input = Scheduled::new(input, &[0, 307, 4096]);
         let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
         assert!(reader.fill_buf().unwrap() == &body[..SEGMENT]);
         reader.consume(SEGMENT);
@@ -242,7 +201,7 @@ fn verification_propagates_staging_failures() {
         body,
         &signatures,
         1,
-        Choppy::new(&mut staged, &[0, 2]),
+        Scheduled::new(&mut staged, &[0, 2]),
     )
     .unwrap();
     assert_eq!(staged, body);

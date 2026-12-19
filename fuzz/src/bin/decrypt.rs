@@ -58,8 +58,8 @@ fn target() -> impl Fn(&[u8]) {
         let result = decrypt(
             &keys,
             &public,
-            Scheduled::new(&mut input, schedule(read)),
-            Scheduled::new(&mut out, schedule(write)),
+            Scheduled::new(&mut input, &schedule(read)),
+            Scheduled::new(&mut out, &schedule(write)),
         );
 
         if input.fail_at == 0 {

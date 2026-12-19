@@ -44,7 +44,7 @@ fn target() -> impl Fn(&[u8]) {
         let steps = [*a as usize, *b as usize * 4096, 4096];
         let result = batch::batches(
             capacity,
-            Scheduled::new(body, steps),
+            Scheduled::new(body, &steps),
             limit as u64,
             |base, data| {
                 let (i, chunk) = expected.next().unwrap();
