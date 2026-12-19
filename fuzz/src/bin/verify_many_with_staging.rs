@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use actual_trash::{Error, SecretKey, verify, verify_many_with_staging};
+use actual_trash::{Error, SecretKey, verify_many_with_staging};
 use actual_trash_fuzz::{Scheduled, run};
 
 fn schedule(code: u8) -> [usize; 3] {
@@ -22,11 +22,19 @@ fn target() -> impl Fn(&[u8]) {
         };
         let threshold = (threshold & 7) as usize;
         let mut signers = Vec::new();
+        let mut signer_ids = Vec::new();
         let mut signatures = Vec::new();
+        let mut signature_ids = Vec::new();
         for &op in ops.iter().take(16) {
             match (op % 6) as usize {
-                i @ 0..=2 => signers.push(fixtures[i].0.clone()),
-                i => signatures.push(&fixtures[i - 3].1),
+                i @ 0..=2 => {
+                    signers.push(fixtures[i].0.clone());
+                    signer_ids.push(i);
+                }
+                i => {
+                    signatures.push(&fixtures[i - 3].1);
+                    signature_ids.push(i - 3);
+                }
             }
         }
 
@@ -44,11 +52,11 @@ fn target() -> impl Fn(&[u8]) {
         }
 
         let mut expected = Vec::new();
-        for signature in signatures {
-            match verify(&signers, &body[..], signature) {
-                Ok(key) if !expected.contains(&key) => expected.push(key),
-                Ok(_) | Err(Error::InvalidSignature) => {}
-                Err(e) => panic!("{e}"),
+        for id in signature_ids {
+            if let Some(i) = signer_ids.iter().position(|&candidate| candidate == id)
+                && !expected.contains(&i)
+            {
+                expected.push(i);
             }
         }
         if threshold == 0 || threshold > expected.len() {
@@ -56,8 +64,8 @@ fn target() -> impl Fn(&[u8]) {
         } else {
             let matched = result.unwrap();
             assert_eq!(matched.len(), expected.len());
-            for (actual, first) in matched.into_iter().zip(expected) {
-                assert!(std::ptr::eq(actual, first));
+            for (actual, i) in matched.into_iter().zip(expected) {
+                assert!(std::ptr::eq(actual, &signers[i]));
             }
             assert_eq!(staged, body);
         }
