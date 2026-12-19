@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub fn run<F: Fn(&[u8]) + std::panic::RefUnwindSafe>(setup: impl FnOnce() -> F, _warmup: &[u8]) {
     #[cfg(fuzzing)]
@@ -64,6 +64,12 @@ impl<T: Read> Read for Scheduled<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.next(buf.len())?;
         self.inner.read(&mut buf[..n])
+    }
+}
+
+impl<T: Seek> Seek for Scheduled<T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
     }
 }
 
