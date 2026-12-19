@@ -158,7 +158,7 @@ def encrypt(index, body, public, private, recipients):
     keys = hkdf(z, b"actual-trash-v1 message" + h(public), 128)
     cm, k, a = keys[:64], keys[64:96], keys[96:]
     fields = dict(length=f"{len(body):016x}", sender=SEED, z=z, rnd=rnd, cm=cm, k=k, a=a)
-    header = b"\x01\x00\x02" + cm
+    header = b"\x01" + len(recipients).to_bytes(2, "big") + cm
     for i, (seed, pk, kem) in enumerate(recipients):
         m = h(b"m" + bytes([i, index]))[:32]
         ct, ss = encapsulate(kem, m)

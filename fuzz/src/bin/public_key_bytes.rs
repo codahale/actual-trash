@@ -20,7 +20,9 @@ fn target() -> impl Fn(&[u8]) {
                 .count()
                 == 1;
         let result = PublicKey::decode(input);
-        if changed_once {
+        if canonical == VALID {
+            assert!(result.is_ok());
+        } else if changed_once {
             assert!(matches!(&result, Err(Error::InvalidKey)));
         }
         if let Ok(key) = result {

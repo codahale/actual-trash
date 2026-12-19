@@ -46,6 +46,7 @@ fn target() -> impl Fn(&[u8]) {
                 assert_eq!(read_back, plaintext);
             }
             Err(Error::InvalidMessage) => {
+                assert!(message != VALID_EMPTY && message != VALID_NONEMPTY);
                 assert!(plaintext.is_empty());
                 assert!(matches!(authentication, Err(Error::InvalidMessage)));
                 assert!(matches!(reader, Err(Error::InvalidMessage)));

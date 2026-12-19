@@ -27,7 +27,9 @@ fn target() -> impl Fn(&[u8]) {
                 assert!(file.is_empty());
                 assert!(std::ptr::eq(*key, &signers[0]));
             }
-            Err(Error::InvalidSignature) => {}
+            Err(Error::InvalidSignature) => {
+                assert!(signature != &VALID[2..] || !file.is_empty());
+            }
             Err(error) => panic!("unexpected signature error: {error}"),
         }
         if let Ok(signature) = <&[u8; SIGNATURE_SIZE]>::try_from(signature) {
