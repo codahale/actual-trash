@@ -128,22 +128,13 @@ fn check_encryption(
     assert!(matched.recipient == public[0]);
 }
 
-fn prefixed_message(
-    sender: &SecretKey,
-    recipients: &[PublicKey],
-    body: &[u8],
-    offset: usize,
-) -> Cursor<Vec<u8>> {
-    let mut msg = vec![0; offset];
-    encrypt(sender, recipients, body, &mut msg).unwrap();
-    let mut input = Cursor::new(msg);
-    input.set_position(offset as u64);
-    input
-}
-
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let (keys, public) = keys();
-    let mut input = prefixed_message(&keys[0], &public, body, offset);
+    let mut msg = vec![0; offset];
+    encrypt(&keys[0], &public, body, &mut msg).unwrap();
+    let mut input = Cursor::new(msg);
+    input.set_position(offset as u64);
+
     let msg = &mut input.get_mut()[offset..];
     let i = (bit / 8) % msg.len();
     msg[i] ^= 1 << (bit % 8);
