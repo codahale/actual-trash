@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 
 use actual_trash::{
     Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_reader, encrypt, verify,
-    verify_many_with_staging,
+    verify_many, verify_many_with_staging,
 };
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
@@ -364,6 +364,35 @@ proptest! {
         signers.insert(j, key.public_key());
         let matched = verify(&signers, io::empty(), &sig).unwrap();
         prop_assert!(std::ptr::eq(matched, &signers[i.min(j)]));
+    }
+
+    #[test]
+    fn signature_thresholds_match_individual_verification(
+        signer_ids in prop::collection::vec(0usize..3, 1..=6),
+        signature_ids in prop::collection::vec(0usize..3, 0..=8),
+    ) {
+        let file = b"release".as_slice();
+        let keys = [1, 2, 3].map(|id| SecretKey::from_seed(&[id; 32]).unwrap());
+        let signed = keys.each_ref().map(|key| key.sign(file).unwrap());
+        let signers: Vec<_> = signer_ids.iter().map(|&i| keys[i].public_key()).collect();
+        let signatures: Vec<_> = signature_ids.iter().map(|&i| &signed[i]).collect();
+
+        let mut expected = Vec::new();
+        for &signature in &signatures {
+            match verify(&signers, file, signature) {
+                Ok(key) if !expected.contains(&key) => expected.push(key),
+                Ok(_) | Err(Error::InvalidSignature) => {}
+                Err(e) => return Err(TestCaseError::fail(e.to_string())),
+            }
+        }
+        for threshold in 0..=expected.len() + 1 {
+            let result = verify_many(&signers, file, &signatures, threshold);
+            if threshold == 0 || threshold > expected.len() {
+                prop_assert!(matches!(result, Err(Error::InvalidSignature)));
+            } else {
+                prop_assert_eq!(&result.unwrap(), &expected);
+            }
+        }
     }
 
     #[test]
