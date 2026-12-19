@@ -221,6 +221,14 @@ def generate(output):
             (output / f"ciphertext-{n}.bin").write_bytes(ciphertext)
             (output / f"message-{n}.bin").write_bytes(message)
 
+    # Keep the small accepted raw-wire fuzz seed tied to an independent vector.
+    _, _, message = encrypt(5, contents(17), public, private, recipients[:1])
+    reference = Path(__file__).parent.parent / "fuzz/corpus/message_bytes/valid_nonempty"
+    if output:
+        (output / "message-17.bin").write_bytes(message)
+    elif reference.read_bytes() != message:
+        raise SystemExit("fuzz/corpus/message_bytes/valid_nonempty differs from the reference")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -51,6 +51,9 @@ python3 vectors/generate.py --output /tmp/actual-trash-vectors
 `ciphertext-<n>.bin` and `message-<n>.bin` files. The latter are the exact
 input bytes for decryption. Each ML-KEM ciphertext is the first 1568 bytes
 of its 1680-byte block, starting at byte 67 of the message.
+The generator also checks the 17-byte, one-recipient message in
+`fuzz/corpus/message_bytes/valid_nonempty`; `--output` writes it as
+`message-17.bin`.
 
 ## Public key validation
 

@@ -5,7 +5,9 @@ use std::io::{Cursor, Read};
 use actual_trash::{Error, SecretKey, authenticate, decrypt, decrypt_reader};
 use actual_trash_fuzz::run;
 
-const VALID: &[u8] = include_bytes!("../../corpus/message_bytes/valid_empty");
+const VALID_EMPTY: &[u8] = include_bytes!("../../corpus/message_bytes/valid_empty");
+const VALID_NONEMPTY: &[u8] = include_bytes!("../../corpus/message_bytes/valid_nonempty");
+const NONEMPTY_PLAINTEXT: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const MAX_INPUT: usize = 256 * 1024;
 
 fn target() -> impl Fn(&[u8]) {
@@ -25,13 +27,18 @@ fn target() -> impl Fn(&[u8]) {
 
         match result {
             Ok(identities) => {
-                assert_eq!(message, VALID);
+                let expected = if message == VALID_EMPTY {
+                    &[][..]
+                } else {
+                    assert_eq!(message, VALID_NONEMPTY);
+                    NONEMPTY_PLAINTEXT
+                };
                 assert_eq!(identities.sender, senders[0]);
                 assert_eq!(identities.recipient, receivers[0].public_key());
-                assert!(plaintext.is_empty());
+                assert_eq!(plaintext, expected);
                 let authenticated = authentication.unwrap();
                 assert_eq!(authenticated.identities, identities);
-                assert_eq!(authenticated.payload_len, 0);
+                assert_eq!(authenticated.payload_len, expected.len() as u64);
                 let (reader_identities, mut reader) = reader.unwrap();
                 assert_eq!(reader_identities, identities);
                 let mut read_back = Vec::new();
@@ -49,7 +56,7 @@ fn target() -> impl Fn(&[u8]) {
 }
 
 fn main() {
-    run(target, VALID);
+    run(target, VALID_NONEMPTY);
 }
 
 #[test]
