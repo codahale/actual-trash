@@ -129,11 +129,16 @@ impl Fixture {
                     (n.min(buf.len()), !buf.is_empty())
                 }),
                 // Arm the next underlying I/O, even across cached reads and plaintext seeks.
-                7 if (1..=18).contains(&n) => {
+                7 if (1..=22).contains(&n) => {
                     fault.set(match n {
+                        1..=16 => Fault::ReadAfter(n - 1),
                         17 => Fault::Seek,
                         18 => Fault::Interrupt,
-                        _ => Fault::ReadAfter(n - 1),
+                        19 => Fault::ReadAfter(16),
+                        20 => Fault::ReadAfter(17),
+                        21 => Fault::ReadAfter(SEGMENT / 2),
+                        22 => Fault::ReadAfter(SEGMENT - 1),
+                        _ => unreachable!(),
                     });
                     Ok((0, false))
                 }
