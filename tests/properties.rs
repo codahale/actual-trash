@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 
 use actual_trash::{
-    Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, encrypt, verify, verify_many_with_staging,
+    Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_reader, encrypt, verify,
+    verify_many_with_staging,
 };
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
@@ -78,12 +79,13 @@ impl<T: Write> Write for Choppy<'_, T> {
     }
 }
 
-// Count reads across seeks so failures can occur on either pass.
+// Fail once, counting bytes across seeks so the error can occur on either pass.
 struct FailReadAfter<'a>(Cursor<&'a [u8]>, usize);
 
 impl Read for FailReadAfter<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.1 == 0 && !buf.is_empty() {
+            self.1 = usize::MAX;
             return Err(io::Error::other("read failed"));
         }
         let limit = self.1.min(buf.len());
@@ -196,6 +198,35 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let result = decrypt(&keys, &public, input, &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
     assert!(out.is_empty());
+}
+
+#[test]
+fn reader_recovers_after_a_partial_segment_read() {
+    let (keys, public) = keys();
+    let body = payload(42, SEGMENT + 17);
+    let mut msg = Vec::new();
+    encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
+
+    for rewind in [false, true] {
+        // Read the entire message for authentication, then one segment and seven bytes.
+        let input = FailReadAfter(Cursor::new(&msg), msg.len() + SEGMENT + 7);
+        let input = Choppy::new(input, &[0, 307, 4096]);
+        let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
+        assert!(reader.fill_buf().unwrap() == &body[..SEGMENT]);
+        reader.consume(SEGMENT);
+        assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(reader.stream_position().unwrap(), SEGMENT as u64);
+
+        // Retry in place or revisit the segment whose cache was partially overwritten.
+        if rewind {
+            reader.rewind().unwrap();
+        }
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let start = if rewind { 0 } else { SEGMENT };
+        assert!(out == body[start..]);
+        assert_eq!(reader.stream_position().unwrap(), body.len() as u64);
+    }
 }
 
 #[test]
