@@ -5,6 +5,10 @@ use actual_trash::{
     verify, verify_many,
 };
 
+#[path = "support/scheduled.rs"]
+mod scheduled;
+use scheduled::Scheduled;
+
 #[test]
 fn generated_key_round_trip() {
     let key = SecretKey::generate().unwrap();
@@ -33,15 +37,6 @@ fn generated_key_round_trip() {
     verify(&[pk], file, &sig).unwrap();
 }
 
-struct Fragmented<'a>(&'a [u8]);
-
-impl Read for Fragmented<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = buf.len().min(307);
-        self.0.read(&mut buf[..n])
-    }
-}
-
 #[test]
 fn signature_threshold_counts_distinct_keys_in_signature_order() {
     let alice = SecretKey::generate().unwrap();
@@ -53,7 +48,7 @@ fn signature_threshold_counts_distinct_keys_in_signature_order() {
     let again = alice.sign(file).unwrap();
     let wrong = bob.sign(io::empty()).unwrap();
     let signatures = [&a, &wrong, &again, &b];
-    let matched = verify_many(&signers, Fragmented(file), &signatures, 2).unwrap();
+    let matched = verify_many(&signers, Scheduled::new(file, &[307]), &signatures, 2).unwrap();
     assert_eq!(matched, [&signers[1], &signers[0]]);
     assert!(std::ptr::eq(matched[0], &signers[1]));
     for (sigs, threshold) in [
@@ -114,7 +109,13 @@ fn multiple_recipients_and_batches() {
     let senders = [recipients[1].clone(), sender.public_key()];
     let body: Vec<_> = (0..=250u8).cycle().take((9 << 20) + 17).collect();
     let mut msg = Vec::new();
-    encrypt(&sender, &recipients, Fragmented(&body), &mut msg).unwrap();
+    encrypt(
+        &sender,
+        &recipients,
+        Scheduled::new(&body[..], &[307]),
+        &mut msg,
+    )
+    .unwrap();
     assert_eq!(msg.len(), 4710 + 1680 * 2 + body.len());
     for (i, receiver) in receivers.iter().enumerate() {
         let mut output = Vec::new();
