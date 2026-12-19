@@ -25,6 +25,8 @@ jobs:
       - run: cargo +stable test --locked --workspace --release
         env:
           RAYON_NUM_THREADS: '4'
+      - name: Replay the fuzz corpus
+        run: cargo +stable test --locked --manifest-path fuzz/Cargo.toml
 
   msrv:
     runs-on: ubuntu-24.04
