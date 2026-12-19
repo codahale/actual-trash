@@ -380,7 +380,7 @@ proptest! {
     }
 
     #[test]
-    fn signature_thresholds_match_individual_verification(
+    fn signature_thresholds_match_distinct_signer_ids(
         signer_ids in prop::collection::vec(0usize..3, 1..=6),
         signature_ids in prop::collection::vec(0usize..3, 0..=8),
     ) {
@@ -391,11 +391,11 @@ proptest! {
         let signatures: Vec<_> = signature_ids.iter().map(|&i| &signed[i]).collect();
 
         let mut expected = Vec::new();
-        for &signature in &signatures {
-            match verify(&signers, file, signature) {
-                Ok(key) if !expected.contains(&key) => expected.push(key),
-                Ok(_) | Err(Error::InvalidSignature) => {}
-                Err(e) => return Err(TestCaseError::fail(e.to_string())),
+        for id in &signature_ids {
+            if let Some(i) = signer_ids.iter().position(|candidate| candidate == id)
+                && !expected.contains(&i)
+            {
+                expected.push(i);
             }
         }
         for threshold in 0..=expected.len() + 1 {
@@ -403,7 +403,11 @@ proptest! {
             if threshold == 0 || threshold > expected.len() {
                 prop_assert!(matches!(result, Err(Error::InvalidSignature)));
             } else {
-                prop_assert_eq!(&result.unwrap(), &expected);
+                let matched = result.unwrap();
+                prop_assert_eq!(matched.len(), expected.len());
+                for (key, &i) in matched.iter().zip(&expected) {
+                    prop_assert!(std::ptr::eq(*key, &signers[i]));
+                }
             }
         }
     }
