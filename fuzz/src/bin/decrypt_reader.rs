@@ -179,7 +179,8 @@ impl Fixture {
 }
 
 fn target() -> impl Fn(&[u8]) {
-    let fixtures = [0, SEGMENT, SEGMENT + 17].map(Fixture::new);
+    // End(-16) lands at the start of the third segment in the last fixture.
+    let fixtures = [0, SEGMENT, SEGMENT + 17, 2 * SEGMENT + 16].map(Fixture::new);
     move |ops| {
         for fixture in &fixtures {
             fixture.check(ops);
