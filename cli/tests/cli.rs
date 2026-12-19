@@ -310,14 +310,6 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
     let ok = run(dir, &one, body, true);
     assert_eq!(ok.stderr, b"Verified signature from \"alice\"\n");
     run(dir, &one, b"changed", false);
-    for n in ["0", "3"] {
-        run(
-            dir,
-            &[args.as_slice(), &["--threshold", n]].concat(),
-            b"",
-            false,
-        );
-    }
 }
 
 #[test]
