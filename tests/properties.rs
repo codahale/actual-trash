@@ -311,6 +311,23 @@ fn multibatch_messages_and_signatures_work_across_worker_counts() {
 }
 
 #[test]
+fn streaming_round_trips_survive_different_batch_and_io_boundaries() {
+    let body = payload(17, 6 * SEGMENT + 1);
+    let small = &[0, 307, 17];
+    let large = &[SEGMENT - 1, 0, SEGMENT + 1];
+    for workers in [1, 3, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            check_encryption(&body, small, large, large, small);
+            check_encryption(&body, large, small, small, large);
+        });
+    }
+}
+
+#[test]
 fn block_and_segment_boundaries() {
     let steps = &[0, 307];
     for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
