@@ -3,6 +3,9 @@
 #[path = "../../tests/support/scheduled.rs"]
 mod scheduled;
 pub use scheduled::Scheduled;
+#[path = "../../tests/support/signers.rs"]
+mod signers;
+pub use signers::expected_signers;
 
 pub fn run<F: Fn(&[u8]) + std::panic::RefUnwindSafe>(setup: impl FnOnce() -> F, _warmup: &[u8]) {
     #[cfg(fuzzing)]

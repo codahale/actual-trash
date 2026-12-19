@@ -12,6 +12,9 @@ use verified_garbage::hashes::sha3::Shake256;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
+#[path = "support/signers.rs"]
+mod signers;
+use signers::expected_signers;
 
 const SEGMENT: usize = 1 << 20;
 
@@ -336,14 +339,7 @@ proptest! {
         let signers: Vec<_> = signer_ids.iter().map(|&i| keys[i].public_key()).collect();
         let signatures: Vec<_> = signature_ids.iter().map(|&i| &signed[i]).collect();
 
-        let mut expected = Vec::new();
-        for id in &signature_ids {
-            if let Some(i) = signer_ids.iter().position(|candidate| candidate == id)
-                && !expected.contains(&i)
-            {
-                expected.push(i);
-            }
-        }
+        let expected = expected_signers(&signer_ids, &signature_ids);
         for threshold in 0..=expected.len() + 1 {
             let result = verify_many(&signers, file, &signatures, threshold);
             if threshold == 0 || threshold > expected.len() {

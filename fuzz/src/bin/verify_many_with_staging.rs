@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use actual_trash::{Error, SecretKey, verify_many_with_staging};
-use actual_trash_fuzz::{Scheduled, run};
+use actual_trash_fuzz::{Scheduled, expected_signers, run};
 
 fn schedule(code: u8) -> [usize; 3] {
     [(code & 15) as usize, (code >> 4) as usize, 17]
@@ -51,14 +51,7 @@ fn target() -> impl Fn(&[u8]) {
             return;
         }
 
-        let mut expected = Vec::new();
-        for id in signature_ids {
-            if let Some(i) = signer_ids.iter().position(|&candidate| candidate == id)
-                && !expected.contains(&i)
-            {
-                expected.push(i);
-            }
-        }
+        let expected = expected_signers(&signer_ids, &signature_ids);
         if threshold == 0 || threshold > expected.len() {
             assert!(matches!(result, Err(Error::InvalidSignature)));
         } else {
