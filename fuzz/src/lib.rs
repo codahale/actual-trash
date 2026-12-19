@@ -24,7 +24,7 @@ pub fn run<F: Fn(&[u8]) + std::panic::RefUnwindSafe>(setup: impl FnOnce() -> F, 
         use std::io::{self, Read};
 
         let mut input = Vec::new();
-        io::stdin().take(64).read_to_end(&mut input).unwrap();
+        io::stdin().read_to_end(&mut input).unwrap();
         setup()(&input);
     }
 }
