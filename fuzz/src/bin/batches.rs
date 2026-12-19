@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::io;
+
 use actual_trash::Error;
 use actual_trash_fuzz::{Scheduled, run};
 
@@ -15,29 +17,53 @@ fn target() -> impl Fn(&[u8]) {
         let [width, a, b, length @ ..] = input else {
             return;
         };
-        let Some(bytes) = length.first_chunk::<4>() else {
+        let Some((bytes, controls)) = length.split_first_chunk::<4>() else {
             return;
         };
         let segments = 1 + (width & 7) as usize;
         let capacity = segments * SEGMENT_SIZE;
         let len = u32::from_le_bytes(*bytes) as usize % (body.len() + 1);
         let body = &body[..len];
+        // Optional byte limit and one-based callback failure. Zero disables failure.
+        let (limit, fail_at) = match controls.split_first_chunk::<4>() {
+            Some((limit, rest)) => (
+                u32::from_le_bytes(*limit) as usize,
+                rest.first().copied().unwrap_or(0) as usize % 11,
+            ),
+            None => (len, 0),
+        };
+        // A chunk crossing the limit is rejected before the callback runs.
+        let eligible = if limit < len {
+            limit / capacity
+        } else {
+            len.div_ceil(capacity)
+        };
+        let fail = (1..=eligible).contains(&fail_at);
+        let calls = if fail { fail_at } else { eligible };
+        let mut expected = body.chunks(capacity).take(calls).enumerate();
         let steps = [*a as usize, *b as usize * 4096, 4096];
-        let mut expected = body.chunks(capacity).enumerate();
-        let total = batch::batches(
+        let result = batch::batches(
             capacity,
             Scheduled::new(body, steps),
-            len as u64,
+            limit as u64,
             |base, data| {
                 let (i, chunk) = expected.next().unwrap();
                 assert_eq!(base, (i * segments) as u64);
                 assert!(data == chunk);
+                if i + 1 == fail_at {
+                    return Err(io::Error::other("callback failed"));
+                }
                 Ok(())
             },
-        )
-        .unwrap();
+        );
         assert!(expected.next().is_none());
-        assert_eq!(total, len as u64);
+        if fail {
+            assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+        } else if limit < len {
+            assert!(matches!(result, Err(Error::InvalidLength)));
+        } else {
+            assert_eq!(result.unwrap(), len as u64);
+        }
     }
 }
 
