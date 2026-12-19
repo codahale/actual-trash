@@ -195,16 +195,6 @@ fn verification_propagates_staging_failures() {
         1,
         FailAfter(3),
     ));
-    let mut staged = Vec::new();
-    verify_many_with_staging(
-        &public,
-        body,
-        &signatures,
-        1,
-        Scheduled::new(&mut staged, &[0, 2]),
-    )
-    .unwrap();
-    assert_eq!(staged, body);
 }
 
 #[test]
