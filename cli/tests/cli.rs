@@ -694,6 +694,32 @@ fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
 }
 
 #[test]
+fn decrypted_ranges_match_plaintext_slices() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let segment = 1 << 20;
+    let body: Vec<_> = (0..=250u8).cycle().take(segment + 17).collect();
+    let message = run(dir, &ENCRYPT, &body, true).stdout;
+    fs::write(dir.join("message"), message).unwrap();
+
+    for offset in [0, segment - 1, segment, segment + 1, body.len() - 1] {
+        let remaining = body.len() - offset;
+        for length in [0, 2, remaining, remaining + 1] {
+            let expected = body.get(offset..offset + length);
+            let start = offset.to_string();
+            let count = length.to_string();
+            let args = [
+                DECRYPT.as_slice(),
+                &["message", "--offset", &start, "--length", &count],
+            ]
+            .concat();
+            let result = run(dir, &args, b"", expected.is_some());
+            assert!(result.stdout == expected.unwrap_or_default(), "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn range_output_spans_partial_and_full_segments() {
     let tmp = keypair_dir();
     let dir = tmp.path();
