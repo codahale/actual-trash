@@ -1,6 +1,7 @@
 //! V2 message header and signed manifest (§§5.2, 5.4, 6).
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+use rayon::prelude::*;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
@@ -9,7 +10,7 @@ use crate::{
     dem::Dem,
     keys::hkdf_expand,
     layout::{Body, NODE_SIZE, PREFIX, SLOT, header_len},
-    signcryption::read_exact,
+    signcryption::read_at_least,
     tree,
 };
 
@@ -20,6 +21,7 @@ const CONTEXT: &[u8] = b"actual-trash-v2 signcryption";
 const NONCE: &[u8; 12] = &[0; 12];
 const METADATA: usize = 8 + 8 + 2;
 const MANIFEST: usize = METADATA + SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+const BATCH: usize = 32;
 const _: () = assert!(64 + MANIFEST == PREFIX);
 
 struct MessageKeys {
@@ -122,10 +124,27 @@ pub(crate) fn write<'a>(
     output.write_all(&keys.cm)?;
     output.seek(SeekFrom::Start(base + PREFIX as u64))?;
     let mut region = Sha512::default();
-    for recipient in assignment {
-        let slot = slots::generate(recipient, &keys.cm, &z)?;
-        output.write_all(&slot)?;
-        region.update(&slot);
+    if slots < 4 || rayon::current_num_threads() == 1 {
+        for recipient in assignment {
+            let slot = slots::generate(recipient, &keys.cm, &z)?;
+            output.write_all(&slot)?;
+            region.update(&slot);
+        }
+    } else {
+        // Each worker fills its assigned wire position. Hash and write the
+        // completed batch in order on the caller's thread.
+        let mut buffer = vec![[0; SLOT]; slots.min(BATCH)];
+        for batch in assignment.chunks(BATCH) {
+            let out = &mut buffer[..batch.len()];
+            out.par_iter_mut()
+                .zip(batch)
+                .try_for_each(|(slot, &recipient)| {
+                    *slot = slots::generate(recipient, &keys.cm, &z)?;
+                    Ok::<_, Error>(())
+                })?;
+            output.write_all(out.as_flattened())?;
+            region.update(out.as_flattened());
+        }
     }
     Ok(Pending {
         base,
@@ -192,8 +211,8 @@ pub(crate) fn read(
 ) -> Result<Opened, Error> {
     let mut reached_eof = false;
     let result = read_inner(
-        |bytes| {
-            let result = read_exact(input, bytes);
+        |bytes, minimum| {
+            let result = read_at_least(input, bytes, minimum);
             reached_eof = matches!(result, Err(Error::InvalidMessage));
             result
         },
@@ -208,7 +227,7 @@ pub(crate) fn read(
 }
 
 fn read_inner(
-    mut read: impl FnMut(&mut [u8]) -> Result<(), Error>,
+    mut read: impl FnMut(&mut [u8], usize) -> Result<usize, Error>,
     receivers: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<Opened, Error> {
@@ -217,49 +236,76 @@ fn read_inner(
     }
     let mut cm = [0; 64];
     let mut sealed = Zeroizing::new([0; MANIFEST]);
-    read(&mut cm)?;
-    read(&mut *sealed)?;
+    read(&mut cm, 64)?;
+    read(&mut *sealed, MANIFEST)?;
 
-    // Read one entire slot at a time. The first match ends discovery even
-    // if opening its manifest or verifying the signature subsequently fails.
-    let mut slot = [0; SLOT];
+    // Probe the first slot alone. After a miss, read ahead by at most a batch
+    // and carry any partial slot into the next read.
+    let mut batch = vec![0; SLOT];
+    let mut partial = 0;
     let mut region = Sha512::default();
     let mut count = 0;
-    let (identities, keys) = loop {
+    let (index, (identities, keys)) = loop {
+        let n = partial + read(&mut batch[partial..], SLOT - partial)?;
+        let (candidates, tail) = batch[..n].as_chunks::<SLOT>();
+        // A later speculative error cannot supersede an earlier match.
+        let check = |(i, slot): (usize, &[u8; SLOT])| {
+            slots::find(slot, &cm, receivers, senders)
+                .transpose()
+                .map(|result| (i, result))
+        };
+        let found = if candidates.len() > 1 && rayon::current_num_threads() > 1 {
+            candidates.par_iter().enumerate().find_map_first(check)
+        } else {
+            candidates.iter().enumerate().find_map(check)
+        };
+        if let Some((i, result)) = found {
+            batch.truncate(n);
+            break (count + i, result?);
+        }
+        count += candidates.len();
         if count == MAX_RECIPIENTS {
             return Err(Error::InvalidMessage);
         }
-        read(&mut slot)?;
-        region.update(&slot);
-        count += 1;
-        if let Some(matched) = slots::find(&slot, &cm, receivers, senders)? {
-            break matched;
-        }
+        region.update(candidates.as_flattened());
+        partial = tail.len();
+        batch.copy_within(n - partial..n, 0);
+        batch.resize(BATCH.min(MAX_RECIPIENTS - count) * SLOT, 0);
     };
     let plain = open(&keys.manifest, &cm, &mut *sealed)?;
     let (metadata, signature) = plain.split_first_chunk::<METADATA>().unwrap();
     let total = u64::from_be_bytes(metadata[..8].try_into().unwrap());
     let length = u64::from_be_bytes(metadata[8..16].try_into().unwrap());
     let slots = usize::from(u16::from_be_bytes(metadata[16..].try_into().unwrap()));
-    if count > slots {
+    if index >= slots {
         return Err(Error::InvalidMessage);
     }
     let body = Body::new(length).map_err(|_| Error::InvalidMessage)?;
     let padding = body
         .padding_len(slots, total)
         .map_err(|_| Error::InvalidMessage)?;
-    for _ in count..slots {
-        read(&mut slot)?;
-        region.update(&slot);
+    // The matching batch may straddle the signed boundary. Hash the rest
+    // of the slot region once and retain any tree or padding bytes.
+    let remaining = (slots - count) * SLOT;
+    let used = remaining.min(batch.len());
+    region.update(&batch[..used]);
+    let mut retained = batch[used..].to_vec();
+    let mut missing = remaining - used;
+    while missing != 0 {
+        let n = missing.min(batch.len());
+        read(&mut batch[..n], n)?;
+        region.update(&batch[..n]);
+        missing -= n;
     }
-    let mut retained = Vec::new();
     let root = if length == 0 {
         tree::empty()
     } else {
-        let mut node = [0; NODE_SIZE];
-        read(&mut node)?;
-        retained.extend_from_slice(&node);
-        tree::node_hash(&node)
+        if retained.len() < NODE_SIZE {
+            let n = retained.len();
+            retained.resize(NODE_SIZE, 0);
+            read(&mut retained[n..], NODE_SIZE - n)?;
+        }
+        tree::node_hash(retained.first_chunk().unwrap())
     };
     let d = digest(&cm, &region.finalize(), metadata, &root);
     identities

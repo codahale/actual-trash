@@ -120,6 +120,54 @@ fn random_assignment_and_streaming_round_trip() {
 }
 
 #[test]
+fn every_recipient_opens_messages_across_slot_batches_and_worker_counts() {
+    let pool = |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    };
+    let one = pool(1);
+    let four = pool(4);
+    let keys: Vec<_> = (0..=BATCH)
+        .map(|_| SecretKey::generate().unwrap())
+        .collect();
+    let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
+    for (writer, reader) in [(&one, &four), (&four, &one)] {
+        let mut frame = Vec::new();
+        writer.install(|| {
+            crate::encrypt_with_padding(
+                &keys[0],
+                &public,
+                BATCH + 3,
+                |n| n + 19,
+                b"body".as_slice(),
+                Cursor::new(&mut frame),
+            )
+            .unwrap();
+        });
+        frame.extend_from_slice(b"next");
+        reader.install(|| {
+            for key in &keys {
+                let mut input = frame.as_slice();
+                let mut out = Vec::new();
+                let matched = crate::decrypt_frame(
+                    std::slice::from_ref(key),
+                    &public[..1],
+                    &mut input,
+                    frame.len() as u64 - 4,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(matched.recipient, key.public_key());
+                assert_eq!(out, b"body");
+                assert_eq!(input, b"next");
+            }
+        });
+    }
+}
+
+#[test]
 fn wire_order_precedes_identity_order() {
     let v = &ENCRYPTION[8]; // filler, A, B, filler
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
@@ -131,8 +179,38 @@ fn wire_order_precedes_identity_order() {
     tree::write(v.file().as_slice(), &mut frame, &Dem::new(&v.bytes("k"))).unwrap();
     let mut bytes = frame.into_inner();
     let senders = [sender.public_key(), sender.public_key()];
-    let opened = read(&mut bytes.as_slice(), &receivers, &senders).unwrap();
-    assert_eq!(opened.identities.recipient, receivers[1].public_key());
+    let body = PREFIX + 4 * SLOT;
+    // Split after the first match, inside the next slot, or inside the root.
+    // The unbroken read puts both matches in the same parallel search.
+    for split in [
+        PREFIX + 2 * SLOT,
+        PREFIX + 2 * SLOT + 7,
+        body + 17,
+        bytes.len(),
+    ] {
+        let (first, rest) = bytes.split_at(split);
+        let mut input = first.chain(rest);
+        let opened = read(&mut input, &receivers, &senders).unwrap();
+        assert_eq!(opened.identities.recipient, receivers[1].public_key());
+        let mut tree = opened.retained;
+        input.read_to_end(&mut tree).unwrap();
+        assert!(tree == bytes[body..]);
+    }
+
+    // Without A's key the partial B slot must carry over to the next read.
+    let (first, rest) = bytes.split_at(PREFIX + 2 * SLOT + 7);
+    let opened = read(&mut first.chain(rest), &receivers[..1], &senders).unwrap();
+    assert_eq!(opened.identities.recipient, receivers[0].public_key());
+
+    // A pipe may pause immediately after the signed opening.
+    struct Paused;
+    impl Read for Paused {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read past the opening")
+        }
+    }
+    let mut input = bytes[..body + NODE_SIZE].chain(Paused);
+    read(&mut input, &receivers, &senders).unwrap();
 
     // Both filler slots and the retained root are part of the signed opening.
     for pos in [PREFIX, PREFIX + 3 * SLOT, PREFIX + 4 * SLOT] {
@@ -174,7 +252,11 @@ fn discovery_matches_the_last_slot_and_stops_at_the_limit() {
     frame[total - SLOT..total].fill(0);
     let mut input = frame.as_slice();
     assert!(matches!(
-        read_inner(|buf| read_exact(&mut input, buf), &receivers, &senders),
+        read_inner(
+            |buf, min| read_at_least(&mut input, buf, min),
+            &receivers,
+            &senders
+        ),
         Err(Error::InvalidMessage)
     ));
     assert_eq!(input, &frame[total..]);

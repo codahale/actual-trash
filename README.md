@@ -219,8 +219,10 @@ temporary space.
 - Single operations time Kemeleon and ML-KEM separately. The `encap+encode`
   and `decode+decap` rows run independent batches with one and four Rayon
   workers. These experiments exclude the rest of the protocol. The worker
-  count sets the Rayon pool size. Currently only detached signatures use
-  Rayon in the library.
+  count sets the Rayon pool size. The library uses Rayon for detached
+  signature hashing, recipient slot generation and ordered discovery.
+  Discovery checks the first slot alone, then processes up to 32 slots
+  at a time without waiting for a full batch on a pipe.
 
 ## License and contributions
 
