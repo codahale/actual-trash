@@ -242,6 +242,31 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
 }
 
 #[test]
+fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let segment = 1 << 20;
+    let body: Vec<_> = (0..=250u8).cycle().take(segment + 17).collect();
+    let mut message = run(dir, &ENCRYPT, &body, true).stdout;
+    *message.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("message"), message).unwrap();
+    let files = fs::read_dir(dir).unwrap().count();
+
+    for (flags, expected) in [
+        (&[][..], &body[..segment]),
+        (&["--check"][..], &[][..]),
+        (&["-o", "rejected"][..], &[][..]),
+    ] {
+        let args = [DECRYPT.as_slice(), &["message"], flags].concat();
+        let rejected = run(dir, &args, b"", false);
+        assert!(rejected.stdout == expected);
+        assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
+    }
+    assert!(!dir.join("rejected").exists());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), files);
+}
+
+#[test]
 fn signing_and_verification_report_the_matching_signer_unless_quiet() {
     let tmp = keypair_dir();
     let dir = tmp.path();

@@ -148,6 +148,39 @@ fn wire_order_precedes_identity_order() {
 }
 
 #[test]
+fn discovery_matches_the_last_slot_and_stops_at_the_limit() {
+    let v = &ENCRYPTION[0];
+    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
+    let senders = [sender.public_key()];
+    let receivers = [SecretKey::from_seed(&v.bytes("recipient_0")).unwrap()];
+    let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
+
+    // Move the reference slot after 1023 filler slots and sign the new region.
+    let total = PREFIX + MAX_RECIPIENTS * SLOT;
+    let mut frame = vec![0; total];
+    frame[..64].copy_from_slice(&keys.cm);
+    frame[total - SLOT..].copy_from_slice(&v.bytes_at::<SLOT>("header", PREFIX));
+    let fields = metadata(total as u64, 0, MAX_RECIPIENTS);
+    let region = Sha512::digest(&frame[PREFIX..]);
+    let d = digest(&keys.cm, &region, &fields, &tree::empty());
+    let sig = sender.sign_digest(&d, CONTEXT).unwrap();
+    frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
+    let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
+    assert_eq!(opened.identities.recipient, receivers[0].public_key());
+
+    // Put the only match one slot beyond the limit. Observe discovery before
+    // the outer reader drains the rejected frame.
+    frame.extend_from_within(total - SLOT..);
+    frame[total - SLOT..total].fill(0);
+    let mut input = frame.as_slice();
+    assert!(matches!(
+        read_inner(|buf| read_exact(&mut input, buf), &receivers, &senders),
+        Err(Error::InvalidMessage)
+    ));
+    assert_eq!(input, &frame[total..]);
+}
+
+#[test]
 fn rejected_openings_consume_the_supplied_frame() {
     let v = &ENCRYPTION[0];
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();

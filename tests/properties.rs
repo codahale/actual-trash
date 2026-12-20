@@ -183,6 +183,50 @@ fn verification_propagates_staging_failures() {
 }
 
 #[test]
+fn encryption_propagates_every_output_seek_failure() {
+    #[derive(Default)]
+    struct FailSeek {
+        output: Cursor<Vec<u8>>,
+        calls: usize,
+        fail_at: usize,
+    }
+
+    impl Seek for FailSeek {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                return Err(io::Error::other("seek failed"));
+            }
+            self.output.seek(pos)
+        }
+    }
+
+    impl Write for FailSeek {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Count seeks through tree backfilling, manifest placement and final restoration.
+    let (keys, public) = keys();
+    let body = b"payload".as_slice();
+    let mut baseline = FailSeek::default();
+    encrypt(&keys[0], &public, body, &mut baseline).unwrap();
+    assert!(baseline.calls > 0);
+    for fail_at in 1..=baseline.calls {
+        let output = FailSeek {
+            fail_at,
+            ..Default::default()
+        };
+        assert_io_error(encrypt(&keys[0], &public, body, output));
+    }
+}
+
+#[test]
 fn output_operations_propagate_flush_failures() {
     struct FailFlush(Cursor<Vec<u8>>);
     impl Seek for FailFlush {
