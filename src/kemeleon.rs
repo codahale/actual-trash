@@ -1,4 +1,5 @@
 //! Default Kemeleon ciphertext encoding for ML-KEM-1024 (§5.2).
+use fearless_simd::{Level, dispatch, prelude::*, u32x16, u64x8};
 use verified_garbage::mlkem1024::EncapsulationKey1024;
 use zeroize::Zeroizing;
 
@@ -35,8 +36,7 @@ fn preimage(
     }
 }
 
-// Each radix digit holds two coefficients. The carry and remainder are
-// below q², so both operations fit in 64 bits including the current limb.
+// Each radix digit holds two coefficients. The carry is below q².
 fn mul_add(words: &mut Limbs, digit: u32) -> u32 {
     let mut carry = u64::from(digit);
     for word in words {
@@ -45,16 +45,6 @@ fn mul_add(words: &mut Limbs, digit: u32) -> u32 {
         carry = x >> 32;
     }
     carry as u32
-}
-
-fn div_rem(words: &mut Limbs) -> u32 {
-    let mut rem = 0;
-    for word in words.iter_mut().rev() {
-        let x = (rem << 32) | u64::from(*word);
-        *word = (x / RADIX) as u32;
-        rem = x % RADIX;
-    }
-    rem as u32
 }
 
 fn encode_vector(
@@ -137,6 +127,59 @@ fn compress(a: u32, width: usize) -> u32 {
     (((a << width) + Q / 2) / Q) & ((1 << width) - 1)
 }
 
+// Row i holds the low 128 base-q² digits of 2^(32*i). Generate each row
+// at compile time by shifting the previous row left by one binary limb.
+static WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = {
+    let mut rows = [[0; 128]; VECTOR_SIZE / 4];
+    rows[0][0] = 1;
+    let mut i = 1;
+    while i < rows.len() {
+        let mut carry = 0;
+        let mut j = 0;
+        while j < 128 {
+            let x = ((rows[i - 1][j] as u64) << 32) + carry;
+            rows[i][j] = (x % RADIX) as u32;
+            carry = x / RADIX;
+            j += 1;
+        }
+        i += 1;
+    }
+    rows
+};
+
+// Accumulate 16 adjacent digits at a time. Even with the incoming carry,
+// each sum is at most 96 * (2^32 - 1) * q², which fits in u64.
+#[inline(always)]
+fn accumulate<S: Simd>(simd: S, words: &Limbs) -> [u64; 128] {
+    let mut sums = [0; 128];
+    for (block, out) in sums.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let start = block * 16;
+        let mut lo = u64x8::splat(simd, 0);
+        let mut hi = lo;
+        // q² > 2^23, so rows with 32*i < 23*start are zero in this block.
+        for (&word, row) in words.iter().zip(&WEIGHTS).skip(start * 23 / 32) {
+            let weights = u32x16::from_slice(simd, &row[start..start + 16]);
+            let (a, b) = weights.widening_mul(u32x16::splat(simd, word));
+            lo += a;
+            hi += b;
+        }
+        lo.store_slice(&mut out[..8]);
+        hi.store_slice(&mut out[8..]);
+    }
+    sums
+}
+
+fn radix_digits(words: &Limbs) -> [u32; 128] {
+    let level = Level::new();
+    let sums = dispatch!(level, simd => accumulate(simd, words));
+    let mut carry = 0;
+    sums.map(|sum| {
+        let x = sum + carry;
+        carry = x / RADIX;
+        (x % RADIX) as u32
+    })
+}
+
 /// Every encoding is valid. Taking 128 low radix digits implicitly drops
 /// the multiplier of q^256, even for bytes sampled independently of ML-KEM.
 pub(crate) fn decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
@@ -148,10 +191,10 @@ pub(crate) fn decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
             *word = u32::from_le_bytes(*chunk);
         }
         let (out, rest) = output.split_at_mut(32 * width);
-        for chunk in out.chunks_exact_mut(width) {
+        let digits = radix_digits(&words);
+        for (chunk, group) in out.chunks_exact_mut(width).zip(digits.as_chunks::<4>().0) {
             let mut bits = 0u128;
-            for i in 0..4 {
-                let digit = div_rem(&mut words);
+            for (i, &digit) in group.iter().enumerate() {
                 let lo = compress(digit % Q, width);
                 let hi = compress(digit / Q, width);
                 bits |= u128::from(lo | (hi << width)) << (2 * width * i);
@@ -166,6 +209,27 @@ pub(crate) fn decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radix_conversion_matches_long_division() {
+        let check = |mut words: Limbs| {
+            for digit in radix_digits(&words) {
+                let mut rem = 0;
+                for word in words.iter_mut().rev() {
+                    let x = (rem << 32) | u64::from(*word);
+                    *word = (x / RADIX) as u32;
+                    rem = x % RADIX;
+                }
+                assert_eq!(digit, rem as u32);
+            }
+        };
+        check([u32::MAX; VECTOR_SIZE / 4]);
+        for i in 0..VECTOR_SIZE / 4 {
+            let mut words = [0; VECTOR_SIZE / 4];
+            words[i] = u32::MAX;
+            check(words);
+        }
+    }
 
     #[test]
     fn reference_ciphertexts() {
