@@ -147,4 +147,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_valid_rewrap_of_a_different_message_secret_does_not_match() {
+        let v = &ENCRYPTION[4];
+        let receiver = SecretKey::from_seed(&v.bytes("recipient_0")).unwrap();
+        let sender = SecretKey::from_seed(&v.bytes("sender"))
+            .unwrap()
+            .public_key();
+        let keys = derive(&v.bytes("ss_0"), receiver.as_ref());
+        let encoded = v.bytes_at::<ENCODED_SIZE>("header", PREFIX);
+        let cm = v.bytes("cm");
+        let original = wrap(&encoded, &keys, &cm, &v.bytes("z"));
+        assert!(
+            find(
+                &original,
+                &cm,
+                std::slice::from_ref(&receiver),
+                std::slice::from_ref(&sender)
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        let mut changed_z = v.bytes::<32>("z");
+        changed_z[0] ^= 1;
+        let rewrapped = wrap(&encoded, &keys, &cm, &changed_z);
+        assert!(
+            find(&rewrapped, &cm, &[receiver], &[sender])
+                .unwrap()
+                .is_none()
+        );
+    }
 }

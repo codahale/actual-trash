@@ -374,6 +374,64 @@ fn signed_slot_count_must_include_the_selected_recipient() {
 }
 
 #[test]
+fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
+    let v = &ENCRYPTION[4]; // Three recipients and a nonempty tree.
+    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
+    let slot = v.assigned_slots().next().unwrap();
+    let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{slot}"))).unwrap();
+    let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
+    let mut frame = Cursor::new(reference_header(v));
+    frame.seek(SeekFrom::End(0)).unwrap();
+    let (length, root) =
+        tree::write(v.file().as_slice(), &mut frame, &Dem::new(&keys.stream)).unwrap();
+    let mut frame = frame.into_inner();
+    let total = u64::from_be_bytes(v.bytes_at("metadata", 0));
+    let slots = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
+    let region = v.bytes::<64>("recipient_digest");
+    let original_signature = v.bytes("signature");
+    let senders = [sender.public_key()];
+
+    for fields in [
+        metadata(total + 1, length, slots),
+        metadata(total, length - 1, slots),
+    ] {
+        // A co-recipient knows the manifest key and can make its GCM tag valid.
+        frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &original_signature));
+        let mut output = Vec::new();
+        assert!(matches!(
+            crate::decrypt(
+                std::slice::from_ref(&receiver),
+                &senders,
+                frame.as_slice(),
+                &mut output
+            ),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(output.is_empty());
+
+        // Re-signing the same fields makes the opening valid; the prior failure
+        // therefore comes from the sender signature, not the metadata bounds.
+        let d = digest(&keys.cm, &region, &fields, &root);
+        let signature = sender.sign_digest(&d, CONTEXT).unwrap();
+        frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &signature));
+        let opened = read(
+            &mut frame.as_slice(),
+            std::slice::from_ref(&receiver),
+            &senders,
+        )
+        .unwrap();
+        assert_eq!(
+            opened.total,
+            u64::from_be_bytes(fields[..8].try_into().unwrap())
+        );
+        assert_eq!(
+            opened.body.plaintext_len(),
+            u64::from_be_bytes(fields[8..16].try_into().unwrap())
+        );
+    }
+}
+
+#[test]
 fn invalid_recipients_do_not_write_a_header() {
     let sender = SecretKey::generate().unwrap();
     let keys = [sender.public_key(), sender.public_key()];

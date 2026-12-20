@@ -54,7 +54,7 @@ impl Fixture {
         senders: &[actual_trash::PublicKey],
     ) {
         let zone = input[4] % 6;
-        let operation = input[5] % 3;
+        let operation = input[5] % 5;
         let index = u32::from_le_bytes(input[6..10].try_into().unwrap()) as usize;
         let first_leaf = self.header + 28 * 128;
         let ranges = [
@@ -75,7 +75,18 @@ impl Fixture {
         match operation {
             0 => message[position] ^= 1,
             1 => message.truncate(position),
-            _ => message.push(input[10]),
+            2 => message.push(input[10]),
+            _ => {
+                let left = index % 4;
+                let right = (left + 1 + usize::from(input[10] % 3)) % 4;
+                let left = 4725 + left * 2032;
+                let right = 4725 + right * 2032;
+                let slot = message[left..left + 2032].to_vec();
+                if operation == 3 {
+                    message.copy_within(right..right + 2032, left);
+                }
+                message[right..right + 2032].copy_from_slice(&slot);
+            }
         }
 
         let mut plaintext = Vec::new();
@@ -89,6 +100,9 @@ impl Fixture {
         ));
         assert!(self.body.starts_with(&plaintext));
         assert!(plaintext.len() == self.body.len() || plaintext.len() % SEGMENT == 0);
+        if operation >= 3 {
+            assert!(plaintext.is_empty());
+        }
         if operation == 0 {
             let released = if position < first_leaf + SEGMENT {
                 0
