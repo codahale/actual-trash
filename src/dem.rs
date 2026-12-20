@@ -40,26 +40,11 @@ impl Dem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::{DEM, contents};
-
-    #[test]
-    fn reference_ciphertext() {
-        let dem = Dem::new(&DEM.bytes("k"));
-        for (i, name) in [(0, "k_0"), (1, "k_1"), ((1 << 28) - 1, "k_last")] {
-            assert_eq!(*dem.segment_key(i), DEM.bytes(name));
-        }
-        let mut data = contents(SEGMENT_SIZE + 33);
-        dem.apply_batch(0, &mut data);
-        assert_eq!(&data[..33], &DEM.bytes::<33>("first"));
-        assert_eq!(&data[SEGMENT_SIZE..], &DEM.bytes::<33>("second"));
-        assert_eq!(Sha512::digest(&data), DEM.bytes("ciphertext_sha512"));
-        dem.apply_batch(0, &mut data);
-        assert_eq!(data, contents(data.len()));
-    }
+    use crate::vectors::contents;
 
     #[test]
     fn block_and_segment_boundaries() {
-        let dem = Dem::new(&DEM.bytes("k"));
+        let dem = Dem::new(&[0; 32]);
         let mut expected = contents(SEGMENT_SIZE + 33);
         dem.apply_batch(0, &mut expected);
         for n in [

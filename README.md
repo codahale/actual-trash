@@ -33,7 +33,7 @@ key and a list of public keys for senders he's willing to accept. He tries
 the recipient blocks until he finds his, then uses the recovered secret
 to match the sender against his list and verify the signature.
 
-The [v1 file format](DESIGN.md#5-encrypted-message-format) has three parts.
+The Rust implementation uses a three-part v1 message format.
 
 - **Header.** The sender uses ML-KEM-1024 and AES-256-GCM to wrap the same
   random secret separately for each recipient. The resulting 1,680-byte
@@ -52,12 +52,12 @@ of distinct signing keys.
 
 ## Limits of the design
 
-The [v1 draft](DESIGN.md#2-security-properties) describes the security
-goals and the assumptions behind them. Several limits apply by design.
+The [design draft](DESIGN.md) describes the next encrypted message format.
+The following limits apply to the current implementation.
 
-- **Key ownership.** A self-signed public key pairs an encryption key with a
-  verification key. You have to establish who owns it independently. The
-  protocol has no key distribution, expiry, or revocation mechanism.
+- **Key ownership.** Authenticate the complete public key, including both the
+  encryption and verification components. The protocol has no key distribution,
+  expiry, or revocation mechanism.
 - **Key compromise.** One 32-byte seed determines both private keys. Anyone
   who obtains it can sign as that identity and decrypt past messages sent
   to it. There is no forward secrecy.
@@ -92,6 +92,10 @@ actual-trash public-key -i alice.key -o alice.pub
 actual-trash keygen -o bob.key
 actual-trash public-key -i bob.key -o bob.pub
 ```
+
+Public key files now encode the raw encryption and verification keys.
+If you have an older self-signed file, regenerate it from the same stored
+secret key with `actual-trash public-key` and authenticate the new file.
 
 ### Encrypt as Alice and decrypt as Bob
 

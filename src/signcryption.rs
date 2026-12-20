@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::{
     Error, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, PublicKey, SEGMENT_SIZE, SIGNATURE_SIZE, SecretKey,
     dem::Dem,
-    digest::{batches, digest, transcript},
+    digest::{batches, hash_batch},
     keys::hkdf_expand,
 };
 
@@ -185,6 +185,26 @@ fn prepare_header(
     Ok((header, keys))
 }
 
+// Only v1 messages include the header in the two-level digest.
+fn transcript(
+    header: &[u8],
+    input: impl Read,
+    encrypt: Option<&Dem>,
+    mut output: impl Write,
+) -> Result<[u8; 64], Error> {
+    let mut root = Sha512::default();
+    root.update(&[1]);
+    root.update(header);
+    batches(input, MAX_PAYLOAD_LEN, |base, bytes| {
+        if let Some(dem) = encrypt {
+            dem.apply_batch(base, bytes);
+        }
+        hash_batch(&mut root, bytes);
+        output.write_all(bytes)
+    })?;
+    Ok(root.finalize())
+}
+
 /// Encrypt in one pass. Discard partial output if any step fails.
 ///
 /// # Errors
@@ -341,7 +361,7 @@ fn authenticate_inner(
 
     input.seek(SeekFrom::Start(start))?;
     let mut ciphertext = input.take(length);
-    let d = digest(&header, &mut ciphertext)?;
+    let d = transcript(&header, &mut ciphertext, None, io::sink())?;
     if ciphertext.limit() != 0 {
         return Err(Error::InvalidMessage);
     }
@@ -543,7 +563,6 @@ pub fn decrypt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::{ENCRYPTION, REJECT};
     use proptest::prelude::*;
 
     proptest! {
@@ -637,7 +656,7 @@ mod tests {
     fn recipient_equality_uses_both_keys() {
         let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
         let b = SecretKey::from_seed(&[2; 32]).unwrap();
-        let mixed = PublicKey::signed(a.ek().clone(), b.sk()).unwrap();
+        let mixed = PublicKey::from_parts(a.ek().clone(), b.as_ref().vk().clone());
         let mut recipients = vec![a, mixed, b.public_key()];
         assert!(shuffled(&recipients).is_ok());
         recipients.push(recipients[0].clone());
@@ -645,117 +664,5 @@ mod tests {
             shuffled(&recipients),
             Err(Error::InvalidRecipients)
         ));
-    }
-
-    #[test]
-    fn valid_gcm_tag_still_requires_a_valid_sender_signature() {
-        let vector = &ENCRYPTION[0];
-        let receiver = SecretKey::from_seed(&vector.bytes("recipient_0")).unwrap();
-        let sender = SecretKey::from_seed(&vector.bytes("sender")).unwrap();
-        let mut message = vector.bytes::<{ header_len(2) }>("header").to_vec();
-        let trailer = REJECT.bytes::<TRAILER>("trailer");
-        message.extend_from_slice(&trailer);
-        // Confirm that only the ML-DSA context is wrong.
-        let (sig, tag) = trailer.split_at(SIGNATURE_SIZE);
-        let mut sig: [u8; SIGNATURE_SIZE] = sig.try_into().unwrap();
-        let d = vector.bytes::<64>("d");
-        AesGcm::new(&vector.bytes::<32>("a"))
-            .unwrap()
-            .decrypt_in_place(NONCE, &d, &mut sig, tag.try_into().unwrap())
-            .unwrap();
-        let pk = sender.public_key();
-        let ctx = [b"actual-trash-v1 detached-sig".as_slice(), pk.hash()].concat();
-        pk.vk().verify(&d, &ctx, &sig).unwrap();
-        reject(&[receiver], &[pk], &message);
-    }
-
-    fn reject(keys: &[SecretKey], senders: &[PublicKey], msg: &[u8]) {
-        let mut out = Vec::new();
-        let result = decrypt(keys, senders, io::Cursor::new(msg), &mut out);
-        assert!(matches!(result, Err(Error::InvalidMessage)));
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn signcryption_vectors() {
-        for v in ENCRYPTION {
-            let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-            let z = v.bytes("z");
-            let keys = MessageKeys::derive(&z, sender.as_ref());
-            assert_eq!(keys.commitment, v.bytes("cm"));
-            assert_eq!(*keys.payload_key, v.bytes("k"));
-            assert_eq!(*keys.trailer_key, v.bytes("a"));
-            let mut header = vec![1, 0, 2];
-            header.extend_from_slice(&keys.commitment);
-            let mut identities = Vec::new();
-            for i in 0..2 {
-                let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
-                let pk = receiver.public_key();
-                let (ss, ct) = pk
-                    .ek()
-                    .encapsulate_internal(&v.bytes(&format!("m_{i}")))
-                    .unwrap();
-                assert_eq!(ss, v.bytes(&format!("ss_{i}")));
-                let wrapping = RecipientKeys::derive(&ss, &recipient_info(&pk));
-                assert_eq!(*wrapping.commitment, v.bytes(&format!("rcm_{i}")));
-                assert_eq!(*wrapping.wrapping_key, v.bytes(&format!("w_{i}")));
-                let mut block = [0; BLOCK];
-                write_block(&mut block, &keys.commitment, &wrapping, &z, &ct);
-                assert_eq!(
-                    block[WRAPPED_SECRET.start..],
-                    v.bytes::<48>(&format!("wrapped_{i}"))
-                );
-                header.extend_from_slice(&block);
-                identities.push(receiver);
-            }
-            assert_eq!(header, v.bytes::<{ header_len(2) }>("header"));
-            let file = v.file();
-            let dem = Dem::new(&keys.payload_key);
-            let mut ciphertext = Vec::new();
-            let d = transcript(&header, file.as_slice(), Some(&dem), &mut ciphertext).unwrap();
-            assert_eq!(ciphertext.len(), file.len());
-            for (i, part) in ciphertext.chunks(SEGMENT_SIZE).enumerate() {
-                assert_eq!(crate::digest::leaf(part), v.bytes(&format!("h_{i}")));
-                assert_eq!(*dem.segment_key(i as u64), v.bytes(&format!("k_{i}")));
-            }
-            assert_eq!(Sha512::digest(&ciphertext), v.bytes("ciphertext_sha512"));
-            assert_eq!(d, v.bytes("d"));
-            let mut sig = v.sign(&sender, CONTEXT);
-            assert_eq!(sig, v.bytes("signature"));
-            let tag = AesGcm::new(&*keys.trailer_key)
-                .unwrap()
-                .encrypt_in_place(NONCE, &d, &mut sig)
-                .unwrap();
-            let mut msg = header;
-            msg.extend_from_slice(&ciphertext);
-            msg.extend_from_slice(&sig);
-            msg.extend_from_slice(&tag);
-            assert_eq!(msg[msg.len() - TRAILER..], v.bytes::<TRAILER>("trailer"));
-            assert_eq!(Sha512::digest(&msg), v.bytes("message_sha512"));
-
-            // Wire order wins over the caller's identity order.
-            identities.reverse();
-            let mut output = Vec::new();
-            let senders = [identities[0].public_key(), sender.public_key()];
-            let result =
-                decrypt(&identities, &senders, io::Cursor::new(&msg), &mut output).unwrap();
-            assert_eq!(result.sender, senders[1]);
-            assert_eq!(result.recipient, identities[1].public_key());
-            assert_eq!(output, file);
-
-            output.clear();
-            let result = decrypt(
-                &identities[..1],
-                &senders,
-                io::Cursor::new(&msg),
-                &mut output,
-            )
-            .unwrap();
-            assert_eq!(result.sender, senders[1]);
-            assert_eq!(result.recipient, identities[0].public_key());
-            assert_eq!(output, file);
-            reject(&identities, &senders[..1], &msg);
-            reject(&[sender], &senders, &msg);
-        }
     }
 }

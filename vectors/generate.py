@@ -6,7 +6,7 @@ import os
 import subprocess
 from base64 import urlsafe_b64encode
 from ctypes.util import find_library
-from hashlib import sha512
+from hashlib import sha512, shake_256
 from hmac import digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +16,10 @@ SPKI_PREFIX_LEN = 22
 SEED = bytes(range(32))
 LENGTHS = (0, SEGMENT - 1, SEGMENT, SEGMENT + 1, 2 * SEGMENT)
 OPENSSL = os.environ.get("OPENSSL", "openssl")
+LABEL = b"actual-trash-v2 "
+Q = 3329
+MODULUS = Q**256
+WIDTHS = (11, 11, 11, 11, 5)
 
 
 def ssl(*args, data=b""):
@@ -121,60 +125,188 @@ def stored_key(password, salt, memory_kib, iterations, lanes):
     return b64(header + seal(key, header, SEED))
 
 
-def keys(public, private):
+def keys(public):
     salt = bytes(range(16))
     password = "sample"
-    ctx = b"actual-trash self-sig"
-    signature = sign(private, ctx, public, bytes(32))
     return dict(seed=SEED, salt=salt, passphrase=password, pk=public,
-                self_signature=signature, public=b64(public + signature),
-                alternate_signature=sign(private, ctx, public, bytes(range(32))),
+                public=b64(public),
                 stored=stored_key(password, salt, 65536, 3, 4),
                 stored_custom=stored_key(password, salt, 81921, 2, 3))
 
 
-def segment_key(k, i):
-    return hkdf(k, b"actual-trash-v1 segment" + i.to_bytes(8, "big"), 32)
-
-
-def transcript(data, fields, header=b"", k=None):
-    outer = b"\x01" + header
-    payload = b""
+def detached_digest(data, fields):
+    outer = sha512(b"\x01")
     for i, start in enumerate(range(0, len(data), SEGMENT)):
-        part = data[start:start + SEGMENT]
-        if k is not None:
-            key = fields[f"k_{i}"] = segment_key(k, i)
-            part = ssl("enc", "-aes-256-ctr", "-K", key.hex(), "-iv", "00" * 16,
-                       "-nosalt", data=part)
-        leaf = fields[f"h_{i}"] = h(b"\x00" + part)
-        outer += leaf
-        payload += part
-    return payload, h(outer)
+        leaf = fields[f"h_{i}"] = h(b"\x00" + data[start:start + SEGMENT])
+        outer.update(leaf)
+    return outer.digest()
 
 
-def encrypt(index, body, public, private, recipients):
-    z = h(b"z" + bytes([index]))[:32]
-    rnd = h(b"rnd" + bytes([index]))[:32]
-    keys = hkdf(z, b"actual-trash-v1 message" + h(public), 128)
+def u64(n):
+    return n.to_bytes(8, "big")
+
+
+def compress(a, width):
+    return (((a << width) + Q // 2) // Q) % (1 << width)
+
+
+# Enumerate the exact preimages independently of the draft's interval formulas.
+def preimages(width):
+    table = [[] for _ in range(1 << width)]
+    for a in range(Q):
+        table[compress(a, width)].append(a)
+    return table
+
+
+PREIMAGES = {width: preimages(width) for width in set(WIDTHS)}
+
+
+def encode_ct(ct, seed):
+    # Deterministic public test coins, including the VectorEncode choices.
+    counter = 0
+
+    def below(n):
+        nonlocal counter
+        while True:
+            x = int.from_bytes(h(seed + u64(counter)), "big")
+            counter += 1
+            if x < (1 << 512) // n * n:
+                return x % n
+
+    encoded = b""
+    for width in WIDTHS:
+        size = 32 * width
+        packed = int.from_bytes(ct[:size], "little")
+        ct = ct[size:]
+        x = 0
+        for j in range(256):
+            packed, c_j = divmod(packed, 1 << width)
+            choices = PREIMAGES[width][c_j]
+            x += choices[below(len(choices))] * Q**j
+        m = below(1 + ((1 << 3072) - 1 - x) // MODULUS)
+        encoded += (x + m * MODULUS).to_bytes(384, "little")
+    return encoded
+
+
+def decode_ct(encoded):
+    ct = b""
+    for width in WIDTHS:
+        x = int.from_bytes(encoded[:384], "little") % MODULUS
+        encoded = encoded[384:]
+        packed = 0
+        for j in range(256):
+            x, a = divmod(x, Q)
+            packed |= compress(a, width) << (j * width)
+        ct += packed.to_bytes(32 * width, "little")
+    return ct
+
+
+def segment_key(k, stream, index):
+    return hkdf(k, LABEL + stream + b"-segment" + u64(index), 32)
+
+
+def ctr(key, data, counter=0):
+    return ssl("enc", "-aes-256-ctr", "-K", key.hex(),
+               "-iv", counter.to_bytes(16, "big").hex(), "-nosalt", data=data)
+
+
+def stream_vectors():
+    fields = dict(k=SEED)
+    for stream, indices in [(b"leaf", (0, 1, 2**28 - 1)),
+                            (b"node", (0, 1)), (b"padding", (0, 1))]:
+        for i in indices:
+            name = f"{stream.decode()}_{i}"
+            key = fields[name + "_key"] = segment_key(SEED, stream, i)
+            fields[name + "_first"] = ctr(key, bytes(33))
+            fields[name + "_last"] = ctr(key, bytes(128), (SEGMENT - 128) // 16)
+    return fields
+
+
+def tree(body, k, offset, fields):
+    # Reserve each parent in preorder. Recursion determines the shape and
+    # offsets without using the closed-form node counts from the specification.
+    ciphertext = bytearray()
+    nodes = 0
+
+    def visit(i, height):
+        nonlocal nodes
+        pos = len(ciphertext)
+        if height == 0:
+            plain = body[i * SEGMENT:(i + 1) * SEGMENT]
+            key = fields[f"leaf_key_{i}"] = segment_key(k, b"leaf", i)
+            data = ctr(key, plain)
+            ciphertext.extend(data)
+            fields[f"leaf_offset_{i}"] = u64(offset + pos)
+            value = h(LABEL + b"leaf" + u64(i) + u64(len(data)) + data)
+            fields[f"leaf_hash_{i}"] = value
+            return value
+
+        j = nodes
+        nodes += 1
+        fields[f"node_offset_{j}"] = u64(offset + pos)
+        ciphertext.extend(bytes(128))
+        left = visit(i, height - 1)
+        sibling = i + (1 << (height - 1))
+        right = visit(sibling, height - 1) if sibling * SEGMENT < len(body) else bytes(64)
+        segment, within = divmod(j * 128, SEGMENT)
+        key = fields[f"node_key_{segment}"] = segment_key(k, b"node", segment)
+        data = ctr(key, left + right, within // 16)
+        ciphertext[pos:pos + 128] = data
+        value = fields[f"node_hash_{j}"] = h(LABEL + b"node" + data)
+        return value
+
+    root = visit(0, 28) if body else h(LABEL + b"empty")
+    fields.update(nodes=u64(nodes), root=root)
+    return bytes(ciphertext)
+
+
+def encrypt(name, body, public, private, slots, pad):
+    case = name.encode("ascii")
+    z = h(b"z" + case)[:32]
+    rnd = h(b"rnd" + case)[:32]
+    keys = hkdf(z, LABEL + b"message" + h(public), 128)
     cm, k, a = keys[:64], keys[64:96], keys[96:]
-    fields = dict(length=f"{len(body):016x}", sender=SEED, z=z, rnd=rnd, cm=cm, k=k, a=a)
-    header = b"\x01" + len(recipients).to_bytes(2, "big") + cm
-    for i, (seed, pk, kem) in enumerate(recipients):
-        m = h(b"m" + bytes([i, index]))[:32]
+    fields = dict(length=u64(len(body)), sender=SEED, z=z, rnd=rnd, cm=cm, k=k, a=a)
+    region = b""
+    for i, recipient in enumerate(slots):
+        slot = u64(i) + case
+        if recipient is None:
+            region += shake_256(b"filler" + slot).digest(2032)
+            continue
+        seed, pk, kem = recipient
+        m = h(b"m" + slot)[:32]
         ct, ss = encapsulate(kem, m)
-        keys = hkdf(ss, b"actual-trash-v1 recipient" + h(pk), 96)
+        coins = h(b"kemeleon" + slot)[:32]
+        ec = encode_ct(ct, coins)
+        if decode_ct(ec) != ct:
+            raise ValueError("Kemeleon round trip failed")
+        keys = hkdf(ss, LABEL + b"recipient" + h(pk), 96)
         rcm, w = keys[:64], keys[64:]
         wrapped = seal(w, cm + rcm, z)
-        block = dict(recipient=seed, m=m, ss=ss, w=w, rcm=rcm, wrapped=wrapped)
-        fields.update({f"{name}_{i}": value for name, value in block.items()})
-        header += ct + rcm + wrapped
-    fields["header"] = header
-    ciphertext, d = transcript(body, fields, header, k)
-    signature = sign(private, b"actual-trash-v1 signcryption", d, rnd)
-    trailer = seal(a, d, signature)
-    message = header + ciphertext + trailer
-    fields.update(ciphertext_sha512=h(ciphertext), d=d, signature=signature,
-                  trailer=trailer, message_sha512=h(message))
+        block = dict(recipient=seed, m=m, ct=ct, ss=ss, coins=coins, rcm=rcm, w=w,
+                     wrapped=wrapped)
+        fields.update({f"{key}_{i}": value for key, value in block.items()})
+        region += ec + rcm + wrapped
+
+    offset = 4725 + len(region)
+    ciphertext = tree(body, k, offset, fields)
+    padding = b""
+    for i, start in enumerate(range(0, pad, SEGMENT)):
+        key = fields[f"padding_key_{i}"] = segment_key(k, b"padding", i)
+        padding += ctr(key, bytes(min(SEGMENT, pad - start)))
+    total = offset + len(ciphertext) + pad
+    metadata = u64(total) + u64(len(body)) + len(slots).to_bytes(2, "big")
+    d = h(LABEL + b"manifest" + cm + h(region) + metadata + fields["root"])
+    signature = sign(private, LABEL + b"signcryption", d, rnd)
+    manifest = seal(a, cm, metadata + signature)
+    header = cm + manifest + region
+    message = header + ciphertext + padding
+    if len(message) != total or len(region) != 2032 * len(slots):
+        raise ValueError("incorrect frame size")
+    fields.update(body_offset=u64(offset), padding_length=u64(pad), metadata=metadata,
+                  recipient_digest=h(region), d=d, signature=signature, header=header,
+                  ciphertext_sha512=h(ciphertext), padding_sha512=h(padding),
+                  message_sha512=h(message))
     return fields, ciphertext, message
 
 
@@ -190,44 +322,48 @@ def generate(output):
             raise SystemExit(f"{name} differs from the reference")
 
     public, _, private = keypair(SEED)
-    recipients = []
-    for seed in (bytes([1]) * 32, bytes([2]) * 32):
-        pk, kem, _ = keypair(seed)
-        recipients.append((seed, pk, kem))
-    save("keys.txt", keys(public, private))
-    ct, _ = transcript(contents(SEGMENT + 33), {}, k=SEED)
-    save("dem.txt", dict(k=SEED, k_0=segment_key(SEED, 0), k_1=segment_key(SEED, 1),
-                         k_last=segment_key(SEED, 2**28 - 1), first=ct[:33],
-                         second=ct[SEGMENT:], ciphertext_sha512=h(ct)))
-
+    save("keys.txt", keys(public))
+    save("dem.txt", stream_vectors())
     ctx = b"actual-trash-v1 detached-sig" + h(public)
     rnd = bytes(range(32, 64))
-    for index, n in enumerate(LENGTHS):
-        body = contents(n)
-        detached = dict(length=f"{n:016x}", rnd=rnd)
-        _, d = transcript(body, detached)
+    for n in LENGTHS:
+        detached = dict(length=u64(n), rnd=rnd)
+        d = detached_digest(contents(n), detached)
         detached.update(d=d, signature=sign(private, ctx, d, rnd))
         save(f"sign-{n}.txt", detached)
-        fields, ciphertext, message = encrypt(index, body, public, private, recipients)
-        save(f"encrypt-{n}.txt", fields)
-        if n == 0:
-            # Same key and correct digests, but exchange the two signature contexts.
+
+    def recipient(i):
+        seed = bytes([i]) * 32
+        pk, kem, _ = keypair(seed)
+        return seed, pk, kem
+
+    a, b = recipient(1), recipient(2)
+    # Fixed assignments exercise filler before, between and after real slots.
+    for n, slots, pad in [
+        (0, [a], 0),
+        (0, [a], 155),
+        (1, [a], 0),
+        (17, [a], 0),
+        (SEGMENT - 1, [b, None, a], SEGMENT + 15),
+        (SEGMENT, [a], 0),
+        (SEGMENT + 1, [a], 0),
+        (2 * SEGMENT, [a, b], 0),
+        (4 * SEGMENT, [None, a, b, None], 1),
+        (4 * SEGMENT + 1, [b, None, None, a], 0),
+    ]:
+        name = "0-padded" if n == 0 and pad else str(n)
+        fields, ciphertext, message = encrypt(name, contents(n), public, private, slots, pad)
+        save(f"encrypt-{name}.txt", fields)
+        if name == "0":
+            # Correct digests, exchanged signature contexts, valid manifest tag.
             wrong = sign(private, ctx, fields["d"], fields["rnd"])
             save("reject.txt", dict(
-                signature=sign(private, b"actual-trash-v1 signcryption", d, rnd),
-                trailer=seal(fields["a"], fields["d"], wrong),
+                signature=sign(private, LABEL + b"signcryption", h(b"\x01"), rnd),
+                manifest=seal(fields["a"], fields["cm"], fields["metadata"] + wrong),
             ))
         if output:
-            (output / f"ciphertext-{n}.bin").write_bytes(ciphertext)
-            (output / f"message-{n}.bin").write_bytes(message)
-
-    # Keep the small accepted raw-wire fuzz seed tied to an independent vector.
-    _, _, message = encrypt(5, contents(17), public, private, recipients[:1])
-    reference = Path(__file__).parent.parent / "fuzz/corpus/message_bytes/valid_nonempty"
-    if output:
-        (output / "message-17.bin").write_bytes(message)
-    elif reference.read_bytes() != message:
-        raise SystemExit("fuzz/corpus/message_bytes/valid_nonempty differs from the reference")
+            (output / f"ciphertext-{name}.bin").write_bytes(ciphertext)
+            (output / f"message-{name}.bin").write_bytes(message)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 
 pub const KEYS: Vector = Vector(include_str!("../vectors/keys.txt"));
 pub const REJECT: Vector = Vector(include_str!("../vectors/reject.txt"));
-pub const DEM: Vector = Vector(include_str!("../vectors/dem.txt"));
 pub const SIGNATURES: [Vector; 5] = [
     Vector(include_str!("../vectors/sign-0.txt")),
     Vector(include_str!("../vectors/sign-1048575.txt")),
@@ -11,12 +10,17 @@ pub const SIGNATURES: [Vector; 5] = [
     Vector(include_str!("../vectors/sign-2097152.txt")),
 ];
 
-pub const ENCRYPTION: [Vector; 5] = [
+pub const ENCRYPTION: [Vector; 10] = [
     Vector(include_str!("../vectors/encrypt-0.txt")),
+    Vector(include_str!("../vectors/encrypt-0-padded.txt")),
+    Vector(include_str!("../vectors/encrypt-1.txt")),
+    Vector(include_str!("../vectors/encrypt-17.txt")),
     Vector(include_str!("../vectors/encrypt-1048575.txt")),
     Vector(include_str!("../vectors/encrypt-1048576.txt")),
     Vector(include_str!("../vectors/encrypt-1048577.txt")),
     Vector(include_str!("../vectors/encrypt-2097152.txt")),
+    Vector(include_str!("../vectors/encrypt-4194304.txt")),
+    Vector(include_str!("../vectors/encrypt-4194305.txt")),
 ];
 
 pub struct Vector(&'static str);
@@ -59,4 +63,29 @@ impl Vector {
 
 pub fn contents(n: usize) -> Vec<u8> {
     (0u8..=250).cycle().take(n).collect()
+}
+
+#[test]
+fn message_primitive_vectors() {
+    for v in ENCRYPTION {
+        let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
+        let signature = v.sign(&sender, b"actual-trash-v2 signcryption");
+        assert_eq!(signature, v.bytes("signature"));
+        let metadata = v.bytes::<18>("metadata");
+        let capacity = u16::from_be_bytes(metadata[16..].try_into().unwrap());
+        for i in 0..capacity {
+            let field = format!("recipient_{i}");
+            if !v.0.contains(&format!("{field} = ")) {
+                continue;
+            }
+            let receiver = crate::SecretKey::from_seed(&v.bytes(&field)).unwrap();
+            let (ss, ct) = receiver
+                .as_ref()
+                .ek()
+                .encapsulate_internal(&v.bytes(&format!("m_{i}")))
+                .unwrap();
+            assert_eq!(ct, v.bytes(&format!("ct_{i}")));
+            assert_eq!(ss, v.bytes(&format!("ss_{i}")));
+        }
+    }
 }

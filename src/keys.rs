@@ -17,12 +17,9 @@ use verified_garbage::{
 };
 use zeroize::Zeroizing;
 
-use crate::{Error, SIGNATURE_SIZE};
+use crate::Error;
 
-const IDENTITY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
-const PUBLIC_KEY_SIZE: usize = IDENTITY_SIZE + SIGNATURE_SIZE;
-const SELF_SIG_CONTEXT: &[u8] = b"actual-trash self-sig";
-const _: () = assert!(SELF_SIG_CONTEXT.len() <= u8::MAX as usize);
+const PUBLIC_KEY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
 
 const MEMORY_KIB: Range<usize> = 0..4;
 const ITERATIONS: Range<usize> = MEMORY_KIB.end..MEMORY_KIB.end + 4;
@@ -48,16 +45,9 @@ fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
-fn identity(ek: &EncapsulationKey1024, vk: &VerifyingKey87) -> [u8; IDENTITY_SIZE] {
-    let mut pk = [0; IDENTITY_SIZE];
-    pk[..EncapsulationKey1024::SIZE].copy_from_slice(ek.as_bytes());
-    pk[EncapsulationKey1024::SIZE..].copy_from_slice(vk.as_bytes());
-    pk
-}
-
-/// A self-signed ML-KEM encapsulation key and ML-DSA verification key.
-/// Only the two key components determine identity.
-/// Clones share the key components, self-signature, and cached identity hash.
+/// An ML-KEM encapsulation key and an ML-DSA verification key.
+/// Authenticate the complete pair before trusting it as an identity.
+/// Clones share both components and the cached identity hash.
 /// Display uses the canonical encoding. Parsing accepts an optional final LF.
 #[derive(Clone)]
 pub struct PublicKey(Arc<PublicKeyInner>);
@@ -65,7 +55,6 @@ pub struct PublicKey(Arc<PublicKeyInner>);
 struct PublicKeyInner {
     ek: EncapsulationKey1024,
     vk: VerifyingKey87,
-    signature: [u8; SIGNATURE_SIZE],
     hash: OnceLock<[u8; 64]>,
 }
 
@@ -112,50 +101,34 @@ impl PublicKey {
     /// Length in bytes of the encoded public key, excluding the optional LF.
     pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
 
-    fn from_parts(
-        ek: EncapsulationKey1024,
-        vk: VerifyingKey87,
-        signature: [u8; SIGNATURE_SIZE],
-    ) -> Self {
+    pub(crate) fn from_parts(ek: EncapsulationKey1024, vk: VerifyingKey87) -> Self {
         Self(Arc::new(PublicKeyInner {
             ek,
             vk,
-            signature,
             hash: OnceLock::new(),
         }))
-    }
-
-    pub(crate) fn signed(ek: EncapsulationKey1024, sk: &SigningKey87) -> Result<Self, Error> {
-        let vk = sk.verifying_key();
-        let signature = sk
-            .sign_deterministic(&identity(&ek, vk), SELF_SIG_CONTEXT)
-            .map_err(|_| Error::Cryptography)?;
-        Ok(Self::from_parts(ek, vk.clone(), signature))
     }
 
     /// Decode a canonical key, optionally followed by a single LF.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidKey`] if the encoding is noncanonical, the
-    /// encapsulation key is invalid or the self-signature is missing or invalid.
+    /// Returns [`Error::InvalidKey`] if the encoding is noncanonical or the
+    /// encapsulation key is invalid.
     pub fn decode(encoded: &[u8]) -> Result<Self, Error> {
         let bytes = decode::<PUBLIC_KEY_SIZE>(encoded)?;
-        let (pk, signature) = bytes.split_last_chunk::<SIGNATURE_SIZE>().unwrap();
-        let (ek, vk) = pk
+        let (ek, vk) = bytes
             .split_first_chunk::<{ EncapsulationKey1024::SIZE }>()
             .unwrap();
         let ek = EncapsulationKey1024::from_bytes(ek).map_err(|_| Error::InvalidKey)?;
         let vk = VerifyingKey87::from_bytes(vk.try_into().unwrap());
-        vk.verify(pk, SELF_SIG_CONTEXT, signature)
-            .map_err(|_| Error::InvalidKey)?;
-        Ok(Self::from_parts(ek, vk, *signature))
+        Ok(Self::from_parts(ek, vk))
     }
 
-    /// Encode the key and its self-signature as unpadded URL-safe base64 without a trailing LF.
+    /// Encode both keys as unpadded URL-safe base64 without a trailing LF.
     pub fn encode(&self) -> String {
         let mut bytes = [0; PUBLIC_KEY_SIZE];
-        bytes[..IDENTITY_SIZE].copy_from_slice(&identity(self.ek(), self.vk()));
-        bytes[IDENTITY_SIZE..].copy_from_slice(&self.0.signature);
+        bytes[..EncapsulationKey1024::SIZE].copy_from_slice(self.ek().as_bytes());
+        bytes[EncapsulationKey1024::SIZE..].copy_from_slice(self.vk().as_bytes());
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
@@ -264,7 +237,7 @@ impl SecretKey {
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if the seed cannot be generated or
-    /// [`Error::Cryptography`] if key derivation or self-signing fails.
+    /// [`Error::Cryptography`] if key derivation fails.
     pub fn generate() -> Result<Self, Error> {
         let mut seed = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
@@ -274,7 +247,7 @@ impl SecretKey {
     /// Import a uniformly random 32-byte seed.
     ///
     /// # Errors
-    /// Returns [`Error::Cryptography`] if key derivation or self-signing fails.
+    /// Returns [`Error::Cryptography`] if key derivation fails.
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, Error> {
         Self::expand(Zeroizing::new(*seed))
     }
@@ -285,7 +258,8 @@ impl SecretKey {
         let dsa = hkdf_expand(&hkdf, b"actual-trash ml-dsa-87");
         let dk = DecapsulationKey1024::from_seed(&kem).map_err(|_| Error::Cryptography)?;
         let sk = SigningKey87::from_seed(&dsa).map_err(|_| Error::Cryptography)?;
-        let public = PublicKey::signed(dk.encapsulation_key().clone(), &sk)?;
+        let public =
+            PublicKey::from_parts(dk.encapsulation_key().clone(), sk.verifying_key().clone());
         Ok(Self(Box::new(SecretKeyInner {
             seed,
             dk,
@@ -294,7 +268,7 @@ impl SecretKey {
         })))
     }
 
-    /// Return the deterministically self-signed public key for encryption and verification.
+    /// Return the public key for encryption and verification.
     pub fn public_key(&self) -> PublicKey {
         self.0.public.clone()
     }
@@ -357,7 +331,7 @@ impl SecretKey {
     /// # Errors
     /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
     /// including an incorrect passphrase, and [`Error::Cryptography`] if key
-    /// derivation or self-signing fails.
+    /// derivation fails.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
         let header = &bytes[..SALT.end];
@@ -451,11 +425,7 @@ mod tests {
         let encoded = key.public_key().encode();
         assert_eq!(encoded, KEYS.field("public"));
         let bytes = URL_SAFE_NO_PAD.decode(&encoded).unwrap();
-        assert_eq!(bytes[..IDENTITY_SIZE], KEYS.bytes::<IDENTITY_SIZE>("pk"));
-        assert_eq!(
-            bytes[IDENTITY_SIZE..],
-            KEYS.bytes::<SIGNATURE_SIZE>("self_signature")
-        );
+        assert_eq!(bytes, KEYS.bytes::<PUBLIC_KEY_SIZE>("pk"));
         let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
         assert_eq!(key.public_key(), pk);
         assert_eq!(key.as_ref(), &pk);
@@ -511,21 +481,14 @@ mod tests {
     }
 
     #[test]
-    fn self_signature_covers_both_components() {
-        let signed = URL_SAFE_NO_PAD.decode(KEYS.field("public")).unwrap();
-        let reject = |bytes: &[u8]| {
-            let encoded = URL_SAFE_NO_PAD.encode(bytes);
-            assert!(matches!(
-                PublicKey::decode(encoded.as_bytes()),
-                Err(Error::InvalidKey)
-            ));
-        };
-        reject(&signed[..IDENTITY_SIZE]);
-        let boundary = EncapsulationKey1024::SIZE;
-        for i in [boundary - 1, boundary, IDENTITY_SIZE] {
-            let mut changed = signed.clone();
-            changed[i] ^= 1;
-            reject(&changed);
+    fn identity_includes_both_components() {
+        let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
+        for i in [EncapsulationKey1024::SIZE - 1, EncapsulationKey1024::SIZE] {
+            let mut bytes = KEYS.bytes::<PUBLIC_KEY_SIZE>("pk");
+            bytes[i] ^= 1;
+            let other = PublicKey::decode(URL_SAFE_NO_PAD.encode(bytes).as_bytes()).unwrap();
+            assert_ne!(pk, other);
+            assert_ne!(pk.hash(), other.hash());
         }
     }
 
@@ -541,28 +504,6 @@ mod tests {
                 Err(Error::InvalidKey)
             ));
         }
-    }
-
-    #[test]
-    fn alternate_self_signature_preserves_identity() {
-        let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
-        let mut bytes = KEYS.bytes::<IDENTITY_SIZE>("pk").to_vec();
-        bytes.extend_from_slice(&KEYS.bytes::<SIGNATURE_SIZE>("alternate_signature"));
-        let encoded = URL_SAFE_NO_PAD.encode(bytes);
-        let other = PublicKey::decode(encoded.as_bytes()).unwrap();
-        assert_ne!(encoded, pk.encode());
-        assert_eq!(other.encode(), encoded);
-        assert_eq!(pk, other);
-        let debug = format!("{pk:?}");
-        assert_eq!(debug, format!("{other:#?}"));
-        assert!(debug.starts_with("PublicKey(") && debug.len() < 40);
-        assert_eq!(std::collections::HashSet::from([&pk, &other]).len(), 1);
-        assert_eq!(pk.hash(), other.hash());
-        let sender = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
-        assert!(matches!(
-            crate::encrypt(&sender, &[pk, other], std::io::empty(), std::io::sink()),
-            Err(Error::InvalidRecipients)
-        ));
     }
 
     #[test]
@@ -625,10 +566,6 @@ mod tests {
     fn invalid_kem_coefficient() {
         let mut bytes = decode::<PUBLIC_KEY_SIZE>(KEYS.field("public").as_bytes()).unwrap();
         bytes[..2].fill(0xff);
-        // Isolate the ML-KEM check by signing the malformed identity.
-        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
-        let (pk, signature) = bytes.split_at_mut(IDENTITY_SIZE);
-        signature.copy_from_slice(&key.sk().sign_deterministic(pk, SELF_SIG_CONTEXT).unwrap());
         assert!(PublicKey::decode(URL_SAFE_NO_PAD.encode(bytes).as_bytes()).is_err());
     }
 

@@ -1,10 +1,10 @@
-//! Ordered batches for the two-level digest and payload transform (§3.1).
+//! Detached signature digest (§3.1).
 use std::io::{self, Read, Write};
 
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 
-use crate::{Error, MAX_PAYLOAD_LEN, SEGMENT_SIZE, dem::Dem};
+use crate::{Error, SEGMENT_SIZE};
 
 mod batch;
 
@@ -14,7 +14,7 @@ fn batch_size() -> usize {
     rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE
 }
 
-pub(crate) fn leaf(segment: &[u8]) -> [u8; 64] {
+fn leaf(segment: &[u8]) -> [u8; 64] {
     let mut h = Sha512::default();
     h.update(&[0]);
     h.update(segment);
@@ -29,41 +29,21 @@ pub(crate) fn batches(
     batch::batches(batch_size(), input, limit, process)
 }
 
-pub(crate) fn transcript(
-    prefix: &[u8],
-    input: impl Read,
-    encrypt: Option<&Dem>,
-    mut output: impl Write,
-) -> Result<[u8; 64], Error> {
-    let mut root = Sha512::default();
-    root.update(&[1]);
-    root.update(prefix);
-    let limit = if encrypt.is_some() {
-        MAX_PAYLOAD_LEN
-    } else {
-        u64::MAX
-    };
-    batches(input, limit, |base, bytes| {
-        let hashes: Vec<_> = bytes
-            .par_chunks_mut(SEGMENT_SIZE)
-            .enumerate()
-            .map(|(i, chunk)| {
-                if let Some(dem) = encrypt {
-                    dem.apply_segment(base + i as u64, chunk);
-                }
-                leaf(chunk)
-            })
-            .collect();
-        for hash in hashes {
-            root.update(&hash);
-        }
-        output.write_all(bytes)
-    })?;
-    Ok(root.finalize())
+pub(crate) fn hash_batch(root: &mut Sha512, bytes: &[u8]) {
+    let hashes: Vec<_> = bytes.par_chunks(SEGMENT_SIZE).map(leaf).collect();
+    for hash in hashes {
+        root.update(&hash);
+    }
 }
 
-pub(crate) fn digest(prefix: &[u8], input: impl Read) -> Result<[u8; 64], Error> {
-    transcript(prefix, input, None, io::sink())
+pub(crate) fn digest(input: impl Read, mut staging: impl Write) -> Result<[u8; 64], Error> {
+    let mut root = Sha512::default();
+    root.update(&[1]);
+    batches(input, u64::MAX, |_, bytes| {
+        hash_batch(&mut root, bytes);
+        staging.write_all(bytes)
+    })?;
+    Ok(root.finalize())
 }
 
 #[cfg(test)]
@@ -112,21 +92,7 @@ mod tests {
             for (i, chunk) in file.chunks(SEGMENT_SIZE).enumerate() {
                 assert_eq!(leaf(chunk), vector.bytes(&format!("h_{i}")));
             }
-            assert_eq!(digest(b"", &file[..]).unwrap(), vector.bytes("d"));
+            assert_eq!(digest(&file[..], io::sink()).unwrap(), vector.bytes("d"));
         }
-    }
-
-    #[test]
-    fn prefix_is_part_of_the_root() {
-        assert_eq!(
-            digest(b"header", io::empty()).unwrap(),
-            Sha512::digest(b"\x01header")
-        );
-        let mut root = b"\x01header".to_vec();
-        root.extend_from_slice(&Sha512::digest(b"\x00body"));
-        assert_eq!(
-            digest(b"header", &b"body"[..]).unwrap(),
-            Sha512::digest(&root)
-        );
     }
 }

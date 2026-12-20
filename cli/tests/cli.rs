@@ -465,10 +465,9 @@ fn filesystem_errors_identify_the_path() {
 fn invalid_keys_identify_the_failing_path() {
     let tmp = keypair_dir();
     let dir = tmp.path();
-    // Same identity as the first recipient, with a damaged self-signature.
     let mut bad_key = fs::read(dir.join("pub")).unwrap();
-    let last = &mut bad_key[actual_trash::PublicKey::ENCODED_LEN - 1];
-    *last = if *last == b'A' { b'B' } else { b'A' };
+    // Nonzero discarded bits in the final base64 digit.
+    bad_key[actual_trash::PublicKey::ENCODED_LEN - 1] = b'B';
     fs::write(dir.join("bad.pub"), bad_key).unwrap();
     let bad = run(
         dir,

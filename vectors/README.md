@@ -1,37 +1,13 @@
-# Actual Trash v1 reference vectors
+# Actual Trash reference vectors
 
-All keys and randomness here are public test data. Values are hexadecimal in
-byte order, except for the ASCII passphrase and the base64url key encodings.
-Lengths use big-endian u64. Files of length `n` have byte `i % 251` at each
-zero-based offset `i`.
+All keys and randomness are public test data. The [generator](generate.py)
+uses Python and OpenSSL independently of the Rust implementation. The message
+vectors follow [DESIGN.md §5](../DESIGN.md#5-encrypted-message-format).
+The Rust message operations still use v1.
 
-- `keys.txt` gives the seed, identity `pk = ek ‖ vk`, deterministic
-  `self_signature`, encoded signed key `public` and two encrypted keys.
-  `stored` uses the defaults (65536 KiB, 3 passes, 4 lanes).
-  `stored_custom` uses 81921 KiB, 2 passes and 3 lanes to exercise a memory
-  cost above 64 MiB that is not a multiple of four times the lane count.
-  Both vectors authenticate the three big-endian u32 costs and the salt
-  as the 28-byte GCM header.
-  The passphrase is already in NFC. Both self-signatures sign `pk` directly
-  with context `actual-trash self-sig`. The deterministic signature uses
-  32 zero bytes for `rnd`. The `alternate_signature` uses bytes 00 through 1f.
-- `sign-<n>.txt` uses that seed, the indicated file length in decimal and the
-  supplied ML-DSA randomness. Each vector includes all leaf hashes, the root
-  digest and the full detached signature.
-- `dem.txt` uses a 1 MiB + 33 byte body. It records the first two segment keys,
-  the key at index 2^28 − 1, the first 33 ciphertext bytes of each segment and
-  SHA-512 of the complete ciphertext.
-- `encrypt-<n>.txt` gives two recipient seeds in wire order, the sender seed,
-  master secret and per-operation randomness. The header contains both
-  ML-KEM ciphertexts. The complete message is the concatenation of the
-  header, the DEM applied to the indicated file with the recorded keys,
-  and the trailer. SHA-512 checksums cover the ciphertext and complete
-  message so multi-megabyte strings need not be stored twice.
-
-These values were generated independently of the Rust implementation with
-Python's hashlib and hmac for SHA-512 and HKDF, and OpenSSL 4.1.0 for seeded
-ML-KEM and ML-DSA key generation, ML-KEM encapsulation, ML-DSA signing with
-explicit test entropy, Argon2id, AES-GCM and AES-CTR.
+Fields are hexadecimal bytes in wire order except for the ASCII passphrase
+and base64url key encodings. File byte `i` is `i % 251`, starting at zero.
+Numeric suffixes in field names are decimal indices.
 
 ## Reproduction
 
@@ -47,47 +23,74 @@ python3 vectors/generate.py
 python3 vectors/generate.py --output /tmp/actual-trash-vectors
 ```
 
-`--output` creates a new directory with the text fixtures and the full
-`ciphertext-<n>.bin` and `message-<n>.bin` files. The latter are the exact
-input bytes for decryption. Each ML-KEM ciphertext is the first 1568 bytes
-of its 1680-byte block, starting at byte 67 of the message.
-The generator also checks the 17-byte, one-recipient message in
-`fuzz/corpus/message_bytes/valid_nonempty`; `--output` writes it as
-`message-17.bin`.
+`--output` creates a new directory containing the text fixtures and two
+binary files per message. `ciphertext-<case>.bin` holds the encrypted tree
+`C`. `message-<case>.bin` holds the complete frame, including padding.
 
-## Public key validation
+## Keys and detached signatures
 
-Encode each input below as unpadded base64url. Offsets are zero-based
-and refer to the bytes before encoding.
+- `keys.txt` gives the seed, raw `pk = ek ‖ vk`, its 5547-character encoding
+  `public` and two encrypted seeds. `stored` uses the default Argon2id costs
+  (65536 KiB, 3 passes, 4 lanes). `stored_custom` uses 81921 KiB, 2 passes
+  and 3 lanes. Both authenticate the three big-endian u32 costs and the salt
+  as the 28-byte GCM header.
+- `sign-<n>.txt` uses that seed and a file of `n` bytes. It records the
+  signing randomness, segment hashes, digest and full detached signature.
+  The context is `actual-trash-v1 detached-sig` followed by SHA-512 of `pk`.
 
-| Input | Expected result |
-|---|---|
-| `pk ‖ self_signature` | Accept as `pk` and reproduce `public` |
-| `pk ‖ alternate_signature` | Accept as the same identity and preserve the supplied signature |
-| `pk` alone | Reject |
-| `pk ‖ self_signature` with byte 1567, 1568 or 4160 XORed with 01, one at a time | Reject each |
+## Encrypted messages
 
-For the duplicate recipient test, use the seed from `keys.txt` as the sender,
-an empty body and both valid encodings as recipients. Encrypt must reject
-the duplicate identity.
+Each `encrypt-<case>.txt` records the complete header, intermediate values
+and SHA-512 checksums of the tree, padding and complete message. The case
+name gives the plaintext length in decimal. A and B have 32-byte seeds
+filled with 01 and 02 respectively. A dash denotes a filler slot.
 
-## Verification and decryption
+| Case | Slots in wire order | Padding bytes |
+|---|---|---:|
+| 0 | A | 0 |
+| 0-padded | A | 155 |
+| 1 | A | 0 |
+| 17 | A | 0 |
+| 1048575 | B, –, A | 1048591 |
+| 1048576 | A | 0 |
+| 1048577 | A | 0 |
+| 2097152 | A, B | 0 |
+| 4194304 | –, A, B, – | 1 |
+| 4194305 | B, –, –, A | 0 |
 
-S is the key from `keys.txt`. A and B are the keys derived from
-`recipient_0` and `recipient_1` in each encryption vector. Lists below are
-in caller order. The wire order is A, B.
+- `sender`, `z` and `rnd` are the sender seed, master secret and signing
+  randomness. `metadata` contains `u64(P) ‖ u64(L) ‖ u16(s)`. The sealed
+  manifest occupies `header[64..4725]`.
+- For each assigned slot `i`, `recipient_i` is the receiver seed, `m_i` the
+  encapsulation input, `ct_i` the raw ML-KEM ciphertext and `coins_i` the
+  Kemeleon test seed. The slot starts at `4725 + 2032·i` in `header`.
+  Its first 1920 bytes must decode to `ct_i`. The header also contains
+  every unused slot verbatim.
+- For [Kemeleon](https://www.ietf.org/archive/id/draft-irtf-cfrg-kemeleon-02.html#section-4.1)
+  the generator enumerates compression preimages in ascending residue order
+  and uses the representative bound from [§5.2](../DESIGN.md#52-message-keys-and-recipient-slots).
+  For each draw from `[0,n)`, interpret SHA-512 of `coins_i ‖ u64(j)`
+  as a big-endian integer. Start `j` at zero per slot and increment after
+  every attempt. Reject values at or above `floor(2^512/n)·n` and reduce
+  accepted values modulo `n`. Draw once per coefficient, even for a single
+  preimage, then once for the representative of each vector.
+- Node and leaf offsets are relative to the complete frame. Node indices
+  follow preorder. Each hash covers the corresponding ciphertext with the
+  domain and framing in §5.3. `root` is the value used in the signed digest.
+- `dem.txt` records segment keys and the first 33 and last 128 keystream
+  bytes of selected 1 MiB segments. The last bytes of node segment 0 and
+  first bytes of segment 1 exercise the transition at node 8192 without
+  constructing a multi-gigabyte message.
 
-| Operation | Input | Identities | Accepted senders or signers | Expected result |
-|---|---|---|---|---|
-| Verify | Each detached signature and its file | — | A, S, S | S at index 1 |
-| Verify | Each detached signature and its file | — | A | Reject |
-| Decrypt | Each complete message | B, A | B, S | S, A, original body |
-| Decrypt | Each complete message | B | B, S | S, B, original body |
-| Decrypt | Each complete message | B, A | B | Reject |
-| Decrypt | Each complete message | S | B, S | Reject |
-| Verify | Empty file and `signature` from `reject.txt` | — | A, S, S | Reject |
-| Decrypt | Empty-body message with `trailer` from `reject.txt` | A | S | Reject |
+## Rejection and partial results
 
-The two signatures in `reject.txt` use the correct digest and the other
-operation's ML-DSA context. The replacement trailer has a valid GCM tag.
-Decryption rejection returns no plaintext or identities.
+- `reject.txt` exchanges the signature contexts for the empty inputs.
+  Verify must reject `signature` for the empty file. Replacing bytes
+  `[64,4725)` of message 0 with `manifest` preserves the GCM tag's validity
+  but must fail sender verification before any release.
+- In case 4194304, flip the final padding byte or remove it. Complete
+  verification must fail even if all plaintext has been released. Removing
+  the final two bytes instead truncates the fourth leaf, so the receiver
+  can release at most the first three leaves.
+- In case 1048575, a receiver holding both identities must select B even
+  when A comes first in its key list.

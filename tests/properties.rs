@@ -268,17 +268,12 @@ proptest! {
 
     #[test]
     fn public_key_encoding_is_canonical(
-        seed in any::<[u8; 32]>(), index in any::<Index>(), signature_index in any::<Index>(),
+        seed in any::<[u8; 32]>(), index in any::<Index>(),
         replacement in any::<u8>(),
     ) {
         let key = SecretKey::from_seed(&seed).unwrap().public_key();
         let mut encoded = key.encode().into_bytes();
         prop_assert!(PublicKey::decode(&encoded).unwrap() == key);
-        let i = encoded.len() - 32 + signature_index.index(31);
-        let original = encoded[i];
-        encoded[i] = if original == b'A' { b'B' } else { b'A' };
-        prop_assert!(matches!(PublicKey::decode(&encoded), Err(Error::InvalidKey)));
-        encoded[i] = original;
         let i = index.index(encoded.len());
         encoded[i] = replacement;
         if let Ok(decoded) = PublicKey::decode(&encoded) {

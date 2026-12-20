@@ -6,10 +6,7 @@ use std::{
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
-use crate::{
-    Error, PublicKey, SecretKey,
-    digest::{digest, transcript},
-};
+use crate::{Error, PublicKey, SecretKey, digest::digest};
 
 /// The exact length of a detached signature in bytes.
 pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
@@ -33,7 +30,7 @@ impl SecretKey {
     /// byte count exceeds `u64`, or [`Error::Randomness`] or [`Error::Cryptography`]
     /// if signing fails.
     pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
-        let d = digest(b"", file)?;
+        let d = digest(file, io::sink())?;
         self.sign_digest(&d, &context(self.as_ref()))
     }
 
@@ -65,7 +62,7 @@ pub fn verify<'a>(
         return Err(Error::InvalidKey);
     }
     let signature = signature.try_into().map_err(|_| Error::InvalidSignature)?;
-    let d = digest(b"", file)?;
+    let d = digest(file, io::sink())?;
     matching_key(signers, &d, signature).ok_or(Error::InvalidSignature)
 }
 
@@ -120,7 +117,7 @@ pub fn verify_many_with_staging<'a>(
     if threshold == 0 || threshold > signatures.len() || threshold > signers.len() {
         return Err(Error::InvalidSignature);
     }
-    let d = transcript(b"", file, None, &mut staging)?;
+    let d = digest(file, &mut staging)?;
     let mut matches = Vec::new();
     let mut remaining = signatures.iter();
     while let Some(signature) = remaining.next() {
@@ -176,12 +173,12 @@ mod tests {
         let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
         let pk = key.public_key();
         let other = SecretKey::from_seed(&[42; 32]).unwrap().public_key();
-        let mixed = PublicKey::signed(other.ek().clone(), key.sk()).unwrap();
+        let mixed = PublicKey::from_parts(other.ek().clone(), pk.vk().clone());
         let file = b"example".as_slice();
         let sig = key.sign(file).unwrap();
         assert!(verify(&[mixed], file, &sig).is_err());
-        let d = digest(b"", file).unwrap();
-        let sig = key.sk().sign(&d, b"actual-trash-v1 signcryption").unwrap();
+        let d = digest(file, io::sink()).unwrap();
+        let sig = key.sk().sign(&d, b"actual-trash-v2 signcryption").unwrap();
         assert!(verify(&[pk], file, &sig).is_err());
     }
 }
