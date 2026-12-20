@@ -140,18 +140,24 @@ impl Pending<'_> {
         Dem::new(&self.keys.stream)
     }
 
-    /// Complete the header after the tree and padding have been written.
+    /// Append the selected padding and complete the header after the tree.
     pub(crate) fn finish(
         self,
         output: &mut (impl Write + Seek),
-        total: u64,
         length: u64,
         root: &[u8; 64],
+        padded_len: impl FnOnce(u64) -> u64,
     ) -> Result<(), Error> {
-        Body::new(length)?.padding_len(self.slots, total)?;
+        let body = Body::new(length)?;
+        let minimum = header_len(self.slots)? + body.len();
+        let total = padded_len(minimum);
+        let padding = body.padding_len(self.slots, total)?;
         let end = self.base.checked_add(total).ok_or(Error::InvalidLength)?;
-        if output.stream_position()? != end {
+        if output.stream_position()? != end - padding {
             return Err(Error::InvalidLength);
+        }
+        if padding != 0 {
+            tree::write_padding(output, &self.dem(), padding)?;
         }
         let metadata = metadata(total, length, self.slots);
         let d = digest(&self.keys.cm, &self.region, &metadata, root);
@@ -170,7 +176,8 @@ impl Pending<'_> {
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
     pub(crate) total: u64,
-    pub(crate) length: u64,
+    pub(crate) body: Body,
+    pub(crate) padding: u64,
     pub(crate) slots: usize,
     pub(crate) dem: Dem,
     pub(crate) root: [u8; 64],
@@ -230,8 +237,9 @@ fn read_inner(
     if count > slots {
         return Err(Error::InvalidMessage);
     }
-    Body::new(length)
-        .and_then(|body| body.padding_len(slots, total))
+    let body = Body::new(length).map_err(|_| Error::InvalidMessage)?;
+    let padding = body
+        .padding_len(slots, total)
         .map_err(|_| Error::InvalidMessage)?;
     for _ in count..slots {
         input.read_exact(&mut slot)?;
@@ -255,7 +263,8 @@ fn read_inner(
     Ok(Opened {
         identities,
         total,
-        length,
+        body,
+        padding,
         slots,
         dem: Dem::new(&keys.stream),
         root,

@@ -1,4 +1,4 @@
-//! Actual Trash v1 file cryptography.
+//! Actual Trash file cryptography.
 //!
 //! # Encrypt and decrypt
 //!
@@ -12,21 +12,20 @@
 //! let bob = SecretKey::generate()?;
 //! let recipients = [bob.public_key()];
 //! let senders = [alice.public_key()];
-//! let mut message = Vec::new();
+//! let mut message = std::io::Cursor::new(Vec::new());
 //! encrypt(&alice, &recipients, &b"hello Bob"[..], &mut message)?;
 //!
 //! let mut body = Vec::new();
-//! let matched = decrypt(&[bob], &senders, std::io::Cursor::new(message), &mut body)?;
+//! let matched = decrypt(&[bob], &senders, message.into_inner().as_slice(), &mut body)?;
 //! assert_eq!(matched.sender, senders[0]);
 //! assert_eq!(matched.recipient, recipients[0]);
 //! assert_eq!(body, b"hello Bob");
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! [`decrypt`] requires a seekable input that stays unchanged while it
-//! authenticates and then rereads the ciphertext. Discard partial output on error.
-//! [`authenticate`] skips the second pass. [`decrypt_reader`] supports random
-//! access if you can keep the input stable for the life of the reader.
+//! [`encrypt`] needs a seekable destination. [`decrypt`] and [`authenticate`]
+//! accept streaming inputs. Only success verifies the complete frame.
+//! [`decrypt_reader`] authenticates requested ranges on seekable input.
 //!
 //! # Sign and verify a file
 //!
@@ -72,28 +71,12 @@
 mod dem;
 mod digest;
 mod error;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the upcoming v2 message format")
-)]
 mod header;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the upcoming v2 message format")
-)]
 mod kemeleon;
 mod keys;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the upcoming v2 message format")
-)]
 mod layout;
 mod signature;
 mod signcryption;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the upcoming v2 message format")
-)]
 mod tree;
 
 pub use error::Error;
@@ -101,6 +84,7 @@ pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
 pub use signature::{SIGNATURE_SIZE, verify, verify_many, verify_many_with_staging};
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
+    encrypt_with_padding,
 };
 
 /// Maximum number of distinct recipients for [`encrypt`].
@@ -109,6 +93,9 @@ pub const MAX_RECIPIENTS: usize = 1024;
 /// Maximum plaintext size in bytes for [`encrypt`]. Detached signatures
 /// support files up to `u64::MAX` bytes.
 pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
+
+/// Maximum v2 frame size, including all padding, in bytes.
+pub const MAX_MESSAGE_LEN: u64 = layout::MAX_MESSAGE;
 
 const SEGMENT_SIZE: usize = 1 << 20;
 

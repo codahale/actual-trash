@@ -3,7 +3,7 @@
 All keys and randomness are public test data. The [generator](generate.py)
 uses Python and OpenSSL independently of the Rust implementation. The message
 vectors follow [DESIGN.md §5](../DESIGN.md#5-encrypted-message-format).
-The Rust message operations still use v1.
+The Rust tests check these frames with all three public receiver APIs.
 
 Fields are hexadecimal bytes in wire order except for the ASCII passphrase
 and base64url key encodings. File byte `i` is `i % 251`, starting at zero.

@@ -1,6 +1,6 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-// Fail once, counting bytes across seeks so the error can occur on either pass.
+// Fail once after the specified number of bytes, counting across seeks.
 pub struct FailReadAfter<'a>(pub Cursor<&'a [u8]>, pub usize);
 
 impl Read for FailReadAfter<'_> {

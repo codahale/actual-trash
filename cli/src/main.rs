@@ -1,4 +1,4 @@
-//! Command-line interface to Actual Trash v1.
+//! Command-line interface to Actual Trash.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -24,7 +24,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[command(
     name = "actual-trash",
     version,
-    about = "Encrypt and sign files with Actual Trash v1 (experimental)",
+    about = "Encrypt and sign files with Actual Trash (experimental)",
     after_help = "Use - for stdin or stdout. Only one input may use stdin.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
@@ -113,18 +113,17 @@ struct DecryptArgs {
     /// Authenticate and report the identities and payload size without decrypting.
     #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
     check: bool,
-    /// Start at this zero-based plaintext byte offset (default 0).
+    /// Start at this plaintext offset (default 0). Verify only the requested range.
     #[arg(long, value_name = "BYTES")]
     offset: Option<u64>,
-    /// Extract exactly this many bytes (default through the end of the payload).
+    /// Extract and verify this many bytes (default through the end of the payload).
     #[arg(long, value_name = "BYTES")]
     length: Option<u64>,
     #[command(flatten)]
     password: Password,
     #[command(flatten)]
     output: Output,
-    /// Ciphertext file or - for a file redirected to stdin. Pipes are unsupported.
-    /// Keep the file unchanged throughout decryption.
+    /// Ciphertext file or - for stdin. Only range reads require a seekable file.
     #[arg(default_value = "-")]
     input: PathBuf,
 }
@@ -251,16 +250,35 @@ impl Output {
             out.flush()?;
             Ok(result)
         } else {
-            let path = &self.output;
-            let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-                .map_err(|e| file_error(path, e))?;
-            let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
-            // Surface deferred write errors before publishing the file.
-            tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
-            tmp.persist_noclobber(path)
-                .map_err(|e| file_error(path, e.error))?;
-            Ok(result)
+            self.write_file(|file| f(file))
         }
+    }
+
+    fn write_file<T, E: Error + 'static>(
+        &self,
+        f: impl FnOnce(&mut WithPath<'_, &mut File>) -> std::result::Result<T, E>,
+    ) -> Result<T> {
+        let path = &self.output;
+        let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| file_error(path, e))?;
+        let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
+        // Surface deferred write errors before publishing the file.
+        tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
+        tmp.persist_noclobber(path)
+            .map_err(|e| file_error(path, e.error))?;
+        Ok(result)
+    }
+
+    fn encrypt(&self, sender: &SecretKey, recipients: &[PublicKey], body: impl Read) -> Result<()> {
+        if self.output != Path::new("-") {
+            return self.write_file(|out| actual_trash::encrypt(sender, recipients, body, out));
+        }
+        // stdout may be a pipe. Stage only the ciphertext until the manifest is complete.
+        let mut file = tempfile::tempfile()?;
+        actual_trash::encrypt(sender, recipients, body, &mut file)?;
+        file.rewind()?;
+        self.write(|out| io::copy(&mut file, out))?;
+        Ok(())
     }
 }
 
@@ -343,12 +361,15 @@ fn open_input(path: &Path) -> Result<Box<dyn Read + '_>> {
     }
 }
 
-fn open_seekable_input(path: &Path) -> Result<WithPath<'_, File>> {
+fn open_message_input(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
     let mut file = if path == Path::new("-") {
         stdin_file().map_err(|e| file_error(path, e))?
     } else {
         open_file(path)?
     };
+    if !range {
+        return Ok(WithPath(path, file));
+    }
     // On Windows, querying the current position can succeed on a pipe.
     #[cfg(windows)]
     let is_pipe = winapi_util::file::typ(&file)
@@ -357,7 +378,7 @@ fn open_seekable_input(path: &Path) -> Result<WithPath<'_, File>> {
     #[cfg(not(windows))]
     let is_pipe = false;
     if is_pipe || file.stream_position().is_err() {
-        return Err(format!("{path:?}: decryption requires a seekable input file").into());
+        return Err(format!("{path:?}: range decryption requires a seekable input file").into());
     }
     Ok(WithPath(path, file))
 }
@@ -448,7 +469,7 @@ fn stdin_file() -> io::Result<File> {
     #[cfg(not(any(unix, windows)))]
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "decryption requires a seekable input file",
+        "range decryption requires a seekable input file",
     ))
 }
 
@@ -540,13 +561,14 @@ impl DecryptArgs {
                 .chain([&self.input]),
         )?;
         self.output.check()?;
-        let file = open_seekable_input(&self.input)?;
+        let range = self.offset.is_some() || self.length.is_some();
+        let file = open_message_input(&self.input, range)?;
         let senders = read_public_keys(&self.sender)?;
         let identities = unlock_identities(&self.identity, &self.password)?;
         let (matched, checked_length) = if self.check {
             let result = actual_trash::authenticate(&identities, &senders, file)?;
             (result.identities, Some(result.payload_len))
-        } else if self.offset.is_some() || self.length.is_some() {
+        } else if range {
             let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
             self.copy_range(reader)?;
             (matched, None)
@@ -565,7 +587,11 @@ impl DecryptArgs {
             identities.iter().map(AsRef::as_ref),
             &matched.recipient,
         );
-        diagnostic(format_args!("Authenticated {from:?} for {to:?}"));
+        if range {
+            diagnostic(format_args!("Authenticated range from {from:?} for {to:?}"));
+        } else {
+            diagnostic(format_args!("Authenticated {from:?} for {to:?}"));
+        }
         if let Some(length) = checked_length {
             diagnostic(format_args!("Payload: {length} bytes"));
         }
@@ -640,7 +666,7 @@ fn run(command: Command) -> Result<()> {
                 }
                 recipients.push(sk.public_key());
             }
-            output.write(|out| actual_trash::encrypt(&sk, &recipients, body, out))
+            output.encrypt(&sk, &recipients, body)
         }
         Command::Decrypt(args) => args.run(),
         Command::Sign {

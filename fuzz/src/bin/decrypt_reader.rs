@@ -8,7 +8,7 @@ use std::{
 use actual_trash::{PublicKey, SecretKey, decrypt_reader, encrypt};
 
 const SEGMENT: usize = 1 << 20;
-const HEADER: usize = 67 + 1680; // One recipient (DESIGN.md §5).
+const HEADER: usize = 4725 + 2032; // One recipient (DESIGN.md §5).
 const MAX_OPS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -75,7 +75,7 @@ impl Fixture {
             &key,
             std::slice::from_ref(&public),
             &plaintext[..],
-            &mut message,
+            Cursor::new(&mut message),
         )
         .unwrap();
         Self {
@@ -152,10 +152,14 @@ impl Fixture {
                         7 => SeekFrom::Start(n as u64 * SEGMENT as u64 / 32),
                         _ => unreachable!(),
                     };
-                    assert_eq!(
-                        reader.seek(pos).map_err(|e| e.kind()),
-                        model.seek(pos).map_err(|e| e.kind())
-                    );
+                    let expected = match model.seek(pos) {
+                        Ok(n) if n > self.plaintext.len() as u64 => {
+                            model.set_position(start);
+                            Err(io::ErrorKind::InvalidInput)
+                        }
+                        result => result.map_err(|e| e.kind()),
+                    };
+                    assert_eq!(reader.seek(pos).map_err(|e| e.kind()), expected);
                     Ok((0, false))
                 }
             };
@@ -172,7 +176,10 @@ impl Fixture {
                 model.consume(count);
                 if accessed_segment {
                     let end = (start as usize / SEGMENT + 1) * SEGMENT;
-                    ciphertext_pos = Some(HEADER + end.min(self.plaintext.len()));
+                    // The first two leaves share 28 ancestors. The third
+                    // follows one more node in these three-leaf fixtures.
+                    let nodes = if end > 2 * SEGMENT { 29 } else { 28 };
+                    ciphertext_pos = Some(HEADER + nodes * 128 + end.min(self.plaintext.len()));
                 }
             }
             assert_eq!(reader.stream_position().unwrap(), model.position());

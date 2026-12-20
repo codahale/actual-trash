@@ -65,7 +65,11 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
                     PublicKey::decode(key.encode().as_bytes()).unwrap()
                 })
                 .collect();
-            measure(|| encrypt(&keys[0], &recipients, body(n), io::sink()).unwrap());
+            let mut out = tempfile::tempfile().unwrap();
+            measure(|| {
+                out.rewind().unwrap();
+                encrypt(&keys[0], &recipients, body(n), &mut out).unwrap()
+            });
         }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();

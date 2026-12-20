@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufRead, Cursor, Read, Seek, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 
 use actual_trash::{
     Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_reader, encrypt, verify,
@@ -44,7 +44,13 @@ fn schedule() -> impl Strategy<Value = Vec<usize>> {
         .prop_filter("must make progress", |steps| steps.iter().any(|&n| n > 0))
 }
 
-struct FailAfter(usize);
+struct FailAfter(usize, Cursor<Vec<u8>>);
+
+impl Seek for FailAfter {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.1.seek(pos)
+    }
+}
 
 impl Write for FailAfter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -53,7 +59,7 @@ impl Write for FailAfter {
         }
         let n = self.0.min(buf.len());
         self.0 -= n;
-        Ok(n)
+        self.1.write(&buf[..n])
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -84,11 +90,12 @@ fn check_encryption(
     offset: usize,
     read: &[usize],
     write: &[usize],
-    reread: &[usize],
+    ciphertext_read: &[usize],
     output: &[usize],
 ) {
     let (keys, public) = keys();
-    let mut msg = vec![0; offset];
+    let mut msg = Cursor::new(vec![0; offset]);
+    msg.set_position(offset as u64);
     encrypt(
         &keys[0],
         &public,
@@ -96,13 +103,13 @@ fn check_encryption(
         Scheduled::new(&mut msg, write),
     )
     .unwrap();
-    let mut input = Cursor::new(msg);
+    let mut input = msg;
     input.set_position(offset as u64);
     let mut out = Vec::new();
     let matched = decrypt(
         &keys,
         &public,
-        Scheduled::new(&mut input, reread),
+        Scheduled::new(&mut input, ciphertext_read),
         Scheduled::new(&mut out, output),
     )
     .unwrap();
@@ -114,9 +121,10 @@ fn check_encryption(
 
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let (keys, public) = keys();
-    let mut msg = vec![0; offset];
+    let mut msg = Cursor::new(vec![0; offset]);
+    msg.set_position(offset as u64);
     encrypt(&keys[0], &public, body, &mut msg).unwrap();
-    let mut input = Cursor::new(msg);
+    let mut input = msg;
     input.set_position(offset as u64);
 
     let msg = &mut input.get_mut()[offset..];
@@ -126,7 +134,9 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let mut out = Vec::new();
     let result = decrypt(&keys, &public, input, &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
-    assert!(out.is_empty());
+    assert!(body.starts_with(&out));
+    assert_eq!(out.len() % SEGMENT, 0);
+    assert!(out.is_empty() || out.len() < body.len());
 }
 
 #[test]
@@ -134,11 +144,11 @@ fn reader_recovers_after_a_partial_segment_read() {
     let (keys, public) = keys();
     let body = payload(42, SEGMENT + 17);
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
+    encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
 
     for rewind in [false, true] {
-        // Read the entire message for authentication, then one segment and seven bytes.
-        let input = FailReadAfter(Cursor::new(&msg), msg.len() + SEGMENT + 7);
+        // Signed opening, two paths, one full leaf and seven bytes of the next.
+        let input = FailReadAfter(Cursor::new(&msg), 6757 + 128 + 2 * 28 * 128 + SEGMENT + 7);
         let input = Scheduled::new(input, &[0, 307, 4096]);
         let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
         assert!(reader.fill_buf().unwrap() == &body[..SEGMENT]);
@@ -168,17 +178,22 @@ fn verification_propagates_staging_failures() {
         body,
         &signatures,
         1,
-        FailAfter(3),
+        FailAfter(3, Cursor::new(Vec::new())),
     ));
 }
 
 #[test]
 fn output_operations_propagate_flush_failures() {
-    struct FailFlush;
+    struct FailFlush(Cursor<Vec<u8>>);
+    impl Seek for FailFlush {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
 
     impl Write for FailFlush {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            Ok(buf.len())
+            self.0.write(buf)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -189,17 +204,18 @@ fn output_operations_propagate_flush_failures() {
     let (keys, public) = keys();
     let body = b"payload".as_slice();
     let signatures = [keys[0].sign(body).unwrap()];
+    let fail = || FailFlush(Cursor::new(Vec::new()));
     assert_io_error(verify_many_with_staging(
         &public,
         body,
         &signatures,
         1,
-        FailFlush,
+        fail(),
     ));
-    assert_io_error(encrypt(&keys[0], &public, body, FailFlush));
+    assert_io_error(encrypt(&keys[0], &public, body, fail()));
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, body, &mut msg).unwrap();
-    assert_io_error(decrypt(&keys, &public, Cursor::new(msg), FailFlush));
+    encrypt(&keys[0], &public, body, Cursor::new(&mut msg)).unwrap();
+    assert_io_error(decrypt(&keys, &public, Cursor::new(msg), fail()));
 }
 
 #[test]
@@ -217,7 +233,7 @@ fn multibatch_messages_and_signatures_work_across_worker_counts() {
     for (writer, reader) in [(&one, &four), (&four, &one)] {
         let mut msg = Vec::new();
         let sig = writer.install(|| {
-            encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
+            encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
             keys[0].sign(&body[..]).unwrap()
         });
         reader.install(|| {
@@ -378,20 +394,17 @@ proptest! {
         let (keys, public) = keys();
         let body = vec![23; offset + 1];
         let mut msg = Vec::new();
-        encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
+        encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
         let cut = if offset == 0 { 0 } else { wire.index(msg.len()) };
         let input = FailReadAfter(Cursor::new(&body[..]), offset);
-        assert_io_error(encrypt(&keys[0], &public, input, io::sink()));
-        assert_io_error(encrypt(&keys[0], &public, &body[..], FailAfter(cut)));
-        assert_io_error(decrypt(&keys, &public, Cursor::new(&msg), FailAfter(offset)));
+        assert_io_error(encrypt(&keys[0], &public, input, Cursor::new(Vec::new())));
+        assert_io_error(encrypt(&keys[0], &public, &body[..], FailAfter(cut, Cursor::new(Vec::new()))));
+        assert_io_error(decrypt(&keys, &public, Cursor::new(&msg), FailAfter(offset, Cursor::new(Vec::new()))));
 
         let mut out = Vec::new();
         let input = FailReadAfter(Cursor::new(&msg), cut);
         assert_io_error(decrypt(&keys, &public, input, &mut out));
-        prop_assert!(out.is_empty());
-
-        let input = FailReadAfter(Cursor::new(&msg), msg.len() + offset);
-        assert_io_error(decrypt(&keys, &public, input, &mut out));
+        prop_assert_eq!(out.len() % SEGMENT, 0);
         prop_assert!(body.starts_with(&out));
     }
 
@@ -405,13 +418,13 @@ proptest! {
     #[test]
     fn encryption_survives_short_and_interrupted_io(
         seed in any::<u64>(), len in lengths(), offset in 0usize..256,
-        read in schedule(), write in schedule(), reread in schedule(), output in schedule(),
+        read in schedule(), write in schedule(), ciphertext_read in schedule(), output in schedule(),
     ) {
-        check_encryption(&payload(seed, len), offset, &read, &write, &reread, &output);
+        check_encryption(&payload(seed, len), offset, &read, &write, &ciphertext_read, &output);
     }
 
     #[test]
-    fn corruption_releases_no_plaintext(
+    fn corruption_releases_only_authenticated_leaves(
         seed in any::<u64>(), len in lengths(), offset in 0usize..256, bit in any::<usize>(),
     ) {
         check_corruption(&payload(seed, len), offset, bit);

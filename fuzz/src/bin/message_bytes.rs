@@ -47,9 +47,20 @@ fn target() -> impl Fn(&[u8]) {
             }
             Err(Error::InvalidMessage) => {
                 assert!(message != VALID_EMPTY && message != VALID_NONEMPTY);
-                assert!(plaintext.is_empty());
+                // A trailing byte can invalidate the frame after leaf release.
+                assert!(plaintext.is_empty() || plaintext == NONEMPTY_PLAINTEXT);
                 assert!(matches!(authentication, Err(Error::InvalidMessage)));
-                assert!(matches!(reader, Err(Error::InvalidMessage)));
+                match reader {
+                    Err(Error::InvalidMessage) => {}
+                    Ok((_, mut reader)) => {
+                        // A valid opening may still have a damaged leaf.
+                        let mut bytes = Vec::new();
+                        let error = reader.read_to_end(&mut bytes).unwrap_err();
+                        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                        assert!(bytes.is_empty());
+                    }
+                    Err(error) => panic!("unexpected opening error: {error}"),
+                }
             }
             Err(error) => panic!("unexpected message error: {error}"),
         }

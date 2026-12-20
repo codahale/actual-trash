@@ -7,14 +7,14 @@ pub enum Error {
     InvalidKey,
     /// Decryption rejected the message or found no acceptable identity pair.
     InvalidMessage,
-    /// Encryption requires 1 to 1024 distinct recipient keys.
+    /// Invalid recipient list or slot capacity.
     InvalidRecipients,
     /// The passphrase starts with a byte-order mark or its normalized UTF-8
     /// encoding is empty or exceeds `u32::MAX` bytes.
     InvalidPassphrase,
     /// A requested Argon2id cost is outside the stored key format's limits.
     InvalidArgon2Params,
-    /// The payload exceeds the supported length.
+    /// The plaintext or padded frame length is out of bounds.
     InvalidLength,
     /// A detached signature has the wrong length or the signer threshold is invalid or unmet.
     InvalidSignature,
@@ -30,13 +30,15 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidMessage => f.write_str("message rejected"),
-            Self::InvalidRecipients => f.write_str("expected 1 to 1024 distinct recipient keys"),
+            Self::InvalidRecipients => f.write_str(
+                "expected distinct recipients with 1 to 1024 slots and room for each key",
+            ),
             Self::InvalidKey => f.write_str("invalid key"),
             Self::InvalidPassphrase => f.write_str("invalid passphrase"),
             Self::InvalidArgon2Params => f.write_str(
                 "Argon2id requires 8192 to 2097152 KiB, 1 to 16 iterations and 1 to 16 lanes",
             ),
-            Self::InvalidLength => f.write_str("invalid payload length"),
+            Self::InvalidLength => f.write_str("invalid payload or frame length"),
             Self::InvalidSignature => f.write_str("invalid signature"),
             Self::Randomness => f.write_str("operating system randomness unavailable"),
             Self::Cryptography => f.write_str("cryptographic operation failed"),

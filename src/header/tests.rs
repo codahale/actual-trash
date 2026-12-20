@@ -45,36 +45,25 @@ fn reference_messages() {
         );
         assert_eq!(Sha512::digest(frame.get_ref()), v.bytes("message_sha512"));
 
-        let receivers: Vec<_> = v
-            .assigned_slots()
-            .map(|i| SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap())
-            .collect();
-        for receiver in &receivers {
-            let mut input = frame.get_ref().as_slice();
-            let opened = read(
-                &mut input,
-                std::slice::from_ref(receiver),
-                &[sender.public_key()],
-            )
-            .unwrap();
-            assert_eq!(opened.identities.sender, sender.public_key());
-            assert_eq!(opened.identities.recipient, receiver.public_key());
-            assert_eq!(
-                (opened.total, opened.length, opened.slots),
-                (total, length, slots)
-            );
-            assert_eq!(opened.root, root);
-            let mut stream = opened.retained.as_slice().chain(input);
-            let tree = tree::Tree {
-                body: Body::new(length).unwrap(),
-                dem: &opened.dem,
-                root: opened.root,
-            };
+        let senders = [sender.public_key()];
+        for i in v.assigned_slots() {
+            let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
+            let receivers = std::slice::from_ref(&receiver);
+            let input = frame.get_ref().as_slice();
+            let verified = crate::authenticate(receivers, &senders, input).unwrap();
+            assert_eq!(verified.identities.sender, senders[0]);
+            assert_eq!(verified.identities.recipient, receiver.public_key());
+            assert_eq!(verified.payload_len, length);
             let mut output = Vec::new();
-            tree.verify(&mut stream, Some(&mut output)).unwrap();
+            let matched = crate::decrypt(receivers, &senders, input, &mut output).unwrap();
+            assert_eq!(matched, verified.identities);
             assert_eq!(output, file);
-            tree::verify_padding(&mut stream, &opened.dem, padding).unwrap();
-            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            let (matched, mut reader) =
+                crate::decrypt_reader(receivers, &senders, Cursor::new(input)).unwrap();
+            assert_eq!(matched, verified.identities);
+            output.clear();
+            reader.read_to_end(&mut output).unwrap();
+            assert_eq!(output, file);
         }
     }
 }
@@ -93,9 +82,10 @@ fn random_assignment_and_streaming_round_trip() {
     assert_eq!(frame.position(), base + header_len(5).unwrap());
     let dem = pending.dem();
     let (length, root) = tree::write(b"hello".as_slice(), &mut frame, &dem).unwrap();
-    tree::write_padding(&mut frame, &dem, 17).unwrap();
-    let total = frame.position() - base;
-    pending.finish(&mut frame, total, length, &root).unwrap();
+    let total = frame.position() - base + 17;
+    pending
+        .finish(&mut frame, length, &root, |n| n + 17)
+        .unwrap();
     assert_eq!(frame.position(), base + total);
     assert_eq!(&frame.get_ref()[..base as usize], b"prefix");
     let message = &frame.get_ref()[base as usize..];
@@ -112,7 +102,7 @@ fn random_assignment_and_streaming_round_trip() {
         assert_eq!(opened.identities.recipient, receiver.public_key());
         assert_eq!(opened.identities.sender, sender.public_key());
         assert_eq!(
-            (opened.total, opened.length, opened.slots),
+            (opened.total, opened.body.plaintext_len(), opened.slots),
             (total, length, 5)
         );
         let mut stream = opened.retained.as_slice().chain(input);
@@ -221,4 +211,12 @@ fn invalid_recipients_do_not_write_a_header() {
         ));
         assert!(frame.get_ref().is_empty());
     }
+}
+
+#[test]
+fn recipient_equality_uses_both_keys() {
+    let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
+    let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
+    let mixed = PublicKey::from_parts(a.ek().clone(), b.vk().clone());
+    assert!(slots::assign(&[a, mixed, b], 3).is_ok());
 }

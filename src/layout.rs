@@ -26,6 +26,10 @@ impl Body {
         Ok(Self(length))
     }
 
+    pub(crate) fn plaintext_len(self) -> u64 {
+        self.0
+    }
+
     pub(crate) fn leaves(self) -> u64 {
         self.0.div_ceil(S)
     }

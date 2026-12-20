@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
     Error, Passphrase, PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt,
-    verify, verify_many,
+    encrypt_with_padding, verify, verify_many,
 };
 
 #[path = "support/scheduled.rs"]
@@ -113,10 +113,10 @@ fn multiple_recipients_and_batches() {
         &sender,
         &recipients,
         Scheduled::new(&body[..], &[307]),
-        &mut msg,
+        Cursor::new(&mut msg),
     )
     .unwrap();
-    assert_eq!(msg.len(), 4710 + 1680 * 2 + body.len());
+    assert_eq!(msg.len(), 4725 + 2032 * 2 + 35 * 128 + body.len());
     for (i, receiver) in receivers.iter().enumerate() {
         let mut output = Vec::new();
         let matched = decrypt(
@@ -136,7 +136,7 @@ fn multiple_recipients_and_batches() {
 }
 
 #[test]
-fn every_recipient_can_decrypt_across_parallel_split_boundaries() {
+fn every_recipient_can_decrypt() {
     let sender = SecretKey::from_seed(&[0; 32]).unwrap();
     let senders = [sender.public_key()];
     let receivers: Vec<_> = (1..=33)
@@ -149,9 +149,8 @@ fn every_recipient_can_decrypt_across_parallel_split_boundaries() {
     let body = b"shared message";
     for n in [15, 16, 17, 33] {
         let mut msg = Vec::new();
-        encrypt(&sender, &recipients[..n], &body[..], &mut msg).unwrap();
-        assert_eq!(&msg[..3], &[1, 0, n as u8]);
-        assert_eq!(msg.len(), 4710 + 1680 * n + body.len());
+        encrypt(&sender, &recipients[..n], &body[..], Cursor::new(&mut msg)).unwrap();
+        assert_eq!(msg.len(), 4725 + 2032 * n + 28 * 128 + body.len());
         for (i, receiver) in receivers[..n].iter().enumerate() {
             let mut out = Vec::new();
             let matched = decrypt(
@@ -175,7 +174,7 @@ fn reject_invalid_recipient_lists_before_output() {
     for list in [vec![], vec![pk.clone(), pk.clone()], vec![pk; 1025]] {
         let mut output = Vec::new();
         assert!(matches!(
-            encrypt(&key, &list, io::empty(), &mut output),
+            encrypt(&key, &list, io::empty(), Cursor::new(&mut output)),
             Err(Error::InvalidRecipients)
         ));
         assert!(output.is_empty());
@@ -203,10 +202,11 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
     let sender = SecretKey::generate().unwrap();
     let keys = [SecretKey::generate().unwrap()];
     let senders = [sender.public_key()];
-    let mut msg = b"prefix".to_vec();
+    let mut msg = Cursor::new(b"prefix".to_vec());
+    msg.set_position(6);
     encrypt(&sender, &[keys[0].public_key()], &b"data"[..], &mut msg).unwrap();
-    let end = msg.len();
-    let mut input = Counted(Cursor::new(msg), 0);
+    let end = msg.get_ref().len();
+    let mut input = Counted(msg, 0);
     input.0.set_position(6);
     let result: actual_trash::Authentication = authenticate(&keys, &senders, &mut input).unwrap();
     assert_eq!(result.identities.sender, senders[0]);
@@ -225,7 +225,7 @@ fn into_inner_preserves_the_ciphertext_position() {
         &keys[0],
         &public,
         io::repeat(0).take((1 << 20) + 1),
-        &mut msg,
+        Cursor::new(&mut msg),
     )
     .unwrap();
     let (_, reader) = decrypt_reader(&keys, &public, Cursor::new(msg)).unwrap();
@@ -235,7 +235,7 @@ fn into_inner_preserves_the_ciphertext_position() {
     let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
     reader.read_exact(&mut [0]).unwrap();
     reader.seek(SeekFrom::End(0)).unwrap();
-    assert_eq!(reader.into_inner().position(), 67 + 1680 + (1 << 20));
+    assert_eq!(reader.into_inner().position(), 6757 + 28 * 128 + (1 << 20));
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn buffered_plaintext_reads_share_the_seek_position() {
     let start = body.len() as u64;
     body.extend_from_slice(b"first\nlast");
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, body.as_slice(), &mut msg).unwrap();
+    encrypt(&keys[0], &public, body.as_slice(), Cursor::new(&mut msg)).unwrap();
     let (_, mut reader) = decrypt_reader(&keys, &public, Cursor::new(msg)).unwrap();
     reader.seek(SeekFrom::Start(start)).unwrap();
     assert_eq!(reader.fill_buf().unwrap(), b"fir");
@@ -269,10 +269,10 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     let public = [keys[0].public_key()];
     let segment = 1 << 20;
     let body: Vec<_> = (0..=250u8).cycle().take(2 * segment + 23).collect();
-    let mut msg = b"prefix".to_vec();
+    let mut msg = Cursor::new(b"prefix".to_vec());
+    msg.set_position(6);
     encrypt(&keys[0], &public, body.as_slice(), &mut msg).unwrap();
-    let size = msg.len() - 6;
-    let mut input = Counted(Cursor::new(msg), 0);
+    let mut input = Counted(msg, 0);
     input.0.set_position(6);
     let (matched, mut reader) = decrypt_reader(&keys, &public, &mut input).unwrap();
     assert_eq!(matched.sender, public[0]);
@@ -290,15 +290,16 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     reader.read_exact(&mut buf).unwrap();
     assert_eq!(buf, body[body.len() - 9..]);
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
-    reader.seek(SeekFrom::Start(u64::MAX)).unwrap();
+    assert!(reader.seek(SeekFrom::Start(u64::MAX)).is_err());
     assert_eq!(reader.payload_len(), body.len() as u64);
     assert!(reader.seek(SeekFrom::Current(1)).is_err());
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
-    assert_eq!(input.1, size + segment + 23);
+    // Signed opening plus exactly two authenticated paths, including the cached tail.
+    assert_eq!(input.1, 6757 + 128 + 2 * 28 * 128 + segment + 23);
 
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, io::empty(), &mut msg).unwrap();
+    encrypt(&keys[0], &public, io::empty(), Cursor::new(&mut msg)).unwrap();
     let (_, mut empty) = decrypt_reader(&keys, &public, Cursor::new(msg)).unwrap();
     assert_eq!(empty.payload_len(), 0);
     assert_eq!(empty.read(&mut buf).unwrap(), 0);
@@ -311,7 +312,13 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     let senders = [sender.public_key()];
     let recipients = [receivers[0].public_key(), sender.public_key()];
     let mut msg = Vec::new();
-    encrypt(&sender, &recipients, b"payload".as_slice(), &mut msg).unwrap();
+    encrypt(
+        &sender,
+        &recipients,
+        b"payload".as_slice(),
+        Cursor::new(&mut msg),
+    )
+    .unwrap();
     let reject = |keys: &[SecretKey], acceptable: &[PublicKey], data: &[u8]| {
         assert!(matches!(
             decrypt_reader(keys, acceptable, Cursor::new(data)),
@@ -332,63 +339,143 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     reject(&receivers, &[], &msg);
     reject(&receivers, &recipients[..1], &msg);
     reject(&[SecretKey::generate().unwrap()], &senders, &msg);
-    let body = 67 + 2 * 1680;
-    for n in [0, 1, 2, 3, 67, body - 1, body, body + 4642, msg.len() - 1] {
-        reject(&receivers, &senders, &msg[..n]);
-    }
-    // Every part of both blocks matters, including the other recipient's block.
-    for i in [
+    let body = 4725 + 2 * 2032;
+    for n in [
         0,
         1,
-        2,
-        3,
-        67,
-        67 + 1568,
-        67 + 1632,
-        67 + 1664,
-        67 + 1680,
-        67 + 1680 + 1568,
-        67 + 1680 + 1632,
+        63,
+        64,
+        4724,
         body - 1,
         body,
-        body + 7,
+        body + 128,
         msg.len() - 1,
+    ] {
+        reject(&receivers, &senders, &msg[..n]);
+    }
+    for i in [
+        0,
+        64,
+        4709,
+        4725,
+        4725 + 1920,
+        4725 + 1984,
+        4725 + 2016,
+        4725 + 2032,
+        body - 1,
+        body,
+        body + 127,
     ] {
         msg[i] ^= 1;
         reject(&receivers, &senders, &msg);
         msg[i] ^= 1;
     }
-    msg[67..body].rotate_left(1680);
+    msg[4725..body].rotate_left(2032);
     reject(&receivers, &senders, &msg);
-    msg[67..body].rotate_right(1680);
-    msg.push(0);
-    reject(&receivers, &senders, &msg);
-}
-
-struct Unseekable(Cursor<Vec<u8>>);
-
-impl Read for Unseekable {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl Seek for Unseekable {
-    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-        Err(io::ErrorKind::NotSeekable.into())
-    }
 }
 
 #[test]
-fn seek_failure_releases_nothing() {
+fn verified_prefix_and_independent_range_reads() {
     let keys = [SecretKey::generate().unwrap()];
     let public = [keys[0].public_key()];
+    let first = vec![7; 1 << 20];
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, b"payload".as_slice(), &mut msg).unwrap();
+    encrypt(
+        &keys[0],
+        &public,
+        first.as_slice().chain(&[8][..]),
+        Cursor::new(&mut msg),
+    )
+    .unwrap();
+    *msg.last_mut().unwrap() ^= 1;
     let mut output = Vec::new();
-    let result = decrypt(&keys, &public, Unseekable(Cursor::new(msg)), &mut output);
-    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotSeekable));
-    assert!(output.is_empty());
+    assert!(matches!(
+        decrypt(&keys, &public, msg.as_slice(), &mut output),
+        Err(Error::InvalidMessage)
+    ));
+    assert_eq!(output, first);
+    assert!(matches!(
+        authenticate(&keys, &public, msg.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    let (_, mut reader) = decrypt_reader(&keys, &public, Cursor::new(&msg)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), first);
+    reader.seek(SeekFrom::End(-1)).unwrap();
+    assert_eq!(
+        reader.fill_buf().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    reader.rewind().unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), first);
+}
+
+#[test]
+fn arbitrary_padding_and_exact_frame_boundaries() {
+    let keys = [SecretKey::generate().unwrap()];
+    let public = [keys[0].public_key()];
+    for plain in [b"".as_slice(), b"data"] {
+        let mut msg = Vec::new();
+        let padding = (1 << 20) + 3;
+        let minimum = 4725 + 4 * 2032 + if plain.is_empty() { 0 } else { 28 * 128 + 4 };
+        encrypt_with_padding(
+            &keys[0],
+            &public,
+            4,
+            |n| {
+                assert_eq!(n, minimum);
+                n + padding
+            },
+            plain,
+            Cursor::new(&mut msg),
+        )
+        .unwrap();
+        assert_eq!(msg.len() as u64, minimum + padding);
+        let mut output = Vec::new();
+        decrypt(&keys, &public, msg.as_slice(), &mut output).unwrap();
+        assert_eq!(output, plain);
+        let end = msg.len() - 1;
+        msg[end] ^= 1;
+        assert!(matches!(
+            authenticate(&keys, &public, msg.as_slice()),
+            Err(Error::InvalidMessage)
+        ));
+        let (_, mut reader) = decrypt_reader(&keys, &public, Cursor::new(&msg)).unwrap();
+        assert_eq!(reader.fill_buf().unwrap(), plain);
+        msg[end] ^= 1;
+        msg.push(0);
+        for frame in [msg.as_slice(), &msg[..end]] {
+            assert!(matches!(
+                authenticate(&keys, &public, frame),
+                Err(Error::InvalidMessage)
+            ));
+            assert!(matches!(
+                decrypt_reader(&keys, &public, Cursor::new(frame)),
+                Err(Error::InvalidMessage)
+            ));
+            let mut out = Vec::new();
+            assert!(matches!(
+                decrypt(&keys, &public, frame, &mut out),
+                Err(Error::InvalidMessage)
+            ));
+            assert_eq!(out, plain);
+        }
+        let mut bounded = msg.as_slice();
+        authenticate(&keys, &public, (&mut bounded).take(minimum + padding)).unwrap();
+        assert_eq!(bounded, &[0]);
+    }
+    for total in [6756, actual_trash::MAX_MESSAGE_LEN + 1] {
+        assert!(matches!(
+            encrypt_with_padding(
+                &keys[0],
+                &public,
+                1,
+                |_| total,
+                io::empty(),
+                Cursor::new(Vec::new())
+            ),
+            Err(Error::InvalidLength)
+        ));
+    }
 }
 
 #[test]
@@ -401,9 +488,8 @@ fn maximum_recipient_count_and_empty_body() {
         recipients.push(SecretKey::generate().unwrap().public_key());
     }
     let mut msg = Vec::new();
-    encrypt(&key, &recipients, io::empty(), &mut msg).unwrap();
-    assert_eq!(&msg[..3], &[1, 4, 0]);
-    assert_eq!(msg.len(), 1_725_030);
+    encrypt(&key, &recipients, io::empty(), Cursor::new(&mut msg)).unwrap();
+    assert_eq!(msg.len(), 2_085_493);
     let mut output = Vec::new();
     let matched = decrypt(&[key], &recipients[..1], Cursor::new(msg), &mut output).unwrap();
     assert_eq!(matched.sender, recipients[0]);

@@ -641,16 +641,21 @@ const DECRYPT: [&str; 7] = [
 ];
 
 #[test]
-fn decryption_rejects_piped_input_before_opening_keys() {
+fn range_decryption_rejects_piped_input_before_opening_keys() {
     let tmp = tempfile::tempdir().unwrap();
-    let result = run(tmp.path(), &DECRYPT, b"", false);
+    let result = run(
+        tmp.path(),
+        &[DECRYPT.as_slice(), &["--offset", "0"]].concat(),
+        b"",
+        false,
+    );
     assert!(result.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("seekable input file"), "{stderr}");
 }
 
 #[test]
-fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
+fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
     let tmp = keypair_dir();
     let dir = tmp.path();
     let body = b"0123456789";
@@ -678,7 +683,7 @@ fn ranges_are_exact_and_require_authentication_of_the_whole_message() {
     ] {
         assert!(extract(flags, false).stdout.is_empty());
     }
-    msg[67 + 1680] ^= 1;
+    *msg.last_mut().unwrap() ^= 1;
     fs::write(dir.join("message"), &msg).unwrap();
     let rejected = extract(&["--offset", "5", "-o", "out"], false);
     assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
@@ -741,8 +746,14 @@ fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
     let dir = tmp.path();
     let body = vec![7; 9 << 20];
     let enc = run(dir, &ENCRYPT, &body, true);
-    fs::write(dir.join("message"), &enc.stdout).unwrap();
-    let dec = run(dir, &[DECRYPT.as_slice(), &["message"]].concat(), b"", true);
+    let dec = run(dir, &DECRYPT, &enc.stdout, true);
+    let check = run(
+        dir,
+        &[DECRYPT.as_slice(), &["--check"]].concat(),
+        &enc.stdout,
+        true,
+    );
+    assert!(check.stdout.is_empty());
     assert!(dec.stdout == body);
 }
 

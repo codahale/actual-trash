@@ -33,17 +33,17 @@ key and a list of public keys for senders he's willing to accept. He tries
 the recipient blocks until he finds his, then uses the recovered secret
 to match the sender against his list and verify the signature.
 
-The Rust implementation uses a three-part v1 message format.
+The Rust implementation reads and writes [v2 messages](DESIGN.md#5-encrypted-message-format).
 
-- **Header.** The sender uses ML-KEM-1024 and AES-256-GCM to wrap the same
-  random secret separately for each recipient. The resulting 1,680-byte
-  blocks appear in random order.
-- **Payload.** The sender reads the plaintext once, without needing its
-  length in advance. Each 1 MiB segment uses AES-256-CTR with a fresh key
-  derived using HKDF-SHA-512. The payload limit is 256 TiB.
-- **Trailer.** The sender signs a digest of the header and ciphertext with
-  ML-DSA-87 and encrypts the signature with AES-256-GCM. A recipient can
-  check the entire message without decrypting the payload.
+- **Header.** Each 2,032-byte recipient slot contains a Kemeleon encoding of
+  an ML-KEM-1024 ciphertext, a commitment and a wrapped message secret.
+  The encrypted manifest holds the lengths, slot capacity and ML-DSA-87
+  signature. The signature covers the recipient region and the tree root.
+- **Body.** The sender reads up to 256 TiB of plaintext in one pass.
+  A recipient checks the encrypted Merkle tree as it arrives and verifies
+  each ciphertext leaf before releasing up to 1 MiB of plaintext.
+- **Padding.** Applications can add filler slots and trailing padding.
+  The CLI uses one slot per recipient and no trailing padding.
 
 The same identity can also sign a file without encrypting it. These
 detached signatures use a separate ML-DSA context. The verifier can check
@@ -52,18 +52,16 @@ of distinct signing keys.
 
 ## Limits of the design
 
-The [design draft](DESIGN.md) describes the next encrypted message format.
-The following limits apply to the current implementation.
-
 - **Key ownership.** Authenticate the complete public key, including both the
   encryption and verification components. The protocol has no key distribution,
   expiry, or revocation mechanism.
 - **Key compromise.** One 32-byte seed determines both private keys. Anyone
   who obtains it can sign as that identity and decrypt past messages sent
   to it. There is no forward secrecy.
-- **Privacy.** The format exposes the version, recipient block count, and
-  exact plaintext length. Timing and responses to replayed messages can
-  reveal which keys a receiver holds or which senders it accepts.
+- **Privacy.** Observers see the transmitted length, which constrains the
+  possible plaintext lengths and recipient counts. Recipients learn the
+  plaintext length and slot capacity. Timing and responses to replayed
+  messages can reveal which keys a receiver holds or which senders it accepts.
 - **Replay.** Old messages remain valid. Detached signatures cover only
   the file bytes. They say nothing about the filename, release version,
   or signing time, so an older signed file can still pass verification.
@@ -111,14 +109,17 @@ Alice signs the message but only Bob can open it with these keys. Repeat
 recipient must appear exactly once. On decryption, repeat `-i` to try
 several identities and `-s` to accept several senders.
 
-Encryption accepts a pipe. Decryption needs a seekable file that stays
-unchanged while the command authenticates it and rereads the ciphertext.
-`--check` stops after authentication and reports the matching key paths and
-payload size on stderr without writing plaintext.
+Encryption, decryption and `--check` accept piped input. Encryption to stdout
+stages the ciphertext in a temporary file so the sender can finish the
+manifest and tree. Decryption to stdout releases each verified leaf immediately.
+A later error can leave a partial result. Use a named output to publish only
+after complete verification. `--check` verifies the whole message and reports
+the matched key paths and payload size without writing plaintext.
 
-For a byte range, use `--offset` (zero-based), `--length`, or both. The CLI
-authenticates the whole message, then decrypts only the segments containing
-the requested bytes. The range must fit within the payload.
+For a byte range, use `--offset` (zero-based), `--length`, or both. The input
+must be seekable and the range must fit within the payload. The CLI checks
+the signed opening, frame length and requested leaves with their paths.
+Unrelated leaves and padding are outside this check.
 
 ```sh
 actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 note.at
@@ -175,13 +176,19 @@ file can request up to 2 GiB and 16 passes before authentication.
 
 ## Rust library
 
-Use the repository root as a Cargo path dependency. The library uses
-`verified-garbage` for the cryptographic primitives and Rayon to process
-segments in parallel. The [library examples](src/lib.rs) cover key storage,
-encryption, decryption, and detached signatures.
-`authenticate` returns the matched identities and payload length.
-`decrypt_reader` provides a seekable plaintext view after authentication.
-`verify_many` checks a threshold of distinct signing keys.
+Use the repository root as a Cargo path dependency. The [library examples](src/lib.rs)
+cover key storage, encryption, decryption, and detached signatures.
+
+- `encrypt` accepts a streaming input and a seekable output such as a new file
+  or a `Cursor<Vec<u8>>`. It uses one slot per recipient and no trailing padding.
+  `encrypt_with_padding` takes a slot capacity and a function mapping the
+  minimum frame length to the desired total length at plaintext EOF.
+- `decrypt` and `authenticate` consume one frame through EOF. Only success
+  confirms the complete message. `authenticate` returns the matched identities
+  and payload length without decrypting the payload.
+- `decrypt_reader` provides a seekable plaintext view with on-demand path
+  verification. Reading through EOF in this view skips padding verification.
+- `verify_many` checks a threshold of distinct signing keys.
 
 Run `cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
 
@@ -198,7 +205,7 @@ interrupted I/O, and random access.
 peak resident memory with one and four Rayon workers. It covers payloads
 from 1 KiB to 64 MiB, encryption for up to 1,024 recipients, and key
 unlocking. It requires `/usr/bin/time` on macOS or GNU time on Linux and
-about 64 MiB of temporary space.
+about 128 MiB of temporary space.
 
 ## License and contributions
 
@@ -223,7 +230,8 @@ set -o pipefail
 tar -cf - -C dist . | actual-trash encrypt -i alice.key -r bob.pub -o dist.at
 ```
 
-Bob can extract the authenticated archive into a new directory.
+Bob can extract into a new directory. Discard the directory if either
+command in the pipeline fails, since extraction starts before verification finishes.
 
 ```sh
 set -o pipefail
