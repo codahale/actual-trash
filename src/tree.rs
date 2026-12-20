@@ -1,5 +1,5 @@
 //! Streaming construction and authenticated traversal of the v2 tree (§§5.3, 6).
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use verified_garbage::hashes::sha512::Sha512;
 use zeroize::Zeroizing;
@@ -8,6 +8,7 @@ use crate::{
     Error, MAX_PAYLOAD_LEN, SEGMENT_SIZE,
     dem::Dem,
     layout::{Body, DEPTH, NODE_SIZE, Node, leaf_offset},
+    signcryption::read_exact,
 };
 
 type Hash = [u8; 64];
@@ -86,8 +87,11 @@ pub(crate) fn write(
         if i != 0 {
             stack.push(root);
         }
+        let offset = leaf_offset(i);
+        base.checked_add(offset + size as u64)
+            .ok_or(Error::InvalidLength)?;
         dem.leaf(i, &mut leaf);
-        seek(output, base, leaf_offset(i))?;
+        seek(output, base, offset)?;
         output.write_all(&leaf)?;
         root = leaf_hash(i, &leaf);
         for height in 1..=(i + 1).trailing_zeros() {
@@ -117,13 +121,6 @@ pub(crate) fn write(
         seek(output, base, body.len())?;
     }
     Ok((length, root))
-}
-
-fn read_exact(input: &mut impl Read, bytes: &mut [u8]) -> Result<(), Error> {
-    input.read_exact(bytes).map_err(|err| match err.kind() {
-        io::ErrorKind::UnexpectedEof => Error::InvalidMessage,
-        _ => Error::Io(err),
-    })
 }
 
 /// The caller authenticates the root and lengths before traversal.
@@ -258,7 +255,44 @@ pub(crate) fn verify_padding(input: &mut impl Read, dem: &Dem, length: u64) -> R
 mod tests {
     use super::*;
     use crate::vectors::{ENCRYPTION, contents};
-    use std::io::Cursor;
+    use std::io::{self, Cursor};
+
+    #[test]
+    fn leaf_end_must_fit_before_writing() {
+        struct Output(u64);
+        impl Seek for Output {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(n) => self.0 = n,
+                    SeekFrom::Current(0) => (),
+                    _ => unreachable!(),
+                }
+                Ok(self.0)
+            }
+        }
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len() as u64)
+                    .expect("write past u64");
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut output = Output(u64::MAX - leaf_offset(0));
+        let dem = Dem::new(&[0; 32]);
+        assert!(matches!(
+            write(&[1][..], &mut output, &dem),
+            Err(Error::InvalidLength)
+        ));
+        let mut output = Output(u64::MAX - leaf_offset(0) - 1);
+        write(&[1][..], &mut output, &dem).unwrap();
+        assert_eq!(output.0, u64::MAX);
+    }
 
     #[test]
     fn reference_trees() {

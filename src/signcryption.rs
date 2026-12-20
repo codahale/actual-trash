@@ -72,13 +72,33 @@ pub struct Authentication {
     pub payload_len: u64,
 }
 
+// Read::read_exact conflates a short message with UnexpectedEof returned by
+// the transport. Only an observed end of input is a protocol truncation.
+pub(crate) fn read_exact(input: &mut impl Read, mut bytes: &mut [u8]) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        match input.read(bytes) {
+            Ok(0) => return Err(Error::InvalidMessage),
+            Ok(n) => bytes = &mut bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 fn verify_message(
     identities: &[SecretKey],
     senders: &[PublicKey],
     mut input: impl Read,
+    frame_len: Option<u64>,
     output: Option<&mut dyn Write>,
 ) -> Result<Authentication, Error> {
     let message = header::read(&mut input, identities, senders)?;
+    // A bounded reader alone cannot distinguish transport EOF from the
+    // declared boundary. Check the signed length before releasing any leaf.
+    if frame_len.is_some_and(|len| len != message.total) {
+        return Err(Error::InvalidMessage);
+    }
     let tree = Tree {
         body: message.body,
         dem: &message.dem,
@@ -98,7 +118,7 @@ fn verify_message(
 
 /// Authenticate a complete frame through EOF without decrypting its payload.
 ///
-/// As with [`decrypt`], use [`Read::take`] to delimit a frame in a longer stream.
+/// For an externally declared length, use [`authenticate_frame`].
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] on rejection or [`Error::Io`] on read failure.
@@ -107,7 +127,27 @@ pub fn authenticate(
     senders: &[PublicKey],
     input: impl Read,
 ) -> Result<Authentication, Error> {
-    verify_message(identities, senders, input, None)
+    verify_message(identities, senders, input, None, None)
+}
+
+/// Authenticate exactly `frame_len` bytes without reading into the next frame.
+///
+/// # Errors
+/// As for [`authenticate`]. A mismatch between the signed length and the
+/// external frame length returns [`Error::InvalidMessage`].
+pub fn authenticate_frame(
+    identities: &[SecretKey],
+    senders: &[PublicKey],
+    input: impl Read,
+    frame_len: u64,
+) -> Result<Authentication, Error> {
+    verify_message(
+        identities,
+        senders,
+        input.take(frame_len),
+        Some(frame_len),
+        None,
+    )
 }
 
 /// Authenticate and decrypt one frame through EOF in a single pass.
@@ -117,8 +157,9 @@ pub fn authenticate(
 /// Only success confirms the complete frame, including padding and EOF.
 /// Stage output if it must be published atomically.
 ///
-/// Rejection before sender verification drains the supplied frame. Use
-/// [`Read::take`] when a longer stream contains more than one frame.
+/// Rejection before sender verification drains the input through EOF. For
+/// an externally declared length, use [`decrypt_frame`]. [`Read::take`]
+/// alone allows EOF before the declared boundary.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for malformed or truncated messages,
@@ -130,7 +171,33 @@ pub fn decrypt(
     input: impl Read,
     mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let message = verify_message(identities, senders, input, Some(&mut output))?;
+    let message = verify_message(identities, senders, input, None, Some(&mut output))?;
+    output.flush()?;
+    Ok(message.identities)
+}
+
+/// Decrypt exactly `frame_len` bytes without reading into the next frame.
+///
+/// Checks the signed length before writing plaintext. As with [`decrypt`],
+/// later failures may leave partial output and unread input in this frame.
+///
+/// # Errors
+/// As for [`decrypt`]. A mismatch between the signed length and the external
+/// frame length returns [`Error::InvalidMessage`].
+pub fn decrypt_frame(
+    identities: &[SecretKey],
+    senders: &[PublicKey],
+    input: impl Read,
+    frame_len: u64,
+    mut output: impl Write,
+) -> Result<Identities, Error> {
+    let message = verify_message(
+        identities,
+        senders,
+        input.take(frame_len),
+        Some(frame_len),
+        Some(&mut output),
+    )?;
     output.flush()?;
     Ok(message.identities)
 }

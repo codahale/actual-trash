@@ -1,8 +1,8 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, Passphrase, PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt,
-    encrypt_with_padding, verify, verify_many,
+    Error, Passphrase, PublicKey, SecretKey, authenticate, authenticate_frame, decrypt,
+    decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many,
 };
 
 #[path = "support/scheduled.rs"]
@@ -460,7 +460,7 @@ fn arbitrary_padding_and_exact_frame_boundaries() {
             assert_eq!(out, plain);
         }
         let mut bounded = msg.as_slice();
-        authenticate(&keys, &public, (&mut bounded).take(minimum + padding)).unwrap();
+        authenticate_frame(&keys, &public, &mut bounded, minimum + padding).unwrap();
         assert_eq!(bounded, &[0]);
     }
     for total in [6756, actual_trash::MAX_MESSAGE_LEN + 1] {
@@ -474,6 +474,69 @@ fn arbitrary_padding_and_exact_frame_boundaries() {
                 Cursor::new(Vec::new())
             ),
             Err(Error::InvalidLength)
+        ));
+    }
+}
+
+#[test]
+fn external_length_is_exact_even_at_transport_eof() {
+    let keys = [SecretKey::generate().unwrap()];
+    let public = [keys[0].public_key()];
+    let mut frame = Cursor::new(Vec::new());
+    encrypt(&keys[0], &public, b"hello".as_slice(), &mut frame).unwrap();
+    let len = frame.position();
+    let mut bytes = frame.into_inner();
+    for declared in [len - 1, len + 1] {
+        let mut out = Vec::new();
+        assert!(matches!(
+            decrypt_frame(&keys, &public, bytes.as_slice(), declared, &mut out),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(out.is_empty());
+        assert!(matches!(
+            authenticate_frame(&keys, &public, bytes.as_slice(), declared),
+            Err(Error::InvalidMessage)
+        ));
+    }
+    bytes.extend_from_slice(b"next");
+    let mut input = bytes.as_slice();
+    let mut out = Vec::new();
+    decrypt_frame(&keys, &public, &mut input, len, &mut out).unwrap();
+    assert_eq!(out, b"hello");
+    assert_eq!(input, b"next");
+
+    // Rejection before signature verification drains only this frame.
+    bytes[64] ^= 1;
+    let mut input = bytes.as_slice();
+    assert!(matches!(
+        authenticate_frame(&keys, &public, &mut input, len),
+        Err(Error::InvalidMessage)
+    ));
+    assert_eq!(input, b"next");
+}
+
+#[test]
+fn reader_errors_are_distinct_from_a_truncated_message() {
+    struct Fault;
+    impl Read for Fault {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+    let keys = [SecretKey::generate().unwrap()];
+    let public = [keys[0].public_key()];
+    let mut frame = Cursor::new(Vec::new());
+    encrypt(&keys[0], &public, b"hello".as_slice(), &mut frame).unwrap();
+    let bytes = frame.get_ref();
+    for n in [0, 65, 4726, 6758, bytes.len() - 1] {
+        let prefix = &bytes[..n];
+        assert!(matches!(
+            authenticate(&keys, &public, prefix.chain(Fault)),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            authenticate(&keys, &public, prefix),
+            Err(Error::InvalidMessage)
         ));
     }
 }

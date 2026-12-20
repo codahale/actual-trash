@@ -9,6 +9,7 @@ use crate::{
     dem::Dem,
     keys::hkdf_expand,
     layout::{Body, NODE_SIZE, PREFIX, SLOT, header_len},
+    signcryption::read_exact,
     tree,
 };
 
@@ -189,19 +190,25 @@ pub(crate) fn read(
     receivers: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<Opened, Error> {
-    match read_inner(input, receivers, senders) {
-        Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error::InvalidMessage),
-        Err(Error::InvalidMessage) => {
-            // Only the supplied frame boundary is trusted before verification.
-            io::copy(input, &mut io::sink())?;
-            Err(Error::InvalidMessage)
-        }
-        result => result,
+    let mut reached_eof = false;
+    let result = read_inner(
+        |bytes| {
+            let result = read_exact(input, bytes);
+            reached_eof = matches!(result, Err(Error::InvalidMessage));
+            result
+        },
+        receivers,
+        senders,
+    );
+    // Only the supplied frame boundary is trusted before verification.
+    if !reached_eof && matches!(result, Err(Error::InvalidMessage)) {
+        io::copy(input, &mut io::sink())?;
     }
+    result
 }
 
 fn read_inner(
-    input: &mut impl Read,
+    mut read: impl FnMut(&mut [u8]) -> Result<(), Error>,
     receivers: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<Opened, Error> {
@@ -210,8 +217,8 @@ fn read_inner(
     }
     let mut cm = [0; 64];
     let mut sealed = Zeroizing::new([0; MANIFEST]);
-    input.read_exact(&mut cm)?;
-    input.read_exact(&mut *sealed)?;
+    read(&mut cm)?;
+    read(&mut *sealed)?;
 
     // Read one entire slot at a time. The first match ends discovery even
     // if opening its manifest or verifying the signature subsequently fails.
@@ -222,7 +229,7 @@ fn read_inner(
         if count == MAX_RECIPIENTS {
             return Err(Error::InvalidMessage);
         }
-        input.read_exact(&mut slot)?;
+        read(&mut slot)?;
         region.update(&slot);
         count += 1;
         if let Some(matched) = slots::find(&slot, &cm, receivers, senders)? {
@@ -242,7 +249,7 @@ fn read_inner(
         .padding_len(slots, total)
         .map_err(|_| Error::InvalidMessage)?;
     for _ in count..slots {
-        input.read_exact(&mut slot)?;
+        read(&mut slot)?;
         region.update(&slot);
     }
     let mut retained = Vec::new();
@@ -250,7 +257,7 @@ fn read_inner(
         tree::empty()
     } else {
         let mut node = [0; NODE_SIZE];
-        input.read_exact(&mut node)?;
+        read(&mut node)?;
         retained.extend_from_slice(&node);
         tree::node_hash(&node)
     };

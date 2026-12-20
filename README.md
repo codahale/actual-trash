@@ -186,6 +186,9 @@ cover key storage, encryption, decryption, and detached signatures.
 - `decrypt` and `authenticate` consume one frame through EOF. Only success
   confirms the complete message. `authenticate` returns the matched identities
   and payload length without decrypting the payload.
+- For externally framed streams, pass the exact byte count to `decrypt_frame`
+  or `authenticate_frame`. Both check the signed length and stop at the frame
+  boundary. After an error, the frame may still contain unread bytes.
 - `decrypt_reader` provides a seekable plaintext view with on-demand path
   verification. Reading through EOF in this view skips padding verification.
 - `verify_many` checks a threshold of distinct signing keys.
