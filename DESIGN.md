@@ -33,7 +33,7 @@ Actual Trash is a public-key protocol for encrypting and signing files. The comm
 
 ## 2. Threat model and security targets
 
-This section describes the people who may handle an encrypted message, what they can do and observe, and the intended protections. Appendices B–F define the targets in more detail. The security arguments remain open (§5.5).
+This section describes the people who may handle an encrypted message, what they can do and observe, and the intended protections. Appendices B–F define each security target and sketch why the construction meets it under the stated assumptions.
 
 ### 2.1 Actors and keys
 
@@ -395,7 +395,7 @@ manifest = AES-256-GCM.Seal(a, u96(0), cm, lengths ‖ σ)
 
 ### 5.5 Security arguments and concrete limits
 
-These observations support the sketches in Appendices B–F. Full security arguments for Appendices B–F remain open.
+This section develops the arguments shared by Appendices B–F and quantifies selected security losses. The appendices give informal argument sketches. A formal proof of the protocol is outside the scope of this document.
 
 - **Binding with adversarial keys.** With a fixed extract salt, HKDF's first full output block binds the input secret and `info` under collision resistance of the underlying hash [BCFG25, Appendix E.3]. Both `cm` and `rcm_i` retain that entire 64-byte block [RFC5869, §2.3]. Since `info` includes `pkh(pk)`, SHA-512 collision resistance against the §2.2 adversary binds `cm` to `(Z, pk_S)` and `rcm_i` to `(ss_i, pk_R)` even for adversarially chosen identities. Recipient binding requires no GCM key commitment.
 - **Fixed signature and digest.** ML-DSA provides message-bound signatures [RFC9881, §9] [CDFFJ21, proof of Proposition 5.1 for Dilithium]. For fixed `vk_S` and signcryption context, `σ` binds the digest even with the signing key disclosed, assuming collision resistance of ML-DSA-87's 64-byte SHAKE256 outputs against the §2.2 adversary [FIPS204, Algorithm 8].
