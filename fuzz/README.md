@@ -1,7 +1,21 @@
 # Fuzz targets
 
-The corpus replay runs with `cargo test --locked --manifest-path fuzz/Cargo.toml`.
-Build instrumented targets with `cargo afl build --release --locked --manifest-path fuzz/Cargo.toml --bins`.
+Run these commands from the repository root. The fuzz crate is a separate Cargo
+workspace, so the root `cargo test --locked` does not run its corpus replay.
+
+```sh
+cargo test --locked --manifest-path fuzz/Cargo.toml
+cargo afl build --release --locked --manifest-path fuzz/Cargo.toml --bins
+AFL_FUZZER_LOOPCOUNT=1 cargo afl fuzz \
+  -i fuzz/corpus/message_bytes -o fuzz/out -t 1000 -V 300 \
+  -- fuzz/target/release/message_bytes
+```
+
+The first command replays committed inputs for every target. The AFL command
+mutates the `message_bytes` corpus for five minutes; omit `-V 300` to keep it
+running. `fuzz/out` is ignored by Git. For another target, replace
+`message_bytes` in the corpus and executable paths and choose a fresh output
+directory.
 
 `message_bytes` accepts raw frames and 11-byte `mut` scripts. A script selects a
 generated valid frame, a region, and a flip, truncate, append, slot swap, or
@@ -15,6 +29,9 @@ length and the caller's acceptable receiver and sender lists, with a following
 frame marker to detect accidental over-read.
 On macOS, `AFL_FUZZER_LOOPCOUNT=1` gave stable calibration for these targets
 when persistent execution reported variable instrumentation.
+If AFL refuses to start because macOS forwards crashes to a system reporter,
+set `AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1` for that run; crash detection
+may then be delayed. AFL also needs access to shared memory.
 
 For the stored key targets, set `AFL_FUZZER_LOOPCOUNT=1` when running `cargo afl fuzz`.
 On macOS, persistent execution produced variable coverage for `stored_key_bytes`;

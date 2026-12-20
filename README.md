@@ -198,7 +198,33 @@ Run `cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
 
 ## Tests and benchmarks
 
-`cargo test --locked` runs the library and CLI tests. The
+Run tests from the repository root:
+
+```sh
+cargo test --locked
+cargo test --locked --test properties
+cargo test --locked --manifest-path fuzz/Cargo.toml
+```
+
+The first command runs the library and CLI tests, including the proptest
+properties in `tests/properties.rs` (64 generated cases per property). The
+second runs only those properties. The fuzz crate is a separate Cargo
+workspace; the third command replays its committed corpus through every
+fuzz target. Corpus replay checks known inputs but does not search for new
+ones.
+
+With `cargo-afl` installed, build an instrumented target and run a bounded
+AFL campaign, using a fresh output directory:
+
+```sh
+cargo afl build --release --locked --manifest-path fuzz/Cargo.toml --bin message_bytes
+AFL_FUZZER_LOOPCOUNT=1 cargo afl fuzz \
+  -i fuzz/corpus/message_bytes -o fuzz/out -t 1000 -V 300 \
+  -- fuzz/target/release/message_bytes
+```
+
+`-V 300` stops after five minutes. The [fuzz target guide](fuzz/README.md)
+explains the other targets and their corpus directories. The
 [reference vectors](vectors/README.md) compare the Rust implementation
 with values generated separately using Python and OpenSSL. They check
 byte encodings, cryptographic operations, and rejection cases. The suite
