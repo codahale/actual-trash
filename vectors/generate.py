@@ -164,6 +164,7 @@ PREIMAGES = {width: preimages(width) for width in set(WIDTHS)}
 def encode_ct(ct, seed):
     # Deterministic public test coins, including the VectorEncode choices.
     counter = 0
+    draws = bytearray()
 
     def below(n):
         nonlocal counter
@@ -182,10 +183,13 @@ def encode_ct(ct, seed):
         for j in range(256):
             packed, c_j = divmod(packed, 1 << width)
             choices = PREIMAGES[width][c_j]
-            x += choices[below(len(choices))] * Q**j
+            index = below(len(choices))
+            draws.append(index)
+            x += choices[index] * Q**j
         m = below(1 + ((1 << 3072) - 1 - x) // MODULUS)
+        draws.extend(m.to_bytes(10, "little"))
         encoded += (x + m * MODULUS).to_bytes(384, "little")
-    return encoded
+    return encoded, bytes(draws)
 
 
 def decode_ct(encoded):
@@ -277,14 +281,14 @@ def encrypt(name, body, public, private, slots, pad):
         m = h(b"m" + slot)[:32]
         ct, ss = encapsulate(kem, m)
         coins = h(b"kemeleon" + slot)[:32]
-        ec = encode_ct(ct, coins)
+        ec, draws = encode_ct(ct, coins)
         if decode_ct(ec) != ct:
             raise ValueError("Kemeleon round trip failed")
         keys = hkdf(ss, LABEL + b"recipient" + h(pk), 96)
         rcm, w = keys[:64], keys[64:]
         wrapped = seal(w, cm + rcm, z)
-        block = dict(recipient=seed, m=m, ct=ct, ss=ss, coins=coins, rcm=rcm, w=w,
-                     wrapped=wrapped)
+        block = dict(recipient=seed, m=m, ct=ct, ss=ss, coins=coins, draws=draws,
+                     rcm=rcm, w=w, wrapped=wrapped)
         fields.update({f"{key}_{i}": value for key, value in block.items()})
         region += ec + rcm + wrapped
 

@@ -72,6 +72,11 @@
 mod dem;
 mod digest;
 mod error;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the upcoming v2 message format")
+)]
+mod kemeleon;
 mod keys;
 mod signature;
 mod signcryption;

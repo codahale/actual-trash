@@ -38,7 +38,17 @@ impl Vector {
     pub fn bytes<const N: usize>(&self, name: &str) -> [u8; N] {
         let hex = self.field(name);
         assert_eq!(hex.len(), 2 * N);
+        self.bytes_at(name, 0)
+    }
+
+    pub fn bytes_at<const N: usize>(&self, name: &str, start: usize) -> [u8; N] {
+        let hex = &self.field(name)[start * 2..];
         std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+    }
+
+    pub fn assigned_slots(&self) -> impl Iterator<Item = u16> {
+        let capacity = u16::from_be_bytes(self.bytes_at("metadata", 16));
+        (0..capacity).filter(|i| self.0.contains(&format!("recipient_{i} = ")))
     }
 
     // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
@@ -71,14 +81,9 @@ fn message_primitive_vectors() {
         let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
         let signature = v.sign(&sender, b"actual-trash-v2 signcryption");
         assert_eq!(signature, v.bytes("signature"));
-        let metadata = v.bytes::<18>("metadata");
-        let capacity = u16::from_be_bytes(metadata[16..].try_into().unwrap());
-        for i in 0..capacity {
-            let field = format!("recipient_{i}");
-            if !v.0.contains(&format!("{field} = ")) {
-                continue;
-            }
-            let receiver = crate::SecretKey::from_seed(&v.bytes(&field)).unwrap();
+        for i in v.assigned_slots() {
+            let receiver =
+                crate::SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
             let (ss, ct) = receiver
                 .as_ref()
                 .ek()

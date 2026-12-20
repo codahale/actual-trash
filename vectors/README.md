@@ -74,6 +74,9 @@ filled with 01 and 02 respectively. A dash denotes a filler slot.
   every attempt. Reject values at or above `floor(2^512/n)·n` and reduce
   accepted values modulo `n`. Draw once per coefficient, even for a single
   preimage, then once for the representative of each vector.
+- `draws_i` records those choices for replay without the Python sampler.
+  Each of the five vectors contributes 256 one-byte preimage indices in
+  coefficient order followed by the 10-byte little-endian multiplier `m`.
 - Node and leaf offsets are relative to the complete frame. Node indices
   follow preorder. Each hash covers the corresponding ciphertext with the
   domain and framing in §5.3. `root` is the value used in the signed digest.
