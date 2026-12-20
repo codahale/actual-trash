@@ -1,6 +1,6 @@
 # Actual Trash — Protocol Design
 
-**Draft for review.** This document specifies the proposed encrypted message format. The implementation and encrypted message fixtures still use the format with a version byte, a recipient count and a trailing signature. Keys, stored keys and detached signatures are unchanged. Sections marked **TK** await security analysis.
+**Draft for review.** This document specifies the proposed encrypted message format. The implementation and encrypted message fixtures still use the format with a version byte, a recipient count and a trailing signature. The public key encoding also differs from the implementation. Key derivation, stored keys and detached signatures are unchanged. Sections marked **TK** await security analysis.
 
 The key words "MUST" and "MUST NOT" in this document are to be interpreted as described in BCP 14 [RFC2119] [RFC8174] when, and only when, they appear in all capitals.
 
@@ -35,17 +35,21 @@ Actual Trash is a public-key protocol for encrypting and signing files. The comm
 
 ## 2. Threat model and security targets
 
-This section describes the people who may handle an encrypted message, what they can do and observe, and the intended protections. Security arguments for these targets remain open (§5.5 and Appendices B–F).
+This section describes the people who may handle an encrypted message, what they can do and observe, and the intended protections. Appendices B–F define the targets in more detail. The security arguments remain open (§5.5).
 
 ### 2.1 Actors and keys
 
-An **honest sender** has an honestly generated key (§4.1) and keeps its seed and signing key secret. A **protected receiver** has an honestly generated key and keeps its seed and decapsulation key secret. A sender may also be a receiver.
+Honest participants generate their keys from fresh seeds as in §4.1. An **honest sender** keeps its seed and signing key secret. A **protected receiver** has an honestly generated key and keeps its seed and decapsulation key secret. A sender may also be a receiver.
 
 An **outside observer** sees transmitted bytes, their total length, and public keys, but does not see a receiver's private results for the message under consideration. A **co-recipient** can decrypt a message addressed to its own key and share everything it learns with other recipients. A **malicious sender** can choose its own keys and construct arbitrary messages.
 
-An identity is the complete `pk = ek ‖ vk`, excluding the self-signature (§4.2). Anyone can publish a well-formed public key, including one that shares `ek` or `vk` with another identity. Registration requires no proof of possession of the corresponding secret keys. A different self-signature on the same `pk` does not create a new identity.
+An identity is the complete public key `pk = ek ‖ vk` (§4.2).
 
-A signing key, decapsulation key and seed can be disclosed separately. Disclosure of a seed reveals both keys. Disclosure of a signing key alone leaves the decapsulation key secret, including when the sender is also a recipient. A disclosed key component affects every identity that uses it.
+The adversary may use any key generation procedure. The two key pairs need not come from a common seed or be generated independently. Identities may share `ek` or `vk`.
+
+For confidentiality and authenticity (§§B.3, F.1–F.2), the adversary receives everyone's public keys. Corrupting an honestly generated identity discloses its seed and therefore both secret keys. An outsider receives no seeds. An insider receives all such seeds except those protected by the particular target.
+
+Only targets that explicitly allow it consider disclosure of a single component. Insider confidentiality (§B.3) discloses the sender's signing key when the sender is also a recipient. Insider authenticity (§§F.1–F.2) discloses the sender's decapsulation key. Sender anonymity (Appendix D) discloses the candidate senders' signing keys, even when either is also a recipient. In each case the sender's seed and other key component remain secret. A disclosed key component affects every identity that uses it.
 
 ### 2.2 Adversary behavior and observations
 
@@ -58,17 +62,17 @@ The adversary can copy, delay, replace, truncate and replay messages. It can con
 These targets concern information available from a message's transmitted bytes at a given total length `P`. An application's choice of `P` may disclose more (§2.5).
 
 - **Ciphertext pseudorandomness.** To an outside observer, an honest sender's message to protected receivers should be indistinguishable from `P` independent uniform bytes.
-- **Insider confidentiality.** For a message addressed exclusively to protected receivers, an adversary who knows the sender's signing key should learn nothing about the plaintext or its length from the ciphertext beyond what `P` implies.
+- **Confidentiality.** For a message addressed exclusively to protected receivers, an outsider should learn nothing about the plaintext or its length from the ciphertext beyond what `P` implies. The same protection should hold for an insider who knows all nonrecipient seeds and, when the sender is a recipient, its signing key.
 - **Sender anonymity.** An outside observer should be unable to tell which of two senders encrypted the same plaintext to the same protected receivers, even with both signing keys. Both senders' seeds and decapsulation keys remain secret. Either sender may also be a recipient.
 - **Recipient anonymity.** For a given honest sender and plaintext, an outside observer should learn neither the identities nor the number of protected receivers beyond what the known plaintext and `P` imply. In particular, `L` and `P` together determine the available slot count `s` (§5.1).
 - **Privacy against co-recipients.** Colluding recipients of an honest sender's message should learn neither the identities nor the number of other protected receivers beyond what the plaintext, `P` and their own membership imply. This applies even when the colluding recipients choose their own keys and know `Z, k, a`.
 
 ### 2.4 Authenticity, binding and consistency targets
 
-- **Insider strong unforgeability.** Even colluding recipients who know `Z` should be unable to make a receiver accept a complete message from an honest sender unless that sender produced those exact bytes for a recipient set including that receiver. Exact replays are allowed.
-- **Incremental authenticity.** For each receiver operation, all authenticated metadata and plaintext released under an honest sender's identity should agree with a single message that sender produced for the selected receiver. This covers the selected identities, slot position, authenticated lengths and every byte of a prefix or range at its claimed offset. It applies even if verification fails before any plaintext is released or after a partial release, and to successful empty ranges.
+- **Authenticity.** A receiver should accept a complete message from an honest sender only if that sender produced those exact bytes for a recipient set including that receiver. This applies to outsiders and to insiders who know every other participant's seed and the sender's decapsulation key. Exact replays are allowed.
+- **Incremental authenticity.** At each release under an honest sender's identity, the exact signed opening (§B.2) and all authenticated metadata and plaintext released so far in that operation should match a single message that sender produced for the selected receiver. This covers the selected identities, slot position, authenticated lengths and every released byte at its claimed offset. It applies even if verification later fails, including after a metadata-only release, and to successful empty ranges.
 - **Key binding.** For a given `cm`, a slot should open for at most one receiver identity. The commitment `cm` should bind a unique pair `(Z, pk_S)` (§§5.2, 6.2), even for adversarially chosen keys.
-- **Multi-recipient consistency.** Even with a malicious sender, all receivers that accept the same complete frame should agree on the sender identity, `Z` and plaintext. Other receivers may reject.
+- **Multi-recipient consistency.** Even with a malicious sender, all receivers that accept the same complete frame through decryption or authentication alone should agree on the sender identity, `Z` and underlying plaintext. Other receivers may reject.
 
 ### 2.5 Known limitations
 
@@ -88,7 +92,6 @@ These targets concern information available from a message's transmitted bytes a
 | KEM | ML-KEM-1024 | [FIPS203] |
 | KEM ciphertext encoding | Kemeleon, default encoding | [Kemeleon] |
 | Signatures (message and detached) | ML-DSA-87, pure, default hedged mode | [FIPS204] |
-| Public key self-signature | ML-DSA-87, pure, deterministic mode | [FIPS204] |
 | AEAD (recipient slots, manifest, secret key at rest) | AES-256-GCM, 96-bit nonce, 128-bit tag | [SP800-38D] |
 | Stream cipher (tree and leaves) | AES-256-CTR with HKDF-SHA-512 rekeying every 1 MiB | [FIPS197], [SP800-38A], [RFC5869] |
 | Hash | SHA-512 | [FIPS180-4] |
@@ -98,7 +101,7 @@ These targets concern information available from a message's transmitted bytes a
 | Text encoding of keys | URL-safe base64, unpadded | [RFC4648] §5 |
 | Randomness | The operating system's RBG | [SP800-90A] |
 
-Message and detached signatures cover an application-level digest. The self-signature covers `pk` directly. Verification MUST follow final FIPS 204, including rejection of non-canonical hints.
+Message and detached signatures cover an application-level digest. Verification MUST follow final FIPS 204, including rejection of non-canonical hints.
 
 The fixed GCM nonce and initial CTR counter require a fresh key for each GCM encryption and each CTR segment (§7).
 
@@ -147,7 +150,7 @@ An empty file has no segments and digest `SHA-512(0x01)`. The domain bytes and s
 
 **AES-256-CTR.** For segment key `k_j`, keystream byte `t` within the segment is byte `t mod 16` of `AES(k_j, u128(⌊t/16⌋))`. The counter spans the full 128-bit block and starts at zero in each segment.
 
-**ML-DSA.** `ML-DSA-87.Sign(sk, M, ctx)` and `ML-DSA-87.Verify(vk, M, σ, ctx)` are FIPS 204 Algorithms 2 and 3. `ML-DSA-87.SignDeterministic` uses the deterministic variant of Algorithm 2 with `rnd` set to 32 zero bytes.
+**ML-DSA.** `ML-DSA-87.Sign(sk, M, ctx)` MUST use the hedged variant of FIPS 204 Algorithm 2 with 32 fresh random bytes for `rnd` on every call (§7). `ML-DSA-87.Verify(vk, M, σ, ctx)` is FIPS 204 Algorithm 3.
 
 ### 3.2 Sizes
 
@@ -155,8 +158,7 @@ An empty file has no segments and digest `SHA-512(0x01)`. The domain bytes and s
 |---|---|
 | ML-KEM-1024 encapsulation key / ciphertext / shared secret | 1568 / 1568 / 32 |
 | ML-DSA-87 public key / signature | 2592 / 4627 |
-| Public key identity `pk = ek ‖ vk` | 4160 |
-| Signed public key `pk ‖ σ_pk` | 8787 (11716 base64 characters) |
+| Public key `pk = ek ‖ vk` | 4160 (5547 base64 characters) |
 | Encrypted secret key | 76 (102 base64 characters) |
 | Master secret `Z` | 32 |
 | Message commitment `cm` / recipient commitment `rcm_i` / digest `d` | 64 each |
@@ -172,7 +174,7 @@ An empty file has no segments and digest `SHA-512(0x01)`. The domain bytes and s
 
 ## 4. Keys
 
-Protocol versions that use the same algorithm pair share keys and self-signatures. Changing either algorithm requires a new key format. Message and detached signature labels are defined independently (§8).
+Protocol versions that use the same algorithm pair share keys. Changing either algorithm requires a new key format. Message and detached signature labels are defined independently (§8).
 
 ### 4.1 Key generation
 
@@ -189,29 +191,13 @@ d ‖ z  = HKDF-SHA-512(IKM=seed, salt="", info=K("ml-kem-1024"), L=64)
 
 NIST permits storage and import of the individual algorithms' seeds and use of their internal key generation functions for this purpose [PQCFAQ]. Deriving both algorithms' inputs from one 32-byte seed via HKDF is a separate choice of this protocol. This document makes no FIPS compliance claim.
 
-### 4.2 Public key self-signature, encoding and validation
+### 4.2 Public key encoding and validation
 
-When exporting a public key from a seed, implementations MUST sign the identity bytes directly using the deterministic variant of ML-DSA-87 and the keys derived in §4.1.
+Encode `pk = ek ‖ vk` as canonical unpadded URL-safe base64 [RFC4648, §5], exactly 5547 characters. The two unused bits in the final character MUST be zero. The only permitted file or stdin framing is the encoded key followed by an optional single LF. All other whitespace, including CRLF, is invalid.
 
-```
-pk        = ek ‖ vk
-σ_pk      = ML-DSA-87.SignDeterministic(sk, pk, ctx=K("self-sig"))
-signed_pk = pk ‖ σ_pk
-```
+A public key is **well-formed** if it decodes under these rules into a 1568-byte `ek` followed by a 2592-byte `vk` and `ek` passes the FIPS 203 §7.2 encapsulation-key check. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid.
 
-The same seed always produces the same `signed_pk`. For an honestly generated, uncompromised signing key, the self-signature records the signing key holder's endorsement of `ek ‖ vk`. It does not establish possession of `dk` or derivation of both key pairs from a common seed.
-
-The public key encoding is the canonical unpadded URL-safe base64 encoding of `signed_pk` [RFC4648, §5], exactly 11716 characters. The only permitted file or stdin framing is the encoded key followed by an optional single LF. All other whitespace, including CRLF, is invalid.
-
-A public key is **well-formed** if it decodes under these rules into `ek ‖ vk ‖ σ_pk` with the lengths in §3.2, `ek` passes the FIPS 203 §7.2 encapsulation-key check and the self-signature verifies.
-
-```
-ML-DSA-87.Verify(vk, ek ‖ vk, σ_pk, ctx=K("self-sig"))
-```
-
-Verification cannot distinguish deterministic and hedged signatures [RFC9881, §9]. When re-encoding an imported public key, implementations MUST preserve the supplied `σ_pk`. Every public key supplied to a procedure in §6 MUST be well-formed. An operation MUST reject the entire list if any key is invalid, even if another entry has the same identity.
-
-Public keys are equal when their `pk` values are byte-for-byte equal. Equality, duplicate detection and `pkh` exclude `σ_pk`. Decrypt and Verify may return a complete signed public key object. Only `ek ‖ vk` determines the identity it represents.
+Equality, duplicate detection and `pkh` use all 4160 bytes of `pk`. Authenticating either component alone does not authenticate the complete identity. For example, a sender who checks only the intended recipient's `vk` could accept that `vk` paired with someone else's `ek` and encrypt to the wrong recipient.
 
 ### 4.3 Secret key at rest
 
@@ -409,12 +395,18 @@ d        = SHA-512(Label("manifest") ‖ cm ‖ SHA-512(R) ‖ lengths ‖ root)
 manifest = AES-256-GCM.Seal(a, u96(0), cm, lengths ‖ σ)
 ```
 
-### 5.5 Security questions for analysis
+### 5.5 Security arguments and concrete limits
 
-**TK.** Cover the exact signed bytes, commitment and recipient binding, agreement on layout and plaintext, and insider unforgeability for complete and partial results.
+These observations support the sketches in Appendices B–F. Full security arguments for Appendices B–F remain open.
 
-- **Binding with adversarial keys.** Determine whether the HKDF-derived `cm` and `rcm_i` bind their claimed secrets and full public-key identities when an adversary chooses key material and registers well-formed keys that share components. In particular, establish the claimed unique `(Z, pk_S)` for a `cm` and at most one receiver identity per slot. Ordinary AES-GCM integrity does not provide key commitment [RFC9771, §4.3.3].
-- **Concrete ciphertext pseudorandomness.** Bound the deviation of a complete message from uniform bytes at `MAX_BLOCKS` recipients and `MAX_MESSAGE` transmitted bytes, and across multiple encryptions. Account for the Kemeleon draft's `VectorEncode` distance of at most `2^-76` per 384-byte vector [Kemeleon, §4.1], five vectors per slot, and the AES-CTR, AES-GCM and key-schedule terms. Determine the resulting security margin.
+- **Binding with adversarial keys.** Both `cm` and `rcm_i` are the entire first 64-byte HMAC-SHA-512 block of their HKDF outputs [RFC5869, §2.3]. Their inputs `Z` and `ss_i` are 32 bytes, the extract salt is fixed, and each expand key is a 64-byte PRK, so HMAC key padding does not identify two distinct PRKs. If different `(Z, pk_S)` or `(ss_i, pk_R)` pairs gave the same commitment, either the public-key hashes would collide, the fixed-salt extract outputs would collide, or distinct inner or outer SHA-512 inputs in the expand HMAC would hash alike. Each case gives a SHA-512 collision. Subject to SHA-512 collision resistance against the §2.2 adversary, this binds `cm` to one `(Z, pk_S)` and `rcm_i` to one `(ss_i, pk_R)`, even for adversarially chosen identities. The recipient commitment therefore rules out two receiver identities passing the same slot's commitment check; no GCM key-commitment property is needed for this step.
+- **Fixed signature and digest.** For fixed `vk_S` and `σ`, ML-DSA verification reconstructs `w₁′` without using the message, then checks a hash of `μ ‖ w₁′`, where `μ` hashes the verification key and context-formatted digest [FIPS204, Algorithm 8]. If the same `σ` verifies two different digests under the same context, either their `μ` values collide or the final challenge hashes collide. Collision resistance of these 64-byte SHAKE256 outputs against the §2.2 adversary therefore binds the fixed signature to its digest even when the signing key is disclosed.
+- **Signed opening.** Under SHA-512 collision resistance, `d` binds `cm`, the exact bytes of `R`, both lengths and the root (§5.4). The lengths determine the tree shape, so the root binds the bytes needed to reconstruct it (§5.3). The digest omits the signature. With `σ` and the manifest key `a` fixed, sealing the same lengths and signature with nonce `u96(0)` and associated data `cm` reproduces the same manifest. This fixes the entire signed opening (§B.2).
+- **Ciphertext uniformity assumption.** Generate an identity as in §4.1. Give the adversary the full public key `pk = ek ‖ vk`. With that same public information in both cases, assume the adversary cannot distinguish a fresh ML-KEM-1024 encapsulation to `ek` encoded exactly as in §5.2 from 1920 independent uniform bytes. The shared secret is withheld.
+- **Open question — Kemeleon ciphertext uniformity.** Can the argument in [GSV24, Lemma 2.15] establish the premise above for §5.2's exact preimage sampling, endpoint and serialization with the raw public key visible? The pinned draft describes the computational basis [Kemeleon, §6.1]. Theorem 2.13 of [GSV24] takes ciphertext uniformity as a premise. Its second reduction ignores the public key supplied with the encoding, as does §B.4 for the unrelated key. The stronger premise above suffices for that step. The statistical estimate below covers only the encoding of already uniform vectors.
+- **Concrete ciphertext pseudorandomness.** The uniform-vector hybrid also has a statistical encoding cost. For a uniform input vector, the §5.2 endpoint gives each residue modulo `q^256` either `floor(2^3072 / q^256)` or one more representatives. Its distance from uniform is therefore at most `q^256 / 2^3072 < 2^-76`, consistent with [Kemeleon, §4.1]. Five encodings per recipient contribute at most `5·r·2^-76` per frame, or `1.25·2^-64` at 1024 recipients. For AES-CTR, at most `2^29` segments of at most `2^16` blocks each give a permutation-to-function switching term below `2^-68` per frame. These are conservative hybrid losses, not attacks or a complete advantage bound; they accumulate across frames. At the stated maxima, this sketch does not substantiate a 128-bit concrete uniform-byte bound.
+
+**Receiver access.** Section B.4 adapts [GSV24, Theorem 2.13] to replace each encoded ciphertext and shared secret together. Restoring ordinary receiver processing also relies on the implicit rejection PRF assumption stated there.
 
 ## 6. Procedures
 
@@ -426,13 +418,17 @@ An operation MUST fail on invalid input or a read or write error. Partial output
 2. Obtain `P` from the application and compute the layout (§5.1). The padding policy is local to the sender.
 3. Derive the sender keys (§4.1). Generate `Z`, derive `cm, k, a`, construct the recipient region (§5.2) and hash it in wire order.
 4. Construct the encrypted body and compute its root (§5.3). Segments can be processed in parallel subject to the child hash dependencies.
-5. Sign and seal the manifest (§5.4). Return `cm ‖ manifest ‖ R ‖ C`. Discard partial output and all single-use key material on failure.
+5. Sign and seal the manifest (§5.4). Return `cm ‖ manifest ‖ R ‖ C`.
+
+On failure, report the error and discard staged output and all single-use key material. Treat any bytes already emitted, including bytes written to a pipe, as incomplete output.
 
 With known-length input and seekable output, reserve the prefix, write the recipient region and reserve space for nodes as the leaves are written. Fill the reserved positions as their contents become available. With a pipe as output, stage the encrypted message until the prefix is ready. With unknown-length input, determine the length first, for example by staging the input. Implementations MUST protect temporary plaintext as sensitive data and discard staging data after use.
 
 ### 6.2 Decrypt(recipient seeds, acceptable sender public keys, msg)
 
 Require a nonempty ordered list of receiver identities and a nonempty ordered list of well-formed acceptable sender keys. Derive receiver keys using §4.1. The input may be a pipe. One message occupies the entire supplied frame, ending at EOF for an unframed stream.
+
+**Reporting rejection.** If the receiver rejects a message before the sender's signature verifies, including when the signature check itself fails, it MUST wait until the end of the supplied frame to report the opaque rejection. On a stream, discard the remaining input up to the external frame boundary or, for an unframed stream, until EOF. The manifest's `P` does not determine that boundary. A receiver with the complete frame already available can report rejection immediately. Failures after successful signature verification may be reported as soon as detected.
 
 **Discovery.** Read `cm` and the sealed manifest. Starting at `PREFIX`, examine at most `MAX_BLOCKS` consecutive candidate slots. Only a complete `SLOT`-byte candidate can be tested. Accumulate short reads until the candidate is complete or the frame ends. A partial candidate at the frame boundary ends the scan without adding a match. Preserve any earlier match.
 
@@ -528,7 +524,7 @@ Including `pkh(pk)` in the context binds both `ek` and `vk`. Distinct context la
 
 ## 7. Randomness
 
-The operating system's RBG supplies fresh randomness for each seed, Argon2id salt, `Z`, slot assignment, ML-KEM encapsulation, Kemeleon encoding, header filler, body padding and ML-DSA `rnd` for message and detached signatures. Only public key self-signatures use deterministic signing (§4.2). Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
+The operating system's RBG supplies fresh randomness for each seed, Argon2id salt, `Z`, slot assignment, ML-KEM encapsulation, Kemeleon encoding, header filler, body padding and ML-DSA `rnd` for every signature. Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
 
 A sender MUST NOT reuse `Z`, encapsulation state or manifest encryption state, including after interrupted writes or retries. Each CTR keystream position is single-use for encryption (§5.3).
 
@@ -536,7 +532,7 @@ A sender MUST NOT reuse `Z`, encapsulation state or manifest encryption state, i
 
 The encrypted message suite is selected out of band. The message carries no version byte. The version-specific `Label` values separate the key schedules, tree hashes, signed transcript and signcryption context. Incompatible message formats MUST use distinct labels.
 
-Keys and self-signatures use version-independent `K` labels. Detached signatures retain the exact `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
+Key derivation uses version-independent `K` labels. Detached signatures retain the exact `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
 
 ## 9. References
 
@@ -558,12 +554,12 @@ Keys and self-signatures use version-independent `K` labels. Detached signatures
 - **[RFC9106]** A. Biryukov, D. Dinu, D. Khovratovich, S. Josefsson. *Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications*. RFC 9106, September 2021. https://www.rfc-editor.org/rfc/rfc9106
 - **[CNSA2]** NSA. *Announcing the Commercial National Security Algorithm Suite 2.0*. Cybersecurity Advisory PP-22-1338, Ver. 1.0, September 2022. https://media.defense.gov/2025/May/30/2003728741/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS.PDF
 - **[RFC9771]** *Properties of Authenticated Encryption with Associated Data (AEAD) Algorithms*. RFC 9771, 2025. https://www.rfc-editor.org/rfc/rfc9771.html
-- **[RFC9881]** *Internet X.509 Public Key Infrastructure — Algorithm Identifiers for the Module-Lattice-Based Digital Signature Algorithm (ML-DSA)*. RFC 9881, October 2025. https://www.rfc-editor.org/rfc/rfc9881.html#section-9
 - **[PQCFAQ]** NIST. *Post-Quantum Cryptography FAQs*, seed formats for FIPS 203 and FIPS 204. https://csrc.nist.gov/projects/post-quantum-cryptography/faqs
 
 ### Papers, reports and related specifications
 
 - **[Kemeleon]** F. Günther, D. Stebila and S. Veitch. [Kemeleon Encodings](https://www.ietf.org/archive/id/draft-irtf-cfrg-kemeleon-02.html). Internet-Draft, draft-irtf-cfrg-kemeleon-02, July 2026. This specification pins that revision.
+- **[GSV24]** F. Günther, D. Stebila and S. Veitch. *Obfuscated Key Exchange*. CCS 2024, [full version of 28 April 2026](https://opencryptology.org/2024/1086/versions/20260428T172000Z.pdf).
 - **[PURBs]** K. Nikitin et al. [Reducing Metadata Leakage from Encrypted Files and Communication with PURBs](https://petsymposium.org/popets/2019/popets-2019-0056.pdf). PoPETs 2019, §4.4.
 - **[Bao]** J. O’Connor. [Bao specification](https://github.com/oconnor663/bao/blob/master/docs/spec.md). Preorder encoding and verified streaming. Section 5.3 defines the tree shape, packing and hash functions for Actual Trash.
 - **[BBGS23]** M. Backendal, M. Bellare, F. Günther and M. Scarlata. *When Messages Are Keys: Is HMAC a Dual-PRF?* CRYPTO 2023, full version. https://eprint.iacr.org/2023/861
@@ -574,7 +570,7 @@ Keys and self-signatures use version-independent `K` labels. Detached signatures
 
 ## Appendix A. Test vectors
 
-The existing [key and detached signature fixtures](vectors/README.md) cover the unchanged operations in §§4, 6.3 and 6.4. The existing encryption and stream fixtures use different message labels and framing.
+The existing [fixtures](vectors/README.md) cover key generation (§4.1), stored keys (§4.3) and detached signatures (§§6.3–6.4). For §4.2, encode the raw `pk` in `vectors/keys.txt`. The fixture's `public` field uses a different encoding. The existing encryption and stream fixtures use different message labels and framing.
 
 **TK.** Add independent encrypted message vectors after review. Record the sender seed, recipient identities and slot assignment, `Z`, encapsulation inputs, Kemeleon encoding randomness, filler, body padding, signing randomness, `P` and `L`. Check intermediate keys, hash inputs, object offsets, ciphertext, manifest and complete message. Include empty and single-leaf trees, uneven trees, the header cap, the segment boundary adjustment, and rejection or incomplete results on truncated streams.
 
@@ -589,32 +585,238 @@ The following layout examples use one recipient. The two middle columns give the
 | 1048576 | 3145729 | 2097025 | 1048704 | 2 | 0 |
 | 1048576 | 4194304 | 2097152 | 2097152 | 2 | 1048448 |
 
-## Appendix B. Insider confidentiality
+## Appendix B. Confidentiality
 
-**Formal experiment.** TK. Include unequal plaintext lengths at the same transmitted length and specify the challenge restrictions for streaming and range queries.
+### B.1 Common setting
 
-**Security argument.** TK. Address observational equivalence of exclusion and ordinary rejection, including prior releases and when rejection becomes observable.
+The definitions in Appendices B–F assume the most permissive application access described in §2.2, subject to the receiver restriction in §B.2 for privacy comparisons only. The adversary can request fresh encryptions and detached signatures on chosen inputs under honestly generated keys. It can also request decryption, authentication or range reads on inputs of its choice, choosing both ordered key lists. It sees each result as the receiver releases it, including any metadata, partial plaintext and eventual rejection. It can choose its next input after seeing a result, even during a read.
+
+A receiver list names participants whose seeds the experiment holds or supplies seeds chosen by the adversary. Each entry uses the identity and decapsulation key derived together from that seed (§§4.1, 6.2). Selecting an honest receiver gives access to that operation only. It does not let the caller pair the receiver's decapsulation key with a different public identity. Recipient public keys for encryption and acceptable sender keys for verification may be any well-formed keys (§4.2), including keys with shared components.
+
+Let `Q` be a fixed positive integer bounding the total number of receiver requests over the entire interaction. Count each decryption, authentication or range request once when it starts, including streams that remain pending or end early.
+
+The adversary receives all public keys and retains its own key material (§2.1). The disclosures below concern keys generated by honest participants under §4.1. Those keys remain secret unless a definition specifies otherwise. Restrictions on disclosure apply throughout, including to key components shared across identities.
+
+### B.2 Privacy comparisons
+
+For each privacy target in Appendices B–E, the adversary chooses two valid alternatives with the same transmitted length `P`. It receives a fresh sample from one of them, chosen with equal probability. It can make requests before and after receiving the sample. The target is that it can do no better than guess which alternative was chosen, apart from a negligible advantage.
+
+**Signed opening.** The signed opening consists of the header `msg[0..h]` and the ciphertext needed to reconstruct the root (§5.3). That adds no bytes for an empty tree, the entire encrypted leaf for a single leaf, or the first 128 body bytes otherwise.
+
+**Receiver access.** Before choosing which alternative to sample, set `t` to the shorter of the two signed opening lengths. Use the same `t` for either choice. For ciphertext pseudorandomness (Appendix E), use the opening length of the proposed encryption for both alternatives.
+
+Exclude any receiver request whose frame starts with the first `t` bytes of the sample, even if later bytes change or are missing. Apply this rule to every key list and receiver operation, including pending streams and empty ranges. An excluded request yields only the usual opaque rejection. Process a frame normally if it ends before `t` bytes or differs within those bytes. This restriction applies only to privacy comparisons. It does not change §6.2.
+
+### B.3 Outsider and insider confidentiality
+
+Fix a sender identity generated from a fresh §4.1 seed. After seeing the public keys and making any initial requests (§B.1), the adversary chooses a nonempty set of protected receivers. This choice fixes the recipients for both alternatives and determines the disclosures.
+
+- **Outsider confidentiality.** The adversary receives no participant's secret key.
+- **Insider confidentiality.** The adversary receives every nonrecipient's seed, including the sender's if the sender is a nonrecipient. If the sender is a recipient, the adversary receives the sender's signing key while the sender's seed and decapsulation key remain secret.
+
+After these disclosures, the adversary chooses two plaintexts and a common transmitted length `P`. The plaintexts may differ in content and length as long as both fit `P` (§5.1). The sample is an encryption of one of them.
+
+### B.4 Confidentiality argument sketches
+
+**Insider.** The insider knows the sender's signing key, either through the seed or by direct disclosure when the sender is a recipient. We cannot rely on signature unforgeability. Consider each candidate plaintext separately. The aim is to reach the same distribution for both, while preserving the adversary's view of receiver operations. All assumptions below concern the adversary in §2.2.
+
+**HKDF assumptions.** For a hidden uniform 32-byte input, assume the 64-byte result of HKDF-Extract with empty salt is pseudorandom. The secret here is the HMAC message. The analysis of HMAC keyed through its message [BBGS23] motivates this assumption for a fixed salt and input length. For HKDF-Expand under a uniform secret key, assume ordinary HMAC-SHA-512 PRF security. Both assumptions concern quantum adversaries making adaptive classical queries (§2.2). The cited analysis alone does not establish the full schedule in this model.
+
+Replace the extract output once per secret, then replace the expand HMAC by a random function [RFC5869, §2]. The final counter byte separates the first and second blocks. Within each block the fixed widths and distinct labels separate the specified `info` strings. Thus distinct strings give independent uniform outputs in the comparison and repeated calls agree. This gives the following replacements.
+
+- **Key generation (§4.1).** For an identity whose seed remains secret, replace the two derivations together by independent uniform inputs to the two key generators. The reduction can then disclose the resulting signing key when required.
+- **Recipient and message keys (§5.2).** Replace all 96 bytes of `rcm_i ‖ w_i` together under a uniform `ss_i`, and all 128 bytes of `cm ‖ k ‖ a` together under a uniform `Z`, with the respective identities known. This lets the reduction publish either commitment while using the remaining bytes as independent keys in the comparison.
+- **Segment keys (§5.3).** Under a uniform `k`, replace the 32-byte keys for all segment indices used in the frame by independent uniform keys.
+
+**GCM under an independent key.** For each wrap or manifest comparison below, the key is uniform and used for at most one seal. Replace AES-256 under that key by a random permutation and then a random function, charging the AES distinguishing advantage and the permutation switching cost. With the 96-bit zero nonce, the GHASH key, tag mask and payload masks use distinct AES inputs starting at counters 0, 1 and 2 respectively [SP800-38D, Algorithms 4–5]. Independent payload masks give uniform ciphertext even for known plaintext. The independent tag mask makes the full tag uniform given that ciphertext and the associated data.
+
+For a single fresh verification attempt after one seal, the tag mask cancels in the tag difference. At the fixed field lengths, changing the associated data or ciphertext gives a nonzero polynomial equation in the hidden uniform GHASH key of degree at most the number of GHASH blocks, including the length block [SP800-38D, §6.4]. Counting padded associated data, padded ciphertext and one length block gives single-attempt bounds of `(8 + 2 + 1)·2^-128 = 11·2^-128` for a wrap and `(4 + 291 + 1)·2^-128 = 296·2^-128` for a manifest in the random function comparison. Changing only the tag fails. With no prior seal the probability is `2^-128`. Include the AES and switching costs when using these bounds for GCM.
+
+**Key hiding and receiver simulation.** Write `cm*` and `a*` for the sample's public commitment and manifest key. Compare the receiver in §B.2 with a simulator that rejects every frame carrying `cm*` and runs §6.2 normally for any other commitment. The exclusion in §B.2 still covers only frames matching the first `t` bytes. We will bound the cost of this change while hiding the sample keys.
+
+In the simulated execution, privately record each complete sealed manifest submitted with `cm*` that differs from the sample's sealed manifest. Include requests that stop immediately after that field. Let `Bad` mean that any recorded manifest opens under `a*` with nonce `u96(0)` and associated data `cm*`. This test needs only the submitted bytes and the manifest key. It can be evaluated after the interaction and never affects the answers.
+
+Run both executions with the same randomness up to their first observable difference. A permitted request carrying `cm*` would have to pass signature verification to release any authenticated result.
+
+- Except with a SHA-512 collision, message binding (§5.5) makes a successful commitment check select the original `(Z, pk_S)` and hence `a*`, regardless of the selected slot.
+- If a different sealed manifest opens, the simulator has already recorded it by the time of that first difference. This implies `Bad`. We have yet to bound its probability.
+- The original sealed manifest fixes both lengths and the signature. Except with the SHAKE256 and SHA-512 collisions described in §5.5, verification then fixes the recipient region and root object byte for byte. This reproduces the entire signed opening, so §B.2 excludes the request.
+
+Subject to these properties and the stream handling below, the probability of a first difference is bounded by the probability of `Bad` in the simulated execution. This also covers metadata released before any plaintext and successful empty ranges.
+
+**When rejection is observable.** Under §6.2, if the signature never verifies, the receiver reports rejection only at the end of the supplied frame (EOF for an unframed stream). The comparison follows the same rule for excluded requests (§B.2) and the simulator follows it for every request carrying `cm*`. If the adversary pauses the stream before frame end, neither execution has returned a result. At frame end both return the same opaque rejection.
+
+Keep the state of each pending request across the sample choice. A stream still supplying its commitment can be classified when those bytes arrive. Charge any commitment already supplied that equals the fresh `cm*` to the probability of predicting or repeating that commitment. For other commitments, preserve the ordered search, every release and any later failure, including when the adversary interleaves operations.
+
+**Replacing the sample.** Keep using the simulator. Through step 1 and the key derivation in step 2, track both the adversary's guess and the private test for `Bad`.
+
+1. **Hide the recipient slots.** One protected recipient at a time, jointly replace `(ec_i, ss_i)` with independent uniform strings of 1920 and 32 bytes. Use the HKDF comparison above to replace `rcm_i ‖ w_i` with independent random values. Replace the GCM seal of `Z`, including its tag, by random bytes. The receiver argument below explains how to restore ordinary decapsulation after each slot. Once all occupied slots look like filler, the entire recipient region is uniform in this comparison.
+2. **Hide the message keys.** With every copy of `Z` hidden, use the message key argument above to replace `cm ‖ k ‖ a` by independent random values. Keep the genuine GCM seal under the resulting `a*` until the integrity argument below is complete. Then drop the private test and replace the sealed manifest with random bytes. Both seal replacements use the GCM comparison above.
+3. **Hide the body.** Replace the segment keys by independent keys using pseudorandomness of the indexed derivation. Under the AES pseudorandom permutation assumption, switch to random permutations and then to random functions, accounting for the switching cost per segment. Distinct counter inputs now give independent random blocks. Follow the construction order in §5.3. Each leaf uses fresh keystream bytes. Once both child ciphertexts are fixed, their hashes are fixed too, and the parent encrypts that pair with still unused bytes. Thus the entire body is uniform in this comparison, including the single-leaf case. An empty body contributes no bytes.
+
+**Adaptive receiver selection in step 1.** Order the `N` eligible honest receivers by key generation, including the sender if eligible. Compare successive experiments that replace the slots of selected recipients in that order. Both endpoints of each slot comparison use §4.1 for every honest identity. Every disclosed seed must reproduce its public key.
+
+At each index, the reduction embeds the target key at generation and generates the other honest identities normally. It handles requests from the start. If the adversary omits the target, the two endpoints agree on those runs. The reduction can therefore return zero before any seed disclosure. On the remaining runs the target's seed stays secret, and the reduction can supply every required nonrecipient seed and the sender's signing key, even when the sender is the target.
+
+For this index alone, separate the target's keys at generation, replace its slot as below and reverse key separation after restoring ordinary decapsulation. Use the same rule for omitted targets throughout these comparisons. This bounds the change in each test (the adversary's guess or the indicator of `Bad`) without conditioning on selection. For each test and each plaintext, sum over all `N` indices, counting both directions of key separation per index.
+
+**Joint replacement in step 1.** Adapt the proof of [GSV24, Theorem 2.13] to the receiver in §6.2. Use the identity encoding for the encapsulation key and the randomized ciphertext encoding in §5.2. Both succeed on the first attempt. The theorem combines the underlying KEM's strong pseudorandomness under chosen-ciphertext attack (SPR-CCA) with ciphertext uniformity. Here we assume ML-KEM-1024 SPR-CCA security with the paper's uniform-encapsulation simulator. We separately assume ciphertext uniformity for our exact encoding with the full public key visible (§5.5). Both premises must hold against the §2.2 adversary.
+
+Let `c*` be the decoded ciphertext for the slot being replaced and `K*` the supplied shared secret. For the target encapsulation key, use `K*` whenever a candidate decodes to `c*`, regardless of its encoding or position. Keep the original wire bytes for hashing. This rule applies throughout the interaction, including requests before the sample is released. Preserve the order of candidate, receiver and sender checks.
+
+- In the underlying SPR-CCA comparison, encode the supplied ciphertext and refer only *other* decoded ciphertexts for the target key to the decapsulation oracle. In the real branch the rule above agrees with decapsulation up to correctness error. In the simulated branch `K*` is independent and the supplied ciphertext comes from encapsulation under a fresh, unrelated key.
+- That independence lets the ciphertext-uniformity reduction generate the target receiver's own key pair. It can answer all other decapsulations itself while replacing the unrelated key's encoded ciphertext by uniform bytes. In both branches it decodes the supplied encoding to obtain `c*` and retains the same rule for that value.
+
+**Removing the special case.** The uniform branch still uses `K*` for `c*`. First remove its connection to the published slot. Use the same replacement of `rcm_i ‖ w_i` for the sample and every matching candidate for that identity. Apart from the commitment prediction event above, requests reaching discovery have different wrap associated data from the sample. Skip unwraps under this independent key and continue the ordered search. The first change in an answer requires a successful skipped unwrap. The sample wrap can now be replaced by random bytes.
+
+Resume checks for that pair with a fresh independent shared secret, fixed across requests. This changes the view only up to the recipient derivation and unwrap integrity terms again, since no seal under the fresh key was published. It remains to show that this independent secret can stand in for ordinary decapsulation of `c*`.
+
+For each of these two changes, record the skipped attempts in the simulation that always skips them. Count each candidate separately, including those processed before the sample and on pending streams. For the target identity, at most `MAX_BLOCKS` candidates per request can reach the check (§6.2). A uniform guess among `Q·MAX_BLOCKS` positions therefore bounds the cost of each change by that factor times the single-attempt integrity bound, with one seal for the first change and none for the second. An unused position counts as failure. This cost applies per slot comparison wherever step 1 is used.
+
+**Implicit rejection.** After the §4.1 replacement, the receiver's 32-byte rejection value `z` is uniform and independent of its other key material. Assume that `F_z(c) = SHAKE256(z ‖ c, 256)` on 1568-byte ciphertexts is a pseudorandom function against quantum adversaries making adaptive classical queries. The output length here is in bits [FIPS203, Eq. 4.4]. See also the separate implicit rejection PRF term in [*Formally Verifying Kyber*, Theorem 6](https://eprint.iacr.org/2024/843.pdf#page=20).
+
+Except when `c*` passes the re-encryption check, ordinary decapsulation returns `F_z(c*)` [FIPS203, Algorithm 18]. Replace `F_z` on all other inputs by a random function. Its independent value at `c*` can be the fresh shared secret above, with the same answer on every repetition. Restoring `F_z` on the whole domain gives ordinary decapsulation. Account for both PRF replacements per recipient.
+
+To bound the exception, fix the target encapsulation key. Re-encryption is determined by a 32-byte message, so at most `2^256` ciphertexts can pass [FIPS203, Algorithms 17–18]. For a uniform 384-byte block the probability of any one residue modulo `q^256` is at most `2/q^256`. Each 11-bit compressed coefficient has at most two preimages [FIPS203, Eq. 4.7]. Thus even considering only the first vector, the probability of matching any of those ciphertexts is at most `2^256 · 2^256 · 2/q^256 = 2·(4/q)^256`, with `q = 3329`. This uses independence of the uniform encoding from the target key.
+
+**Bounding `Bad` at step 2.** The reductions for step 1 choose `Z` and derive `a*` themselves. A separate reduction for the message derivation instead receives the entire real or random `cm* ‖ k ‖ a*` for a hidden random `Z`. All published wraps are already random and ordinary decapsulation has been restored, so this reduction can construct the sample and run the simulated receiver without `Z`. Both kinds of reduction can run the private test for `Bad`. A change in its probability contributes at most the corresponding replacement costs, just as a change in the adversary's guess would.
+
+Now `a*` is independent of the other keys and the simulator never needs it to answer requests. An integrity reduction can obtain the sample's one genuine seal, run the interaction and submit one of the recorded manifests for verification. Each request contributes at most one record, so there are at most `Q` records (§B.1). Choosing a uniform index among `Q` positions succeeds with probability at least `Pr[Bad] / Q` in this comparison. An unused position counts as failure.
+
+The cost of changing the receiver is therefore bounded by `Q` times the single-attempt GCM integrity bound, the cost of carrying the private test through the replacements, and the terms for hash collisions and predicting or repeating `cm*`.
+
+**Conclusion.** After step 1 the receiver needs no record of the occupied slots. After steps 2 and 3 the entire sample consists of `P` independent uniform bytes, even when the two plaintext lengths imply different slot capacities and body offsets. Both alternatives use the same cutoff. Given the same observations so far, the next adaptive request therefore has the same distribution too. For each candidate, include both the cost of changing the receiver and the cost of replacing the sample. Count the shared steps in each bound. The conclusion is conditional on the assumptions above. Section 5.5 quantifies some of the losses.
+
+**Outsider.** An insider can run any outsider using the same public keys and operations, withholding the extra seeds and signing key from it. The two plaintexts, transmitted length and receiver restriction are unchanged. The outsider's advantage therefore cannot exceed the insider's.
 
 ## Appendix C. Recipient privacy
 
-**Formal experiments.** TK. Cover recipient identities and counts for both outsiders and colluding recipients.
+Fix an honest sender and a plaintext. After seeing the public keys and making any initial requests, the adversary chooses two nonempty recipient sets `A` and `B` that fit the same transmitted length `P` (§B.2). Let `I = A ∩ B`. The sample is an encryption to either `A` or `B`. Equal sizes isolate identity privacy. Allowing different sizes also covers count privacy. Both comparisons reveal the slot capacity implied by `L` and `P`.
 
-**Security arguments.** TK.
+- **Outsider.** Every receiver in either set is protected. The adversary belongs to neither set.
+- **Co-recipients.** The adversary controls one or more recipients in `I`. They may choose their own keys, pool their secrets and see the plaintext, sender, their own slot positions and `Z, k, a`. Every receiver whose membership differs is protected.
+
+### C.1 Key separation and receiver simulation
+
+**Common key hybrid.** Apply §B.4's key separation argument at key generation, before the adversary chooses `A` and `B`. Include the fixed sender and every honestly generated identity eligible to be a protected receiver, even those eventually in neither set. Their seeds remain secret in this comparison. Replace the §4.1 outputs once per distinct identity and keep the resulting keys fixed throughout. Use the same hybrid on both sides and leave adversary-generated keys unchanged.
+
+**Signing oracle.** Assume strong unforgeability of hedged ML-DSA-87 against the §2.2 adversary. The reduction generates the sender's ML-KEM key pair independently of the supplied ML-DSA verification key. It obtains signcryption and detached signatures from the same hedged signing oracle under `Label("signcryption")` (§5.4) and `DETACHED ‖ pkh(pk)` (§6.3), respectively.
+
+**Receiver simulation.** For each alternative, change the receiver to reject every request carrying the sample's `cm`. Process other commitments normally. Use §B.4's handling of pending streams, commitment prediction and rejection at frame end. Here co-recipients know `a` and can seal manifests themselves, so the justification for rejection must come from the sender's signature.
+
+By message binding (§5.5), the sample's `cm` fixes `Z` and the sender identity. The original signature fixes the digest, recipient region, lengths and root object. With the same keys, nonce and associated data, sealing the same lengths and signature reproduces the original manifest. The entire signed opening then matches, so §B.2 excludes the request.
+
+Any other successful verification with that commitment requires a binding failure or a new valid signature. This uses strong unforgeability under the honest sender's key, including for a second signature on the same digest. Other encryptions use fresh `Z`, and detached signatures use a separate context. Account for commitment repeats and binding failures separately.
+
+### C.2 Removing one recipient
+
+Keep the key hybrid and simulated receiver from §C.1. Order the eligible receivers by key generation. On each side, consider them in that order and replace a slot with independent uniform filler only if its receiver belongs to that side's set outside `I`.
+
+For each index, compare the experiments immediately before and after its slot replacement. They coincide whenever the chosen sets skip that index. The reduction embeds the target key at generation and handles requests from the start as in §B.4. Once the sets are known, it returns zero if the index is skipped and otherwise continues the comparison. This bounds the difference without conditioning on the adversary's choice.
+
+Apply step 1 of §B.4, including its handling of requests with other commitments and the return to ordinary decapsulation. This uses the same SPR-CCA, ciphertext uniformity, implicit rejection PRF, recipient derivation and AES assumptions, including the wrap verification costs in §B.4. The wrap replacement must hold for known plaintext `Z`.
+
+Compute the signature and sealed manifest from the resulting `R` in each comparison. Fixed `L` and `P` leave the layout unchanged (§5.1). With `r` recipients before removal, each placement of the remaining `r−1` recipients has exactly `s−r+1` extensions to the original set, one per free slot. The remaining placement is therefore uniform. Conditioning on the colluding recipients' positions leaves the others uniformly assigned among the remaining slots.
+
+### C.3 Reduction to the intersection
+
+Remove the recipients in `A ∖ I` on one side and `B ∖ I` on the other. Within the common key hybrid of §C.1, both sides now have exactly the same joint distribution of public keys, frames and simulated receiver responses. For nonempty `I`, the frame has the distribution of a fresh encryption to `I` under those keys at the original `P`. If `I` is empty, the entire recipient region is uniform filler. This intermediate distribution need not be a valid encryption under §6.1.
+
+On each side, count key separation once per distinct identity in §C.1 and the receiver change once. For any chosen sets, exactly `|A △ B|` slots are removed across both sides. For adaptive selection, sum the single-recipient bounds over all eligible indices on each side. With `N` eligible receivers and a common per-index bound `ε`, this costs at most `2N·ε` across both sides. The argument covers both privacy targets, with no controlled common recipients in the outsider case.
 
 ## Appendix D. Sender anonymity
 
-**Formal experiment.** TK.
+Fix the plaintext. After seeing the public keys and making any initial requests (§B.1), the adversary chooses two honestly generated sender identities, a nonempty set of protected receivers and a valid transmitted length `P`. It receives both signing keys. Either or both senders may be recipients. Their seeds and decapsulation keys remain secret. Both alternatives use the chosen receivers and `P`. Only the sender differs.
 
-**Security argument.** TK.
+**Argument sketch.** The choice of sender affects the frame through the public key hash in §5.2 and the signature in §5.4. Compare each candidate to the same experiment by applying §B.4 through step 2. The common plaintext and transmitted length `P` give both candidates the same layout and exclusion cutoff (§B.2).
+
+No seeds are disclosed here. As in §C.1, separate the keys of every eligible honest receiver at generation, before the adversary chooses the senders or receivers. Keep these keys fixed in both comparisons. The reduction knows the signing keys of all eligible receivers and generates the other honest identities normally, so it can disclose both chosen signing keys even when both senders are recipients.
+
+Use §B.4's receiver simulation for each candidate. Reject requests carrying the sample's `cm` at frame end and preserve the handling of pending streams and other commitments. Message binding fixes the selected sender identity even if a request lists both senders. With the original manifest, a verifying request reproduces the excluded signed opening (§5.5). For a different manifest, carry the private test for `Bad` through the slot and message key replacements as in §B.4. This argument requires no signature unforgeability.
+
+Apply step 1 in generation order as in §C.2. For each index, return zero in the reduction if the adversary omits that receiver. Otherwise replace its slot. Sum the bounds over all eligible receivers for both the adversary's guess and the private test for `Bad`. The common key hybrid lets us count key separation just once per eligible identity on each side.
+
+After step 1 hides every copy of `Z`, apply step 2 with `Label("message") ‖ pkh(pk_S)` as the public HKDF `info`. The replacement values for `cm ‖ k ‖ a` are uniform and independent of the selected sender. Bound `Bad` under the independent manifest key before replacing the sealed manifest by uniform bytes. This last replacement hides the signature even given both signing keys.
+
+The body can remain unchanged. It encrypts the same plaintext under an independent `k` with the same padding distribution (§5.3). Thus the frame, disclosed keys and simulated receiver responses have the same joint distribution for both candidates. Sum the key separation, receiver simulation and sample replacement costs through step 2 on each side, including the costs of tracking `Bad` as in §B.4. Step 3 and its CTR switching term are unnecessary here.
 
 ## Appendix E. Ciphertext pseudorandomness
 
-**Formal experiment.** TK.
+After seeing the public keys and making any initial requests (§B.1), the adversary chooses an honest sender, a nonempty set of protected receivers, a plaintext and a valid `P`. Compare a fresh encryption with `P` independent uniform bytes. The comparison covers the entire frame, including all slots, filler and padding. For either sample, apply the receiver restriction in §B.2 using the layout of the proposed encryption.
 
-**Security argument.** TK.
+**Argument sketch.** Apply §B.4 to the proposed encryption through all three steps. Use its adaptive receiver selection argument for both the adversary's guess and the private test for `Bad`. At each eligible index the reduction knows every honest sender's signing key, so it can sign for the chosen sender even when that sender is the target receiver. Count the receiver change and sample replacement costs for this one encryption, including the losses in §5.5.
+
+**Restoring the receiver.** The sample is now uniform, but the simulator still rejects every request carrying its first 64 bytes `cm*`. Restore §6.2 subject to §B.2. Excluded requests still yield opaque rejection at frame end. For any other request carrying `cm*`, the first observable difference requires discovery to find a pair `(Z′, pk′)` whose §5.2 derivation starts with `cm*`. Otherwise §6.2 reports the same rejection at frame end. Preserve pending streams as in §B.4. At most `Q` requests have supplied a complete commitment before the sample (§B.1). Since `cm*` is uniform and independent of those commitments, the probability that any equals it is at most `Q·2^-512`.
+
+To bound the probability of a match, use §B.4's HKDF comparison for the message keys. The HKDF distinguisher receives a real or random `cm* ‖ k* ‖ a*` for the chosen sender without learning `Z`. It uses only `cm*` in the sample and fills the remaining `P − 64` bytes independently at random. Run the simulated receiver and privately perform discovery on every request carrying `cm*`, without waiting to classify it under §B.2. Counting matches even on excluded requests only increases the bound. At the first match, compare the derived `k′ ‖ a′` with the withheld `k* ‖ a*`. Return one if they differ and zero if they agree or no match occurs.
+
+- For the real branch, a separate binding reduction samples a uniform 32-byte `Z` itself and derives `cm* ‖ k* ‖ a*` for the chosen sender under §5.2. It runs the same test with exactly the real branch's distribution. If the test returns one, it outputs `(Z, pk_S)` and the first match `(Z′, pk′)`. Both yield `cm*`, and the different suffixes imply distinct input pairs. Message binding (§5.5) therefore bounds the probability of returning one, even for adversarial choices of acceptable sender keys.
+- With a random derivation, the sample has exactly the uniform distribution above. The first match is independent of the withheld 64 bytes, so given a match the suffixes agree with probability `2^-512`.
+
+The HKDF distinguishing advantage bounds the change in the probability of returning one between these branches. Thus restoring the receiver adds at most the message derivation distinguishing advantage, the binding failure probability and `(Q + 1)·2^-512` for prior commitments and accidental suffix equality. The resulting experiment uses the ordinary receiver with exactly the same exclusion cutoff as the encryption experiment.
 
 ## Appendix F. Authenticity, binding and consistency
 
-**Formal experiments.** TK. Cover complete messages, incremental authentication, range reads, key binding and agreement among receivers.
+### F.1 Outsider and insider authenticity
 
-**Security arguments.** TK.
+After seeing the public keys and making any initial requests (§B.1), the adversary selects one honest sender. It then receives the disclosures below and may continue making requests. There is no privacy exclusion on receiver requests. Count all acceptances under the selected sender, including those before selection. In §F.2 count every release on the same basis. Evaluate each event against the sender's records at that instant, even for an operation spanning selection.
+
+The adversary succeeds if a receiver completes decryption or authentication under the selected sender's identity and that sender had not already produced the exact accepted frame for a recipient set including the selected receiver. This is strong unforgeability. A frame the sender never produced counts as a forgery even if the sender previously encrypted the same plaintext. An exact replay to an intended receiver is allowed.
+
+- **Outsider authenticity.** The adversary receives no participant's secret key.
+- **Insider authenticity.** The adversary receives every participant's seed except the sender's, as well as the sender's decapsulation key. The sender's seed and signing key remain secret even when the sender is a recipient.
+
+**Insider argument.** For each eligible honest sender `S`, bound the joint probability that the adversary selects `S` and succeeds. The reduction targets `S` at key generation and handles requests from the start. It can stop at the first violation for `S` even before selection. Counting that event regardless of the eventual choice upper-bounds its contribution and lets the reduction report a forgery immediately. If another sender is selected before any such violation, the reduction returns zero before disclosing any secrets.
+
+Apply §B.4's HKDF comparison for key generation to the hidden seed of `S` before publishing any keys. Replace both §4.1 derivations together by independent uniform inputs to ML-KEM and ML-DSA key generation. The reduction can now generate the KEM key pair of `S` independently of the supplied verification key. It generates all other honest identities normally and can run every receiver operation, including those with `S` as a receiver. When the adversary selects `S`, the reduction discloses `dk_S` and every other honest participant's seed.
+
+**Signature.** Use the hedged ML-DSA-87 signing oracle and strong unforgeability assumption of §C.1. For every encryption by `S`, including those before sender selection, record the digest, signature, frame, `Z`, slot assignment and encapsulated shared secrets. At complete acceptance under the target sender, the receiver has verified `(d, σ)` in the signcryption context. If the pair is absent from the sender's records, the reduction has a strong forgery, including when only the signature is new. Detached signatures use a distinct context. If the pair is present, use a single matching record for all remaining checks.
+
+**Exact frame.** By §5.5, the digest binds `cm`, both lengths, the recipient region and the root. The commitment binds the recovered `Z` and sender identity, fixing `k` and `a`. Under the same key, nonce and associated data, the only GCM ciphertext and tag that open to the recorded lengths and signature are those produced by sealing them [SP800-38D, Algorithms 4–5]. This fixes the signed opening even for an insider who knows `a`.
+
+The lengths fix the tree shape and all offsets. Starting at the root, equal expected hashes force equal ciphertext bytes at each verified object except for a SHA-512 collision. Equal internal nodes decrypt under the same segment keys at the same offsets and therefore supply the same child hashes. Complete acceptance checks every leaf, including padding, and the exact frame boundary. This covers empty and single-leaf trees and authentication without leaf decryption (§6.2.1).
+
+**Selected receiver.** The selected slot lies among the first `s` slots (§6.2). For an assigned slot, both the sender's recorded inputs and the receiver's inputs to the recipient derivation yield the same `rcm_i`. By §5.5 this commitment binds the shared secret and the complete recipient identity, even when identities share a key component. The selected receiver was therefore an intended recipient.
+
+**Unused slots.** Filler has no assigned receiver. Bound the probability of matching its random commitment field by adapting Appendix E's test to the recipient derivation (§5.2). Number unused slots in the sender's encryptions in order of production and fix one index. For a fixed honest public key, obtain a real or random `rcm ‖ w` under a hidden uniform shared secret. Use only `rcm` for that slot's 64-byte commitment field, sample the rest of the filler independently and sign the resulting frame normally. At the first match on that slot, return one if the derived wrapping key differs from the withheld `w`. Return zero otherwise, including if the index is never reached or no match occurs.
+
+- In the real branch a separate reduction samples the shared secret itself. Different wrapping keys exhibit distinct input pairs with the same recipient commitment (§5.5).
+- In the random branch the filler has its ordinary distribution. The first match is independent of `w`, so the keys agree given a match with probability `2^-256`.
+
+Sum the recipient derivation distinguishing advantage, commitment binding term and `2^-256` over all possible unused slot indices across the sender's encryptions. Outside these events and the failures above, acceptance reproduces an earlier frame for the selected receiver.
+
+**Selection loss.** Let `ε_S` bound the probability of a violation in the reduction for `S`, including key separation, strong unforgeability, binding, collisions and unused slots. Summing over the disjoint choices of sender bounds insider success by `Σ_S ε_S`. With `N` eligible senders and a common bound `ε`, this is at most `N·ε`.
+
+**Outsider argument.** An insider can run an outsider, select the same sender when the outsider does and withhold the extra seeds and `dk_S`. The public keys, available operations and acceptance condition are unchanged. The insider bound already accounts for adaptive sender selection and applies directly to the outsider.
+
+### F.2 Incremental authenticity
+
+Apply both authenticity targets at every release. All metadata and plaintext authenticated so far in one operation must agree with a single earlier encryption by the claimed sender to the selected receiver. Match the signed opening (§B.2), identities, slot position, lengths and every released byte at its claimed plaintext offset. This includes metadata released before the first plaintext byte and successful empty ranges.
+
+A later rejection or an early stop leaves those obligations intact. A range read makes no claim about unread subtrees. Only complete acceptance requires the entire frame to match.
+
+**Argument sketch.** Run the insider reduction of §F.1 and check each release as it occurs, starting with the initial requests. Keep the same record across sender selection for any operation already in progress. By the first release, §6.2 has verified the signature over the reconstructed digest. If the sender's records at that instant contain no matching `(d, σ)`, the reduction has a strong forgery. Otherwise fix one matching record for the rest of this operation, even as other requests add records.
+
+**Opening and metadata.** The signed opening and selected receiver arguments in §F.1 need only the bytes already checked. Outside the binding, collision and unused slot events, the opening matches the record exactly and the sender assigned the selected slot to the selected receiver. This fixes both identities, the slot position, `P`, `L`, the root and `k`. It covers a metadata-only release. An empty range also checks the frame length and the requested offset against the authenticated lengths (§6.2.2).
+
+**Plaintext.** Follow the path from the signed root to each leaf used for a release. At the first object differing from the record, the expected hash still agrees with the record, so successful verification gives a SHA-512 collision. Otherwise each verified internal node decrypts at the same segment offset under the same key and supplies the recorded child hashes. This applies equally to the sequential stack and to range paths, including cached hashes and reverified reads.
+
+The receiver verifies the entire leaf and decrypts from that same buffer. The authenticated layout fixes the keystream position and plaintext offset of every released byte (§§5.3, 6.2.2). Thus each release extends agreement with the same record, regardless of how the remaining input is chosen or whether it arrives. The reduction can stop at the first inconsistent release. The sender selection loss and outsider argument carry over from §F.1.
+
+### F.3 Binding and consistency
+
+These targets allow a malicious sender and adversarially chosen well-formed keys, including keys with shared components.
+
+- **Recipient binding.** Given the same slot bytes and `cm`, it should be infeasible to exhibit two distinct receiver identities that both pass the recipient commitment and unwrap checks (§6.2).
+- **Message binding.** It should be infeasible to exhibit two different pairs `(Z, pk_S)` that yield the same `cm` (§5.2).
+- **Multi-recipient consistency.** Any two complete acceptances of the same frame under §6.2 or §6.2.1 should agree on the sender identity, `Z` and underlying plaintext, even with different receiver and acceptable sender lists. For authentication alone, compare the plaintext that decryption would yield. The receiver can still skip leaf decryption. The selected receivers may differ. Other receivers may reject.
+
+**Argument sketches.** Both commitments use the full first block of HKDF-Expand (§5.2). Under SHA-512 collision resistance against the §2.2 adversary, §5.5 binds each commitment to its 32-byte input secret and the complete public key for that derivation. This applies even when the sender chooses the inputs.
+
+**Recipient binding.** Two successful openings of the same slot must reproduce its `rcm_i`. By §5.5 the two decapsulation results must agree, as must both components of the receiver identity `ek ‖ vk`. The wrapping key `w_i` is then fixed. With the same `cm ‖ rcm_i`, nonce and wrapped bytes, both successful unwraps return the same `Z`.
+
+**Message binding.** Two distinct pairs `(Z, pk_S)` giving the same `cm` would yield a SHA-512 collision in `pkh`, HKDF-Extract or the first expand block (§5.5). Thus a successful commitment check fixes both the sender identity and `Z`, and hence the remaining outputs `k` and `a`.
+
+**Multi-recipient consistency.** Two receivers may select different slots, but both must reproduce the same frame's `cm`. Message binding therefore gives them the same sender identity, `Z`, `k` and `a`. Opening the same manifest under `a` with the same nonce and associated data gives identical lengths. These fix the body offset, tree shape and leaf boundaries (§§5.1–5.3).
+
+Both receivers consequently use the same segment keys and keystream positions on identical ciphertext bytes. Taking the first `L` bytes of the concatenated decrypted leaves gives the same plaintext, including when `L = 0`. This also fixes the plaintext for a receiver that skips leaf decryption (§6.2.1). The argument requires neither an honest sender nor signature unforgeability.
