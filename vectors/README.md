@@ -84,6 +84,11 @@ filled with 01 and 02 respectively. A dash denotes a filler slot.
   bytes of selected 1 MiB segments. The last bytes of node segment 0 and
   first bytes of segment 1 exercise the transition at node 8192 without
   constructing a multi-gigabyte message.
+- `discovery.bin` holds three compact benchmark fixtures for empty messages
+  with 1,024 slots. Each record contains the 4,725-byte prefix followed by
+  A's 2,032-byte slot. The zero-based slot indices are 0, 511 and 1,023.
+  The benchmark regenerates the other slots with the same SHAKE256 inputs
+  as the generator before timing authentication.
 
 ## Rejection and partial results
 

@@ -204,11 +204,23 @@ byte encodings, cryptographic operations, and rejection cases. The suite
 also exercises corrupted messages, segment boundaries, short reads,
 interrupted I/O, and random access.
 
-`cargo bench --locked --bench protocol` measures latency, throughput, and
-peak resident memory with one and four Rayon workers. It covers payloads
-from 1 KiB to 64 MiB, encryption for up to 1,024 recipients, and key
-unlocking. It requires `/usr/bin/time` on macOS or GNU time on Linux and
-about 128 MiB of temporary space.
+`cargo bench --locked --bench protocol` reports first-call latency, warm
+mean latency, throughput and peak resident memory. It requires
+`/usr/bin/time` on macOS or GNU time on Linux and about 128 MiB of
+temporary space.
+
+- The public API measurements cover key unlocking, signing, verification,
+  encryption, decryption and authentication. Payloads range from 1 KiB to
+  64 MiB. Encryption scales up to 1,024 recipients.
+- Discovery authenticates empty in-memory frames with 1,024 slots and one
+  receiver key. The match is in slot 1, 512 or 1,024, or absent.
+- The 4 KiB reads use an open reader on a 64 MiB file. Each read either
+  changes leaves or stays in the cached leaf. The OS file cache stays warm.
+- Single operations time Kemeleon and ML-KEM separately. The `encap+encode`
+  and `decode+decap` rows run independent batches with one and four Rayon
+  workers. These experiments exclude the rest of the protocol. The worker
+  count sets the Rayon pool size. Currently only detached signatures use
+  Rayon in the library.
 
 ## License and contributions
 

@@ -342,6 +342,19 @@ def generate(output):
         return seed, pk, kem
 
     a, b = recipient(1), recipient(2)
+    # Keep only the prefix and real slot. The benchmark regenerates the filler.
+    discovery = bytearray()
+    for i in (0, 511, 1023):
+        slots = [None] * 1024
+        slots[i] = a
+        _, _, frame = encrypt(f"slot-{i}", b"", public, private, slots, 0)
+        start = 4725 + i * 2032
+        discovery.extend(frame[:4725] + frame[start:start + 2032])
+    if output:
+        (output / "discovery.bin").write_bytes(discovery)
+    elif (Path(__file__).parent / "discovery.bin").read_bytes() != discovery:
+        raise SystemExit("discovery.bin differs from the reference")
+
     # Fixed assignments exercise filler before, between and after real slots.
     for n, slots, pad in [
         (0, [a], 0),

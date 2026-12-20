@@ -166,11 +166,10 @@ pub(crate) fn decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::ENCRYPTION;
 
     #[test]
     fn reference_ciphertexts() {
-        for v in ENCRYPTION {
+        for v in crate::vectors::ENCRYPTION {
             for i in v.assigned_slots() {
                 let ct = v.bytes(&format!("ct_{i}"));
                 let expected = v.bytes_at("header", 4725 + usize::from(i) * 2032);

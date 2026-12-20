@@ -5,16 +5,28 @@ use std::{
     env,
     fs::{self, File},
     hint::black_box,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, SeekFrom},
     path::Path,
     process::Command,
     time::{Duration, Instant},
 };
 
-use actual_trash::{Argon2Params, Passphrase, PublicKey, SecretKey, decrypt, encrypt, verify};
+use actual_trash::{
+    Argon2Params, Error, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey, authenticate, decrypt,
+    decrypt_reader, encrypt, verify,
+};
+use rayon::prelude::*;
+use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
+
+// Compile the private codec directly without expanding the library API.
+#[allow(unused_imports)]
+#[path = "../src/kemeleon.rs"]
+mod kemeleon;
 
 const MIB: u64 = 1 << 20;
 const SEED: [u8; 32] = [42; 32];
+const RANGE: usize = 4096;
+const LARGE: u64 = 64 * MIB;
 
 fn body(n: u64) -> impl Read {
     io::repeat(0).take(n)
@@ -41,7 +53,103 @@ fn measure<T>(mut run: impl FnMut() -> T) {
     }
 }
 
+// Only the two batch cases use Rayon. They measure independent computations
+// without slot wrapping, ordered discovery, or file I/O.
+fn slot_work(op: &str, count: usize) {
+    let dk = DecapsulationKey1024::from_seed(&[7; 64]).unwrap();
+    let ek = dk.encapsulation_key();
+    match op {
+        "encap" => measure(|| ek.encapsulate().unwrap()),
+        "decap" => {
+            let (_, ct) = ek.encapsulate().unwrap();
+            measure(|| dk.decapsulate(black_box(&ct)).unwrap());
+        }
+        "encode" => {
+            let (_, ct) = ek.encapsulate().unwrap();
+            measure(|| kemeleon::encode(black_box(&ct)).unwrap());
+        }
+        "decode" => {
+            let (_, ct) = ek.encapsulate().unwrap();
+            let encoded = kemeleon::encode(&ct).unwrap();
+            measure(|| kemeleon::decode(black_box(&encoded)));
+        }
+        "encap+encode" => measure(|| {
+            (0..count).into_par_iter().for_each(|_| {
+                let (ss, ct) = ek.encapsulate().unwrap();
+                black_box((ss, kemeleon::encode(&ct).unwrap()));
+            });
+        }),
+        "decode+decap" => {
+            let mut slots = vec![[0; kemeleon::ENCODED_SIZE]; count];
+            getrandom::fill(slots.as_flattened_mut()).unwrap();
+            measure(|| {
+                slots.par_iter().for_each(|slot| {
+                    let ct = kemeleon::decode(slot);
+                    black_box(dk.decapsulate(&ct).unwrap());
+                });
+            });
+        }
+        _ => unreachable!(),
+    }
+}
+
+// Reconstruct the independent empty frames from vectors/generate.py. The
+// measured operation includes the full header read and signature check on hits.
+fn discovery(op: &str) {
+    const PREFIX: usize = 4725;
+    const SLOT: usize = 2032;
+    let (case, index) = match op {
+        "first" | "miss" => (0, 0),
+        "middle" => (1, 511),
+        "last" => (2, 1023),
+        _ => unreachable!(),
+    };
+    let fixture = include_bytes!("../vectors/discovery.bin")
+        .chunks_exact(PREFIX + SLOT)
+        .nth(case)
+        .unwrap();
+    let mut frame = fixture[..PREFIX].to_vec();
+    frame.resize(PREFIX + MAX_RECIPIENTS * SLOT, 0);
+    let name = format!("slot-{index}");
+    for (i, slot) in frame[PREFIX..]
+        .as_chunks_mut::<SLOT>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if i == index {
+            slot.copy_from_slice(&fixture[PREFIX..]);
+        } else {
+            let mut shake = Shake256::new();
+            shake.update(b"filler");
+            shake.update(&(i as u64).to_be_bytes());
+            shake.update(name.as_bytes());
+            shake.finalize(slot);
+        }
+    }
+    let sender = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
+    let senders = [sender.public_key()];
+    let miss = op == "miss";
+    let seed = if miss { [2; 32] } else { [1; 32] };
+    let receivers = [SecretKey::from_seed(&seed).unwrap()];
+    measure(|| {
+        let result = authenticate(&receivers, &senders, frame.as_slice());
+        if miss {
+            assert!(matches!(result, Err(Error::InvalidMessage)));
+        } else {
+            black_box(result.unwrap());
+        }
+    });
+}
+
 fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
+    match op {
+        "encap" | "decap" | "encode" | "decode" | "encap+encode" | "decode+decap" => {
+            return slot_work(op, recipients);
+        }
+        "first" | "middle" | "last" | "miss" => return discovery(op),
+        _ => {}
+    }
     let keys = [SecretKey::from_seed(&SEED).unwrap()];
     let public = [keys[0].public_key()];
     match op {
@@ -76,6 +184,31 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             measure(|| {
                 msg.rewind().unwrap();
                 decrypt(&keys, &public, &mut msg, io::sink()).unwrap()
+            });
+        }
+        "authenticate" => {
+            let mut msg = File::open(dir.join("message")).unwrap();
+            measure(|| {
+                msg.rewind().unwrap();
+                authenticate(&keys, &public, &mut msg).unwrap()
+            });
+        }
+        "random-4K" | "cached-4K" => {
+            let msg = File::open(dir.join("message")).unwrap();
+            let (_, mut reader) = decrypt_reader(&keys, &public, msg).unwrap();
+            let mut buf = [0; RANGE];
+            let mut offset = 0;
+            if op == "cached-4K" {
+                reader.read_exact(&mut buf).unwrap();
+            }
+            // An odd stride permutes the aligned ranges. Every uncached
+            // read changes leaves, even when the file is in the OS cache.
+            let span = if op == "cached-4K" { MIB } else { LARGE };
+            measure(|| {
+                offset = (offset + 37 * MIB + RANGE as u64) % span;
+                reader.seek(SeekFrom::Start(offset)).unwrap();
+                reader.read_exact(&mut buf).unwrap();
+                black_box(&buf);
             });
         }
         _ => unreachable!(),
@@ -138,10 +271,14 @@ fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
     );
     let seconds = seconds(&timing.stdout);
     let ms = 1000.0 * seconds;
-    let rate = n as f64 / MIB as f64 / seconds;
+    let rate = if n == 0 {
+        "-".to_owned()
+    } else {
+        format!("{:.2}", n as f64 / MIB as f64 / seconds)
+    };
     let count = if recipients == 0 { "-" } else { &count };
     println!(
-        "{op:10} {n:9} {count:>10} {threads:>7} {first_ms:10.3} {ms:10.3} {rate:10.1} {peak:10.1}"
+        "{op:12} {n:9} {count:>6} {threads:>7} {first_ms:10.5} {ms:10.5} {rate:>10} {peak:10.1}"
     );
 }
 
@@ -174,9 +311,21 @@ fn main() {
         params.iterations(),
         params.lanes()
     );
-    println!("operation      bytes recipients workers   first ms    warm ms      MiB/s   peak MiB");
+    println!("operation        bytes  slots workers   first ms    warm ms      MiB/s   peak MiB");
     report("unlock", 0, 1, dir, 0);
-    for n in [1024, MIB, 64 * MIB] {
+    for op in ["encode", "decode", "encap", "decap"] {
+        report(op, 0, 1, dir, 1);
+    }
+    for threads in [1, 4] {
+        for slots in [8, 32, MAX_RECIPIENTS] {
+            report("encap+encode", 0, threads, dir, slots);
+            report("decode+decap", 0, threads, dir, slots);
+        }
+        for op in ["first", "middle", "last", "miss"] {
+            report(op, 0, threads, dir, MAX_RECIPIENTS);
+        }
+    }
+    for n in [1024, MIB, LARGE] {
         fs::write(dir.join("signature"), key.sign(body(n)).unwrap()).unwrap();
         let msg = File::create(dir.join("message")).unwrap();
         encrypt(&key, &public, body(n), msg).unwrap();
@@ -185,6 +334,12 @@ fn main() {
             report("verify", n, threads, dir, 0);
             report("encrypt", n, threads, dir, 1);
             report("decrypt", n, threads, dir, 1);
+            report("authenticate", n, threads, dir, 1);
+            if n == LARGE {
+                for op in ["random-4K", "cached-4K"] {
+                    report(op, RANGE as u64, threads, dir, 1);
+                }
+            }
             if n == 1024 {
                 for recipients in [8, 16, 32, 64, 256, 1024] {
                     report("encrypt", n, threads, dir, recipients);
