@@ -21,7 +21,7 @@ const CONTEXT: &[u8] = b"actual-trash-v2 signcryption";
 const NONCE: &[u8; 12] = &[0; 12];
 const METADATA: usize = 8 + 8 + 2;
 const MANIFEST: usize = METADATA + SIGNATURE_SIZE + AesGcm::TAG_SIZE;
-const BATCH: usize = 32;
+const BATCH: usize = 128;
 const _: () = assert!(64 + MANIFEST == PREFIX);
 
 struct MessageKeys {
@@ -123,36 +123,70 @@ pub(crate) fn write<'a>(
     let keys = MessageKeys::derive(&Hkdf::new(None, &*z), sender.as_ref());
     output.write_all(&keys.cm)?;
     output.seek(SeekFrom::Start(base + PREFIX as u64))?;
-    let mut region = Sha512::default();
-    if slots < 4 || rayon::current_num_threads() == 1 {
-        for recipient in assignment {
-            let slot = slots::generate(recipient, &keys.cm, &z)?;
-            output.write_all(&slot)?;
-            region.update(&slot);
-        }
-    } else {
-        // Each worker fills its assigned wire position. Hash and write the
-        // completed batch in order on the caller's thread.
-        let mut buffer = vec![[0; SLOT]; slots.min(BATCH)];
-        for batch in assignment.chunks(BATCH) {
-            let out = &mut buffer[..batch.len()];
-            out.par_iter_mut()
-                .zip(batch)
-                .try_for_each(|(slot, &recipient)| {
-                    *slot = slots::generate(recipient, &keys.cm, &z)?;
-                    Ok::<_, Error>(())
-                })?;
-            output.write_all(out.as_flattened())?;
-            region.update(out.as_flattened());
-        }
-    }
+    let region = write_region(output, &assignment, &keys.cm, &z)?;
     Ok(Pending {
         base,
         sender,
         keys,
         slots,
-        region: region.finalize(),
+        region,
     })
+}
+
+fn write_region(
+    output: &mut impl Write,
+    assignment: &[Option<&PublicKey>],
+    cm: &[u8; 64],
+    z: &[u8; 32],
+) -> Result<[u8; 64], Error> {
+    let mut region = Sha512::default();
+    let mut emit = |bytes: &[u8]| -> Result<(), Error> {
+        output.write_all(bytes)?;
+        region.update(bytes);
+        Ok(())
+    };
+    if assignment.len() < 4 {
+        for &recipient in assignment {
+            emit(&slots::generate(recipient, cm, z)?)?;
+        }
+        return Ok(region.finalize());
+    }
+
+    let mut current = vec![[0; SLOT]; assignment.len().min(BATCH)];
+    let mut batches = assignment.chunks(BATCH);
+    if rayon::current_num_threads() == 1 {
+        for batch in batches {
+            for (slot, &recipient) in current.iter_mut().zip(batch) {
+                *slot = slots::generate(recipient, cm, z)?;
+            }
+            emit(current[..batch.len()].as_flattened())?;
+        }
+    } else {
+        let generate = |out: &mut [[u8; SLOT]], batch: &[Option<&PublicKey>]| {
+            out.par_iter_mut()
+                .zip(batch)
+                .try_for_each(|(slot, &recipient)| {
+                    *slot = slots::generate(recipient, cm, z)?;
+                    Ok::<_, Error>(())
+                })
+        };
+        generate(&mut current, batches.next().unwrap())?;
+        // Keep ordered writes and hashing on the caller while Rayon fills
+        // the next buffer. Only the final batch can be shorter.
+        let mut next = vec![[0; SLOT]; (assignment.len() - current.len()).min(BATCH)];
+        for batch in batches {
+            next.truncate(batch.len());
+            let mut generated = Ok(());
+            rayon::in_place_scope(|scope| {
+                scope.spawn(|_| generated = generate(&mut next, batch));
+                emit(current.as_flattened())
+            })?;
+            generated?;
+            std::mem::swap(&mut current, &mut next);
+        }
+        emit(current.as_flattened())?;
+    }
+    Ok(region.finalize())
 }
 
 impl Pending<'_> {
@@ -239,13 +273,13 @@ fn read_inner(
     read(&mut cm, 64)?;
     read(&mut *sealed, MANIFEST)?;
 
-    // Probe the first slot alone. After a miss, read ahead by at most a batch
-    // and carry any partial slot into the next read.
+    // Grow read-ahead from 1 to 8, 32 and 128 slots after misses. A pipe
+    // only needs to supply enough bytes to complete one more slot.
     let mut batch = vec![0; SLOT];
     let mut partial = 0;
     let mut region = Sha512::default();
     let mut count = 0;
-    let (index, (identities, keys)) = loop {
+    let (index, (identities, keys), updated) = loop {
         let n = partial + read(&mut batch[partial..], SLOT - partial)?;
         let (candidates, tail) = batch[..n].as_chunks::<SLOT>();
         // A later speculative error cannot supersede an earlier match.
@@ -254,23 +288,32 @@ fn read_inner(
                 .transpose()
                 .map(|result| (i, result))
         };
+        // Keep the prior hash state until we know the signed slot count.
+        let mut updated = region.clone();
         let found = if candidates.len() > 1 && rayon::current_num_threads() > 1 {
-            candidates.par_iter().enumerate().find_map_first(check)
+            let mut found = None;
+            rayon::in_place_scope(|scope| {
+                scope.spawn(|_| found = candidates.par_iter().enumerate().find_map_first(check));
+                updated.update(candidates.as_flattened());
+            });
+            found
         } else {
+            updated.update(candidates.as_flattened());
             candidates.iter().enumerate().find_map(check)
         };
         if let Some((i, result)) = found {
             batch.truncate(n);
-            break (count + i, result?);
+            break (count + i, result?, updated);
         }
         count += candidates.len();
         if count == MAX_RECIPIENTS {
             return Err(Error::InvalidMessage);
         }
-        region.update(candidates.as_flattened());
+        region = updated;
         partial = tail.len();
         batch.copy_within(n - partial..n, 0);
-        batch.resize(BATCH.min(MAX_RECIPIENTS - count) * SLOT, 0);
+        let next = (batch.len() / SLOT * 4).clamp(8, BATCH);
+        batch.resize(next.min(MAX_RECIPIENTS - count) * SLOT, 0);
     };
     let plain = open(&keys.manifest, &cm, &mut *sealed)?;
     let (metadata, signature) = plain.split_first_chunk::<METADATA>().unwrap();
@@ -284,11 +327,16 @@ fn read_inner(
     let padding = body
         .padding_len(slots, total)
         .map_err(|_| Error::InvalidMessage)?;
-    // The matching batch may straddle the signed boundary. Hash the rest
-    // of the slot region once and retain any tree or padding bytes.
+    // If the batch crossed into the body, replay just the signed prefix.
+    // Otherwise only a trailing partial slot still needs hashing.
     let remaining = (slots - count) * SLOT;
     let used = remaining.min(batch.len());
-    region.update(&batch[..used]);
+    if used < batch.len() {
+        region.update(&batch[..used]);
+    } else {
+        region = updated;
+        region.update(batch.as_chunks::<SLOT>().1);
+    }
     let mut retained = batch[used..].to_vec();
     let mut missing = remaining - used;
     while missing != 0 {

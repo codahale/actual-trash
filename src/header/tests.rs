@@ -129,9 +129,9 @@ fn every_recipient_opens_messages_across_slot_batches_and_worker_counts() {
     };
     let one = pool(1);
     let four = pool(4);
-    let keys: Vec<_> = (0..=BATCH)
-        .map(|_| SecretKey::generate().unwrap())
-        .collect();
+    // Exercise buffer reuse and a short final batch without needing a key
+    // for every filler slot.
+    let keys: Vec<_> = (0..33).map(|_| SecretKey::generate().unwrap()).collect();
     let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
     for (writer, reader) in [(&one, &four), (&four, &one)] {
         let mut frame = Vec::new();
@@ -139,7 +139,7 @@ fn every_recipient_opens_messages_across_slot_batches_and_worker_counts() {
             crate::encrypt_with_padding(
                 &keys[0],
                 &public,
-                BATCH + 3,
+                2 * BATCH + 3,
                 |n| n + 19,
                 b"body".as_slice(),
                 Cursor::new(&mut frame),
@@ -165,6 +165,39 @@ fn every_recipient_opens_messages_across_slot_batches_and_worker_counts() {
             }
         });
     }
+}
+
+#[test]
+fn discovery_excludes_body_bytes_from_the_region_hash() {
+    let sender = SecretKey::generate().unwrap();
+    let keys = [
+        SecretKey::generate().unwrap(),
+        SecretKey::generate().unwrap(),
+    ];
+    let public = keys.each_ref().map(SecretKey::public_key);
+    let senders = [sender.public_key()];
+    let mut frame = Vec::new();
+    crate::encrypt(
+        &sender,
+        &public,
+        io::repeat(42).take((8 * SLOT) as u64),
+        Cursor::new(&mut frame),
+    )
+    .unwrap();
+
+    // Select the second key in wire order so the eight-slot read includes
+    // one real slot followed by seven slots' worth of encrypted tree data.
+    let first = read(&mut frame.as_slice(), &keys, &senders).unwrap();
+    let second = if first.identities.recipient == public[0] {
+        &keys[1..]
+    } else {
+        &keys[..1]
+    };
+    let mut input = frame.as_slice();
+    let opened = read(&mut input, second, &senders).unwrap();
+    let body = &frame[PREFIX + 2 * SLOT..];
+    assert_eq!(opened.retained, &body[..7 * SLOT]);
+    assert_eq!(input, &body[7 * SLOT..]);
 }
 
 #[test]
@@ -251,14 +284,21 @@ fn discovery_matches_the_last_slot_and_stops_at_the_limit() {
     frame.extend_from_within(total - SLOT..);
     frame[total - SLOT..total].fill(0);
     let mut input = frame.as_slice();
+    let mut batches = Vec::new();
     assert!(matches!(
         read_inner(
-            |buf, min| read_at_least(&mut input, buf, min),
+            |buf, min| {
+                if min == SLOT {
+                    batches.push(buf.len() / SLOT);
+                }
+                read_at_least(&mut input, buf, min)
+            },
             &receivers,
             &senders
         ),
         Err(Error::InvalidMessage)
     ));
+    assert_eq!(batches[..4], [1, 8, 32, 128]);
     assert_eq!(input, &frame[total..]);
 }
 

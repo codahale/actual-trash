@@ -225,8 +225,12 @@ temporary space.
   count sets the Rayon pool size. The library uses Rayon for detached
   signature hashing, recipient slot generation, ordered discovery and
   payload processing.
-  Discovery checks the first slot alone, then processes up to 32 slots
-  at a time without waiting for a full batch on a pipe.
+- Recipient generation batches up to 128 slots per write. With multiple
+  workers, the calling thread hashes and writes each completed batch while
+  Rayon generates the next. Discovery checks one slot first, then grows
+  read-ahead to 8, 32 and finally 128 slots. The caller hashes the available
+  slots while Rayon checks them. A pipe only needs to supply one complete
+  slot at a time.
 - Payload encryption, decryption and authentication use up to 1 MiB per
   worker for leaf data, capped at 8 MiB per operation, plus tree metadata.
   Encryption probes for one byte before allocating each additional leaf
