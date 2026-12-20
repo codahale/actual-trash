@@ -78,8 +78,18 @@ mod error;
 )]
 mod kemeleon;
 mod keys;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the upcoming v2 message format")
+)]
+mod layout;
 mod signature;
 mod signcryption;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the upcoming v2 message format")
+)]
+mod tree;
 
 pub use error::Error;
 pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
