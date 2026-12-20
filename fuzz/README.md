@@ -9,6 +9,9 @@ reaches authenticated multi-slot, multi-leaf, and padding paths without storing
 large frames in the corpus. `decrypt_reader` accepts 8-byte `mut` scripts that
 alter a leaf or root node between range reads, then check cache eviction and
 retry behavior. Other inputs still exercise its read/seek/I/O operation stream.
+`decrypt` accepts 17-byte `frm` scripts that vary the externally declared frame
+length and the caller's acceptable receiver and sender lists, with a following
+frame marker to detect accidental over-read.
 On macOS, `AFL_FUZZER_LOOPCOUNT=1` gave stable calibration for these targets
 when persistent execution reported variable instrumentation.
 
