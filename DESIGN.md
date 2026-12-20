@@ -1,7 +1,5 @@
 # Actual Trash — Protocol Design
 
-**Draft for review.** This document specifies the proposed encrypted message format. The implementation and encrypted message fixtures still use the format with a version byte, a recipient count and a trailing signature. The public key encoding also differs from the implementation. Key derivation, stored keys and detached signatures are unchanged. Sections marked **TK** await security analysis.
-
 The key words "MUST" and "MUST NOT" in this document are to be interpreted as described in BCP 14 [RFC2119] [RFC8174] when, and only when, they appear in all capitals.
 
 ## 1. Goals
@@ -111,7 +109,7 @@ The fixed GCM nonce and initial CTR counter require a fresh key for each GCM enc
 NAME          = "actual-trash"
 MAX_BLOCKS    = 1024
 MAX_LENGTH    = 2^48             ; plaintext bytes
-MAX_MESSAGE   = 2^49             ; transmitted bytes, proposed limit
+MAX_MESSAGE   = 2^49             ; transmitted bytes
 MAX_HEADER    = 2^21             ; 2 MiB including the prefix
 PREFIX        = 4723
 SLOT          = 2032
@@ -126,7 +124,7 @@ K(purpose)     = NAME ‖ " " ‖ purpose
 pkh(pk)        = SHA-512(pk)     ; pk = ek ‖ vk
 ```
 
-Quoted strings are ASCII. The proposed message labels, Kemeleon byte order (§5.2), maximum transmitted length and segment boundary rule (§5.1) are choices for review. The transmitted limit accommodates rounding a maximum-length plaintext with its header and tree up to a power of two.
+Quoted strings are ASCII. The transmitted limit accommodates rounding a maximum-length plaintext with its header and tree up to a power of two.
 
 - `|x|` is the length of `x` in bytes. Indexes and offsets start at zero. `x[a..b]` excludes byte `b`.
 - `u8`, `u16`, `u32`, `u64`, `u96` and `u128` are big-endian unsigned integers.
@@ -277,7 +275,7 @@ n = ceil(E / S)
 T = D·max(0, n − 1)
 ```
 
-**Proposed segment boundary rule.** With arbitrary lengths, adding a partial segment can consume more bytes for an additional node than the extra space provides. If `E < L + T`, move exactly the shortfall from header filler to the body.
+**Segment boundary rule.** With arbitrary lengths, adding a partial segment can consume more bytes for an additional node than the extra space provides. If `E < L + T`, move exactly the shortfall from header filler to the body.
 
 ```
 if E < L + T:
@@ -325,7 +323,7 @@ Fill each unused slot and all bytes from the end of slot `s−1` to offset `h` w
 
 1. Split the 1568-byte ML-KEM ciphertext into four 352-byte strings followed by one 160-byte string. Apply `ByteDecode_11` to each of the first four and `ByteDecode_5` to the last [FIPS203, Algorithm 6]. These are the compressed coefficients for `u[0], u[1], u[2], u[3], v`, in that order.
 2. After decompression and `SamplePreimage`, reduce each result modulo `q = 3329` to its representative in `[0, q)` before `VectorEncode`. For example, `−1` becomes `3328`.
-3. For each vector of 256 coefficients, let `x = Σ a[j]·q^j` for `0 ≤ j < 256`. Sample `m` uniformly from `0` through `floor((2^3072 − 1 − x) / q^256)`, inclusive. This upper bound replaces the one in the draft so that `x + m·q^256` always fits in 384 bytes. Serialize that integer in exactly 384 little-endian bytes. Concatenate the five encodings in the order above. An encoding error MUST fail encryption.
+3. For each vector of 256 coefficients, let `x = Σ a[j]·q^j` for `0 ≤ j < 256`. Sample `m` uniformly from `0` through `floor((2^3072 − 1 − x) / q^256)`, inclusive. This upper bound replaces the one in [Kemeleon] so that `x + m·q^256` always fits in 384 bytes. Serialize that integer in exactly 384 little-endian bytes. Concatenate the five encodings in the order above. An encoding error MUST fail encryption.
 
 **Kemeleon decoding.** Accept any 1920-byte string. Read five consecutive 384-byte little-endian integers and apply `VectorDecode` to each. For each of the first four vectors apply `Compress_11` followed by `ByteEncode_11`. For the last apply `Compress_5` followed by `ByteEncode_5` [FIPS203, Algorithm 5]. Concatenate the five results in the same order to obtain the 1568 bytes supplied to `ML-KEM.Decaps`.
 
@@ -546,7 +544,7 @@ A sender MUST NOT reuse `Z`, encapsulation state or manifest encryption state, i
 
 The encrypted message suite is selected out of band. The message carries no version byte. The version-specific `Label` values separate the key schedules, tree hashes, signed transcript and signcryption context. Incompatible message formats MUST use distinct labels.
 
-Key derivation uses version-independent `K` labels. Detached signatures retain the exact `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
+Key derivation uses version-independent `K` labels. Detached signatures use the `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
 
 ## 9. References
 
@@ -588,9 +586,9 @@ Key derivation uses version-independent `K` labels. Detached signatures retain t
 
 ## Appendix A. Test vectors
 
-The existing [fixtures](vectors/README.md) cover key generation (§4.1), stored keys (§4.3) and detached signatures (§§6.3–6.4). For §4.2, encode the raw `pk` in `vectors/keys.txt`. The fixture's `public` field uses a different encoding. The existing encryption and stream fixtures use different message labels and framing.
+The [reference vectors](vectors/README.md) cover key generation (§4.1), stored keys (§4.3) and detached signatures (§§6.3–6.4). For §4.2, encode the raw `pk` from `vectors/keys.txt`.
 
-**TK.** Add independent encrypted message vectors after review. Record the sender seed, recipient identities and slot assignment, `Z`, encapsulation inputs, Kemeleon encoding randomness, filler, body padding, signing randomness, `P` and `L`. Check intermediate keys, hash inputs, object offsets, ciphertext, manifest and complete message. Include empty and single-leaf trees, uneven trees, the header cap, the segment boundary adjustment, and rejection or incomplete results on truncated streams.
+For independent encrypted message vectors, record the sender seed, recipient identities and slot assignment, `Z`, encapsulation inputs, Kemeleon encoding randomness, filler, body padding, signing randomness, `P` and `L`. Check intermediate keys, hash inputs, object offsets, ciphertext, manifest and complete message. Include empty and single-leaf trees, uneven trees, the header cap, the segment boundary adjustment, and rejection or incomplete results on truncated streams.
 
 The following layout examples use one recipient. The two middle columns give the derived header and encrypted body lengths. The final column excludes internal nodes.
 
@@ -621,7 +619,7 @@ For each privacy target in Appendices B–E, the adversary chooses two valid alt
 
 **Signed opening.** The signed opening consists of the header `msg[0..h]` and the ciphertext needed to reconstruct the root (§5.3). That adds no bytes for an empty tree, the entire encrypted leaf for a single leaf, or the first 128 body bytes otherwise.
 
-**Receiver access.** Before choosing which alternative to sample, set `t` to the shorter of the two signed opening lengths. Use the same `t` for either choice. For ciphertext pseudorandomness (Appendix E), use the opening length of the proposed encryption for both alternatives.
+**Receiver access.** Before choosing which alternative to sample, set `t` to the shorter of the two signed opening lengths. Use the same `t` for either choice. For ciphertext pseudorandomness (Appendix E), use the opening length of the candidate encryption for both alternatives.
 
 Exclude any receiver request whose frame starts with the first `t` bytes of the sample, even if later bytes change or are missing. Apply this rule to every key list and receiver operation, including pending streams and empty ranges. An excluded request yields only the usual opaque rejection. Process a frame normally if it ends before `t` bytes or differs within those bytes. This restriction applies only to privacy comparisons. It does not change §6.2.
 
@@ -776,9 +774,9 @@ The body can remain unchanged. It encrypts the same plaintext under an independe
 
 ## Appendix E. Ciphertext pseudorandomness
 
-After seeing the public keys and making any initial requests (§B.1), the adversary chooses an honest sender, a nonempty set of protected receivers, a plaintext and a valid `P`. Compare a fresh encryption with `P` independent uniform bytes. The comparison covers the entire frame, including all slots, filler and padding. For either sample, apply the receiver restriction in §B.2 using the layout of the proposed encryption.
+After seeing the public keys and making any initial requests (§B.1), the adversary chooses an honest sender, a nonempty set of protected receivers, a plaintext and a valid `P`. Compare a fresh encryption with `P` independent uniform bytes. The comparison covers the entire frame, including all slots, filler and padding. For either sample, apply the receiver restriction in §B.2 using the layout of the candidate encryption.
 
-**Argument sketch.** Apply §B.4 to the proposed encryption through all three steps. Use its adaptive receiver selection argument for both the adversary's guess and the private test for `Bad`. At each eligible index the reduction knows every honest sender's signing key, so it can sign for the chosen sender even when that sender is the target receiver. Count the receiver change and sample replacement costs for this one encryption, including the losses in §5.5.
+**Argument sketch.** Apply §B.4 to the candidate encryption through all three steps. Use its adaptive receiver selection argument for both the adversary's guess and the private test for `Bad`. At each eligible index the reduction knows every honest sender's signing key, so it can sign for the chosen sender even when that sender is the target receiver. Count the receiver change and sample replacement costs for this one encryption, including the losses in §5.5.
 
 **Restoring the receiver.** The sample is now uniform, but the simulator still rejects every request carrying its first 64 bytes `cm*`. Restore §6.2 subject to §B.2. Excluded requests still yield opaque rejection at frame end. For any other request carrying `cm*`, the first observable difference requires discovery to find a pair `(Z′, pk′)` whose §5.2 derivation starts with `cm*`. Otherwise §6.2 reports the same rejection at frame end. Preserve pending streams as in §B.4. At most `Q` requests have supplied a complete commitment before the sample (§B.1). Since `cm*` is uniform and independent of those commitments, the probability that any equals it is at most `Q·2^-512`.
 
