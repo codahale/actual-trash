@@ -432,6 +432,60 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
 }
 
 #[test]
+fn signed_root_with_an_absent_child_hash_rejects_before_plaintext_release() {
+    let v = &ENCRYPTION[2]; // One leaf; every right child on its path is absent.
+    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
+    let receiver = SecretKey::from_seed(&v.bytes("recipient_0")).unwrap();
+    let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
+    let dem = Dem::new(&keys.stream);
+    let mut frame = Cursor::new(reference_header(v));
+    frame.seek(SeekFrom::End(0)).unwrap();
+    let (length, original_root) = tree::write(v.file().as_slice(), &mut frame, &dem).unwrap();
+    let mut frame = frame.into_inner();
+    let start = PREFIX + SLOT;
+    let mut node: [u8; NODE_SIZE] = frame[start..start + NODE_SIZE].try_into().unwrap();
+    dem.node(0, &mut node);
+    assert_eq!(&node[64..], &[0; 64]);
+    node[64] = 1;
+    dem.node(0, &mut node);
+    frame[start..start + NODE_SIZE].copy_from_slice(&node);
+    let root = tree::node_hash(&node);
+    assert_ne!(root, original_root);
+
+    // The malicious sender signs the modified root, so the opening succeeds.
+    let fields = metadata(frame.len() as u64, length, 1);
+    assert_eq!(fields, v.bytes("metadata"));
+    let region = Sha512::digest(&frame[PREFIX..start]);
+    let d = digest(&keys.cm, &region, &fields, &root);
+    let signature = sender.sign_digest(&d, CONTEXT).unwrap();
+    frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &signature));
+
+    let receivers = std::slice::from_ref(&receiver);
+    let senders = [sender.public_key()];
+    assert!(matches!(
+        crate::authenticate(receivers, &senders, frame.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    let mut output = Vec::new();
+    assert!(matches!(
+        crate::decrypt(receivers, &senders, frame.as_slice(), &mut output),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(output.is_empty());
+
+    let (identities, mut reader) =
+        crate::decrypt_reader(receivers, &senders, Cursor::new(frame)).unwrap();
+    assert_eq!(identities.sender, senders[0]);
+    assert_eq!(identities.recipient, receiver.public_key());
+    assert_eq!(reader.payload_len(), length);
+    assert_eq!(
+        reader.read_to_end(&mut output).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(output.is_empty());
+}
+
+#[test]
 fn invalid_recipients_do_not_write_a_header() {
     let sender = SecretKey::generate().unwrap();
     let keys = [sender.public_key(), sender.public_key()];
