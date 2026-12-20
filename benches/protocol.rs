@@ -325,13 +325,24 @@ fn main() {
             report(op, 0, threads, dir, MAX_RECIPIENTS);
         }
     }
-    for n in [1024, MIB, LARGE] {
-        fs::write(dir.join("signature"), key.sign(body(n)).unwrap()).unwrap();
+    // Compare exact leaf and batch boundaries with partial final leaves.
+    let mut sizes = vec![1024, 3 * MIB, 5 * MIB, 9 * MIB, 16 * MIB, LARGE];
+    for boundary in [MIB, 2 * MIB, 4 * MIB, 8 * MIB] {
+        sizes.extend([boundary - 1, boundary, boundary + 1]);
+    }
+    sizes.sort_unstable();
+    for n in sizes {
+        let signatures = [1024, MIB, LARGE].contains(&n);
+        if signatures {
+            fs::write(dir.join("signature"), key.sign(body(n)).unwrap()).unwrap();
+        }
         let msg = File::create(dir.join("message")).unwrap();
         encrypt(&key, &public, body(n), msg).unwrap();
         for threads in [1, 4] {
-            report("sign", n, threads, dir, 0);
-            report("verify", n, threads, dir, 0);
+            if signatures {
+                report("sign", n, threads, dir, 0);
+                report("verify", n, threads, dir, 0);
+            }
             report("encrypt", n, threads, dir, 1);
             report("decrypt", n, threads, dir, 1);
             report("authenticate", n, threads, dir, 1);

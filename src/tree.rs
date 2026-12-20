@@ -1,6 +1,7 @@
 //! Streaming construction and authenticated traversal of the v2 tree (§§5.3, 6).
 use std::io::{Read, Seek, SeekFrom, Write};
 
+use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 use zeroize::Zeroizing;
 
@@ -8,10 +9,14 @@ use crate::{
     Error, MAX_PAYLOAD_LEN, SEGMENT_SIZE,
     dem::Dem,
     layout::{Body, DEPTH, NODE_SIZE, Node, leaf_offset},
-    signcryption::read_exact,
+    signcryption::{read_at_least, read_exact},
 };
 
 type Hash = [u8; 64];
+
+fn batch_size() -> usize {
+    rayon::current_num_threads().min(8)
+}
 
 pub(crate) fn empty() -> Hash {
     Sha512::digest(b"actual-trash-v2 empty")
@@ -63,43 +68,77 @@ pub(crate) fn write(
 ) -> Result<(u64, Hash), Error> {
     let base = output.stream_position()?;
     let mut input = input.take(MAX_PAYLOAD_LEN + 1);
-    let mut leaf = Zeroizing::new(Vec::with_capacity(SEGMENT_SIZE));
+    let mut leaves = vec![(Zeroizing::new(Vec::with_capacity(SEGMENT_SIZE)), [0; 64])];
     let mut stack = Vec::with_capacity(DEPTH as usize);
     let mut length = 0;
     let mut root = empty();
 
-    loop {
-        leaf.clear();
-        let size = (&mut input)
-            .take(SEGMENT_SIZE as u64)
-            .read_to_end(&mut leaf)?;
-        if size == 0 {
-            break;
-        }
-        let i = length / SEGMENT_SIZE as u64;
-        length += size as u64;
-        if length > MAX_PAYLOAD_LEN {
-            return Err(Error::InvalidLength);
+    let mut width = 1;
+    let mut eof = false;
+    while !eof {
+        let first = length / SEGMENT_SIZE as u64;
+        let mut count = 0;
+        while count < width {
+            // Probe before allocating each additional leaf. A file ending
+            // exactly on a boundary needs no extra buffer to detect EOF.
+            if count == leaves.len() {
+                let mut probe = Zeroizing::new(Vec::with_capacity(1));
+                if (&mut input).take(1).read_to_end(&mut probe)? == 0 {
+                    eof = true;
+                    break;
+                }
+                let mut leaf = Zeroizing::new(Vec::with_capacity(SEGMENT_SIZE));
+                leaf.extend_from_slice(&probe);
+                leaves.push((leaf, [0; 64]));
+            }
+            let (leaf, _) = &mut leaves[count];
+            let remaining = SEGMENT_SIZE - leaf.len();
+            (&mut input).take(remaining as u64).read_to_end(leaf)?;
+            let size = leaf.len();
+            length += size as u64;
+            if length > MAX_PAYLOAD_LEN {
+                return Err(Error::InvalidLength);
+            }
+            count += usize::from(size != 0);
+            if size < SEGMENT_SIZE {
+                eof = true;
+                break;
+            }
+            if length == SEGMENT_SIZE as u64 {
+                width = batch_size();
+            }
         }
 
-        // Keep only completed left subtrees. The next leaf's index determines
-        // all open ancestors and the space to reserve for them.
-        if i != 0 {
-            stack.push(root);
+        let batch = &mut leaves[..count];
+        let seal = |(j, (leaf, hash)): (usize, &mut (Zeroizing<Vec<u8>>, Hash))| {
+            let i = first + j as u64;
+            dem.leaf(i, leaf);
+            *hash = leaf_hash(i, leaf);
+        };
+        if count > 1 {
+            batch.par_iter_mut().enumerate().for_each(seal);
+        } else {
+            batch.iter_mut().enumerate().for_each(seal);
         }
-        let offset = leaf_offset(i);
-        base.checked_add(offset + size as u64)
-            .ok_or(Error::InvalidLength)?;
-        dem.leaf(i, &mut leaf);
-        seek(output, base, offset)?;
-        output.write_all(&leaf)?;
-        root = leaf_hash(i, &leaf);
-        for height in 1..=(i + 1).trailing_zeros() {
-            let node = Node::ancestor(i, height);
-            root = write_node(output, base, dem, node, stack.pop().unwrap(), root)?;
-        }
-        if size < SEGMENT_SIZE {
-            break;
+
+        // Only the caller mutates the output cursor and completed subtrees.
+        for (j, (leaf, hash)) in batch.iter_mut().enumerate() {
+            let i = first + j as u64;
+            if i != 0 {
+                stack.push(root);
+            }
+            let offset = leaf_offset(i);
+            base.checked_add(offset + leaf.len() as u64)
+                .ok_or(Error::InvalidLength)?;
+            seek(output, base, offset)?;
+            output.write_all(leaf)?;
+            // Zeroizing wipes spare capacity in bulk on drop.
+            leaf.clear();
+            root = *hash;
+            for height in 1..=(i + 1).trailing_zeros() {
+                let node = Node::ancestor(i, height);
+                root = write_node(output, base, dem, node, stack.pop().unwrap(), root)?;
+            }
         }
     }
 
@@ -150,14 +189,44 @@ impl Tree<'_> {
         Ok(children)
     }
 
-    fn read_leaf(
-        input: &mut impl Read,
+    fn verify_leaf(
+        &self,
         i: u64,
         expected: Hash,
         leaf: &mut [u8],
+        decrypt: bool,
     ) -> Result<(), Error> {
-        read_exact(input, leaf)?;
         if leaf_hash(i, leaf) != expected {
+            return Err(Error::InvalidMessage);
+        }
+        if decrypt {
+            self.dem.leaf(i, leaf);
+        }
+        Ok(())
+    }
+
+    // Ordered search completes every leaf before the first failure. Later
+    // speculative results are discarded, even if they verified successfully.
+    fn verify_leaves(
+        &self,
+        mut leaves: Vec<(u64, Hash, &mut [u8])>,
+        output: &mut Option<&mut dyn Write>,
+    ) -> Result<(), Error> {
+        let decrypt = output.is_some();
+        let invalid = |(i, expected, bytes): &mut (u64, Hash, &mut [u8])| {
+            self.verify_leaf(*i, *expected, bytes, decrypt).is_err()
+        };
+        let failure = if leaves.len() > 1 {
+            leaves.par_iter_mut().position_first(invalid)
+        } else {
+            leaves.iter_mut().position(invalid)
+        };
+        if let Some(out) = output {
+            for (_, _, bytes) in &leaves[..failure.unwrap_or(leaves.len())] {
+                out.write_all(bytes)?;
+            }
+        }
+        if failure.is_some() {
             return Err(Error::InvalidMessage);
         }
         Ok(())
@@ -178,26 +247,65 @@ impl Tree<'_> {
                 Err(Error::InvalidMessage)
             };
         }
-        let mut leaf = Zeroizing::new(vec![0; self.body.leaf_len(0)?]);
+        let width = if n == 1 {
+            1
+        } else {
+            batch_size().min(n as usize)
+        };
+        let capacity = width * SEGMENT_SIZE + (DEPTH as usize + width) * NODE_SIZE;
+        let mut left = self.body.len();
+        let mut buffer = Zeroizing::new(vec![0; left.min(capacity as u64) as usize]);
+        let mut filled = 0;
         let mut stack = Vec::with_capacity(DEPTH as usize + 1);
         stack.push((0, DEPTH, self.root));
-        while let Some((i, height, expected)) = stack.pop() {
+        let size = |i, height| {
             if height == 0 {
-                let bytes = &mut leaf[..self.body.leaf_len(i)?];
-                Self::read_leaf(input, i, expected, bytes)?;
-                if let Some(out) = &mut output {
-                    self.dem.leaf(i, bytes);
-                    out.write_all(bytes)?;
-                }
+                self.body.leaf_len(i)
             } else {
+                Ok(NODE_SIZE)
+            }
+        };
+        while let Some(&(i, height, _)) = stack.last() {
+            // Wait only for the next object, never for a subsequent leaf or
+            // the padding. A short pipe read can end anywhere in the tree.
+            let limit = left.min(capacity as u64) as usize;
+            let need = size(i, height)? - filled;
+            filled += read_at_least(input, &mut buffer[filled..limit], need)?;
+            let mut available = &mut buffer[..filled];
+            let mut leaves = Vec::with_capacity(width);
+            while let Some(&(i, height, expected)) = stack.last() {
+                let Some(bytes) = available.split_off_mut(..size(i, height)?) else {
+                    break;
+                };
+                stack.pop();
+                if height == 0 {
+                    leaves.push((i, expected, bytes));
+                    continue;
+                }
                 let node = Node::ancestor(i, height);
-                let [left, right] = self.read_node(input, node, expected)?;
+                let [left, right] = match self.read_node(&mut &bytes[..], node, expected) {
+                    Ok(children) => children,
+                    Err(e) => {
+                        // Earlier complete leaves must still be released.
+                        self.verify_leaves(leaves, &mut output)?;
+                        return Err(e);
+                    }
+                };
                 if node.right() < n {
                     stack.push((node.right(), height - 1, right));
                 }
                 stack.push((i, height - 1, left));
             }
+
+            self.verify_leaves(leaves, &mut output)?;
+            let consumed = filled - available.len();
+            left -= consumed as u64;
+            buffer.copy_within(consumed..filled, 0);
+            filled -= consumed;
         }
+        debug_assert_eq!(left, 0);
+        // Let Zeroizing wipe the whole allocation in bulk on drop.
+        buffer.clear();
         Ok(())
     }
 
@@ -221,9 +329,8 @@ impl Tree<'_> {
             expected = children[usize::from(i >= node.right())];
         }
         seek(input, base, leaf_offset(i))?;
-        Self::read_leaf(input, i, expected, leaf)?;
-        self.dem.leaf(i, leaf);
-        Ok(())
+        read_exact(input, leaf)?;
+        self.verify_leaf(i, expected, leaf, true)
     }
 }
 
@@ -380,6 +487,83 @@ mod tests {
             tree.read_path(&mut message, 0, 2, &mut last),
             Err(Error::InvalidMessage)
         ));
+    }
+
+    #[test]
+    fn release_precedes_the_next_read_and_later_batch_errors() {
+        let dem = Dem::new(&[4; 32]);
+        let plain = contents(5 * SEGMENT_SIZE + 17);
+        let mut message = Cursor::new(Vec::new());
+        let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
+        let tree = Tree {
+            body: Body::new(length).unwrap(),
+            dem: &dem,
+            root,
+        };
+        let mut bytes = message.into_inner();
+        let mut output = Vec::new();
+
+        // The next read on a pipe may block indefinitely or fail. The first
+        // leaf must already be available, even with a partial second leaf.
+        struct Fault;
+        impl Read for Fault {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        for extra in [0, 17] {
+            output.clear();
+            let end = leaf_offset(1) as usize + extra;
+            let mut input = bytes[..end].chain(Fault);
+            assert!(matches!(
+                tree.verify(&mut input, Some(&mut output)),
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            assert!(output == plain[..SEGMENT_SIZE]);
+        }
+
+        // A bad internal node follows two valid leaves. A bad leaf earlier
+        // in the same batch must shorten the released prefix further.
+        bytes[leaf_offset(2) as usize - NODE_SIZE] ^= 1;
+        for good in [2, 1, 0] {
+            if good < 2 {
+                bytes[leaf_offset(good) as usize] ^= 1;
+            }
+            output.clear();
+            assert!(matches!(
+                tree.verify(&mut bytes.as_slice(), Some(&mut output)),
+                Err(Error::InvalidMessage)
+            ));
+            assert!(output == plain[..good as usize * SEGMENT_SIZE]);
+            assert!(matches!(
+                tree.verify(&mut bytes.as_slice(), None),
+                Err(Error::InvalidMessage)
+            ));
+        }
+    }
+
+    #[test]
+    fn parallel_leaves_match_serial_tree_bytes() {
+        let dem = Dem::new(&[5; 32]);
+        let plain = contents(9 * SEGMENT_SIZE + 17);
+        let run = |workers| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut message = Cursor::new(Vec::new());
+                let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
+                assert_eq!(length, plain.len() as u64);
+                (root, message.into_inner())
+            })
+        };
+        let (root, bytes) = run(1);
+        for workers in [3, 4, 8] {
+            let (parallel_root, parallel_bytes) = run(workers);
+            assert_eq!(parallel_root, root);
+            assert!(parallel_bytes == bytes);
+        }
     }
 
     #[test]

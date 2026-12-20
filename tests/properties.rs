@@ -307,6 +307,33 @@ fn streaming_round_trips_survive_different_batch_and_io_boundaries() {
 }
 
 #[test]
+fn encryption_preserves_probe_bytes_and_read_errors() {
+    let (keys, public) = keys();
+    let body = payload(42, 4 * SEGMENT + 1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for boundary in [SEGMENT, 2 * SEGMENT, 4 * SEGMENT] {
+            for n in [boundary, boundary + 1] {
+                let bytes = &body[..n];
+                let input = FailReadAfter(Cursor::new(bytes), n);
+                assert_io_error(encrypt(&keys[0], &public, input, Cursor::new(Vec::new())));
+
+                // Interrupt the probe or the following read, then resume.
+                let steps = [SEGMENT, 0, 1, 0, SEGMENT - 1];
+                let mut frame = Cursor::new(Vec::new());
+                encrypt(&keys[0], &public, Scheduled::new(bytes, &steps), &mut frame).unwrap();
+                let mut out = Vec::new();
+                decrypt(&keys, &public, frame.get_ref().as_slice(), &mut out).unwrap();
+                assert!(out == bytes);
+            }
+        }
+    });
+}
+
+#[test]
 fn block_and_segment_boundaries() {
     let steps = &[0, 307];
     for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {

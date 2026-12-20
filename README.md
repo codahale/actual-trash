@@ -111,7 +111,8 @@ several identities and `-s` to accept several senders.
 
 Encryption, decryption and `--check` accept piped input. Encryption to stdout
 stages the ciphertext in a temporary file so the sender can finish the
-manifest and tree. Decryption to stdout releases each verified leaf immediately.
+manifest and tree. Decryption to stdout releases verified leaves in order
+without waiting for a full batch.
 A later error can leave a partial result. Use a named output to publish only
 after complete verification. `--check` verifies the whole message and reports
 the matched key paths and payload size without writing plaintext.
@@ -211,7 +212,9 @@ temporary space.
 
 - The public API measurements cover key unlocking, signing, verification,
   encryption, decryption and authentication. Payloads range from 1 KiB to
-  64 MiB. Encryption scales up to 1,024 recipients.
+  64 MiB. Encryption, decryption and authentication include sizes one byte
+  below, at and one byte above 1, 2, 4 and 8 MiB. Encryption scales up to
+  1,024 recipients.
 - Discovery authenticates empty in-memory frames with 1,024 slots and one
   receiver key. The match is in slot 1, 512 or 1,024, or absent.
 - The 4 KiB reads use an open reader on a 64 MiB file. Each read either
@@ -220,9 +223,15 @@ temporary space.
   and `decode+decap` rows run independent batches with one and four Rayon
   workers. These experiments exclude the rest of the protocol. The worker
   count sets the Rayon pool size. The library uses Rayon for detached
-  signature hashing, recipient slot generation and ordered discovery.
+  signature hashing, recipient slot generation, ordered discovery and
+  payload processing.
   Discovery checks the first slot alone, then processes up to 32 slots
   at a time without waiting for a full batch on a pipe.
+- Payload encryption, decryption and authentication use up to 1 MiB per
+  worker for leaf data, capped at 8 MiB per operation, plus tree metadata.
+  Encryption probes for one byte before allocating each additional leaf
+  buffer, then processes the first batch in parallel. Decryption and
+  authentication process the complete leaves available in each read.
 
 ## License and contributions
 
