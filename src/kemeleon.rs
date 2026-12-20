@@ -36,15 +36,89 @@ fn preimage(
     }
 }
 
-// Each radix digit holds two coefficients. The carry is below q².
-fn mul_add(words: &mut Limbs, digit: u32) -> u32 {
-    let mut carry = u64::from(digit);
-    for word in words {
-        let x = u64::from(*word) * RADIX + carry;
-        *word = x as u32;
-        carry = x >> 32;
+// Row i contains the low N digits of source^i in the target base.
+// Encoding needs one extra row for the multiplier of q^256.
+const fn weights<const M: usize, const N: usize>(source: u64, target: u64) -> [[u32; N]; M] {
+    let mut rows = [[0; N]; M];
+    rows[0][0] = 1;
+    let mut i = 1;
+    while i < M {
+        let mut carry = 0;
+        let mut j = 0;
+        while j < N {
+            let x = rows[i - 1][j] as u64 * source + carry;
+            rows[i][j] = (x % target) as u32;
+            carry = x / target;
+            j += 1;
+        }
+        i += 1;
     }
-    carry as u32
+    rows
+}
+
+static ENCODE_WEIGHTS: [Limbs; 129] = weights(RADIX, 1 << 32);
+static DECODE_WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = weights(1 << 32, RADIX);
+
+// Accumulate 16 adjacent digits at a time. In either direction each sum
+// is below 128 * 2^32 * q², which fits in u64. Skip known zero weights.
+fn accumulate<const N: usize>(
+    input: &[u32],
+    rows: &[[u32; N]],
+    first_row: impl Fn(usize) -> usize,
+    sums: &mut [u64; N],
+) {
+    let level = Level::new();
+    dispatch!(level, simd => {
+        for (block, out) in sums.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let start = block * 16;
+            let mut lo = u64x8::splat(simd, 0);
+            let mut hi = lo;
+            for (&word, row) in input.iter().zip(rows).skip(first_row(start)) {
+                let weights = u32x16::from_slice(simd, &row[start..start + 16]);
+                let (a, b) = weights.widening_mul(u32x16::splat(simd, word));
+                lo += a;
+                hi += b;
+            }
+            lo.store_slice(&mut out[..8]);
+            hi.store_slice(&mut out[8..]);
+        }
+    });
+}
+
+fn encode_digits(
+    digits: &[u32; 128],
+    out: &mut [u8; VECTOR_SIZE],
+    byte: &mut impl FnMut() -> Result<u8, Error>,
+) -> Result<(), Error> {
+    // q² < 2^24, so rows with 24*i < 32*start are zero in this block.
+    let mut sums = Zeroizing::new([0u64; VECTOR_SIZE / 4]);
+    accumulate(digits, &ENCODE_WEIGHTS, |start| start * 32 / 24, &mut sums);
+
+    // Add m*q^256 while propagating the carries of x. A 77-bit multiplier
+    // times a 32-bit limb, plus the sum and carry, fits in u128. On overflow
+    // retry only m, retaining the same preimages and uncarried sums.
+    let mut words = Zeroizing::new([0u32; VECTOR_SIZE / 4]);
+    let mut bytes = Zeroizing::new([0u8; 16]);
+    loop {
+        for b in &mut bytes[..10] {
+            *b = byte()?;
+        }
+        bytes[9] &= 0x1f;
+        let m = u128::from_le_bytes(*bytes);
+        let mut carry = 0;
+        for i in 0..words.len() {
+            let x = m * u128::from(ENCODE_WEIGHTS[128][i]) + u128::from(sums[i]) + carry;
+            words[i] = x as u32;
+            carry = x >> 32;
+        }
+        if carry == 0 {
+            break;
+        }
+    }
+    for (word, chunk) in words.iter().zip(out.as_chunks_mut::<4>().0) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    Ok(())
 }
 
 fn encode_vector(
@@ -69,27 +143,7 @@ fn encode_vector(
         }
     }
 
-    // floor(2^3072 / q^256) has 77 bits. Start Horner evaluation at m to
-    // form m*q^256 + x. On overflow retry only m, keeping the preimages fixed.
-    let mut words = Zeroizing::new([0u32; VECTOR_SIZE / 4]);
-    loop {
-        words.fill(0);
-        for i in 0..10 {
-            words[i / 4] |= u32::from(byte()?) << (8 * (i % 4));
-        }
-        words[2] &= (1 << 13) - 1;
-        let mut overflow = 0;
-        for &digit in digits.iter().rev() {
-            overflow |= mul_add(&mut words, digit);
-        }
-        if overflow == 0 {
-            break;
-        }
-    }
-    for (word, chunk) in words.iter().zip(out.as_chunks_mut::<4>().0) {
-        chunk.copy_from_slice(&word.to_le_bytes());
-    }
-    Ok(())
+    encode_digits(&digits, out, byte)
 }
 
 fn encode_with(
@@ -127,51 +181,10 @@ fn compress(a: u32, width: usize) -> u32 {
     (((a << width) + Q / 2) / Q) & ((1 << width) - 1)
 }
 
-// Row i holds the low 128 base-q² digits of 2^(32*i). Generate each row
-// at compile time by shifting the previous row left by one binary limb.
-static WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = {
-    let mut rows = [[0; 128]; VECTOR_SIZE / 4];
-    rows[0][0] = 1;
-    let mut i = 1;
-    while i < rows.len() {
-        let mut carry = 0;
-        let mut j = 0;
-        while j < 128 {
-            let x = ((rows[i - 1][j] as u64) << 32) + carry;
-            rows[i][j] = (x % RADIX) as u32;
-            carry = x / RADIX;
-            j += 1;
-        }
-        i += 1;
-    }
-    rows
-};
-
-// Accumulate 16 adjacent digits at a time. Even with the incoming carry,
-// each sum is at most 96 * (2^32 - 1) * q², which fits in u64.
-#[inline(always)]
-fn accumulate<S: Simd>(simd: S, words: &Limbs) -> [u64; 128] {
-    let mut sums = [0; 128];
-    for (block, out) in sums.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-        let start = block * 16;
-        let mut lo = u64x8::splat(simd, 0);
-        let mut hi = lo;
-        // q² > 2^23, so rows with 32*i < 23*start are zero in this block.
-        for (&word, row) in words.iter().zip(&WEIGHTS).skip(start * 23 / 32) {
-            let weights = u32x16::from_slice(simd, &row[start..start + 16]);
-            let (a, b) = weights.widening_mul(u32x16::splat(simd, word));
-            lo += a;
-            hi += b;
-        }
-        lo.store_slice(&mut out[..8]);
-        hi.store_slice(&mut out[8..]);
-    }
-    sums
-}
-
 fn radix_digits(words: &Limbs) -> [u32; 128] {
-    let level = Level::new();
-    let sums = dispatch!(level, simd => accumulate(simd, words));
+    // q² > 2^23, so rows with 32*i < 23*start are zero in this block.
+    let mut sums = [0; 128];
+    accumulate(words, &DECODE_WEIGHTS, |start| start * 23 / 32, &mut sums);
     let mut carry = 0;
     sums.map(|sum| {
         let x = sum + carry;
@@ -229,6 +242,24 @@ mod tests {
             words[i] = u32::MAX;
             check(words);
         }
+    }
+
+    #[test]
+    fn multiplier_overflow_boundary() {
+        // Divide 2^3072 - 1 by q^256. Its quotient and remainder must
+        // reconstruct the largest encoding, but one more must retry.
+        let m = 0x17db_f2ed_10a1_3b10_710c_u128.to_le_bytes();
+        let mut digits = radix_digits(&[u32::MAX; VECTOR_SIZE / 4]);
+        let mut out = [0; VECTOR_SIZE];
+        let attempt = |digits: &[u32; 128], out: &mut [u8; VECTOR_SIZE]| {
+            let mut draws = m[..10].iter().copied();
+            encode_digits(digits, out, &mut || draws.next().ok_or(Error::Randomness))
+        };
+        attempt(&digits, &mut out).unwrap();
+        assert_eq!(out, [0xff; VECTOR_SIZE]);
+
+        digits[0] += 1;
+        assert!(matches!(attempt(&digits, &mut out), Err(Error::Randomness)));
     }
 
     #[test]
