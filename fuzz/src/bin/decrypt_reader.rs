@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
+    rc::Rc,
 };
 
 use actual_trash::{PublicKey, SecretKey, decrypt_reader, encrypt};
@@ -10,6 +11,37 @@ use actual_trash::{PublicKey, SecretKey, decrypt_reader, encrypt};
 const SEGMENT: usize = 1 << 20;
 const HEADER: usize = 4725 + 2032; // One recipient (DESIGN.md §5).
 const MAX_OPS: usize = 64;
+
+struct MutableInput {
+    bytes: Rc<RefCell<Vec<u8>>>,
+    position: u64,
+}
+
+impl Read for MutableInput {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.bytes.borrow();
+        let start = usize::try_from(self.position).unwrap_or(usize::MAX);
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let count = out.len().min(bytes.len() - start);
+        out[..count].copy_from_slice(&bytes[start..start + count]);
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for MutableInput {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(n) => self.position as i128 + n as i128,
+            SeekFrom::End(n) => self.bytes.borrow().len() as i128 + n as i128,
+        };
+        self.position = u64::try_from(position).map_err(|_| io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -188,12 +220,69 @@ impl Fixture {
             assert_eq!(reader.into_inner().data.position(), pos as u64);
         }
     }
+
+    fn check_mutation(&self, ops: &[u8]) {
+        assert_eq!(self.plaintext.len(), SEGMENT + 17);
+        let bytes = Rc::new(RefCell::new(self.message.clone()));
+        let input = MutableInput {
+            bytes: Rc::clone(&bytes),
+            position: 0,
+        };
+        let (_, mut reader) = decrypt_reader(
+            std::slice::from_ref(&self.key),
+            std::slice::from_ref(&self.public),
+            input,
+        )
+        .unwrap();
+        let warm = (ops[3] & 1) as usize;
+        let zone = ops[4] % 3; // First leaf, second leaf, or signed root node.
+        let offset = u16::from_le_bytes([ops[5], ops[6]]) as usize;
+        let first_leaf = HEADER + 28 * 128;
+        let position = match zone {
+            0 => first_leaf + offset % SEGMENT,
+            1 => first_leaf + SEGMENT + offset % 17,
+            _ => HEADER + offset % 128,
+        };
+        let check_leaf =
+            |reader: &mut actual_trash::DecryptReader<MutableInput>, leaf: usize, valid: bool| {
+                reader
+                    .seek(SeekFrom::Start((leaf * SEGMENT) as u64))
+                    .unwrap();
+                if valid {
+                    let end = ((leaf + 1) * SEGMENT).min(self.plaintext.len());
+                    assert_eq!(
+                        reader.fill_buf().unwrap(),
+                        &self.plaintext[leaf * SEGMENT..end]
+                    );
+                } else {
+                    assert_eq!(
+                        reader.fill_buf().unwrap_err().kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                }
+            };
+
+        check_leaf(&mut reader, warm, true);
+        bytes.borrow_mut()[position] ^= 1 << (ops[7] & 7);
+        // The previously authenticated leaf may still be cached.
+        check_leaf(&mut reader, warm, true);
+        let other = 1 - warm;
+        check_leaf(&mut reader, other, zone != 2 && zone as usize != other);
+        check_leaf(&mut reader, warm, zone != 2 && zone as usize != warm);
+        bytes.borrow_mut()[position] ^= 1 << (ops[7] & 7);
+        check_leaf(&mut reader, other, true);
+        check_leaf(&mut reader, warm, true);
+    }
 }
 
 fn target() -> impl Fn(&[u8]) {
     // End(-16) lands at the start of the third segment in the last fixture.
     let fixtures = [0, SEGMENT, SEGMENT + 17, 2 * SEGMENT + 16].map(Fixture::new);
     move |ops| {
+        if ops.len() == 8 && ops.starts_with(b"mut") {
+            fixtures[2].check_mutation(ops);
+            return;
+        }
         for fixture in &fixtures {
             fixture.check(ops);
         }

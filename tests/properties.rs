@@ -3,8 +3,9 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 
 use actual_trash::{
-    Error, PublicKey, SIGNATURE_SIZE, SecretKey, decrypt, decrypt_reader, encrypt, verify,
-    verify_many, verify_many_with_staging,
+    Error, PublicKey, SIGNATURE_SIZE, SecretKey, authenticate, authenticate_frame, decrypt,
+    decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many,
+    verify_many_with_staging,
 };
 use proptest::{prelude::*, sample::Index, test_runner::FileFailurePersistence};
 use verified_garbage::hashes::sha3::Shake256;
@@ -29,6 +30,18 @@ fn lengths() -> impl Strategy<Value = usize> {
         1 => (prop::sample::select(vec![2, 4, 8]), 0usize..=2)
             .prop_map(|(segments, delta)| segments * SEGMENT - 1 + delta),
     ]
+}
+
+fn tree_nodes(leaves: usize) -> usize {
+    (0..leaves)
+        .map(|i| {
+            if i == 0 {
+                28
+            } else {
+                i.trailing_zeros() as usize
+            }
+        })
+        .sum()
 }
 
 // Keep the generated input small enough to shrink and print even for large bodies.
@@ -499,5 +512,93 @@ proptest! {
         seed in any::<u64>(), len in lengths(), offset in 0usize..256, bit in any::<usize>(),
     ) {
         check_corruption(&payload(seed, len), offset, bit);
+    }
+
+    #[test]
+    fn padded_multirecipient_frames_match_an_independent_layout(
+        seed in any::<u64>(),
+        recipients in 1usize..=3,
+        extra_slots in 0usize..=3,
+        len in prop_oneof![4 => 0usize..=64, 2 => SEGMENT - 1..=SEGMENT + 1,
+                           1 => 2 * SEGMENT - 1..=2 * SEGMENT + 1],
+        padding in prop_oneof![4 => 0usize..=128, 1 => SEGMENT - 1..=SEGMENT + 1],
+    ) {
+        let sender = SecretKey::from_seed(&[0; 32]).unwrap();
+        let keys: Vec<_> = (1..=recipients)
+            .map(|i| SecretKey::from_seed(&[i as u8; 32]).unwrap())
+            .collect();
+        let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
+        let senders = [SecretKey::from_seed(&[9; 32]).unwrap().public_key(), sender.public_key()];
+        let slots = recipients + extra_slots;
+        let body = payload(seed, len);
+        let leaves = len.div_ceil(SEGMENT);
+        let minimum = 4725 + slots * 2032 + len + tree_nodes(leaves) * 128;
+        let mut frame = Vec::new();
+        encrypt_with_padding(
+            &sender,
+            &public,
+            slots,
+            |n| {
+                assert_eq!(n, minimum as u64);
+                n + padding as u64
+            },
+            body.as_slice(),
+            Cursor::new(&mut frame),
+        ).unwrap();
+        prop_assert_eq!(frame.len(), minimum + padding);
+
+        for (key, expected_recipient) in keys.iter().zip(&public) {
+            let accepted = authenticate(std::slice::from_ref(key), &senders, frame.as_slice()).unwrap();
+            prop_assert_eq!(&accepted.identities.sender, &senders[1]);
+            prop_assert_eq!(&accepted.identities.recipient, expected_recipient);
+            prop_assert_eq!(accepted.payload_len, len as u64);
+            let mut out = Vec::new();
+            let identities = decrypt(std::slice::from_ref(key), &senders, frame.as_slice(), &mut out).unwrap();
+            prop_assert_eq!(identities, accepted.identities);
+            prop_assert_eq!(out.as_slice(), body.as_slice());
+        }
+
+        let reversed: Vec<_> = (1..=recipients).rev()
+            .map(|i| SecretKey::from_seed(&[i as u8; 32]).unwrap())
+            .collect();
+        let first = authenticate(&keys, &senders, frame.as_slice()).unwrap();
+        let reordered = authenticate(&reversed, &senders, frame.as_slice()).unwrap();
+        prop_assert_eq!(first, reordered);
+        let outsider = SecretKey::from_seed(&[8; 32]).unwrap();
+        prop_assert!(matches!(
+            authenticate(&[outsider], &senders, frame.as_slice()),
+            Err(Error::InvalidMessage)
+        ));
+        let mut out = Vec::new();
+        prop_assert!(matches!(
+            decrypt(&keys[..1], &senders[..1], frame.as_slice(), &mut out),
+            Err(Error::InvalidMessage)
+        ));
+        prop_assert!(out.is_empty());
+
+        let mut framed = frame.clone();
+        framed.extend_from_slice(b"next");
+        let mut input = framed.as_slice();
+        let mut out = Vec::new();
+        let identities = decrypt_frame(&keys[..1], &senders, &mut input, frame.len() as u64, &mut out).unwrap();
+        prop_assert_eq!(identities.recipient, public[0].clone());
+        prop_assert_eq!(out.as_slice(), body.as_slice());
+        prop_assert_eq!(input, b"next");
+        let mut input = framed.as_slice();
+        let authenticated = authenticate_frame(&keys[..1], &senders, &mut input, frame.len() as u64).unwrap();
+        prop_assert_eq!(authenticated.payload_len, len as u64);
+        prop_assert_eq!(input, b"next");
+        for declared in [frame.len() as u64 - 1, frame.len() as u64 + 1] {
+            let mut out = Vec::new();
+            prop_assert!(matches!(
+                decrypt_frame(&keys[..1], &senders, framed.as_slice(), declared, &mut out),
+                Err(Error::InvalidMessage)
+            ));
+            prop_assert!(out.is_empty());
+            prop_assert!(matches!(
+                authenticate_frame(&keys[..1], &senders, framed.as_slice(), declared),
+                Err(Error::InvalidMessage)
+            ));
+        }
     }
 }

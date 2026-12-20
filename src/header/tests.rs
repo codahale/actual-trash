@@ -335,6 +335,8 @@ fn rejected_openings_consume_the_supplied_frame() {
     let region = v.bytes("recipient_digest");
     for (total, length, slots) in [
         (6756, 0, 1),
+        (6757, 1, 1),
+        (6757, 0, 2),
         (MAX_MESSAGE + 1, 0, 1),
         (6757, 0, 0),
         (MAX_MESSAGE, 0, MAX_RECIPIENTS + 1),
@@ -346,6 +348,29 @@ fn rejected_openings_consume_the_supplied_frame() {
         frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
         reject(&frame);
     }
+}
+
+#[test]
+fn signed_slot_count_must_include_the_selected_recipient() {
+    let v = &ENCRYPTION[8]; // filler, A, B, filler
+    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
+    let receiver = SecretKey::from_seed(&v.bytes("recipient_2")).unwrap();
+    let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
+    let mut frame = reference_header(v);
+    let slots = 2;
+    let total = PREFIX + slots * SLOT;
+    let fields = metadata(total as u64, 0, slots);
+    let region = Sha512::digest(&frame[PREFIX..total]);
+    let d = digest(&keys.cm, &region, &fields, &tree::empty());
+    let sig = sender.sign_digest(&d, CONTEXT).unwrap();
+    frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
+
+    let mut input = frame.as_slice();
+    assert!(matches!(
+        read(&mut input, &[receiver], &[sender.public_key()]),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(input.is_empty());
 }
 
 #[test]
