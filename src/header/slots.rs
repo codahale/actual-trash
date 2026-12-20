@@ -1,0 +1,150 @@
+//! Recipient placement, wrapping and ordered discovery (§§5.2, 6.2).
+use subtle::ConstantTimeEq;
+use verified_garbage::{error::MlKemError, kdf::hkdf::Hkdf};
+use zeroize::Zeroizing;
+
+use super::{MessageKeys, open, seal};
+use crate::{
+    Error, Identities, PublicKey, SecretKey,
+    kemeleon::{self, ENCODED_SIZE},
+    keys::hkdf_expand,
+    layout::SLOT,
+};
+
+const RECIPIENT: &[u8] = b"actual-trash-v2 recipient";
+
+pub(super) fn assign(
+    recipients: &[PublicKey],
+    capacity: usize,
+) -> Result<Vec<Option<&PublicKey>>, Error> {
+    if recipients.is_empty() || recipients.len() > capacity {
+        return Err(Error::InvalidRecipients);
+    }
+    let mut slots = Vec::with_capacity(capacity);
+    slots.extend(recipients.iter().map(Some));
+    slots.sort_unstable_by_key(|slot| slot.map(|pk| (pk.ek().as_bytes(), pk.vk().as_bytes())));
+    if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::InvalidRecipients);
+    }
+    slots.resize(capacity, None);
+    // Shuffle filler along with recipients. Reject out-of-range draws to
+    // give each remaining position exactly the same probability.
+    for n in (2..=capacity).rev() {
+        let mask = n.next_power_of_two() - 1;
+        loop {
+            let i = getrandom::u32().map_err(|_| Error::Randomness)? as usize & mask;
+            if i < n {
+                slots.swap(i, n - 1);
+                break;
+            }
+        }
+    }
+    Ok(slots)
+}
+
+fn derive(ss: &[u8; 32], recipient: &PublicKey) -> Zeroizing<[u8; 96]> {
+    let mut info = [0; RECIPIENT.len() + 64];
+    info[..RECIPIENT.len()].copy_from_slice(RECIPIENT);
+    info[RECIPIENT.len()..].copy_from_slice(recipient.hash());
+    hkdf_expand(&Hkdf::new(None, ss), &info)
+}
+
+fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
+    let mut bytes = [0; 128];
+    bytes[..64].copy_from_slice(cm);
+    bytes[64..].copy_from_slice(rcm);
+    bytes
+}
+
+pub(super) fn generate(
+    recipient: Option<&PublicKey>,
+    cm: &[u8; 64],
+    z: &[u8; 32],
+) -> Result<[u8; SLOT], Error> {
+    let Some(pk) = recipient else {
+        let mut filler = [0; SLOT];
+        getrandom::fill(&mut filler).map_err(|_| Error::Randomness)?;
+        return Ok(filler);
+    };
+    let (ss, ct) = pk.ek().encapsulate().map_err(|e| match e {
+        MlKemError::Randomness => Error::Randomness,
+        _ => Error::Cryptography,
+    })?;
+    let keys = derive(&Zeroizing::new(ss), pk);
+    let encoded = kemeleon::encode(&ct)?;
+    Ok(wrap(&encoded, &keys, cm, z))
+}
+
+fn wrap(encoded: &[u8; ENCODED_SIZE], keys: &[u8; 96], cm: &[u8; 64], z: &[u8; 32]) -> [u8; SLOT] {
+    let (rcm, key) = keys.split_at(64);
+    let mut slot = [0; SLOT];
+    let (ec, rest) = slot.split_at_mut(ENCODED_SIZE);
+    let (commitment, wrapped) = rest.split_at_mut(64);
+    ec.copy_from_slice(encoded);
+    commitment.copy_from_slice(rcm);
+    wrapped[..32].copy_from_slice(z);
+    seal(key.try_into().unwrap(), &aad(cm, rcm), wrapped);
+    slot
+}
+
+pub(super) fn find(
+    slot: &[u8; SLOT],
+    cm: &[u8; 64],
+    receivers: &[SecretKey],
+    senders: &[PublicKey],
+) -> Result<Option<(Identities, MessageKeys)>, Error> {
+    let (encoded, rest) = slot.split_first_chunk::<ENCODED_SIZE>().unwrap();
+    let (rcm, wrapped) = rest.split_at(64);
+    let ct = kemeleon::decode(encoded);
+    for receiver in receivers {
+        let ss = Zeroizing::new(
+            receiver
+                .dk()
+                .decapsulate(&ct)
+                .map_err(|_| Error::InvalidMessage)?,
+        );
+        let keys = derive(&ss, receiver.as_ref());
+        let (expected, key) = keys.split_at(64);
+        if !bool::from(expected.ct_eq(rcm)) {
+            continue;
+        }
+        let mut copy = Zeroizing::new(<[u8; 48]>::try_from(wrapped).unwrap());
+        let Ok(z) = open(key.try_into().unwrap(), &aad(cm, rcm), &mut *copy) else {
+            continue;
+        };
+        let hkdf = Hkdf::new(None, z);
+        for sender in senders {
+            let keys = MessageKeys::derive(&hkdf, sender);
+            if bool::from(keys.cm.ct_eq(cm)) {
+                let matched = Identities {
+                    sender: sender.clone(),
+                    recipient: receiver.public_key(),
+                };
+                return Ok(Some((matched, keys)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{layout::PREFIX, vectors::ENCRYPTION};
+
+    #[test]
+    fn reference_slots() {
+        for v in ENCRYPTION {
+            for i in v.assigned_slots() {
+                let pk = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
+                let keys = derive(&v.bytes(&format!("ss_{i}")), pk.as_ref());
+                assert_eq!(keys[..64], v.bytes::<64>(&format!("rcm_{i}")));
+                assert_eq!(keys[64..], v.bytes::<32>(&format!("w_{i}")));
+                let offset = PREFIX + usize::from(i) * SLOT;
+                let encoded = v.bytes_at("header", offset);
+                let slot = wrap(&encoded, &keys, &v.bytes("cm"), &v.bytes("z"));
+                assert_eq!(slot, v.bytes_at("header", offset));
+            }
+        }
+    }
+}

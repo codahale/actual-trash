@@ -76,6 +76,11 @@ mod error;
     not(test),
     expect(dead_code, reason = "used by the upcoming v2 message format")
 )]
+mod header;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the upcoming v2 message format")
+)]
 mod kemeleon;
 mod keys;
 #[cfg_attr(
