@@ -778,6 +778,8 @@ The insider knows the sender's signing key, either through the seed or by direct
 
 The argument uses three replacements. First hide the recipient entries, then the message keys and manifest, then the tree and padding. The receiver simulation must remain valid as those replacements take effect. In particular, the argument defers the integrity bound for the manifest until step 2 makes its key independent.
 
+**Accidental repetitions.** Throughout Appendices C–F, fresh draws are independent and may repeat. Each comparison specifies which computations share a replacement. Other honest encryptions proceed normally before and after the sample. Count the entire simulation, including local AES evaluations and public oracle queries, in each reduction's resource bounds.
+
 #### HKDF comparisons
 
 **Model.** Model the SHA-512 compression function `f(state, block)` as a public quantum random oracle from a 512-bit state and a 1024-bit block to a 512-bit state. All SHA-512 computations in the experiment share this oracle and retain the standard initial value `IV`, iteration and padding [FIPS180-4]. Count all direct queries to `f` by the distinguisher and its simulation as `q_f` in each comparison.
@@ -801,7 +803,9 @@ In the unprogrammed experiment the view is independent of `X` and `Y`. A measure
 
 For this bounded length and `q_HMAC` calls to the keyed oracle, the advantage is at most `O(((q_f + q_HMAC)^(3/2) + q_f + q_HMAC)·2^-256)`. The theorem allows quantum access to both oracles.
 
-**Composition.** Replace Extract once per independent secret and use one Expand random function for all calls under the resulting key. Charge both losses for each such comparison. The Extract bound grows linearly with the query budget and the Expand bound hides constants, so these estimates alone give no fixed concrete security level.
+**Composition.** Replace Extract once per independent draw of a secret and use one Expand random function for all derivations from that draw. Other derivations use the same public `f`. In the respective real branches, a repeated `X` gives the same `PRK` and a repeated `PRK` gives the same HMAC function. The distinguishing bounds cover any loss of this agreement.
+
+Charge both losses for each such comparison. The Extract bound grows linearly with the query budget and the Expand bound hides constants, so these estimates alone give no fixed concrete security level.
 
 The final counter byte separates the first and second HMAC inputs [RFC5869, §2.3]. Within each block the fixed widths and distinct labels separate the specified `info` strings. Distinct strings therefore give independent uniform outputs in the comparison and repeated calls agree.
 
@@ -811,7 +815,9 @@ The final counter byte separates the first and second HMAC inputs [RFC5869, §2.
 
 #### GCM under an independent key
 
-**Ciphertext and tag.** For each wrap or manifest comparison below, the key is uniform and used for at most one seal. Replace AES-256 under that key by a random permutation and then a random function, charging the AES distinguishing advantage and the permutation switching cost. With the 96-bit zero nonce, the GHASH key, tag mask and payload masks use distinct AES inputs starting at counters 0, 1 and 2 respectively [SP800-38D, Algorithms 4–5]. Independent payload masks give uniform ciphertext even for known plaintext. The independent tag mask makes the full tag uniform given that ciphertext and the associated data.
+**AES comparison.** Assume AES-256 is a pseudorandom permutation against the §2.2 adversary with classical queries to the challenge oracle. For each wrap or manifest comparison, the reduction uses that oracle for at most one seal and, for integrity, one verification attempt. If a locally derived key equals the hidden uniform key, local AES evaluations agree with the real oracle automatically. The AES distinguishing advantage covers losing that agreement when the oracle becomes an independent random permutation, even across GCM and CTR.
+
+**Ciphertext and tag.** Switch the permutation to a random function, charging the switching cost. With the 96-bit zero nonce, the GHASH key, tag mask and payload masks use distinct AES inputs starting at counters 0, 1 and 2 respectively [SP800-38D, Algorithms 4–5]. Independent payload masks give uniform ciphertext even for known plaintext. The independent tag mask makes the full tag uniform given that ciphertext and the associated data.
 
 **Integrity.** In the random function comparison, apply the single-attempt forgery bound for almost XOR universal hashing to GHASH after one seal at the same nonce [MV04, Lemmas 2 and 5]. The 4645-byte manifest ciphertext occupies 291 padded blocks. Counting padded associated data, padded ciphertext and the length block gives `(8 + 2 + 1)·2^-128 = 11·2^-128` for a wrap and `(4 + 291 + 1)·2^-128 = 296·2^-128` for a manifest. With no prior seal the probability is `2^-128`. Include the AES and switching costs in both cases.
 
@@ -847,7 +853,7 @@ Keep using the simulator. Through step 1 and the key derivation in step 2, track
 
 1. **Hide the recipient entries.** For each protected recipient in turn, jointly replace `(ec_i, ss_i)` with independent uniform strings of 1920 and 32 bytes. Use the HKDF comparison above to replace `rcm_i ‖ w_i` with independent random values. Replace the GCM seal of `Z`, including its tag, by random bytes. The receiver argument below explains how to restore ordinary decapsulation after each entry. The dummy entries are already uniform. After the last replacement, the entire recipient region is uniform.
 2. **Hide the message keys.** With every copy of `Z` hidden, use the message key argument above to replace `cm ‖ k ‖ a` by independent random values. Keep the genuine GCM seal under the resulting `a*` until the integrity argument below is complete. Then drop the private test and replace the sealed manifest with random bytes. Both seal replacements use the GCM comparison above.
-3. **Hide the body and padding.** Apply the joint segment key replacement above. For each segment switch AES to a random permutation under the AES pseudorandom permutation assumption, then to a random function. Charge the distinguishing advantages and the switching cost across all three streams (§B.4). Within a segment, the assigned counter ranges are disjoint and every block supplies fresh mask bytes. This holds for nodes even though the sender writes them out of order.
+3. **Hide the body and padding.** Apply the joint segment key replacement above. Use the same AES comparison one segment at a time, querying the challenge oracle only for that segment's counters. Switch each resulting permutation to an independent random function. Charge the distinguishing advantages and the switching cost across all three streams (§B.4). Within a segment, the assigned counter ranges are disjoint and every block supplies fresh mask bytes. This holds for nodes even though the sender writes them out of order.
 
    Generate the tree from the leaves up. The plaintext leaves receive independent masks. Once the populated children are fixed, each parent encrypts a fixed pair of hashes, with zeroes in any absent right field, under unused mask bytes. Thus even the chain above a single leaf has uniform ciphertext. Interleaving the objects in their predetermined order preserves uniformity. The padding stream encrypts zeroes under independent masks, so its first `p` bytes are uniform independently of the tree, including for `L = 0`. The simulator rejects `cm*` and needs none of these masks to answer other requests.
 
@@ -867,15 +873,17 @@ This bounds the change in each test (the adversary's guess or the indicator of `
 
 **Decapsulation queries.** From the start of the interaction, use `K*` whenever a candidate for the target key decodes to `c*`, regardless of its encoding or position. Refer only other decoded ciphertexts for that key to the decapsulation oracle. Keep the original wire bytes for hashing and preserve the order of candidate, receiver and sender checks. In the real branch this agrees with ordinary processing up to ML-KEM correctness error.
 
+The reduction runs every other encapsulation locally, including those under the same `ek`. The sender uses the secret returned by that encapsulation even if the ciphertext repeats `c*` or the secret repeats `K*`. The receiver rule above applies in both branches, so the SPR-CCA comparison includes the effects of either repetition.
+
 **Uniform encoding.** In the simulated branch `K*` is independent and `c*` comes from `S_compr`. Since `DecodeCtxt(ec*) = c*`, the reduction can equivalently sample the receiver's keys itself and derive the special-case ciphertext by decoding `ec*`.
 
 Replace `ec*` by 1920 uniform bytes and recompute `c*` from them before processing any requests. All subsequent processing, including the special case and the private test, is the same function of the encoding and independent state in both experiments. By §§B.3–B.4, this costs at most `5δ` per index and test, even with adaptive receiver access.
 
 **Removing the special case.** The uniform branch still uses `K*` for `c*`. First remove its connection to the published entry. Use the same replacement of `rcm_i ‖ w_i` for the sample and every matching candidate for that identity.
 
-Apart from the commitment prediction event above, requests reaching recipient search have different wrap associated data from the sample. Skip unwraps under this independent key and continue the ordered search. The first change in an answer requires a successful skipped unwrap. The sample wrap can now be replaced by random bytes.
+Apart from the commitment prediction event above, requests reaching recipient search have different wrap associated data from the sample. Skip unwraps for the target identity and decoded ciphertext `c*` and continue the ordered search. The first change in an answer requires a successful skipped unwrap. The sample wrap can now be replaced by random bytes.
 
-Resume checks for that pair with a fresh independent shared secret, fixed across requests. This changes the view only up to the recipient derivation and unwrap integrity terms again, since no seal under the fresh key was published. It remains to show that this independent secret can stand in for ordinary decapsulation of `c*`.
+Resume checks for that pair with a fresh independent shared secret, fixed across requests. This costs the recipient derivation and unwrap integrity terms again, this time with no seal through the challenge oracle. It remains to show that this independent secret can stand in for ordinary decapsulation of `c*`.
 
 **Cost of skipping unwraps.** For each of these two changes, record the skipped attempts in the simulation that always skips them. Count each candidate separately, including those processed before the sample and on pending streams. For the target identity, at most `MAX_RECIPIENTS` candidates per request can reach the check (§6.2). A uniform guess among `Q·MAX_RECIPIENTS` positions therefore bounds the cost of each change by that factor times the single-attempt integrity bound, with one seal for the first change and none for the second. An unused position counts as failure. This cost applies per entry comparison wherever step 1 is used.
 
