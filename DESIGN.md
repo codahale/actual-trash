@@ -21,7 +21,7 @@ Each internal node precedes the data it authenticates. A receiver can verify the
 ### 1.1 Operations
 
 1. **Sign and encrypt a file** for one or more recipients (§6.1). A receiver can verify and decrypt the entire message (§6.2), verify it without decrypting the file contents (§6.2.1), or verify and decrypt a byte range (§6.2.2).
-2. **Sign a file separately** (§6.3) and verify the detached signature against the file (§6.4).
+2. **Sign a file separately** (§6.3). A flat signature authenticates the file as a whole. Appending an index to the same signature also supports incremental verification and authenticated range reads (§6.4).
 
 A **frame** is the byte sequence occupied by one encrypted message. The caller supplies its boundary, either as an explicit length or as the end of the input. The **signed opening** is the prefix needed to verify the sender's signature. It consists of the header and, for a nonempty file, the encrypted root node (§5).
 
@@ -103,7 +103,8 @@ The following targets concern the transmitted bytes for a given `P`. The applica
 - **Observable writes.** The privacy targets cover the finished frame (§C.1). Observing the sender's seeks and writes during encryption can reveal the body offset, padded recipient count and plaintext length even when the sender pads the message.
 - **Availability and local failures.** Resource use and local I/O failures are outside these cryptographic targets.
 - **Replay and reflection.** An authentic message remains valid on replay, including when sent back to a sender who was also a recipient. A receiver's response can reveal membership or the sender's identity.
-- **Detached signatures.** The signature covers file contents alone. It provides no binding to a name, version or time and no rollback protection.
+- **Detached signatures.** The signature authenticates the file's bytes and length. It provides no binding to a name, version or time and no rollback protection. Anyone with the public key can test a candidate file against either encoding.
+- **Index disclosure.** A flat signature omits the file length and tree hashes. The index publishes both, so anyone can test guesses for individual leaves or check a candidate signing public key without the file. The public salt and leaf index prevent direct hash comparisons across signing operations and leaf positions. The flat and indexed encodings of the same signature remain linkable by their shared prefix.
 - **Signing keys.** The checks in §4.2 do not establish honest key generation. A degenerate verification key or a disclosed signing secret can make attribution meaningless. Without timestamps, signatures made before and after a compromise are indistinguishable.
 
 ## 3. Primitives
@@ -122,7 +123,7 @@ The following targets concern the transmitted bytes for a given `P`. The applica
 | Text encoding of keys | URL-safe base64, unpadded | [RFC4648] §5 |
 | Randomness | The operating system's RBG | [SP800-90A] |
 
-Message and detached signatures cover an application-level digest. Verification MUST follow final FIPS 204, including rejection of non-canonical hints.
+Message signatures cover the digest in §5.4. Detached signatures cover a salt, file length and Merkle root (§6.3). Both use application-level hashing [FIPS204, §5.4]. Verification MUST follow final FIPS 204, including rejection of non-canonical hints.
 
 The fixed GCM nonce and initial CTR counter require a fresh key for each GCM encryption and each CTR segment (§7).
 
@@ -137,7 +138,7 @@ PREFIX               = 4725
 RECIPIENT_ENTRY_SIZE = 2032
 S                    = 2^20             ; segment size, 1 MiB
 D                    = 128              ; internal node size
-W                    = 28               ; root height in edges
+W                    = 28               ; encrypted tree height in edges
 ARGON2               = Argon2id v0x13, 16-byte salt, 32-byte tag, no secret,
                        empty associated data, costs m, t and p from §4.3
 
@@ -154,15 +155,6 @@ Quoted strings are ASCII. The `MAX_MESSAGE` limit leaves room to round a maximum
 - `‖` denotes concatenation. Splitting a byte string uses the specified field widths.
 - Length calculations use exact integers. Implementations MUST check bounds and prevent overflow and underflow before using lengths for allocation, indexing or I/O.
 - `HKDF` denotes HKDF-SHA-512 [RFC5869] with an empty salt in all calls.
-
-**Detached digest.** For a detached signature, divide the file into consecutive nonempty segments `X_j` of `S` bytes. Only the last segment may be shorter. Hash each segment independently, then hash the ordered sequence of digests.
-
-```
-h_j          = SHA-512(0x00 ‖ X_j)
-Digest(file) = SHA-512(0x01 ‖ h_0 ‖ … ‖ h_{n−1})
-```
-
-An empty file has no segments and digest `SHA-512(0x01)`. The domain bytes and segment digests are not transmitted. Encrypted messages use the tree in §5.3.
 
 **AES-256-GCM.**
 - `AES-256-GCM.Seal(key, nonce, ad, plaintext)` returns `C ‖ tag`, the concatenation of SP 800-38D Algorithm 4's outputs, with a 16-byte tag.
@@ -191,7 +183,8 @@ An empty file has no segments and digest `SHA-512(0x01)`. The domain bytes and s
 | Internal node | 128 (64 + 64) |
 | Smallest message (one recipient, empty body, no padding) | 6757 |
 | Largest message including padding | 2^49 |
-| Detached signature | 4627 |
+| Flat detached signature | 4659 (32 + 4627) |
+| Indexed detached signature for `n` leaves (§6.3) | 4731 + 128·max(n − 1, 0) |
 
 ## 4. Keys
 
@@ -453,7 +446,7 @@ manifest = AES-256-GCM.Seal(a, u96(0), cm, metadata ‖ σ)
 
 ## 6. Procedures
 
-An operation MUST fail on invalid input or a read, write, seek or flush error. Partial output MUST NOT be reported as complete.
+An operation MUST fail on a read, write, seek or flush error. It MUST also fail on invalid input, except that an invalid detached signature or index disqualifies only that signature (§6.4). Partial output MUST NOT be reported as complete.
 
 <a id="61-encryptsender-seed-recipient-public-keys-body-capacity-policy-length-policy"></a>
 
@@ -578,33 +571,81 @@ At `leaf_offset(i)`, verify the entire leaf before decrypting the requested byte
 
 Range success authenticates only the requested range and its path. It does not check padding and MUST NOT be reported as verification of the complete message.
 
-### 6.3 Sign(seed, file)
+### 6.3 Sign(seed, file, encoding)
 
-Sign requires `|file| ≤ 2^64 − 1` bytes. The smaller `MAX_LENGTH` limit applies only to encrypted bodies.
+The signer computes one detached signature and chooses either the **flat** encoding (the default) or the **indexed** encoding. Anyone with the file can add the index later. Anyone can remove it.
 
-```
-pk  = ek ‖ vk, re-derived from seed (§4.1)
-ctx = DETACHED ‖ pkh(pk)        ; 92 bytes
-d   = Digest(file)
-σ   = ML-DSA-87.Sign(sk, d, ctx)
-signature = σ                   ; exactly 4627 raw bytes
-```
+**File tree.** Draw a fresh 32-byte public `salt` (§7). Read the file once, accumulating short reads until each leaf is full or the file ends. Let `L` be the file length in bytes and `n = ceil(L / S)`. Require `0 ≤ L ≤ 2^64 − 1`. The smaller `MAX_LENGTH` limit applies only to encrypted bodies.
 
-FIPS 204 §5.4 permits hashing at the application level. The digest commits to the entire file (§3.1).
-
-### 6.4 Verify(acceptable signer public keys, file, signature)
-
-Verify requires `|file| ≤ 2^64 − 1` bytes, a nonempty ordered list of well-formed public keys (§4.2) and a signature `σ` of exactly 4627 bytes. It returns the first key `pk = ek ‖ vk` for which the following holds, or rejects if none qualifies.
+For `0 ≤ i < n`, leaf `i` contains the `min(S, L − i·S)` bytes `X_i` starting at file offset `i·S`. Use the same salt throughout the tree. The first byte of each hash input distinguishes leaves, internal nodes and the empty file.
 
 ```
-ML-DSA-87.Verify(vk, Digest(file), σ, DETACHED ‖ pkh(pk))
+FileLeaf(i, X)        = SHA-512(0x00 ‖ salt ‖ u64(i) ‖ X)
+FileNode(left, right) = SHA-512(0x01 ‖ salt ‖ left ‖ right)
+EmptyFile             = SHA-512(0x02 ‖ salt)
+```
+
+Use the compact tree shape of [RFC9162, §2.1.1]. The root of an empty file is `EmptyFile`. A subtree with one leaf has root `FileLeaf(i, X_i)`, using its index in the whole file. For a subtree of `m > 1` leaves, let `k` be the largest power of two strictly less than `m`. Split the subtree into the first `k` leaves and the remaining `m − k`. Its root is `FileNode(left, right)` over the two subtree roots in that order.
+
+To compute the root without knowing `L` in advance, push each leaf hash onto a stack. After each push, while the top two subtrees have equal leaf counts, replace them with their parent, using the older subtree as the left child. At EOF, combine the remaining subtrees from right to left. Flat signing needs only the pending hashes and a leaf buffer.
+
+**Signature.** Derive `pk = ek ‖ vk` and `sk` from the seed (§4.1). Sign the same 104 bytes in both encodings.
+
+```
+ctx     = DETACHED ‖ pkh(pk)
+σ       = ML-DSA-87.Sign(sk, salt ‖ u64(L) ‖ root, ctx)
+flat    = salt ‖ σ
+indexed = flat ‖ u64(L) ‖ root ‖ outboard
 ```
 
 Including `pkh(pk)` in the context binds both `ek` and `vk`. Distinct context labels separate detached signatures from message signatures.
 
+**Index.** The index begins at byte 4659 with the big-endian file length and the 64-byte root. The `outboard` begins at byte 4731. It contains only the internal nodes, in preorder [Bao]. For each internal node, write the `D` bytes `left ‖ right`, followed by the nodes of the left subtree and then those of the right subtree. The file supplies the leaves. There are `max(n − 1, 0)` internal nodes, so the outboard is empty for both empty and single-leaf files.
+
+For example, with three leaf hashes `a`, `b` and `c`, let `p = FileNode(a, b)`. The root is `FileNode(p, c)` and the outboard is `p ‖ c ‖ a ‖ b`.
+
+To strip the index, keep the first 4659 bytes. To rebuild it, use the salt from those bytes and recompute the tree from the file. Preserve `σ` unchanged. A signer or index builder reading a pipe can stage the child hash pairs until the final tree shape is known, then emit them in preorder.
+
+### 6.4 Verify(acceptable signer public keys, file, signatures, threshold t)
+
+Require a nonempty ordered list of well-formed public keys (§4.2), one or more signatures and an integer threshold `t ≥ 1`. The threshold MUST NOT exceed the number of signatures or the number of distinct acceptable public keys. For a single signature, `t = 1`. The caller supplies a separate boundary for the file and each signature, given by a length or EOF.
+
+**Per-signature checks.** Read the 32-byte salt and 4627-byte `σ`. If the signature ends here, it is flat. Any additional byte requires the indexed encoding. For either encoding, select the first acceptable `pk = ek ‖ vk` for which this check succeeds.
+
+```
+ML-DSA-87.Verify(vk, salt ‖ u64(L) ‖ root, σ, DETACHED ‖ pkh(pk))
+```
+
+If no key matches or any check of the signature or its index fails, disqualify only that signature for the rest of the operation. This includes a truncated index, a hash mismatch or trailing data. A verifier MUST NOT fall back to flat verification on an invalid index. An I/O error still fails the operation (§6).
+
+**Flat.** Read the entire file, counting bytes and computing the root as in §6.3 with the supplied salt. Use the resulting `L` and root to check the signature. A flat signature counts only after complete verification against the file.
+
+**Indexed.** Read `u64(L)` and `root` from the index and check the signature. For `L = 0`, also require `root = EmptyFile`. These checks authenticate the signer and length. The signed length determines the entire tree shape. For a nonempty file, traverse the tree in preorder starting with the signed root as the expected hash.
+
+- **Internal node.** Read exactly `D` bytes from the outboard. Split them into `left` and `right` and require `FileNode(left, right)` to equal the expected hash before using either child. Visit the two subtrees in order with their respective expected hashes.
+- **Leaf.** Read exactly `min(S, L − i·S)` bytes from the file into `X_i`. Require `FileLeaf(i, X_i)` to equal the expected hash.
+
+Complete verification of an indexed signature requires every node and leaf to verify, exactly `L` file bytes and exactly `4731 + D·max(n − 1, 0)` signature bytes. For `L = 0`, require an empty file and exactly 4731 signature bytes.
+
+**Threshold and release.** A verifier can check a mixture of encodings in one pass over the same file bytes. Compute leaf hashes separately for each distinct salt and check each index against its own signed root. Count each matching `pk` once, even when both encodings of a signature are supplied.
+
+The verifier MUST NOT release a file length, signer identity or file bytes until at least `t` distinct acceptable keys qualify. A key qualifies only if one signature under that key authenticates the common file length `L` and all file bytes already released or about to be released, each at its file offset. The first release fixes `L` for the rest of the operation. Report only qualifying identities.
+
+For each counted indexed signature, verify the path from its signed root to each required leaf and verify the entire leaf. Release bytes only from the buffer checked under all counted signatures. A later failure does not invalidate an earlier authenticated result.
+
+**Whole-file completion.** The verifier MUST NOT report success or successful EOF until signatures from at least `t` distinct acceptable keys have each passed complete verification against the same file of length `L`. This applies even to an empty file. If fewer qualify, fail. On success, return the distinct keys whose signatures passed complete verification.
+
+#### 6.4.1 Authenticated range reads
+
+Require seekable inputs. Only indexed signatures count for a range read. For each, verify the signature over the salt, length and root as in §6.4, including the root check for an empty file. Check the file and signature lengths against that signed layout. Require at least `t` distinct acceptable keys to pass these checks for the same `L` before releasing any result. Apply the range bounds of §6.2.2. An empty range succeeds after these checks without traversal.
+
+For each leaf intersecting the range, start at the signed root with outboard offset zero. At an internal node at offset `a`, verify the pair as in §6.4 and split the leaves as in §6.3. The left subtree starts at `a + D` and the right at `a + k·D`, since the left subtree contains `k − 1` internal nodes. Follow the child containing the requested leaf. A single leaf consumes no outboard bytes.
+
+Read the entire leaf at file offset `i·S` and apply the release rule of §6.4 to the requested bytes. Reverify any reloaded data against each counted signature's original signed root. Range success requires at least `t` distinct acceptable keys, each with one signature authenticating every leaf intersecting the range. It MUST NOT be reported as verification of the complete file or index.
+
 ## 7. Randomness
 
-Use the operating system's random bit generator (RBG) for every seed, Argon2id salt, master secret `Z`, recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entry and ML-DSA `rnd`. Draw fresh randomness for each use, including every signature. Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
+Use the operating system's random bit generator (RBG) for every seed, Argon2id salt, detached signature salt, master secret `Z`, recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entry and ML-DSA `rnd`. Draw fresh randomness for each use. Each detached signing operation MUST draw its salt independently of `rnd`. Adding or removing an index uses no randomness. Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
 
 The sender derives trailing padding deterministically from `k` (§5.3).
 
@@ -614,7 +655,7 @@ A sender MUST NOT reuse `Z`, encapsulation state or manifest encryption state, i
 
 This specification defines version 1 (v1) of the encrypted message format. The sender and receiver select the encrypted message suite out of band. The message carries no version byte. Version-specific `Label` values distinguish the message and recipient key schedules, the three CTR streams, the tree hashes, the signed transcript and the signcryption context. Incompatible message formats MUST use distinct labels.
 
-Key derivation uses version-independent `K` labels. Detached signatures use the `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
+Key derivation uses version-independent `K` labels. Both detached signature encodings use the same `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
 
 ## 9. References
 
@@ -634,6 +675,7 @@ Key derivation uses version-independent `K` labels. Detached signatures use the 
 - **[RFC8174]** B. Leiba. *Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words*. BCP 14, RFC 8174, May 2017. https://www.rfc-editor.org/rfc/rfc8174
 - **[UAX15]** Unicode Consortium. *Unicode Normalization Forms*. Unicode Standard Annex #15, revision 58, Unicode 18.0.0. https://www.unicode.org/reports/tr15/tr15-58.html
 - **[RFC9106]** A. Biryukov, D. Dinu, D. Khovratovich, S. Josefsson. *Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications*. RFC 9106, September 2021. https://www.rfc-editor.org/rfc/rfc9106
+- **[RFC9162]** B. Laurie, E. Messeri and R. Stradling. *Certificate Transparency Version 2.0*. RFC 9162, December 2021, §2.1.1. https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.1
 - **[CNSA2]** NSA. *Announcing the Commercial National Security Algorithm Suite 2.0*. Cybersecurity Advisory PP-22-1338, Ver. 1.0, September 2022. https://media.defense.gov/2025/May/30/2003728741/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS.PDF
 - **[RFC9771]** *Properties of Authenticated Encryption with Associated Data (AEAD) Algorithms*. RFC 9771, 2025. https://www.rfc-editor.org/rfc/rfc9771.html
 - **[RFC9881]** J. Massimo, P. Kampanakis and S. Turner. *Internet X.509 Public Key Infrastructure — Algorithm Identifiers for the Module-Lattice-Based Digital Signature Algorithm (ML-DSA)*. RFC 9881, October 2025. https://www.rfc-editor.org/rfc/rfc9881.html#section-9
@@ -647,7 +689,7 @@ Key derivation uses version-independent `K` labels. Detached signatures use the 
 - **[AAB+24]** J. B. Almeida et al. *Formally Verifying Kyber, Episode V: Machine-Checked IND-CCA Security and Correctness of ML-KEM in EasyCrypt*. Cryptology ePrint Archive, 2024/843. https://eprint.iacr.org/2024/843
 - **[Ste26]** D. Stehlé. *ML-KEM’s Failure Probability is Tiny, Provably*. Cryptology ePrint Archive, 2026/3104. https://eprint.iacr.org/2026/3104
 - **[PURBs]** K. Nikitin et al. [Reducing Metadata Leakage from Encrypted Files and Communication with PURBs](https://petsymposium.org/popets/2019/popets-2019-0056.pdf). PoPETs 2019, §4.4.
-- **[Bao]** J. O’Connor. [Bao specification](https://github.com/oconnor663/bao/blob/master/docs/spec.md). Preorder encoding and verified streaming. Section 5.3 defines the tree shape, packing and hash functions for Actual Trash.
+- **[Bao]** J. O’Connor. [Bao specification](https://github.com/oconnor663/bao/blob/master/docs/spec.md). Preorder traversal, outboard encoding and verified streaming. Sections 5.3 and 6.3 define the respective tree shapes, wire formats and hash functions for Actual Trash.
 - **[AHU19]** A. Ambainis, M. Hamburg and D. Unruh. [Quantum Security Proofs Using Semi-classical Oracles](https://www.shiftleft.org/papers/semiclassical/semiclassical.pdf). CRYPTO 2019.
 - **[HI21]** A. Hosoyamada and T. Iwata. *On Tight Quantum Security of HMAC and NMAC in the Quantum Random Oracle Model*. Cryptology ePrint Archive, 2021/774, [full version of 14 January 2024](https://opencryptology.org/2021/774/versions/20240114T061328Z.pdf).
 - **[BCFG25]** M. Backendal, S. Clermont, M. Fischlin and F. Günther. [Key Derivation Functions Without a Grain of Salt](https://eprint.iacr.org/2025/657.pdf#page=45). EUROCRYPT 2025, full version, Appendix E.3.
@@ -660,7 +702,11 @@ Key derivation uses version-independent `K` labels. Detached signatures use the 
 
 ## Appendix A. Test vectors
 
-The [reference vectors](vectors/README.md) cover key generation (§4.1), stored keys (§4.3) and detached signatures (§§6.3–6.4). For §4.2, encode the raw `pk` from `vectors/keys.txt`.
+The [reference vectors](vectors/README.md) cover key generation (§4.1) and stored keys (§4.3). For §4.2, encode the raw `pk` from `vectors/keys.txt`. The detached signature fixtures do not yet cover the salted tree in §§6.3–6.4.
+
+For detached signatures, record the seed, salt, ML-DSA `rnd`, file length, leaf hashes, root and both encodings. Include empty files, partial and full leaves, and trees with three and five leaves. Check that stripping and rebuilding the index reproduces the exact bytes. Test invalid indexes, wrong file lengths, ranges crossing a subtree boundary and failure after a verified prefix.
+
+For `t = 2`, use three indexed signatures with the same signed length. If only A and B match the first leaf and only B and C match the second, a sequential reader can release only the first leaf. Separately, check that two complete matches suffice despite a third signature's invalid index. Exercise the threshold for metadata, empty files and empty ranges.
 
 To generate independent test vectors for encrypted messages, record enough information to reproduce each message.
 
