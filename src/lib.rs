@@ -49,10 +49,10 @@
 //!
 //! # Sign and verify a file
 //!
-//! [`SecretKey::sign`] creates a separate signature without encrypting the
-//! file. Anyone with the file, signature and signer's public key can use
-//! [`verify`] to check it. Use [`verify_many`] to require signatures from
-//! several distinct keys in one pass over the file.
+//! [`SecretKey::sign`] creates a flat detached signature. Use
+//! [`SecretKey::sign_indexed`] to include the file length and tree hashes.
+//! [`verify`] checks either encoding. [`verify_many`] and [`verify_readers`]
+//! can require several distinct keys in one pass over the file.
 //!
 //! ```
 //! use actual_trash::{SecretKey, verify};
@@ -63,6 +63,30 @@
 //! let signature = key.sign(file)?;
 //! let signer = verify(&signers, file, &signature)?;
 //! assert_eq!(signer, &signers[0]);
+//! # Ok::<(), actual_trash::Error>(())
+//! ```
+//!
+//! An index also lets you verify chunks as they arrive with [`verify_stream`]
+//! or check part of a seekable file with [`verify_range`]. Either operation
+//! can fail after writing authenticated bytes. Use [`index_signature`] and
+//! [`strip_index`] to convert between encodings without signing again.
+//!
+//! ```
+//! use actual_trash::{SecretKey, index_signature, strip_index, verify_range};
+//! use std::io::Cursor;
+//!
+//! let key = SecretKey::generate()?;
+//! let signers = [key.public_key()];
+//! let file = b"release notes".as_slice();
+//! let flat = key.sign(file)?;
+//! let mut indexed = Vec::new();
+//! index_signature(&flat, file, Cursor::new(Vec::new()), &mut indexed)?;
+//! assert_eq!(strip_index(indexed.as_slice())?, flat);
+//!
+//! let mut signatures = [Cursor::new(indexed)];
+//! let mut part = Vec::new();
+//! verify_range(&signers, Cursor::new(file), &mut signatures, 1, 8, Some(5), &mut part)?;
+//! assert_eq!(part, b"notes");
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!

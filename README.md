@@ -82,6 +82,12 @@ These *detached signatures* use a distinct ML-DSA signing context. Anyone
 with the file and the signers' public keys can check several signatures
 in one pass and require a minimum number of distinct keys to match.
 
+Alice signs the file length and Merkle root together with a fresh 32-byte
+public salt. A flat signature contains the salt and the ML-DSA-87 signature.
+Adding an index lets Bob check the file as it arrives or read a range.
+Anyone with the file and flat signature can rebuild the index without
+Alice's secret key.
+
 ## Limits of the design
 
 - **Key ownership.** Before using Bob's public key, confirm with Bob over
@@ -100,6 +106,11 @@ in one pass and require a minimum number of distinct keys to match.
 - **Traffic analysis.** The format can't hide who connects to whom.
   Timing and responses to replayed messages can reveal which keys a
   recipient holds or which senders they accept.
+- **Index disclosure.** The index reveals the exact file size and tree
+  hashes. Anyone can check a candidate signing key or test guesses for
+  individual chunks without the rest of the file. The salt and chunk
+  position prevent direct hash comparisons across signing operations
+  and positions. Both encodings share the same flat signature.
 - **Replay.** Old messages remain valid. Detached signatures cover only
   the file bytes. They say nothing about the filename, release version,
   or signing time, so an older signed file can still pass verification.
@@ -194,16 +205,37 @@ actual-trash verify -s alice.pub -S note.sig note.txt
 actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
 ```
 
-Repeat `-s` for acceptable signers and `-S` for detached signatures. By
+`sign` writes a 4,659-byte flat signature by default. Use `--indexed`
+to append the file length, root and pairs of child hashes. The indexed
+signature takes 4,731 bytes plus 128 bytes for each chunk after the first.
+Chunks hold up to 1 MiB. For either encoding, `sign` can read from stdin
+and write to stdout.
+
+Repeat `-s` for acceptable signers and `-S` for signatures in either form. By
 default, every signature must verify under a distinct key. With
 `--threshold N`, at least N distinct keys must match. Repeated keys and
-multiple signatures from one key count once. Every signature file must
-be readable and exactly 4,627 bytes.
+multiple signatures from one key count once. A malformed signature or
+invalid index disqualifies only that signature. An I/O error fails the
+command.
 
 `verify -o FILE` saves a copy of the exact bytes it checked, even when
 reading from a pipe. It requires a new filename and makes the copy
 available only after verification succeeds. Omit `-o` to check the
 signature without saving a copy.
+
+### Read part of a signed file
+
+```sh
+actual-trash sign --indexed -i alice.key -o indexed.sig note.txt
+actual-trash verify -s alice.pub -S indexed.sig --offset 7 --length 3 -o name.txt note.txt
+```
+
+Either range option requires a seekable file and seekable signatures.
+Only indexed signatures count toward the threshold. The offset defaults
+to zero and the length defaults to the rest of the file. The command checks
+the file and index sizes, then verifies the complete chunks containing
+the requested bytes and their paths to the signed root. It saves only
+the requested bytes. Omit both options to check the entire file and index.
 
 ### Use pipes and save output
 
@@ -323,10 +355,24 @@ unread.
 
 ### Check signatures on an unencrypted file
 
-Use `SecretKey::sign` to create a detached signature. To check it, pass the
-signers' public keys, the file and the signature to `verify`. It returns
-the first key that verifies the signature. Use `verify_many` to check
-several signatures in one pass and choose how many distinct keys must match.
+Use `SecretKey::sign` for a flat signature or `SecretKey::sign_indexed`
+to include the index. Use `strip_index` to extract the flat prefix and
+`index_signature` to rebuild the index from the prefix and file. Neither
+conversion verifies the signature. Building an index needs dedicated
+seekable scratch storage, such as a temporary file opened for reading and
+writing.
+
+- `verify` returns the first acceptable key that verifies a signature of
+  either form. `verify_many` checks several signatures in one file pass
+  and enforces a threshold of distinct keys.
+- `verify_readers` accepts separate signature readers. Like
+  `verify_many_with_staging`, it copies file bytes while checking them.
+  Keep this copy private until success or pass `std::io::sink()`.
+- `verify_stream` writes each authenticated chunk as it arrives.
+  `verify_range` reads seekable inputs and writes only the requested range.
+  Both count only indexed signatures. Each matching key must have one
+  signature covering every byte returned. A later error can follow
+  authenticated output, so check the result even after the last byte.
 
 ## Tests and benchmarks
 
@@ -370,11 +416,11 @@ takes, the average time for subsequent calls, throughput and peak resident
 memory. It requires `/usr/bin/time` on macOS or GNU time on Linux and
 about 128 MiB of temporary space.
 
-- **File size.** The suite measures key unlocking, signing, verification,
-  encryption, decryption and authentication. Files range from 1 KiB to
-  64 MiB. To show the cost of starting another chunk or batch, it tests
-  encryption, decryption and authentication one byte below, at and one
-  byte above 1, 2, 4 and 8 MiB.
+- **File size.** The suite measures key unlocking, signing and verification
+  in both encodings, encryption, decryption and authentication. Files range
+  from 1 KiB to 64 MiB. To show the cost of starting another chunk or
+  batch, it tests encryption, decryption and authentication one byte
+  below, at and one byte above 1, 2, 4 and 8 MiB.
 - **Recipient count.** Encrypting the same 1 KiB file for up to 1,024
   recipients isolates the cost of adding recipients. To measure the cost
   of finding a match, the suite checks empty messages with one real
@@ -406,6 +452,11 @@ per worker, capped at 8 MiB per operation, plus tree metadata. Encryption
 checks for another byte of input before allocating each additional buffer.
 Decryption and authentication process the complete chunks available on
 each read without waiting for a full batch.
+
+Detached signing and whole-file verification also buffer up to 8 MiB of
+file data. The CLI stages 128 bytes in a temporary file for each chunk
+after the first when building an index. Incremental and range verification
+buffer one chunk at a time.
 
 ## License and contributions
 

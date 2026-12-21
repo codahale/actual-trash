@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, Error, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey, authenticate, decrypt,
-    decrypt_reader, encrypt, verify,
+    Argon2Params, Error, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey,
+    authenticate, decrypt, decrypt_reader, encrypt, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
@@ -160,8 +160,19 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             measure(|| SecretKey::decrypt(&stored, &pw).unwrap());
         }
         "sign" => measure(|| keys[0].sign(body(n)).unwrap()),
-        "verify" => {
-            let sig = fs::read(dir.join("signature")).unwrap();
+        "sign-indexed" => {
+            let mut scratch = tempfile::tempfile().unwrap();
+            measure(|| {
+                keys[0]
+                    .sign_indexed(body(n), &mut scratch, io::sink())
+                    .unwrap()
+            });
+        }
+        "verify" | "verify-indexed" => {
+            let mut sig = fs::read(dir.join("signature")).unwrap();
+            if op == "verify" {
+                sig.truncate(FLAT_SIGNATURE_SIZE);
+            }
             measure(|| verify(&public, body(n), &sig).unwrap());
         }
         "encrypt" => {
@@ -279,7 +290,7 @@ fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
     };
     let count = if recipients == 0 { "-" } else { &count };
     println!(
-        "{op:12} {n:9} {count:>10} {threads:>7} {first_ms:10.5} {ms:10.5} {rate:>10} {peak:10.1}"
+        "{op:14} {n:9} {count:>10} {threads:>7} {first_ms:10.5} {ms:10.5} {rate:>10} {peak:10.1}"
     );
 }
 
@@ -313,7 +324,7 @@ fn main() {
         params.lanes()
     );
     println!(
-        "operation        bytes recipients workers   first ms    warm ms      MiB/s   peak MiB"
+        "operation          bytes recipients workers   first ms    warm ms      MiB/s   peak MiB"
     );
     report("unlock", 0, 1, dir, 0);
     for op in ["encode", "decode", "encap", "decap"] {
@@ -337,14 +348,17 @@ fn main() {
     for n in sizes {
         let signatures = [1024, MIB, LARGE].contains(&n);
         if signatures {
-            fs::write(dir.join("signature"), key.sign(body(n)).unwrap()).unwrap();
+            let sig = File::create(dir.join("signature")).unwrap();
+            key.sign_indexed(body(n), tempfile::tempfile().unwrap(), sig)
+                .unwrap();
         }
         let msg = File::create(dir.join("message")).unwrap();
         encrypt(&key, &public, body(n), msg).unwrap();
         for threads in [1, 4] {
             if signatures {
-                report("sign", n, threads, dir, 0);
-                report("verify", n, threads, dir, 0);
+                for op in ["sign", "sign-indexed", "verify", "verify-indexed"] {
+                    report(op, n, threads, dir, 0);
+                }
             }
             report("encrypt", n, threads, dir, 1);
             report("decrypt", n, threads, dir, 1);

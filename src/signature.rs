@@ -45,12 +45,13 @@ fn split(signature: &Flat) -> (&Salt, &[u8; ML_DSA_SIGNATURE_SIZE]) {
 }
 
 impl SecretKey {
-    /// Read the file once and return a detached ML-DSA-87 signature.
+    /// Read the file once and return a flat detached signature.
     ///
     /// Send the signature alongside the file. Anyone with your public key
     /// can check the file contents with [`verify`]. The signature covers
     /// the bytes read from `file`, excluding external metadata such as its
-    /// name and modification time. Each call uses fresh randomness.
+    /// name and modification time. Each call generates a fresh public salt.
+    /// Use [`Self::sign_indexed`] to include the file length and tree hashes.
     ///
     /// # Errors
     /// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
@@ -114,7 +115,7 @@ impl SecretKey {
 ///
 /// # Errors
 /// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
-/// if the signature has the wrong length or no key matches, [`Error::Io`] on
+/// if the signature or index is invalid or no key matches, [`Error::Io`] on
 /// read failure, or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn verify<'a>(
     signers: &'a [PublicKey],
@@ -142,6 +143,9 @@ fn matching_key<'a>(
 /// Multiple signatures from one key count only once. Set
 /// `threshold` to `signatures.len()` to require a different key for every
 /// signature.
+///
+/// An invalid index disqualifies only its signature. Verification never
+/// retries it as a flat signature.
 ///
 /// On success, returns all matching keys in the order they first matched,
 /// even if more than `threshold` keys match.

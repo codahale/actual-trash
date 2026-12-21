@@ -11,9 +11,7 @@ use std::{
     process::ExitCode,
 };
 
-use actual_trash::{
-    Argon2Params, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey,
-};
+use actual_trash::{Argon2Params, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey};
 use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -89,6 +87,9 @@ enum Command {
     Sign {
         #[command(flatten)]
         signer: Signer,
+        /// Include the file length and tree hashes for incremental and range verification.
+        #[arg(long)]
+        indexed: bool,
         #[command(flatten)]
         output: Output,
         /// File to sign or - for stdin.
@@ -143,12 +144,18 @@ struct VerifyArgs {
     /// Public key of a signer you trust. Repeat to accept more signers.
     #[arg(short, long, required = true, value_name = "FILE")]
     signer: Vec<PathBuf>,
-    /// Signature file to check. Repeat for additional signatures.
+    /// Flat or indexed signature file. Repeat for additional signatures.
     #[arg(short = 'S', long, required = true, value_name = "FILE")]
     signature: Vec<PathBuf>,
     /// Require signatures from N distinct keys. Defaults to the number of signature files.
     #[arg(long, value_name = "N")]
     threshold: Option<usize>,
+    /// Start verifying at this byte offset (default 0).
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<u64>,
+    /// Verify this many bytes (default through the end of the file).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<u64>,
     /// Suppress successful verification messages.
     #[arg(short, long)]
     quiet: bool,
@@ -156,6 +163,10 @@ struct VerifyArgs {
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
     /// Signed file or - for stdin.
+    ///
+    /// Using --offset or --length requires a seekable file and seekable
+    /// signatures. Only indexed signatures count. Only the chunks containing
+    /// the requested bytes are verified.
     #[arg(default_value = "-")]
     input: PathBuf,
 }
@@ -406,12 +417,6 @@ fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_signature(path: &Path) -> Result<[u8; FLAT_SIGNATURE_SIZE]> {
-    read_bytes(path, FLAT_SIGNATURE_SIZE)?
-        .try_into()
-        .map_err(|_| format!("{path:?}: expected a {FLAT_SIGNATURE_SIZE}-byte signature").into())
-}
-
 fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
     paths
         .iter()
@@ -520,6 +525,16 @@ fn key_path<'a, 'k>(
 }
 
 impl VerifyArgs {
+    fn verify_to<T>(
+        output: Option<Output>,
+        verify: impl FnOnce(&mut dyn Write) -> std::result::Result<T, actual_trash::Error>,
+    ) -> Result<T> {
+        match output {
+            Some(output) => output.write(verify),
+            None => Ok(verify(&mut io::sink())?),
+        }
+    }
+
     fn run(self) -> Result<()> {
         check_stdin(
             self.signer
@@ -558,25 +573,46 @@ impl VerifyArgs {
                 .into());
             }
         }
-        let signatures = self
-            .signature
-            .iter()
-            .map(|path| read_signature(path))
-            .collect::<Result<Vec<_>>>()?;
-        let body = open_input(&self.input)?;
-        let verify = |out: &mut dyn Write| {
-            actual_trash::verify_many_with_staging(&signers, body, &signatures, threshold, out)
-        };
-        let matched = match output {
-            Some(output) => output.write(verify)?,
-            None => verify(&mut io::sink())?,
+        let range = self.offset.is_some() || self.length.is_some();
+        let matched = if range {
+            let mut signatures = self
+                .signature
+                .iter()
+                .map(|path| open_input_file(path, true))
+                .collect::<Result<Vec<_>>>()?;
+            let body = open_input_file(&self.input, true)?;
+            Self::verify_to(output, |out| {
+                actual_trash::verify_range(
+                    &signers,
+                    body,
+                    &mut signatures,
+                    threshold,
+                    self.offset.unwrap_or(0),
+                    self.length,
+                    out,
+                )
+            })?
+        } else {
+            let mut signatures = self
+                .signature
+                .iter()
+                .map(|path| open_input(path))
+                .collect::<Result<Vec<_>>>()?;
+            let body = open_input(&self.input)?;
+            Self::verify_to(output, |out| {
+                actual_trash::verify_readers(&signers, body, &mut signatures, threshold, out)
+            })?
         };
         if self.quiet {
             return Ok(());
         }
         for pk in matched {
             let path = key_path(&self.signer, &signers, pk);
-            diagnostic(format_args!("Verified signature with {path:?}"));
+            if range {
+                diagnostic(format_args!("Verified requested range with {path:?}"));
+            } else {
+                diagnostic(format_args!("Verified signature with {path:?}"));
+            }
         }
         Ok(())
     }
@@ -721,14 +757,21 @@ fn run(command: Command) -> Result<()> {
         Command::Decrypt(args) => args.run(),
         Command::Sign {
             signer,
+            indexed,
             output,
             input,
         } => {
             check_stdin(signer.inputs().chain([&input]))?;
             output.check()?;
             let body = open_input(&input)?;
-            let sig = signer.unlock()?.sign(body)?;
-            output.write(|out| out.write_all(&sig))
+            let key = signer.unlock()?;
+            if indexed {
+                let scratch = tempfile::tempfile()?;
+                output.write(|out| key.sign_indexed(body, scratch, out))
+            } else {
+                let sig = key.sign(body)?;
+                output.write(|out| out.write_all(&sig))
+            }
         }
         Command::Verify(args) => args.run(),
     }

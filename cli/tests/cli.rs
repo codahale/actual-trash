@@ -407,42 +407,106 @@ fn impossible_thresholds_report_the_limiting_count() {
 }
 
 #[test]
-fn verify_reports_the_malformed_signature_before_opening_later_inputs() {
+fn verify_disqualifies_malformed_signatures_but_fails_on_io_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let key = actual_trash::SecretKey::generate().unwrap();
     fs::write(dir.join("pub"), key.public_key().encode()).unwrap();
-    let sig = key.sign(b"release".as_slice()).unwrap();
+    let body = b"release".as_slice();
+    fs::write(dir.join("body"), body).unwrap();
+    let sig = key.sign(body).unwrap();
     fs::write(dir.join("valid.sig"), sig).unwrap();
+    let verify = ["verify", "-s", "pub", "-S", "bad.sig"];
+    let either = [verify.as_slice(), &["-S", "valid.sig", "--threshold", "1"]].concat();
     for size in [0, sig.len() - 1, sig.len() + 1] {
-        fs::write(dir.join("bad.sig"), vec![0; size]).unwrap();
-        let result = run(
-            dir,
-            &[
-                "verify",
-                "-s",
-                "pub",
-                "-S",
-                "valid.sig",
-                "-S",
-                "bad.sig",
-                "-S",
-                "missing.sig",
-                "--threshold",
-                "1",
-                "-o",
-                "out",
-                "missing.body",
-            ],
-            b"",
-            false,
-        );
-        assert_eq!(
-            result.stderr,
-            b"actual-trash: \"bad.sig\": expected a 4659-byte signature\n"
-        );
-        assert!(!dir.join("out").exists());
+        let mut bad = sig.to_vec();
+        bad.resize(size, 0);
+        fs::write(dir.join("bad.sig"), bad).unwrap();
+        run(dir, &[verify.as_slice(), &["body"]].concat(), b"", false);
+        run(dir, &either, body, true);
     }
+    let args = [
+        either.as_slice(),
+        &["-S", "missing.sig", "-o", "out", "missing.body"],
+    ]
+    .concat();
+    let result = run(dir, &args, b"", false);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing.sig"));
+    assert!(!dir.join("out").exists());
+}
+
+#[test]
+fn indexed_signatures_support_pipes_and_seekable_ranges() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let mut data: Vec<_> = (0..=250u8).cycle().take((1 << 20) + 7).collect();
+    fs::write(dir.join("body"), &data).unwrap();
+    let sign = ["sign", "-i", "key", "--passphrase-file", "pw", "--indexed"];
+    let sig = run(dir, &sign, &data, true).stdout;
+    assert_eq!(sig.len(), 4731 + 128);
+    run(dir, &["verify", "-s", "pub", "-S", "-", "body"], &sig, true);
+    run(
+        dir,
+        &[sign.as_slice(), &["-o", "sig", "body"]].concat(),
+        b"",
+        true,
+    );
+    let verify = ["verify", "-s", "pub", "-S", "sig"];
+    run(dir, &verify, &data, true);
+    let pipe = run(
+        dir,
+        &[verify.as_slice(), &["--length", "1"]].concat(),
+        b"",
+        false,
+    );
+    assert!(String::from_utf8_lossy(&pipe.stderr).contains("seekable"));
+
+    let tail = [verify.as_slice(), &["--offset", "1048576", "body"]].concat();
+    let range = [tail.as_slice(), &["--length", "3", "-o"]].concat();
+    data[0] ^= 1;
+    fs::write(dir.join("body"), &data).unwrap();
+    run(dir, &[verify.as_slice(), &["body"]].concat(), b"", false);
+    let ok = run(dir, &[range.as_slice(), &["part"]].concat(), b"", true);
+    assert_eq!(ok.stderr, b"Verified requested range with \"pub\"\n");
+    assert_eq!(fs::read(dir.join("part")).unwrap(), data[1048576..1048579]);
+    assert!(
+        run(dir, &[tail.as_slice(), &["-q"]].concat(), b"", true)
+            .stderr
+            .is_empty()
+    );
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("body"), &data).unwrap();
+    run(dir, &[range.as_slice(), &["bad"]].concat(), b"", false);
+    assert!(!dir.join("bad").exists());
+}
+
+#[test]
+fn only_indexed_signatures_count_for_a_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let [a, b] = [1, 2].map(|x| actual_trash::SecretKey::from_seed(&[x; 32]).unwrap());
+    let body = b"release".as_slice();
+    fs::write(dir.join("body"), body).unwrap();
+    fs::write(dir.join("a"), a.public_key().encode()).unwrap();
+    fs::write(dir.join("b"), b.public_key().encode()).unwrap();
+    fs::write(dir.join("flat"), a.sign(body).unwrap()).unwrap();
+    let mut sig = Vec::new();
+    b.sign_indexed(body, std::io::Cursor::new(Vec::new()), &mut sig)
+        .unwrap();
+    fs::write(dir.join("indexed"), sig).unwrap();
+    let verify = [
+        "verify", "-s", "a", "-s", "b", "-S", "flat", "-S", "indexed", "body",
+    ];
+    run(dir, &verify, b"", true);
+    let range = [verify.as_slice(), &["--length", "1"]].concat();
+    run(dir, &range, b"", false);
+    let ok = run(
+        dir,
+        &[range.as_slice(), &["--threshold", "1"]].concat(),
+        b"",
+        true,
+    );
+    assert_eq!(ok.stderr, b"Verified requested range with \"b\"\n");
 }
 
 #[test]

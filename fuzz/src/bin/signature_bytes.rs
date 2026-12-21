@@ -4,6 +4,7 @@ use actual_trash::{Error, FLAT_SIGNATURE_SIZE, SecretKey, verify, verify_many_wi
 use actual_trash_fuzz::run;
 
 const VALID: &[u8] = include_bytes!("../../corpus/signature_bytes/valid_empty");
+const INDEXED: &[u8] = include_bytes!("../../corpus/signature_bytes/indexed_empty");
 
 fn target() -> impl Fn(&[u8]) {
     let signer = SecretKey::from_seed(&std::array::from_fn(|i| i as u8))
@@ -20,11 +21,12 @@ fn target() -> impl Fn(&[u8]) {
         let bytes = &input[2..];
         let signature_len = signature_len.min(bytes.len());
         let (signature, file) = bytes.split_at(signature_len);
+        let known_empty = signature == &VALID[2..] || signature == &INDEXED[2..];
         let result = verify(&signers, file, signature);
         match &result {
             Ok(key) => {
                 assert!(matches!(signature.len(), FLAT_SIGNATURE_SIZE | 4731));
-                if signature == &VALID[2..] {
+                if known_empty {
                     assert!(file.is_empty());
                 }
                 assert_ne!(
@@ -34,7 +36,7 @@ fn target() -> impl Fn(&[u8]) {
                 assert!(std::ptr::eq(*key, &signers[0]));
             }
             Err(Error::InvalidSignature) => {
-                assert!(signature != &VALID[2..] || !file.is_empty());
+                assert!(!known_empty || !file.is_empty());
             }
             Err(error) => panic!("unexpected signature error: {error}"),
         }
