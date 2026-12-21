@@ -1,6 +1,8 @@
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use actual_trash::{Error, SecretKey, verify, verify_many, verify_readers};
+use actual_trash::{
+    Error, SecretKey, verify, verify_many, verify_range, verify_readers, verify_stream,
+};
 
 #[path = "support/scheduled.rs"]
 mod scheduled;
@@ -91,4 +93,244 @@ fn a_signature_read_error_fails_the_whole_operation() {
             Err(Error::Io(_))
         ));
     }
+}
+
+#[test]
+fn one_signature_per_key_must_cover_every_released_byte() {
+    let [a, b, c] = [1, 2, 3].map(|x| SecretKey::from_seed(&[x; 32]).unwrap());
+    let keys = [a.public_key(), b.public_key(), c.public_key()];
+    let mut data = vec![2; S + 1];
+    let good = indexed(&b, &data);
+    data[S] ^= 1;
+    let first = indexed(&a, &data);
+    data[S] ^= 1;
+    data[0] ^= 1;
+    let last = indexed(&c, &data);
+    let last_by_a = indexed(&a, &data);
+    data[0] ^= 1;
+    for other in [&last, &last_by_a] {
+        let mut inputs = [first.as_slice(), &good, other];
+        let mut seekable = inputs.map(Cursor::new);
+        let mut out = Vec::new();
+        assert!(matches!(
+            verify_stream(&keys, data.as_slice(), &mut inputs, 2, &mut out),
+            Err(Error::InvalidSignature)
+        ));
+        assert_eq!(out, &data[..S]);
+        out.clear();
+        assert!(matches!(
+            verify_range(
+                &keys,
+                Cursor::new(&data),
+                &mut seekable,
+                2,
+                (S - 1) as u64,
+                None,
+                &mut out
+            ),
+            Err(Error::InvalidSignature)
+        ));
+        assert_eq!(out, &data[S - 1..S]);
+    }
+}
+
+#[test]
+fn release_precedes_later_read_and_end_checks() {
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let keys = [key.public_key()];
+    let data = vec![7; S + 3];
+    let sig = indexed(&key, &data);
+    let mut out = Vec::new();
+    let file = FailReadAfter(Cursor::new(data.as_slice()), S);
+    assert!(matches!(
+        verify_stream(&keys, file, &mut [sig.as_slice()], 1, &mut out),
+        Err(Error::Io(_))
+    ));
+    assert_eq!(out, &data[..S]);
+    let mut extra = sig.clone();
+    extra.push(0);
+    out.clear();
+    assert!(matches!(
+        verify_stream(&keys, data.as_slice(), &mut [extra.as_slice()], 1, &mut out),
+        Err(Error::InvalidSignature)
+    ));
+    assert_eq!(out, data);
+    out.clear();
+    let mut readers = [extra.as_slice(), &sig].map(|s| Scheduled::new(s, &[0, 131, 13]));
+    let file = Scheduled::new(data.as_slice(), &[37, 0, 1017]);
+    assert_eq!(
+        verify_stream(&keys, file, &mut readers, 1, &mut out).unwrap(),
+        [&keys[0]]
+    );
+    assert_eq!(out, data);
+}
+
+#[test]
+fn empty_reads_check_signatures_lengths_and_threshold() {
+    let [a, b] = [1, 2].map(|x| SecretKey::from_seed(&[x; 32]).unwrap());
+    let keys = [a.public_key(), b.public_key()];
+    for data in [b"".as_slice(), b"x"] {
+        let first = indexed(&a, data);
+        let second = indexed(&b, data);
+        let other = indexed(&b, b"wrong length");
+        let mut extra = second.clone();
+        extra.push(0);
+        for (sig, ok) in [
+            (second.as_slice(), true),
+            (&first, false),
+            (&second[..4659], false),
+            (&other, false),
+            (&extra, false),
+        ] {
+            let mut readers = [first.as_slice(), sig];
+            let mut seekable = readers.map(Cursor::new);
+            assert_eq!(
+                verify_stream(&keys, data, &mut readers, 2, io::sink()).is_ok(),
+                ok
+            );
+            assert_eq!(
+                verify_range(
+                    &keys,
+                    Cursor::new(data),
+                    &mut seekable,
+                    2,
+                    data.len() as u64,
+                    Some(0),
+                    io::sink()
+                )
+                .is_ok(),
+                ok
+            );
+        }
+        for (x, n) in [(data.len() as u64 + 1, 0), (0, u64::MAX)] {
+            assert!(matches!(
+                verify_range(
+                    &keys,
+                    Cursor::new(data),
+                    &mut [Cursor::new(&first)],
+                    1,
+                    x,
+                    Some(n),
+                    io::sink()
+                ),
+                Err(Error::InvalidLength)
+            ));
+        }
+    }
+}
+
+#[test]
+fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let keys = [key.public_key()];
+    let mut file: Vec<u8> = (0u8..=250).cycle().take(6 * S + 37).collect();
+    let mut sig = indexed(&key, &file);
+    for (x, n) in [
+        (0, 1),
+        (S - 3, 6),
+        (4 * S - 1, 5),
+        (5 * S + 14, S + 23),
+        (6 * S, 37),
+    ] {
+        let mut out = Vec::new();
+        verify_range(
+            &keys,
+            Cursor::new(&file),
+            &mut [Cursor::new(&sig)],
+            1,
+            x as u64,
+            Some(n as u64),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, &file[x..x + n]);
+    }
+    // The last leaf needs only the root and its right child on this path.
+    sig[4731 + 128] ^= 1;
+    file[0] ^= 1;
+    let mut out = Vec::new();
+    verify_range(
+        &keys,
+        FailReadAfter(Cursor::new(&file), 38),
+        &mut [FailReadAfter(Cursor::new(&sig), 4731 + 2 * 128 + 1)],
+        1,
+        (6 * S) as u64,
+        Some(1),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, &file[6 * S..6 * S + 1]);
+    file[6 * S + 36] ^= 1;
+    assert!(matches!(
+        verify_range(
+            &keys,
+            Cursor::new(&file),
+            &mut [Cursor::new(&sig)],
+            1,
+            (6 * S) as u64,
+            Some(1),
+            io::sink()
+        ),
+        Err(Error::InvalidSignature)
+    ));
+}
+
+#[test]
+fn range_offsets_are_relative_to_the_current_positions() {
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let file = vec![42; 2 * S + 1];
+    let sig = indexed(&key, &file[3..]);
+    let mut data = Cursor::new(file);
+    data.seek(SeekFrom::Start(3)).unwrap();
+    let mut input = Cursor::new([&[0; 7][..], &sig].concat());
+    input.seek(SeekFrom::Start(7)).unwrap();
+    let mut out = Vec::new();
+    verify_range(
+        &[key.public_key()],
+        &mut data,
+        &mut [input],
+        1,
+        S as u64,
+        None,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, vec![42; S - 2]);
+}
+
+#[test]
+fn a_range_rechecks_the_original_root_after_an_index_changes() {
+    struct Changed(Cursor<Vec<u8>>);
+    impl Seek for Changed {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    impl Read for Changed {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let start = self.0.position();
+            let n = self.0.read(bytes)?;
+            if start == 4731 && n > 0 {
+                self.0.get_mut()[4731] ^= 1;
+            }
+            Ok(n)
+        }
+    }
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let data = vec![17; S + 1];
+    let mut index = Changed(Cursor::new(indexed(&key, &data)));
+    let mut out = Vec::new();
+    assert!(matches!(
+        verify_range(
+            &[key.public_key()],
+            Cursor::new(&data),
+            std::slice::from_mut(&mut index),
+            1,
+            (S - 1) as u64,
+            None,
+            &mut out
+        ),
+        Err(Error::InvalidSignature)
+    ));
+    assert_eq!(out, [17]);
 }

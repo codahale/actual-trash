@@ -1,4 +1,7 @@
 //! Detached signature verification (§6.4).
+mod range;
+pub use range::{verify_range, verify_stream};
+
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read, Write},
@@ -31,6 +34,7 @@ struct Index<'a, R> {
     salt: Salt,
     length: u64,
     input: R,
+    outboard: u64,
     // Expected subtree hashes in reverse order of traversal.
     pending: Vec<(u64, Hash)>,
 }
@@ -67,6 +71,7 @@ impl<'a, R: Read> Candidate<'a, R> {
             salt: *salt,
             length,
             input,
+            outboard: 0,
             pending,
         }))
     }
@@ -80,6 +85,16 @@ impl<R: Read> Index<'_, R> {
             return Err(Error::InvalidSignature);
         }
         Ok(pair)
+    }
+
+    fn finish(&mut self, length: u64) -> Result<(), Error> {
+        if self.length != length
+            || !self.pending.is_empty()
+            || next_byte(&mut self.input)?.is_some()
+        {
+            return Err(Error::InvalidSignature);
+        }
+        Ok(())
     }
 
     fn check_leaf(&mut self, actual: Hash) -> Result<(), Error> {
@@ -218,12 +233,12 @@ pub fn verify_readers<'a>(
         }
     }
     for candidate in &mut candidates {
-        if let Candidate::Indexed(index) = candidate
-            && (index.length != length
-                || !index.pending.is_empty()
-                || next_byte(&mut index.input)?.is_some())
-        {
-            *candidate = Candidate::Rejected;
+        if let Candidate::Indexed(index) = candidate {
+            match index.finish(length) {
+                Ok(()) => (),
+                Err(Error::InvalidSignature) => *candidate = Candidate::Rejected,
+                Err(e) => return Err(e),
+            }
         }
     }
     let results = candidates.iter().map(|candidate| match candidate {

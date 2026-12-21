@@ -11,7 +11,7 @@ use crate::{
 mod index;
 mod verify;
 pub use index::{index_signature, strip_index};
-pub use verify::verify_readers;
+pub use verify::{verify_range, verify_readers, verify_stream};
 
 pub(crate) const ML_DSA_SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
