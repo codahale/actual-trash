@@ -220,6 +220,10 @@ pub(crate) fn decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
 }
 
 #[cfg(test)]
+#[path = "kemeleon/properties.rs"]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

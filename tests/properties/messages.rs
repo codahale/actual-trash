@@ -3,56 +3,79 @@ use super::*;
 #[test]
 fn damaged_messages_release_only_complete_verified_segments() {
     let (keys, public) = keys();
-    let body = payload(17, 2 * SEGMENT + 17);
-    // Two slots, 28 nodes before the first leaf, one more before the third.
-    let tree = 4725 + 2 * 2032;
-    let first = tree + 28 * 128;
-    let second = first + SEGMENT;
-    let node = second + SEGMENT;
-    let third = node + 128;
-    let padding = third + 17;
-    let end = padding + 65;
-    let mut frame = Vec::new();
-    encrypt_with_padding(
-        &keys[0],
-        &public,
-        2,
-        |_| end as u64,
-        body.as_slice(),
-        Cursor::new(&mut frame),
-    )
-    .unwrap();
-    assert_eq!(frame.len(), end);
-    assert_eq!(
-        authenticate(&keys, &public, frame.as_slice())
-            .unwrap()
-            .payload_len,
-        body.len() as u64
-    );
-    let mut plain = Vec::new();
-    decrypt_frame(&keys, &public, frame.as_slice(), end as u64, &mut plain).unwrap();
-    assert!(plain == body);
+    let bytes = payload(17, 8 * SEGMENT + 17);
+    let fixtures = [
+        (0, 0),
+        (0, SEGMENT + 1),
+        (1, 0),
+        (17, 65),
+        (SEGMENT - 1, 1),
+        (SEGMENT, 0),
+        (SEGMENT, 64),
+        (SEGMENT + 1, 17),
+        (2 * SEGMENT, 0),
+        (2 * SEGMENT + 17, 65),
+        (8 * SEGMENT + 17, 1),
+    ]
+    .map(|(len, padding)| {
+        let body = &bytes[..len];
+        // Two recipient slots. Each leaf is preceded by any new internal
+        // nodes on its path. Record the end of each original ciphertext leaf.
+        let tree = 4725 + 2 * 2032;
+        let mut boundaries = vec![0, 4725, 4725 + 2032, tree];
+        let mut ends = Vec::new();
+        for (i, leaf) in body.chunks(SEGMENT).enumerate() {
+            let start = tree + 128 * tree_nodes(i + 1) + i * SEGMENT;
+            boundaries.extend([start, start + leaf.len()]);
+            ends.push(start + leaf.len());
+        }
+        let padding_start = ends.last().copied().unwrap_or(tree);
+        let end = padding_start + padding;
+        boundaries.extend((padding_start..end).step_by(SEGMENT));
+        boundaries.push(end);
+        boundaries.dedup();
+
+        let mut frame = Vec::new();
+        encrypt_with_padding(
+            &keys[0],
+            &public,
+            2,
+            |n| n + padding as u64,
+            body,
+            Cursor::new(&mut frame),
+        )
+        .unwrap();
+        assert_eq!(frame.len(), end);
+        assert_eq!(
+            authenticate(&keys, &public, frame.as_slice())
+                .unwrap()
+                .payload_len,
+            len as u64
+        );
+        let mut plain = Vec::new();
+        decrypt_frame(&keys, &public, frame.as_slice(), end as u64, &mut plain).unwrap();
+        assert!(plain == body);
+        (body, frame, boundaries, ends)
+    });
 
     // A zero mask cuts the input at this byte. At EOF a nonzero mask appends a byte.
-    let check = |at: usize, mask: u8| {
-        let mut bytes = frame.clone();
-        if mask == 0 {
-            bytes.truncate(at);
-        } else if at == end {
-            bytes.push(mask);
+    let check = |case: usize, at: usize, mask: u8| {
+        let (body, frame, _, ends) = &fixtures[case];
+        let end = frame.len();
+        let mut changed;
+        let input = if mask == 0 {
+            &frame[..at]
         } else {
-            bytes[at] ^= mask;
-        }
-        let verified = if at < second {
-            0
-        } else if at < node {
-            SEGMENT
-        } else if at < padding {
-            2 * SEGMENT
-        } else {
-            body.len()
+            changed = frame.clone();
+            if at == end {
+                changed.push(mask);
+            } else {
+                changed[at] ^= mask;
+            }
+            changed.as_slice()
         };
-        let input = bytes.as_slice();
+        let complete = ends.partition_point(|&pos| pos <= at);
+        let verified = (complete * SEGMENT).min(body.len());
         let mut out = Vec::new();
         assert!(matches!(
             authenticate(&keys, &public, input),
@@ -62,7 +85,10 @@ fn damaged_messages_release_only_complete_verified_segments() {
             decrypt(&keys, &public, input, &mut out),
             Err(Error::InvalidMessage)
         ));
-        assert!(out == body[..verified]);
+        assert!(
+            out == body[..verified],
+            "case {case}, byte {at}, mask {mask}"
+        );
 
         // A transport truncation keeps the signed length. An overlong frame
         // has a mismatched declaration, rejected before any plaintext.
@@ -77,37 +103,34 @@ fn damaged_messages_release_only_complete_verified_segments() {
             Err(Error::InvalidMessage)
         ));
         let expected = if at == end { 0 } else { verified };
-        assert!(out == body[..expected]);
+        assert!(
+            out == body[..expected],
+            "case {case}, byte {at}, mask {mask}"
+        );
     };
 
-    let boundaries = [
-        0,
-        4725,
-        4725 + 2032,
-        tree,
-        first,
-        second,
-        node,
-        third,
-        padding,
-        end,
-    ];
-    for region in boundaries.windows(2) {
-        for at in [region[0], region[1] - 1] {
-            check(at, 0);
-            check(at, 1);
+    for (case, (_, frame, boundaries, _)) in fixtures.iter().enumerate() {
+        for region in boundaries.windows(2) {
+            for mask in [0, 1] {
+                check(case, region[0], mask);
+                if region[1] - region[0] > 1 {
+                    check(case, region[1] - 1, mask);
+                }
+            }
         }
+        check(case, frame.len(), 1);
     }
-    check(end, 1);
     let inputs = (
-        0..boundaries.len() - 1,
+        0..fixtures.len(),
+        produce::<usize>(),
         produce::<usize>(),
         produce::<bool>(),
         1u8..=255,
     );
-    property!(inputs).for_each(|(region, position, truncate, mask)| {
-        let start = boundaries[region];
-        let at = start + index(position, boundaries[region + 1] - start);
-        check(at, if truncate { 0 } else { mask });
+    property!(inputs).for_each(|(case, region, position, truncate, mask)| {
+        let boundaries = &fixtures[case].2;
+        let i = index(region, boundaries.len() - 1);
+        let at = boundaries[i] + index(position, boundaries[i + 1] - boundaries[i]);
+        check(case, at, if truncate { 0 } else { mask });
     });
 }

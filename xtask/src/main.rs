@@ -108,7 +108,17 @@ fn clippy() -> io::Result<()> {
 fn execute(task: Task) -> io::Result<()> {
     match task {
         Task::Test { release } => run(&mut tests(release)),
-        Task::Properties => run(&mut cargo(&["test", "--locked", "--test", "properties"])),
+        Task::Properties => {
+            run(&mut cargo(&[
+                "test",
+                "--locked",
+                "-p",
+                "actual-trash",
+                "--lib",
+                "properties::",
+            ]))?;
+            run(&mut cargo(&["test", "--locked", "--test", "properties"]))
+        }
         Task::Bench => run(&mut cargo(&["bench", "--locked", "--bench", "protocol"])),
         Task::Vectors { output } => vectors(output),
         Task::Fmt => fmt(),

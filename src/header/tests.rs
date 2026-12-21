@@ -1,5 +1,7 @@
 use std::io::Cursor;
 
+mod properties;
+
 use super::*;
 use crate::{
     layout::MAX_MESSAGE,

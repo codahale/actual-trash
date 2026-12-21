@@ -391,7 +391,7 @@ seed and test name below.
 
 ```sh
 BOLERO_RANDOM_SEED=123 BOLERO_RANDOM_ITERATIONS=0 \
-  cargo test --locked --test properties public_key_encoding_is_canonical
+  cargo test --locked -p actual-trash --lib --test properties public_key_encoding_is_canonical
 ```
 
 `cargo xtask ci` checks formatting, runs Clippy, then runs the workspace
