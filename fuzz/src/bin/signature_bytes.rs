@@ -23,8 +23,14 @@ fn target() -> impl Fn(&[u8]) {
         let result = verify(&signers, file, signature);
         match &result {
             Ok(key) => {
-                assert_eq!(signature, &VALID[2..]);
-                assert!(file.is_empty());
+                assert_eq!(signature.len(), SIGNATURE_SIZE);
+                if signature == &VALID[2..] {
+                    assert!(file.is_empty());
+                }
+                assert_ne!(
+                    input,
+                    include_bytes!("../../corpus/signature_bytes/changed_signature")
+                );
                 assert!(std::ptr::eq(*key, &signers[0]));
             }
             Err(Error::InvalidSignature) => {
@@ -45,6 +51,18 @@ fn target() -> impl Fn(&[u8]) {
 
 fn main() {
     run(target, VALID);
+}
+
+#[test]
+fn accepts_fresh_signatures() {
+    let key = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
+    let check = target();
+    for file in [b"".as_slice(), b"contents"] {
+        let mut input = (SIGNATURE_SIZE as u16).to_le_bytes().to_vec();
+        input.extend_from_slice(&key.sign(file).unwrap());
+        input.extend_from_slice(file);
+        check(&input);
+    }
 }
 
 #[test]

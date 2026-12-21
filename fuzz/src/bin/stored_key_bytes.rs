@@ -34,7 +34,8 @@ fn target() -> impl Fn(&[u8]) {
 
         // Malformed encodings and out-of-range costs reject before Argon2.
         // Restrict valid costs to the minimum so AFL cannot request 2 GiB.
-        if let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded.strip_suffix(b"\n").unwrap_or(encoded))
+        let canonical = encoded.strip_suffix(b"\n").unwrap_or(encoded);
+        let valid_encoding = if let Ok(bytes) = URL_SAFE_NO_PAD.decode(canonical)
             && bytes.len() == 76
         {
             let memory = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
@@ -46,15 +47,24 @@ fn target() -> impl Fn(&[u8]) {
             if valid && (memory, iterations, lanes) != (8192, 1, 1) {
                 return;
             }
+            valid
+        } else {
+            false
+        };
+        let result = SecretKey::decrypt(encoded, &password);
+        if canonical == &VALID[1..103] {
+            assert_eq!(result.is_ok(), password == expected_password);
         }
-        match SecretKey::decrypt(encoded, &password) {
-            Ok(key) => {
-                assert_eq!(
-                    encoded.strip_suffix(b"\n").unwrap_or(encoded),
-                    &VALID[1..103]
-                );
-                assert!(password == expected_password);
+        match result {
+            Ok(key) if canonical == &VALID[1..103] => {
                 assert_eq!(key.public_key(), expected_key);
+            }
+            Ok(_) => {
+                assert!(valid_encoding);
+                assert_ne!(
+                    input,
+                    include_bytes!("../../corpus/stored_key_bytes/bad_tag")
+                );
             }
             Err(Error::InvalidKey) => {}
             Err(error) => panic!("unexpected stored key error: {error}"),
@@ -64,6 +74,18 @@ fn target() -> impl Fn(&[u8]) {
 
 fn main() {
     run(target, VALID);
+}
+
+#[test]
+fn accepts_fresh_stored_keys() {
+    let key = SecretKey::from_seed(&[7; 32]).unwrap();
+    let password = Passphrase::new("another password").unwrap();
+    let params = actual_trash::Argon2Params::new(8192, 1, 1).unwrap();
+    let encoded = key.encrypt_with_params(&password, params).unwrap();
+    let mut input = vec![encoded.len() as u8];
+    input.extend_from_slice(encoded.as_bytes());
+    input.extend_from_slice(b"another password");
+    target()(&input);
 }
 
 #[test]

@@ -38,11 +38,21 @@ fn target() -> impl Fn(&[u8]) {
         stored[..12].copy_from_slice(&COSTS);
         stored[12..].copy_from_slice(key_bytes);
         let encoded = URL_SAFE_NO_PAD.encode(stored);
-        match SecretKey::decrypt(encoded.as_bytes(), &password) {
-            Ok(key) => {
-                assert_eq!(key_bytes, &VALID[..64]);
-                assert!(password == expected_password);
+        let result = SecretKey::decrypt(encoded.as_bytes(), &password);
+        if key_bytes == &VALID[..64] {
+            assert_eq!(result.is_ok(), password == expected_password);
+        }
+        match result {
+            Ok(key) if key_bytes == &VALID[..64] => {
                 assert_eq!(key.public_key(), expected_key);
+            }
+            Ok(_) => {
+                assert_ne!(input, include_bytes!("../../corpus/stored_key_auth/salt"));
+                assert_ne!(
+                    input,
+                    include_bytes!("../../corpus/stored_key_auth/encrypted_seed")
+                );
+                assert_ne!(input, include_bytes!("../../corpus/stored_key_auth/tag"));
             }
             Err(Error::InvalidKey) => {}
             Err(error) => panic!("unexpected stored key error: {error}"),
@@ -52,6 +62,18 @@ fn target() -> impl Fn(&[u8]) {
 
 fn main() {
     run(target, VALID);
+}
+
+#[test]
+fn accepts_fresh_stored_keys() {
+    let key = SecretKey::from_seed(&[7; 32]).unwrap();
+    let password = Passphrase::new("another password").unwrap();
+    let params = actual_trash::Argon2Params::new(8192, 1, 1).unwrap();
+    let encoded = key.encrypt_with_params(&password, params).unwrap();
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+    let mut input = bytes[COSTS.len()..].to_vec();
+    input.extend_from_slice(b"another password");
+    target()(&input);
 }
 
 #[test]
