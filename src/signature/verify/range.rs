@@ -84,7 +84,7 @@ impl<'a, R: Read> Group<'a, R> {
     ) -> Result<(), Error> {
         let mut buffer = zeroize::Zeroizing::new(vec![0; size.min(S) as usize]);
         let mut hashes = HashMap::new();
-        for i in range.start / S..range.end.div_ceil(S) {
+        let result = (range.start / S..range.end.div_ceil(S)).try_for_each(|i| {
             let at = i * S;
             let bytes = &mut buffer[..(size - at).min(S) as usize];
             read_field(file, bytes)?;
@@ -98,8 +98,11 @@ impl<'a, R: Read> Group<'a, R> {
             let from = range.start.saturating_sub(at) as usize;
             let to = (range.end - at).min(S) as usize;
             output.write_all(&bytes[from..to])?;
-        }
-        Ok(())
+            Ok(())
+        });
+        // Let Zeroizing wipe the whole allocation in bulk, including on error.
+        buffer.clear();
+        result
     }
 }
 
