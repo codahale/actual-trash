@@ -968,7 +968,7 @@ fn only_a_literal_dash_selects_standard_streams() {
     let input = run(
         dir,
         &["sign", "-i", "key", "--passphrase-file=-/."],
-        b"body",
+        b"",
         false,
     );
     assert!(String::from_utf8_lossy(&input.stderr).contains("-/."));
