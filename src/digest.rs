@@ -21,18 +21,18 @@ fn leaf(segment: &[u8]) -> [u8; 64] {
     h.finalize()
 }
 
-fn hash_batch(root: &mut Sha512, bytes: &[u8]) {
-    let hashes: Vec<_> = bytes.par_chunks(SEGMENT_SIZE).map(leaf).collect();
-    for hash in hashes {
-        root.update(&hash);
-    }
-}
-
 pub(crate) fn digest(input: impl Read, mut staging: impl Write) -> Result<[u8; 64], Error> {
     let mut root = Sha512::default();
     root.update(&[1]);
+    let mut hashes = Vec::new();
     batch::batches(batch_size(), input, u64::MAX, |bytes| {
-        hash_batch(&mut root, bytes);
+        bytes
+            .par_chunks(SEGMENT_SIZE)
+            .map(leaf)
+            .collect_into_vec(&mut hashes);
+        for hash in &hashes {
+            root.update(hash);
+        }
         staging.write_all(bytes)
     })?;
     Ok(root.finalize())
