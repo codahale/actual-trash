@@ -8,9 +8,9 @@ use crate::{
 
 fn reference_header(v: &Vector) -> Vec<u8> {
     let mut bytes = v.bytes_at::<PREFIX>("header", 0).to_vec();
-    let slots = u16::from_be_bytes(v.bytes_at("metadata", 16));
-    for _ in 0..slots {
-        bytes.extend_from_slice(&v.bytes_at::<SLOT>("header", bytes.len()));
+    let padded_recipient_count = u16::from_be_bytes(v.bytes_at("metadata", 16));
+    for _ in 0..padded_recipient_count {
+        bytes.extend_from_slice(&v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", bytes.len()));
     }
     bytes
 }
@@ -35,8 +35,8 @@ fn reference_messages() {
         let padding = u64::from_be_bytes(v.bytes("padding_length"));
         tree::write_padding(&mut frame, &dem, padding).unwrap();
         let total = frame.position();
-        let slots = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
-        let fields = metadata(total, length, slots);
+        let padded_recipient_count = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
+        let fields = metadata(total, length, padded_recipient_count);
         assert_eq!(fields, v.bytes("metadata"));
         assert_eq!(digest(&keys.cm, &region, &fields, &root), v.bytes("d"));
         assert_eq!(
@@ -46,7 +46,7 @@ fn reference_messages() {
         assert_eq!(Sha512::digest(frame.get_ref()), v.bytes("message_sha512"));
 
         let senders = [sender.public_key()];
-        for i in v.assigned_slots() {
+        for i in v.recipient_indices() {
             let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
             let receivers = std::slice::from_ref(&receiver);
             let input = frame.get_ref().as_slice();
@@ -90,7 +90,7 @@ fn random_assignment_and_streaming_round_trip() {
     assert_eq!(&frame.get_ref()[..base as usize], b"prefix");
     let message = &frame.get_ref()[base as usize..];
     for receiver in &receivers {
-        // Split a candidate slot across reads, as with a pipe.
+        // Split a recipient entry across reads, as with a pipe.
         let (first, rest) = message.split_at(PREFIX + 17);
         let mut input = first.chain(rest);
         let opened = read(
@@ -102,7 +102,11 @@ fn random_assignment_and_streaming_round_trip() {
         assert_eq!(opened.identities.recipient, receiver.public_key());
         assert_eq!(opened.identities.sender, sender.public_key());
         assert_eq!(
-            (opened.total, opened.body.plaintext_len(), opened.slots),
+            (
+                opened.total,
+                opened.body.plaintext_len(),
+                opened.padded_recipient_count
+            ),
             (total, length, 5)
         );
         let mut stream = opened.retained.as_slice().chain(input);
@@ -120,7 +124,7 @@ fn random_assignment_and_streaming_round_trip() {
 }
 
 #[test]
-fn every_recipient_opens_messages_across_slot_batches_and_worker_counts() {
+fn every_recipient_opens_messages_across_batches_and_worker_counts() {
     let pool = |n| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -130,7 +134,7 @@ fn every_recipient_opens_messages_across_slot_batches_and_worker_counts() {
     let one = pool(1);
     let four = pool(4);
     // Exercise buffer reuse and a short final batch without needing a key
-    // for every filler slot.
+    // for every dummy recipient.
     let keys: Vec<_> = (0..33).map(|_| SecretKey::generate().unwrap()).collect();
     let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
     for (writer, reader) in [(&one, &four), (&four, &one)] {
@@ -180,13 +184,13 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     crate::encrypt(
         &sender,
         &public,
-        io::repeat(42).take((8 * SLOT) as u64),
+        io::repeat(42).take((8 * RECIPIENT_ENTRY_SIZE) as u64),
         Cursor::new(&mut frame),
     )
     .unwrap();
 
-    // Select the second key in wire order so the eight-slot read includes
-    // one real slot followed by seven slots' worth of encrypted tree data.
+    // Select the second key in wire order so the next read fills the buffer
+    // with the last recipient entry and seven entries' worth of tree data.
     let first = read(&mut frame.as_slice(), &keys, &senders).unwrap();
     let second = if first.identities.recipient == public[0] {
         &keys[1..]
@@ -195,9 +199,9 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     };
     let mut input = frame.as_slice();
     let opened = read(&mut input, second, &senders).unwrap();
-    let body = &frame[PREFIX + 2 * SLOT..];
-    assert_eq!(opened.retained, &body[..7 * SLOT]);
-    assert_eq!(input, &body[7 * SLOT..]);
+    let body = &frame[PREFIX + 2 * RECIPIENT_ENTRY_SIZE..];
+    assert_eq!(opened.retained, &body[..7 * RECIPIENT_ENTRY_SIZE]);
+    assert_eq!(input, &body[7 * RECIPIENT_ENTRY_SIZE..]);
 }
 
 #[test]
@@ -212,12 +216,12 @@ fn wire_order_precedes_identity_order() {
     tree::write(v.file().as_slice(), &mut frame, &Dem::new(&v.bytes("k"))).unwrap();
     let mut bytes = frame.into_inner();
     let senders = [sender.public_key(), sender.public_key()];
-    let body = PREFIX + 4 * SLOT;
-    // Split after the first match, inside the next slot, or inside the root.
+    let body = PREFIX + 4 * RECIPIENT_ENTRY_SIZE;
+    // Split after the first match, inside the next entry, or inside the root.
     // The unbroken read puts both matches in the same parallel search.
     for split in [
-        PREFIX + 2 * SLOT,
-        PREFIX + 2 * SLOT + 7,
+        PREFIX + 2 * RECIPIENT_ENTRY_SIZE,
+        PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7,
         body + 17,
         bytes.len(),
     ] {
@@ -230,8 +234,8 @@ fn wire_order_precedes_identity_order() {
         assert!(tree == bytes[body..]);
     }
 
-    // Without A's key the partial B slot must carry over to the next read.
-    let (first, rest) = bytes.split_at(PREFIX + 2 * SLOT + 7);
+    // Without A's key B's partial entry must carry over to the next read.
+    let (first, rest) = bytes.split_at(PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7);
     let opened = read(&mut first.chain(rest), &receivers[..1], &senders).unwrap();
     assert_eq!(opened.identities.recipient, receivers[0].public_key());
 
@@ -245,8 +249,12 @@ fn wire_order_precedes_identity_order() {
     let mut input = bytes[..body + NODE_SIZE].chain(Paused);
     read(&mut input, &receivers, &senders).unwrap();
 
-    // Both filler slots and the retained root are part of the signed opening.
-    for pos in [PREFIX, PREFIX + 3 * SLOT, PREFIX + 4 * SLOT] {
+    // Both dummy entries and the retained root are part of the signed opening.
+    for pos in [
+        PREFIX,
+        PREFIX + 3 * RECIPIENT_ENTRY_SIZE,
+        PREFIX + 4 * RECIPIENT_ENTRY_SIZE,
+    ] {
         bytes[pos] ^= 1;
         let mut input = bytes.as_slice();
         assert!(matches!(
@@ -259,18 +267,19 @@ fn wire_order_precedes_identity_order() {
 }
 
 #[test]
-fn discovery_matches_the_last_slot_and_stops_at_the_limit() {
+fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let v = &ENCRYPTION[0];
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
     let senders = [sender.public_key()];
     let receivers = [SecretKey::from_seed(&v.bytes("recipient_0")).unwrap()];
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
 
-    // Move the reference slot after 1023 filler slots and sign the new region.
-    let total = PREFIX + MAX_RECIPIENTS * SLOT;
+    // Move the reference entry after 1023 dummy entries and sign the new region.
+    let total = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
     let mut frame = vec![0; total];
     frame[..64].copy_from_slice(&keys.cm);
-    frame[total - SLOT..].copy_from_slice(&v.bytes_at::<SLOT>("header", PREFIX));
+    frame[total - RECIPIENT_ENTRY_SIZE..]
+        .copy_from_slice(&v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX));
     let fields = metadata(total as u64, 0, MAX_RECIPIENTS);
     let region = Sha512::digest(&frame[PREFIX..]);
     let d = digest(&keys.cm, &region, &fields, &tree::empty());
@@ -279,17 +288,17 @@ fn discovery_matches_the_last_slot_and_stops_at_the_limit() {
     let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
     assert_eq!(opened.identities.recipient, receivers[0].public_key());
 
-    // Put the only match one slot beyond the limit. Observe discovery before
+    // Put the only match one entry beyond the limit. Observe discovery before
     // the outer reader drains the rejected frame.
-    frame.extend_from_within(total - SLOT..);
-    frame[total - SLOT..total].fill(0);
+    frame.extend_from_within(total - RECIPIENT_ENTRY_SIZE..);
+    frame[total - RECIPIENT_ENTRY_SIZE..total].fill(0);
     let mut input = frame.as_slice();
     let mut batches = Vec::new();
     assert!(matches!(
         read_inner(
             |buf, min| {
-                if min == SLOT {
-                    batches.push(buf.len() / SLOT);
+                if min == RECIPIENT_ENTRY_SIZE {
+                    batches.push(buf.len() / RECIPIENT_ENTRY_SIZE);
                 }
                 read_at_least(&mut input, buf, min)
             },
@@ -321,7 +330,7 @@ fn rejected_openings_consume_the_supplied_frame() {
         reject(&header[..end]);
     }
     let mut frame = header.clone();
-    frame.extend_from_slice(&[42; SLOT + 19]);
+    frame.extend_from_slice(&[42; RECIPIENT_ENTRY_SIZE + 19]);
     for pos in [0, PREFIX - 1, header.len() - 1] {
         frame[pos] ^= 1;
         reject(&frame);
@@ -330,10 +339,10 @@ fn rejected_openings_consume_the_supplied_frame() {
     frame[64..PREFIX].copy_from_slice(&REJECT.bytes::<MANIFEST>("manifest"));
     reject(&frame);
 
-    // Sign malformed layouts so that only the length and slot checks reject.
+    // Sign malformed layouts so that only the length and recipient count checks reject.
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
     let region = v.bytes("recipient_digest");
-    for (total, length, slots) in [
+    for (total, length, padded_recipient_count) in [
         (6756, 0, 1),
         (6757, 1, 1),
         (6757, 0, 2),
@@ -342,7 +351,7 @@ fn rejected_openings_consume_the_supplied_frame() {
         (MAX_MESSAGE, 0, MAX_RECIPIENTS + 1),
         (MAX_MESSAGE, crate::MAX_PAYLOAD_LEN + 1, 1),
     ] {
-        let fields = metadata(total, length, slots);
+        let fields = metadata(total, length, padded_recipient_count);
         let d = digest(&keys.cm, &region, &fields, &tree::empty());
         let sig = sender.sign_digest(&d, CONTEXT).unwrap();
         frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
@@ -351,15 +360,15 @@ fn rejected_openings_consume_the_supplied_frame() {
 }
 
 #[test]
-fn signed_slot_count_must_include_the_selected_recipient() {
+fn signed_padded_recipient_count_must_include_the_selected_recipient() {
     let v = &ENCRYPTION[8]; // filler, A, B, filler
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
     let receiver = SecretKey::from_seed(&v.bytes("recipient_2")).unwrap();
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
     let mut frame = reference_header(v);
-    let slots = 2;
-    let total = PREFIX + slots * SLOT;
-    let fields = metadata(total as u64, 0, slots);
+    let padded_recipient_count = 2;
+    let total = PREFIX + padded_recipient_count * RECIPIENT_ENTRY_SIZE;
+    let fields = metadata(total as u64, 0, padded_recipient_count);
     let region = Sha512::digest(&frame[PREFIX..total]);
     let d = digest(&keys.cm, &region, &fields, &tree::empty());
     let sig = sender.sign_digest(&d, CONTEXT).unwrap();
@@ -377,8 +386,8 @@ fn signed_slot_count_must_include_the_selected_recipient() {
 fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     let v = &ENCRYPTION[4]; // Three recipients and a nonempty tree.
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let slot = v.assigned_slots().next().unwrap();
-    let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{slot}"))).unwrap();
+    let index = v.recipient_indices().next().unwrap();
+    let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{index}"))).unwrap();
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
     let mut frame = Cursor::new(reference_header(v));
     frame.seek(SeekFrom::End(0)).unwrap();
@@ -386,14 +395,14 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
         tree::write(v.file().as_slice(), &mut frame, &Dem::new(&keys.stream)).unwrap();
     let mut frame = frame.into_inner();
     let total = u64::from_be_bytes(v.bytes_at("metadata", 0));
-    let slots = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
+    let padded_recipient_count = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
     let region = v.bytes::<64>("recipient_digest");
     let original_signature = v.bytes("signature");
     let senders = [sender.public_key()];
 
     for fields in [
-        metadata(total + 1, length, slots),
-        metadata(total, length - 1, slots),
+        metadata(total + 1, length, padded_recipient_count),
+        metadata(total, length - 1, padded_recipient_count),
     ] {
         // A co-recipient knows the manifest key and can make its GCM tag valid.
         frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &original_signature));
@@ -442,7 +451,7 @@ fn signed_root_with_an_absent_child_hash_rejects_before_plaintext_release() {
     frame.seek(SeekFrom::End(0)).unwrap();
     let (length, original_root) = tree::write(v.file().as_slice(), &mut frame, &dem).unwrap();
     let mut frame = frame.into_inner();
-    let start = PREFIX + SLOT;
+    let start = PREFIX + RECIPIENT_ENTRY_SIZE;
     let mut node: [u8; NODE_SIZE] = frame[start..start + NODE_SIZE].try_into().unwrap();
     dem.node(0, &mut node);
     assert_eq!(&node[64..], &[0; 64]);
@@ -489,7 +498,7 @@ fn signed_root_with_an_absent_child_hash_rejects_before_plaintext_release() {
 fn invalid_recipients_do_not_write_a_header() {
     let sender = SecretKey::generate().unwrap();
     let keys = [sender.public_key(), sender.public_key()];
-    for (recipients, capacity) in [
+    for (recipients, padded_recipient_count) in [
         (&keys[..0], 1),
         (&keys[..1], 0),
         (&keys[..], 1),
@@ -498,7 +507,7 @@ fn invalid_recipients_do_not_write_a_header() {
     ] {
         let mut frame = Cursor::new(Vec::new());
         assert!(matches!(
-            write(&mut frame, &sender, recipients, capacity),
+            write(&mut frame, &sender, recipients, padded_recipient_count),
             Err(Error::InvalidRecipients)
         ));
         assert!(frame.get_ref().is_empty());
@@ -510,5 +519,5 @@ fn recipient_equality_uses_both_keys() {
     let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
     let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
     let mixed = PublicKey::from_parts(a.ek().clone(), b.vk().clone());
-    assert!(slots::assign(&[a, mixed, b], 3).is_ok());
+    assert!(recipients::assign(&[a, mixed, b], 3).is_ok());
 }

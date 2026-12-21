@@ -518,7 +518,7 @@ proptest! {
     fn padded_multirecipient_frames_match_an_independent_layout(
         seed in any::<u64>(),
         recipients in 1usize..=3,
-        extra_slots in 0usize..=3,
+        dummy_recipients in 0usize..=3,
         len in prop_oneof![4 => 0usize..=64, 2 => SEGMENT - 1..=SEGMENT + 1,
                            1 => 2 * SEGMENT - 1..=2 * SEGMENT + 1],
         padding in prop_oneof![4 => 0usize..=128, 1 => SEGMENT - 1..=SEGMENT + 1],
@@ -529,15 +529,15 @@ proptest! {
             .collect();
         let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
         let senders = [SecretKey::from_seed(&[9; 32]).unwrap().public_key(), sender.public_key()];
-        let slots = recipients + extra_slots;
+        let padded_recipient_count = recipients + dummy_recipients;
         let body = payload(seed, len);
         let leaves = len.div_ceil(SEGMENT);
-        let minimum = 4725 + slots * 2032 + len + tree_nodes(leaves) * 128;
+        let minimum = 4725 + padded_recipient_count * 2032 + len + tree_nodes(leaves) * 128;
         let mut frame = Vec::new();
         encrypt_with_padding(
             &sender,
             &public,
-            slots,
+            padded_recipient_count,
             |n| {
                 assert_eq!(n, minimum as u64);
                 n + padding as u64

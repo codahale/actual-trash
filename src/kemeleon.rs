@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn reference_ciphertexts() {
         for v in crate::vectors::ENCRYPTION {
-            for i in v.assigned_slots() {
+            for i in v.recipient_indices() {
                 let ct = v.bytes(&format!("ct_{i}"));
                 let expected = v.bytes_at("header", 4725 + usize::from(i) * 2032);
                 assert_eq!(decode(&expected), ct);

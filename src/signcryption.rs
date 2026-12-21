@@ -11,23 +11,33 @@ use crate::{
     tree::{self, Tree},
 };
 
-/// The authenticated sender and the first matching recipient in wire order.
+/// The public keys that matched the sender and recipient of a message.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Identities {
-    /// The first acceptable sender that matched the message commitment.
+    /// The first matching public key in your list of trusted senders.
     pub sender: PublicKey,
-    /// The first matching recipient in the message's slot order.
+    /// The public key corresponding to the secret key that opened the message.
+    /// If several of your keys match, you get the first one in the message,
+    /// regardless of the order in which you supplied them.
     pub recipient: PublicKey,
 }
 
-/// Encrypt in one pass with one slot per recipient and no trailing padding.
+/// Sign a file and encrypt it once for all recipients, without padding.
 ///
-/// The input can be a pipe. The output must support seeking and overwriting
-/// reserved positions. Write to a new file or truncate it at the final cursor
-/// position. Discard partial output on error.
+/// Supply each recipient's public key once. Include the sender's public
+/// key if the sender also needs to decrypt the file. Recipients can tell
+/// how many keys you included. Use [`encrypt_with_padding`] to disguise
+/// that count or pad the encrypted file.
+///
+/// This function reads `body` once, even from a pipe of unknown length.
+/// It seeks back in `output` to finish the signature and Merkle tree.
+/// Use a new file or truncate it at the final cursor position on success.
+/// Discard the output on error.
 ///
 /// # Errors
-/// See [`encrypt_with_padding`].
+/// Returns [`Error::InvalidRecipients`] for an empty list, duplicate keys
+/// or more than [`crate::MAX_RECIPIENTS`] recipients. See [`encrypt_with_padding`]
+/// for size limits and other errors.
 pub fn encrypt(
     sender: &SecretKey,
     recipients: &[PublicKey],
@@ -37,38 +47,71 @@ pub fn encrypt(
     encrypt_with_padding(sender, recipients, recipients.len(), |n| n, body, output)
 }
 
-/// Encrypt with an application-selected slot capacity and total frame size.
+/// Sign and encrypt a file with optional padding for the recipient count and file size.
 ///
-/// Extra slots contain random filler. At plaintext EOF, `padded_len` receives
-/// the minimum frame length in bytes, including the header and encrypted tree.
-/// Return that length to omit trailing padding, or a larger length up to
-/// [`crate::MAX_MESSAGE_LEN`]. For example, `|n| n.next_power_of_two()` rounds
-/// the frame up to a power of two. Output requirements are as in [`encrypt`].
+/// Supply only the real recipients' public keys. Set `padded_recipient_count`
+/// to the total number of real and dummy recipients. The library adds dummy
+/// recipients to reach that total. Pass `recipients.len()` to omit them.
+///
+/// After reading all of `body`, the library calls `padded_len` with the
+/// encrypted size in bytes, including any dummy recipients. Return the
+/// desired total size, including padding. Use `|bytes| bytes` to leave the
+/// size unchanged. The input and output requirements are the same as for
+/// [`encrypt`].
+///
+/// # Examples
+///
+/// Alice sends a file to Bob and pads the recipient count to four. Bob
+/// can tell there are at most four real recipients. Alice also rounds
+/// the encrypted file size up to a power of two.
+///
+/// ```
+/// use actual_trash::{SecretKey, encrypt_with_padding};
+/// use std::io::Cursor;
+///
+/// let alice = SecretKey::generate()?;
+/// let bob = SecretKey::generate()?;
+/// let mut message = Cursor::new(Vec::new());
+/// encrypt_with_padding(
+///     &alice,
+///     &[bob.public_key()],
+///     4,
+///     |bytes| bytes.next_power_of_two(),
+///     b"Hello, Bob.".as_slice(),
+///     &mut message,
+/// )?;
+/// assert!(message.get_ref().len().is_power_of_two());
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
 ///
 /// # Errors
-/// Returns [`Error::InvalidRecipients`] unless there are distinct recipients
-/// with `1 <= recipients.len() <= slots <= MAX_RECIPIENTS`. Invalid payload
-/// and frame lengths return [`Error::InvalidLength`]. Other failures return
-/// [`Error::Io`], [`Error::Randomness`] or [`Error::Cryptography`].
+/// Returns [`Error::InvalidRecipients`] if the list is empty, a key appears
+/// twice, or the padded count is below `recipients.len()` or above
+/// [`crate::MAX_RECIPIENTS`].
+///
+/// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`],
+/// `padded_len` returns less than its input or more than [`crate::MAX_MESSAGE_LEN`],
+/// or the output position overflows. Other failures return [`Error::Io`],
+/// [`Error::Randomness`] or [`Error::Cryptography`].
 pub fn encrypt_with_padding(
     sender: &SecretKey,
     recipients: &[PublicKey],
-    slots: usize,
+    padded_recipient_count: usize,
     padded_len: impl FnOnce(u64) -> u64,
     body: impl Read,
     mut output: impl Write + Seek,
 ) -> Result<(), Error> {
-    let pending = header::write(&mut output, sender, recipients, slots)?;
+    let pending = header::write(&mut output, sender, recipients, padded_recipient_count)?;
     let (length, root) = tree::write(body, &mut output, &pending.dem())?;
     pending.finish(&mut output, length, &root, padded_len)
 }
 
-/// Information returned by [`authenticate`] after verifying the entire message.
+/// The result of checking a whole message with [`authenticate`] or [`authenticate_frame`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Authentication {
-    /// The sender and recipient selected as in [`decrypt`].
+    /// The matching sender and recipient public keys.
     pub identities: Identities,
-    /// Size of the plaintext in bytes.
+    /// Size of the original file in bytes, excluding all padding.
     pub payload_len: u64,
 }
 
@@ -127,12 +170,19 @@ fn verify_message(
     })
 }
 
-/// Authenticate a complete frame through EOF without decrypting its payload.
+/// Verify an entire encrypted message without decrypting the file contents.
 ///
-/// For an externally declared length, use [`authenticate_frame`].
+/// Supply your secret keys in `identities` and the public keys of senders
+/// you trust in `senders`. On success you get the matching public keys
+/// and the original file size.
+///
+/// The input must end immediately after the message. As with [`decrypt`],
+/// the function drains the input before reporting a failed sender check.
+/// If more messages follow on the same stream, use [`authenticate_frame`].
 ///
 /// # Errors
-/// Returns [`Error::InvalidMessage`] on rejection or [`Error::Io`] on read failure.
+/// Returns [`Error::InvalidMessage`] if verification fails or the keys
+/// don't match, and [`Error::Io`] if reading fails.
 pub fn authenticate(
     identities: &[SecretKey],
     senders: &[PublicKey],
@@ -141,11 +191,15 @@ pub fn authenticate(
     verify_message(identities, senders, input, None, None)
 }
 
-/// Authenticate exactly `frame_len` bytes without reading into the next frame.
+/// Check the next encrypted message in a stream without decrypting the file contents.
+///
+/// Use the same keys as for [`authenticate`]. Pass the encrypted message
+/// size in bytes, including padding, as `frame_len`. The function reads
+/// exactly that many bytes on success. On error, it may read fewer.
 ///
 /// # Errors
-/// As for [`authenticate`]. A mismatch between the signed length and the
-/// external frame length returns [`Error::InvalidMessage`].
+/// In addition to the errors from [`authenticate`], returns [`Error::InvalidMessage`]
+/// if `frame_len` differs from the length the sender signed.
 pub fn authenticate_frame(
     identities: &[SecretKey],
     senders: &[PublicKey],
@@ -161,16 +215,25 @@ pub fn authenticate_frame(
     )
 }
 
-/// Authenticate and decrypt one frame through EOF in a single pass.
+/// Verify and decrypt one complete message in a single pass.
 ///
-/// Each leaf is authenticated before its plaintext is written. A later error
-/// may leave an authenticated prefix or even all plaintext in the output.
-/// Only success confirms the complete frame, including padding and EOF.
-/// Stage output if it must be published atomically.
+/// Supply your secret keys in `identities` and the public keys of senders
+/// you trust in `senders`. On success this returns the matching public keys.
 ///
-/// Rejection before sender verification drains the input through EOF. For
-/// an externally declared length, use [`decrypt_frame`]. [`Read::take`]
-/// alone allows EOF before the declared boundary.
+/// Each chunk is verified before the function writes it to `output`.
+/// Verification can still fail after the last byte of the original file
+/// has been written, for example if the padding is corrupt or extra bytes
+/// follow the message. If readers must see only complete files, write to
+/// a temporary file and rename it on success.
+///
+/// The input must end immediately after the message. If verification fails
+/// before or during the sender's signature check, the function reads and
+/// discards the remaining input before returning the error. On a pipe,
+/// this may mean waiting for the writer to close it.
+///
+/// If you know the encrypted message size, use [`decrypt_frame`] to check
+/// it. [`Read::take`] limits how much you read but allows an earlier end
+/// of input.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for malformed or truncated messages,
@@ -187,14 +250,17 @@ pub fn decrypt(
     Ok(message.identities)
 }
 
-/// Decrypt exactly `frame_len` bytes without reading into the next frame.
+/// Verify and decrypt the next message in a stream.
 ///
-/// Checks the signed length before writing plaintext. As with [`decrypt`],
-/// later failures may leave partial output and unread input in this frame.
+/// Use the same keys as for [`decrypt`]. Pass the encrypted message size
+/// in bytes, including padding, as `frame_len`. The function reads at most
+/// that many bytes and checks the size against the length the sender signed
+/// before writing to `output`. On error, some input may remain unread and
+/// `output` may contain some or all of the original file.
 ///
 /// # Errors
-/// As for [`decrypt`]. A mismatch between the signed length and the external
-/// frame length returns [`Error::InvalidMessage`].
+/// In addition to the errors from [`decrypt`], returns [`Error::InvalidMessage`]
+/// if `frame_len` differs from the length the sender signed.
 pub fn decrypt_frame(
     identities: &[SecretKey],
     senders: &[PublicKey],
@@ -213,12 +279,16 @@ pub fn decrypt_frame(
     Ok(message.identities)
 }
 
-/// A seekable plaintext view returned by [`decrypt_reader`].
+/// A reader that lets you seek through the original file inside an encrypted message.
 ///
-/// Positions range from zero through the plaintext length, inclusive.
-/// Seeking outside that range returns [`io::ErrorKind::InvalidInput`]. Each cache miss
-/// verifies the path from the original signed root and the entire leaf before
-/// decryption. [`BufRead::fill_buf`] borrows the remainder of that leaf.
+/// Use [`decrypt_reader`] to open the message. You can seek to any byte
+/// offset from zero through [`Self::payload_len`], inclusive. Seeking
+/// outside that range returns [`io::ErrorKind::InvalidInput`].
+///
+/// The reader caches one decrypted chunk of up to 1 MiB. Each time it
+/// loads a chunk, it verifies the whole chunk against the Merkle root
+/// signed by the sender before decrypting it. [`BufRead::fill_buf`] borrows
+/// the bytes from the current position to the end of the cached chunk.
 pub struct DecryptReader<R> {
     input: R,
     dem: Dem,
@@ -230,12 +300,38 @@ pub struct DecryptReader<R> {
     buffer: Zeroizing<Vec<u8>>,
 }
 
-/// Verify the signed opening and frame length from the current position to
-/// EOF, then return a reader at plaintext offset zero.
+/// Open an encrypted message so you can read part of the original file.
 ///
-/// Reads authenticate only the requested leaves and their paths. Even reading
-/// to EOF skips padding verification. Use [`authenticate`] or [`decrypt`] to
-/// check the complete message.
+/// Use the same keys as for [`decrypt`]. The message must occupy the rest
+/// of `input` from its current position. This function checks the sender's
+/// signature and the encrypted message size, then returns the matching
+/// public keys and a reader at the start of the original file.
+///
+/// The reader verifies only the chunks you read. It skips padding even
+/// if you read to the end. Use [`authenticate`] or [`decrypt`] to verify
+/// the entire message.
+///
+/// # Examples
+///
+/// Read three bytes starting at offset seven in the original file.
+///
+/// ```
+/// use actual_trash::{SecretKey, decrypt_reader, encrypt};
+/// use std::io::{Cursor, Read, Seek, SeekFrom};
+///
+/// let alice = SecretKey::generate()?;
+/// let bob = SecretKey::generate()?;
+/// let mut message = Cursor::new(Vec::new());
+/// encrypt(&alice, &[bob.public_key()], b"Hello, Bob.".as_slice(), &mut message)?;
+/// message.rewind()?;
+///
+/// let (_, mut file) = decrypt_reader(&[bob], &[alice.public_key()], message)?;
+/// file.seek(SeekFrom::Start(7))?;
+/// let mut name = [0; 3];
+/// file.read_exact(&mut name)?;
+/// assert_eq!(&name, b"Bob");
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
 ///
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
@@ -256,7 +352,7 @@ pub fn decrypt_reader<R: Read + Seek>(
         input,
         dem: message.dem,
         root: message.root,
-        start: base + header_len(message.slots)?,
+        start: base + header_len(message.padded_recipient_count)?,
         body: message.body,
         position: 0,
         cached: None,
@@ -266,13 +362,17 @@ pub fn decrypt_reader<R: Read + Seek>(
 }
 
 impl<R> DecryptReader<R> {
-    /// Total authenticated plaintext length in bytes.
+    /// Size of the original file in bytes, as signed by the sender.
     pub fn payload_len(&self) -> u64 {
         self.body.plaintext_len()
     }
 
-    /// Return the ciphertext reader without seeking it. It starts at EOF
-    /// and each successful leaf load leaves it just after that leaf.
+    /// Return the underlying encrypted input without changing its position.
+    ///
+    /// [`decrypt_reader`] initially leaves it at the end of the message.
+    /// After loading a chunk it points just past that encrypted chunk.
+    /// Seeking within the original file or reading cached bytes leaves
+    /// the underlying position unchanged.
     pub fn into_inner(self) -> R {
         self.input
     }

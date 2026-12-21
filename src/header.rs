@@ -9,12 +9,12 @@ use crate::{
     Error, Identities, MAX_RECIPIENTS, PublicKey, SIGNATURE_SIZE, SecretKey,
     dem::Dem,
     keys::hkdf_expand,
-    layout::{Body, NODE_SIZE, PREFIX, SLOT, header_len},
+    layout::{Body, NODE_SIZE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len},
     signcryption::read_at_least,
     tree,
 };
 
-mod slots;
+mod recipients;
 
 const MESSAGE: &[u8] = b"actual-trash-v2 message";
 const CONTEXT: &[u8] = b"actual-trash-v2 signcryption";
@@ -78,11 +78,11 @@ fn digest(
     h.finalize()
 }
 
-fn metadata(total: u64, length: u64, slots: usize) -> [u8; METADATA] {
+fn metadata(total: u64, length: u64, padded_recipient_count: usize) -> [u8; METADATA] {
     let mut bytes = [0; METADATA];
     bytes[..8].copy_from_slice(&total.to_be_bytes());
     bytes[8..16].copy_from_slice(&length.to_be_bytes());
-    bytes[16..].copy_from_slice(&(slots as u16).to_be_bytes());
+    bytes[16..].copy_from_slice(&(padded_recipient_count as u16).to_be_bytes());
     bytes
 }
 
@@ -98,13 +98,13 @@ fn manifest(
     bytes
 }
 
-/// A single-use reservation for the manifest. The signer and capacity are
-/// fixed before any plaintext is read.
+/// A single-use reservation for the manifest. The signer and padded recipient
+/// count are fixed before any plaintext is read.
 pub(crate) struct Pending<'a> {
     base: u64,
     sender: &'a SecretKey,
     keys: MessageKeys,
-    slots: usize,
+    padded_recipient_count: usize,
     region: [u8; 64],
 }
 
@@ -112,10 +112,10 @@ pub(crate) fn write<'a>(
     output: &mut (impl Write + Seek),
     sender: &'a SecretKey,
     recipients: &[PublicKey],
-    slots: usize,
+    padded_recipient_count: usize,
 ) -> Result<Pending<'a>, Error> {
-    let header = header_len(slots)?;
-    let assignment = slots::assign(recipients, slots)?;
+    let header = header_len(padded_recipient_count)?;
+    let assignment = recipients::assign(recipients, padded_recipient_count)?;
     let base = output.stream_position()?;
     base.checked_add(header).ok_or(Error::InvalidLength)?;
     let mut z = Zeroizing::new([0; 32]);
@@ -128,7 +128,7 @@ pub(crate) fn write<'a>(
         base,
         sender,
         keys,
-        slots,
+        padded_recipient_count,
         region,
     })
 }
@@ -147,33 +147,34 @@ fn write_region(
     };
     if assignment.len() < 4 {
         for &recipient in assignment {
-            emit(&slots::generate(recipient, cm, z)?)?;
+            emit(&recipients::generate(recipient, cm, z)?)?;
         }
         return Ok(region.finalize());
     }
 
-    let mut current = vec![[0; SLOT]; assignment.len().min(BATCH)];
+    let mut current = vec![[0; RECIPIENT_ENTRY_SIZE]; assignment.len().min(BATCH)];
     let mut batches = assignment.chunks(BATCH);
     if rayon::current_num_threads() == 1 {
         for batch in batches {
-            for (slot, &recipient) in current.iter_mut().zip(batch) {
-                *slot = slots::generate(recipient, cm, z)?;
+            for (recipient_entry, &recipient) in current.iter_mut().zip(batch) {
+                *recipient_entry = recipients::generate(recipient, cm, z)?;
             }
             emit(current[..batch.len()].as_flattened())?;
         }
     } else {
-        let generate = |out: &mut [[u8; SLOT]], batch: &[Option<&PublicKey>]| {
+        let generate = |out: &mut [[u8; RECIPIENT_ENTRY_SIZE]], batch: &[Option<&PublicKey>]| {
             out.par_iter_mut()
                 .zip(batch)
-                .try_for_each(|(slot, &recipient)| {
-                    *slot = slots::generate(recipient, cm, z)?;
+                .try_for_each(|(recipient_entry, &recipient)| {
+                    *recipient_entry = recipients::generate(recipient, cm, z)?;
                     Ok::<_, Error>(())
                 })
         };
         generate(&mut current, batches.next().unwrap())?;
         // Keep ordered writes and hashing on the caller while Rayon fills
         // the next buffer. Only the final batch can be shorter.
-        let mut next = vec![[0; SLOT]; (assignment.len() - current.len()).min(BATCH)];
+        let mut next =
+            vec![[0; RECIPIENT_ENTRY_SIZE]; (assignment.len() - current.len()).min(BATCH)];
         for batch in batches {
             next.truncate(batch.len());
             let mut generated = Ok(());
@@ -203,9 +204,9 @@ impl Pending<'_> {
         padded_len: impl FnOnce(u64) -> u64,
     ) -> Result<(), Error> {
         let body = Body::new(length)?;
-        let minimum = header_len(self.slots)? + body.len();
+        let minimum = header_len(self.padded_recipient_count)? + body.len();
         let total = padded_len(minimum);
-        let padding = body.padding_len(self.slots, total)?;
+        let padding = body.padding_len(self.padded_recipient_count, total)?;
         let end = self.base.checked_add(total).ok_or(Error::InvalidLength)?;
         if output.stream_position()? != end - padding {
             return Err(Error::InvalidLength);
@@ -213,7 +214,7 @@ impl Pending<'_> {
         if padding != 0 {
             tree::write_padding(output, &self.dem(), padding)?;
         }
-        let metadata = metadata(total, length, self.slots);
+        let metadata = metadata(total, length, self.padded_recipient_count);
         let d = digest(&self.keys.cm, &self.region, &metadata, root);
         let signature = Zeroizing::new(self.sender.sign_digest(&d, CONTEXT)?);
         let sealed = manifest(&self.keys, &metadata, &signature);
@@ -232,7 +233,7 @@ pub(crate) struct Opened {
     pub(crate) total: u64,
     pub(crate) body: Body,
     pub(crate) padding: u64,
-    pub(crate) slots: usize,
+    pub(crate) padded_recipient_count: usize,
     pub(crate) dem: Dem,
     pub(crate) root: [u8; 64],
     pub(crate) retained: Vec<u8>,
@@ -273,22 +274,22 @@ fn read_inner(
     read(&mut cm, 64)?;
     read(&mut *sealed, MANIFEST)?;
 
-    // Grow read-ahead from 1 to 8, 32 and 128 slots after misses. A pipe
-    // only needs to supply enough bytes to complete one more slot.
-    let mut batch = vec![0; SLOT];
+    // Grow read-ahead from 1 to 8, 32 and 128 entries after misses. A pipe
+    // only needs to supply enough bytes to complete one more entry.
+    let mut batch = vec![0; RECIPIENT_ENTRY_SIZE];
     let mut partial = 0;
     let mut region = Sha512::default();
     let mut count = 0;
     let (index, (identities, keys), updated) = loop {
-        let n = partial + read(&mut batch[partial..], SLOT - partial)?;
-        let (candidates, tail) = batch[..n].as_chunks::<SLOT>();
+        let n = partial + read(&mut batch[partial..], RECIPIENT_ENTRY_SIZE - partial)?;
+        let (candidates, tail) = batch[..n].as_chunks::<RECIPIENT_ENTRY_SIZE>();
         // A later speculative error cannot supersede an earlier match.
-        let check = |(i, slot): (usize, &[u8; SLOT])| {
-            slots::find(slot, &cm, receivers, senders)
+        let check = |(i, recipient_entry): (usize, &[u8; RECIPIENT_ENTRY_SIZE])| {
+            recipients::find(recipient_entry, &cm, receivers, senders)
                 .transpose()
                 .map(|result| (i, result))
         };
-        // Keep the prior hash state until we know the signed slot count.
+        // Keep the prior hash state until we know the padded recipient count.
         let mut updated = region.clone();
         let found = if candidates.len() > 1 && rayon::current_num_threads() > 1 {
             let mut found = None;
@@ -312,30 +313,31 @@ fn read_inner(
         region = updated;
         partial = tail.len();
         batch.copy_within(n - partial..n, 0);
-        let next = (batch.len() / SLOT * 4).clamp(8, BATCH);
-        batch.resize(next.min(MAX_RECIPIENTS - count) * SLOT, 0);
+        let next = (batch.len() / RECIPIENT_ENTRY_SIZE * 4).clamp(8, BATCH);
+        batch.resize(next.min(MAX_RECIPIENTS - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
     let plain = open(&keys.manifest, &cm, &mut *sealed)?;
     let (metadata, signature) = plain.split_first_chunk::<METADATA>().unwrap();
     let total = u64::from_be_bytes(metadata[..8].try_into().unwrap());
     let length = u64::from_be_bytes(metadata[8..16].try_into().unwrap());
-    let slots = usize::from(u16::from_be_bytes(metadata[16..].try_into().unwrap()));
-    if index >= slots {
+    let padded_recipient_count =
+        usize::from(u16::from_be_bytes(metadata[16..].try_into().unwrap()));
+    if index >= padded_recipient_count {
         return Err(Error::InvalidMessage);
     }
     let body = Body::new(length).map_err(|_| Error::InvalidMessage)?;
     let padding = body
-        .padding_len(slots, total)
+        .padding_len(padded_recipient_count, total)
         .map_err(|_| Error::InvalidMessage)?;
     // If the batch crossed into the body, replay just the signed prefix.
-    // Otherwise only a trailing partial slot still needs hashing.
-    let remaining = (slots - count) * SLOT;
+    // Otherwise only a trailing partial entry still needs hashing.
+    let remaining = (padded_recipient_count - count) * RECIPIENT_ENTRY_SIZE;
     let used = remaining.min(batch.len());
     if used < batch.len() {
         region.update(&batch[..used]);
     } else {
         region = updated;
-        region.update(batch.as_chunks::<SLOT>().1);
+        region.update(batch.as_chunks::<RECIPIENT_ENTRY_SIZE>().1);
     }
     let mut retained = batch[used..].to_vec();
     let mut missing = remaining - used;
@@ -366,7 +368,7 @@ fn read_inner(
         total,
         body,
         padding,
-        slots,
+        padded_recipient_count,
         dem: Dem::new(&keys.stream),
         root,
         retained,

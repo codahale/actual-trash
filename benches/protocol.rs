@@ -54,8 +54,8 @@ fn measure<T>(mut run: impl FnMut() -> T) {
 }
 
 // Only the two batch cases use Rayon. They measure independent computations
-// without slot wrapping, ordered discovery, or file I/O.
-fn slot_work(op: &str, count: usize) {
+// without key wrapping, ordered discovery, or file I/O.
+fn recipient_work(op: &str, count: usize) {
     let dk = DecapsulationKey1024::from_seed(&[7; 64]).unwrap();
     let ek = dk.encapsulation_key();
     match op {
@@ -80,11 +80,11 @@ fn slot_work(op: &str, count: usize) {
             });
         }),
         "decode+decap" => {
-            let mut slots = vec![[0; kemeleon::ENCODED_SIZE]; count];
-            getrandom::fill(slots.as_flattened_mut()).unwrap();
+            let mut encoded_ciphertexts = vec![[0; kemeleon::ENCODED_SIZE]; count];
+            getrandom::fill(encoded_ciphertexts.as_flattened_mut()).unwrap();
             measure(|| {
-                slots.par_iter().for_each(|slot| {
-                    let ct = kemeleon::decode(slot);
+                encoded_ciphertexts.par_iter().for_each(|encoded| {
+                    let ct = kemeleon::decode(encoded);
                     black_box(dk.decapsulate(&ct).unwrap());
                 });
             });
@@ -97,7 +97,7 @@ fn slot_work(op: &str, count: usize) {
 // measured operation includes the full header read and signature check on hits.
 fn discovery(op: &str) {
     const PREFIX: usize = 4725;
-    const SLOT: usize = 2032;
+    const RECIPIENT_ENTRY_SIZE: usize = 2032;
     let (case, index) = match op {
         "first" | "miss" => (0, 0),
         "middle" => (1, 511),
@@ -105,26 +105,27 @@ fn discovery(op: &str) {
         _ => unreachable!(),
     };
     let fixture = include_bytes!("../vectors/discovery.bin")
-        .chunks_exact(PREFIX + SLOT)
+        .chunks_exact(PREFIX + RECIPIENT_ENTRY_SIZE)
         .nth(case)
         .unwrap();
     let mut frame = fixture[..PREFIX].to_vec();
-    frame.resize(PREFIX + MAX_RECIPIENTS * SLOT, 0);
+    frame.resize(PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE, 0);
+    // Match the fixture label used by vectors/generate.py.
     let name = format!("slot-{index}");
-    for (i, slot) in frame[PREFIX..]
-        .as_chunks_mut::<SLOT>()
+    for (i, recipient_entry) in frame[PREFIX..]
+        .as_chunks_mut::<RECIPIENT_ENTRY_SIZE>()
         .0
         .iter_mut()
         .enumerate()
     {
         if i == index {
-            slot.copy_from_slice(&fixture[PREFIX..]);
+            recipient_entry.copy_from_slice(&fixture[PREFIX..]);
         } else {
             let mut shake = Shake256::new();
             shake.update(b"filler");
             shake.update(&(i as u64).to_be_bytes());
             shake.update(name.as_bytes());
-            shake.finalize(slot);
+            shake.finalize(recipient_entry);
         }
     }
     let sender = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
@@ -145,7 +146,7 @@ fn discovery(op: &str) {
 fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     match op {
         "encap" | "decap" | "encode" | "decode" | "encap+encode" | "decode+decap" => {
-            return slot_work(op, recipients);
+            return recipient_work(op, recipients);
         }
         "first" | "middle" | "last" | "miss" => return discovery(op),
         _ => {}
@@ -278,7 +279,7 @@ fn report(op: &str, n: u64, threads: usize, dir: &Path, recipients: usize) {
     };
     let count = if recipients == 0 { "-" } else { &count };
     println!(
-        "{op:12} {n:9} {count:>6} {threads:>7} {first_ms:10.5} {ms:10.5} {rate:>10} {peak:10.1}"
+        "{op:12} {n:9} {count:>10} {threads:>7} {first_ms:10.5} {ms:10.5} {rate:>10} {peak:10.1}"
     );
 }
 
@@ -311,15 +312,17 @@ fn main() {
         params.iterations(),
         params.lanes()
     );
-    println!("operation        bytes  slots workers   first ms    warm ms      MiB/s   peak MiB");
+    println!(
+        "operation        bytes recipients workers   first ms    warm ms      MiB/s   peak MiB"
+    );
     report("unlock", 0, 1, dir, 0);
     for op in ["encode", "decode", "encap", "decap"] {
         report(op, 0, 1, dir, 1);
     }
     for threads in [1, 4] {
-        for slots in [8, 32, MAX_RECIPIENTS] {
-            report("encap+encode", 0, threads, dir, slots);
-            report("decode+decap", 0, threads, dir, slots);
+        for batch_size in [8, 32, MAX_RECIPIENTS] {
+            report("encap+encode", 0, threads, dir, batch_size);
+            report("decode+decap", 0, threads, dir, batch_size);
         }
         for op in ["first", "middle", "last", "miss"] {
             report(op, 0, threads, dir, MAX_RECIPIENTS);

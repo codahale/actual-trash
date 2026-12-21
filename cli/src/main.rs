@@ -25,7 +25,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input may use stdin.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nThe verify command requires a filename for -o.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate an encrypted secret key.
+    /// Create a secret key protected by a passphrase.
     #[command(after_help = "Example\n  actual-trash keygen -o alice.key")]
     Keygen {
         /// Total Argon2id memory in KiB (8192 to 2097152).
@@ -51,7 +51,7 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
-    /// Derive a public key from an encrypted secret key.
+    /// Export the public key you can share with others.
     #[command(after_help = "Example\n  actual-trash public-key -i alice.key -o alice.pub")]
     PublicKey {
         #[command(flatten)]
@@ -59,31 +59,31 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
-    /// Sign and encrypt for recipients specified by -r, --to-self or both.
+    /// Sign and encrypt a file for one or more recipients.
     #[command(
         after_help = "Example\n  actual-trash encrypt -i alice.key --to-self -r bob.pub -o note.at note.txt"
     )]
     Encrypt {
         #[command(flatten)]
         signer: Signer,
-        /// Recipient public key. Repeat for each recipient.
+        /// A recipient's public key file. Repeat for each recipient.
         #[arg(short, long, required_unless_present = "to_self", value_name = "FILE")]
         recipient: Vec<PathBuf>,
-        /// Include the sender as a recipient. May be used without -r.
+        /// Include yourself so you can decrypt the file later. Can be used without -r.
         #[arg(long)]
         to_self: bool,
         #[command(flatten)]
         output: Output,
-        /// Plaintext file or - for stdin. Pipes are accepted.
+        /// File to encrypt or - for stdin.
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// Authenticate and decrypt a message from an acceptable sender.
+    /// Verify the sender's signature and decrypt a file.
     #[command(
         after_help = "Example\n  actual-trash decrypt -i bob.key -s alice.pub -o note.txt note.at"
     )]
     Decrypt(DecryptArgs),
-    /// Create a detached signature.
+    /// Sign a file without encrypting it.
     #[command(after_help = "Example\n  actual-trash sign -i alice.key -o note.sig note.txt")]
     Sign {
         #[command(flatten)]
@@ -94,55 +94,60 @@ enum Command {
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// Check detached signatures against one or more public keys.
+    /// Check one or more detached signatures on a file.
     #[command(after_help = "Example\n  actual-trash verify -s alice.pub -S note.sig note.txt")]
     Verify(VerifyArgs),
 }
 
 #[derive(Args)]
 struct DecryptArgs {
-    /// Encrypted recipient secret key. Repeat for additional identities.
+    /// Your secret key file. Repeat to try more keys.
     #[arg(short, long, required = true, value_name = "FILE")]
     identity: Vec<PathBuf>,
-    /// Acceptable sender public key. Repeat to accept more senders.
+    /// Public key of a sender you trust. Repeat to accept more senders.
     #[arg(short, long, required = true, value_name = "FILE")]
     sender: Vec<PathBuf>,
-    /// Suppress successful authentication and payload size messages.
+    /// Suppress the matching key paths and file size on success.
     #[arg(short, long)]
     quiet: bool,
-    /// Authenticate and report the identities and payload size without decrypting.
+    /// Verify the whole message without extracting the file.
+    ///
+    /// Report the matching key paths and the original file size on stderr.
     #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
     check: bool,
-    /// Start at this plaintext offset (default 0). Verify only the requested range.
+    /// Skip this many bytes from the start of the original file (default 0).
     #[arg(long, value_name = "BYTES")]
     offset: Option<u64>,
-    /// Extract and verify this many bytes (default through the end of the payload).
+    /// Extract this many bytes (default through the end of the original file).
     #[arg(long, value_name = "BYTES")]
     length: Option<u64>,
     #[command(flatten)]
     password: Password,
     #[command(flatten)]
     output: Output,
-    /// Ciphertext file or - for stdin. Only range reads require a seekable file.
+    /// Encrypted file or - for stdin.
+    ///
+    /// Using --offset or --length requires seekable input. Only the chunks
+    /// containing the requested bytes are verified.
     #[arg(default_value = "-")]
     input: PathBuf,
 }
 
 #[derive(Args)]
 struct VerifyArgs {
-    /// Acceptable signer public key. Repeat to accept more signers.
+    /// Public key of a signer you trust. Repeat to accept more signers.
     #[arg(short, long, required = true, value_name = "FILE")]
     signer: Vec<PathBuf>,
-    /// Detached signature. Repeat for additional signatures.
+    /// Signature file to check. Repeat for additional signatures.
     #[arg(short = 'S', long, required = true, value_name = "FILE")]
     signature: Vec<PathBuf>,
-    /// Require N distinct signers. Defaults to the number of signatures.
+    /// Require signatures from N distinct keys. Defaults to the number of signature files.
     #[arg(long, value_name = "N")]
     threshold: Option<usize>,
     /// Suppress successful verification messages.
     #[arg(short, long)]
     quiet: bool,
-    /// Publish a verified copy to a new named file. Omit to verify without saving.
+    /// Save a verified copy to a new file. Omit to check without saving. Cannot write to stdout.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
     /// Signed file or - for stdin.
@@ -284,7 +289,8 @@ impl Output {
 
 #[derive(Args)]
 struct Password {
-    /// Read the first line for all keys, or prompt per key if omitted.
+    /// Use the first line for all secret keys. Otherwise prompt for each key.
+    ///
     /// Passphrases are normalized to Unicode 18.0.0 NFC.
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
@@ -324,7 +330,7 @@ impl Password {
         }
         let pw = Self::prompt("New passphrase: ")?;
         if pw != Self::prompt("Confirm passphrase: ")? {
-            return Err("passphrases differ".into());
+            return Err("passphrases do not match".into());
         }
         Ok(pw)
     }
@@ -332,7 +338,7 @@ impl Password {
 
 #[derive(Args)]
 struct Signer {
-    /// Encrypted secret key.
+    /// Your secret key file.
     #[arg(short, long, value_name = "FILE")]
     identity: PathBuf,
     #[command(flatten)]
@@ -378,7 +384,9 @@ fn open_message_input(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
     #[cfg(not(windows))]
     let is_pipe = false;
     if is_pipe || file.stream_position().is_err() {
-        return Err(format!("{path:?}: range decryption requires a seekable input file").into());
+        return Err(
+            format!("{path:?}: --offset and --length require a seekable input file").into(),
+        );
     }
     Ok(WithPath(path, file))
 }
@@ -404,7 +412,7 @@ fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
         .iter()
         .map(|path| {
             let encoded = read_bytes(path, PublicKey::ENCODED_LEN + 1)?;
-            PublicKey::decode(&encoded).map_err(|e| format!("{path:?}: {e}").into())
+            PublicKey::decode(&encoded).map_err(|_| format!("{path:?}: invalid public key").into())
         })
         .collect()
 }
@@ -421,7 +429,7 @@ fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
     let mut seen = HashMap::new();
     for (key, path) in keys.iter().zip(paths) {
         if let Some(first) = seen.insert(key, path) {
-            return Err(format!("{path:?} duplicates recipient {first:?}").into());
+            return Err(format!("{path:?} and {first:?} contain the same recipient key").into());
         }
     }
     Ok(keys)
@@ -432,7 +440,13 @@ fn read_encrypted_key(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<SecretKey> {
-    SecretKey::decrypt(encoded, passphrase).map_err(|e| format!("{path:?}: {e}").into())
+    SecretKey::decrypt(encoded, passphrase).map_err(|err| match err {
+        actual_trash::Error::InvalidKey => {
+            format!("{path:?}: could not unlock secret key. Check the key file and passphrase")
+                .into()
+        }
+        _ => format!("{path:?}: {err}").into(),
+    })
 }
 
 fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {
@@ -469,7 +483,7 @@ fn stdin_file() -> io::Result<File> {
     #[cfg(not(any(unix, windows)))]
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "range decryption requires a seekable input file",
+        "reading part of an encrypted file requires a seekable input file",
     ))
 }
 
@@ -501,20 +515,22 @@ impl VerifyArgs {
         let output = self.output.map(|output| Output { output });
         if let Some(out) = &output {
             if out.output == Path::new("-") {
-                return Err("verify requires a named output file".into());
+                return Err(
+                    "use verify -o FILE to save a copy or omit -o to check without saving".into(),
+                );
             }
             out.check()?;
         }
         let threshold = self.threshold.unwrap_or(self.signature.len());
         if threshold == 0 {
-            return Err("threshold must be positive".into());
+            return Err("--threshold must be at least 1".into());
         }
         for (kind, count) in [
-            ("signature", self.signature.len()),
-            ("signer", self.signer.len()),
+            ("signature files (-S)", self.signature.len()),
+            ("signer keys (-s)", self.signer.len()),
         ] {
             if threshold > count {
-                return Err(format!("threshold {threshold} exceeds {kind} count ({count})").into());
+                return Err(format!("need at least {threshold} {kind}, got {count}").into());
             }
         }
         let signers = read_public_keys(&self.signer)?;
@@ -522,7 +538,7 @@ impl VerifyArgs {
             let distinct = signers.iter().collect::<HashSet<_>>().len();
             if threshold > distinct {
                 return Err(format!(
-                    "threshold {threshold} exceeds distinct signer count ({distinct})"
+                    "need {threshold} distinct signer keys, got {distinct} after removing duplicates"
                 )
                 .into());
             }
@@ -545,7 +561,7 @@ impl VerifyArgs {
         }
         for pk in matched {
             let path = key_path(&self.signer, &signers, pk);
-            diagnostic(format_args!("Verified signature from {path:?}"));
+            diagnostic(format_args!("Verified signature with {path:?}"));
         }
         Ok(())
     }
@@ -565,7 +581,7 @@ impl DecryptArgs {
         let file = open_message_input(&self.input, range)?;
         let senders = read_public_keys(&self.sender)?;
         let identities = unlock_identities(&self.identity, &self.password)?;
-        let (matched, checked_length) = if self.check {
+        let (matched, original_size) = if self.check {
             let result = actual_trash::authenticate(&identities, &senders, file)?;
             (result.identities, Some(result.payload_len))
         } else if range {
@@ -587,26 +603,27 @@ impl DecryptArgs {
             identities.iter().map(AsRef::as_ref),
             &matched.recipient,
         );
-        if range {
-            diagnostic(format_args!("Authenticated range from {from:?} for {to:?}"));
-        } else {
-            diagnostic(format_args!("Authenticated {from:?} for {to:?}"));
-        }
-        if let Some(length) = checked_length {
-            diagnostic(format_args!("Payload: {length} bytes"));
+        let verified = if range { "requested range" } else { "message" };
+        diagnostic(format_args!("Verified {verified} from {from:?} for {to:?}"));
+        if let Some(size) = original_size {
+            let unit = if size == 1 { "byte" } else { "bytes" };
+            diagnostic(format_args!("Original file size: {size} {unit}"));
         }
         Ok(())
     }
 
     fn copy_range(&self, mut reader: actual_trash::DecryptReader<impl Read + Seek>) -> Result<()> {
         let offset = self.offset.unwrap_or(0);
-        let remaining = reader
-            .payload_len()
-            .checked_sub(offset)
-            .ok_or("offset exceeds payload length")?;
+        let file_size = reader.payload_len();
+        let remaining = file_size.checked_sub(offset).ok_or_else(|| {
+            format!("--offset {offset} is past the end of the original file (maximum {file_size})")
+        })?;
         let length = self.length.unwrap_or(remaining);
         if length > remaining {
-            return Err("range exceeds payload length".into());
+            return Err(format!(
+                "--length {length} is too large at offset {offset} (maximum {remaining})"
+            )
+            .into());
         }
         reader.seek(SeekFrom::Start(offset))?;
         self.output.write(|out| {
@@ -662,7 +679,11 @@ fn run(command: Command) -> Result<()> {
             let sk = signer.unlock()?;
             if to_self {
                 if let Some(i) = recipients.iter().position(|pk| pk == sk.as_ref()) {
-                    return Err(format!("--to-self duplicates recipient {:?}", recipient[i]).into());
+                    return Err(format!(
+                        "--to-self already includes the recipient key in {:?}",
+                        recipient[i]
+                    )
+                    .into());
                 }
                 recipients.push(sk.public_key());
             }

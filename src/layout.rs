@@ -2,17 +2,17 @@
 use crate::{Error, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, SEGMENT_SIZE, kemeleon};
 
 pub(crate) const PREFIX: usize = 4725;
-pub(crate) const SLOT: usize = kemeleon::ENCODED_SIZE + 64 + 48;
+pub(crate) const RECIPIENT_ENTRY_SIZE: usize = kemeleon::ENCODED_SIZE + 64 + 48;
 pub(crate) const MAX_MESSAGE: u64 = 1 << 49;
 pub(crate) const DEPTH: u32 = 28;
 pub(crate) const NODE_SIZE: usize = 128;
 const S: u64 = SEGMENT_SIZE as u64;
 
-pub(crate) fn header_len(slots: usize) -> Result<u64, Error> {
-    if !(1..=MAX_RECIPIENTS).contains(&slots) {
+pub(crate) fn header_len(padded_recipient_count: usize) -> Result<u64, Error> {
+    if !(1..=MAX_RECIPIENTS).contains(&padded_recipient_count) {
         return Err(Error::InvalidRecipients);
     }
-    Ok((PREFIX + slots * SLOT) as u64)
+    Ok((PREFIX + padded_recipient_count * RECIPIENT_ENTRY_SIZE) as u64)
 }
 
 #[derive(Clone, Copy)]
@@ -45,8 +45,12 @@ impl Body {
         self.0 + NODE_SIZE as u64 * node_count(self.leaves())
     }
 
-    pub(crate) fn padding_len(self, slots: usize, total: u64) -> Result<u64, Error> {
-        let minimum = header_len(slots)? + self.len();
+    pub(crate) fn padding_len(
+        self,
+        padded_recipient_count: usize,
+        total: u64,
+    ) -> Result<u64, Error> {
+        let minimum = header_len(padded_recipient_count)? + self.len();
         if !(minimum..=MAX_MESSAGE).contains(&total) {
             return Err(Error::InvalidLength);
         }
@@ -104,13 +108,14 @@ mod tests {
     #[test]
     fn reference_layouts() {
         for v in ENCRYPTION {
-            let slots = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
+            let padded_recipient_count =
+                usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
             let total = u64::from_be_bytes(v.bytes_at("metadata", 0));
             let body = Body::new(u64::from_be_bytes(v.bytes("length"))).unwrap();
-            let header = header_len(slots).unwrap();
+            let header = header_len(padded_recipient_count).unwrap();
             assert_eq!(header, u64::from_be_bytes(v.bytes("body_offset")));
             assert_eq!(
-                body.padding_len(slots, total).unwrap(),
+                body.padding_len(padded_recipient_count, total).unwrap(),
                 u64::from_be_bytes(v.bytes("padding_length"))
             );
             let mut j = 0;

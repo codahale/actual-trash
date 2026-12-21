@@ -5,18 +5,21 @@ use std::{fmt, io};
 pub enum Error {
     /// A key is malformed, a stored key could not be unlocked, or no signer was supplied.
     InvalidKey,
-    /// Decryption rejected the message or found no acceptable identity pair.
+    /// The encrypted message failed verification or the supplied keys didn't match.
     InvalidMessage,
-    /// Invalid recipient list or slot capacity.
+    /// The recipient list is empty, contains duplicate keys or exceeds the
+    /// limit. The padded count must include every real recipient and stay
+    /// within [`crate::MAX_RECIPIENTS`].
     InvalidRecipients,
     /// The passphrase starts with a byte-order mark or its normalized UTF-8
     /// encoding is empty or exceeds `u32::MAX` bytes.
     InvalidPassphrase,
-    /// A requested Argon2id cost is outside the stored key format's limits.
+    /// A setting is outside the range accepted by [`crate::Argon2Params::new`].
     InvalidArgon2Params,
-    /// The plaintext or padded frame length is out of bounds.
+    /// The file size, encrypted message size or output position is out of bounds.
     InvalidLength,
-    /// A detached signature has the wrong length or the signer threshold is invalid or unmet.
+    /// A detached signature has the wrong length, too few distinct keys
+    /// matched, or the required number of signatures is zero.
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,
@@ -30,16 +33,22 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidMessage => f.write_str("message rejected"),
-            Self::InvalidRecipients => f.write_str(
-                "expected distinct recipients with 1 to 1024 slots and room for each key",
+            Self::InvalidRecipients => write!(
+                f,
+                "supply one or more unique recipient keys. The padded count must include all recipients and cannot exceed {}",
+                crate::MAX_RECIPIENTS
             ),
-            Self::InvalidKey => f.write_str("invalid key"),
-            Self::InvalidPassphrase => f.write_str("invalid passphrase"),
+            Self::InvalidKey => f.write_str("missing or invalid key, or incorrect passphrase"),
+            Self::InvalidPassphrase => {
+                f.write_str("passphrase is empty, too long or starts with a byte-order mark")
+            }
             Self::InvalidArgon2Params => f.write_str(
                 "Argon2id requires 8192 to 2097152 KiB, 1 to 16 iterations and 1 to 16 lanes",
             ),
-            Self::InvalidLength => f.write_str("invalid payload or frame length"),
-            Self::InvalidSignature => f.write_str("invalid signature"),
+            Self::InvalidLength => {
+                f.write_str("file size, encrypted message size or output position out of bounds")
+            }
+            Self::InvalidSignature => f.write_str("signature verification failed"),
             Self::Randomness => f.write_str("operating system randomness unavailable"),
             Self::Cryptography => f.write_str("cryptographic operation failed"),
             Self::Io(err) => err.fmt(f),

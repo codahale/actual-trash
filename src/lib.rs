@@ -1,37 +1,58 @@
-//! Actual Trash file cryptography.
+//! Sign, encrypt and verify files with Actual Trash.
+//!
+//! This is an experimental post-quantum protocol. Neither the protocol nor
+//! this implementation has been independently reviewed. Use disposable
+//! keys and test data.
 //!
 //! # Encrypt and decrypt
 //!
-//! Every message is signed. Supply the recipient's public key to [`encrypt`]
-//! and the acceptable sender's public key to [`decrypt`].
+//! Alice signs with her secret key and encrypts for Bob using his public
+//! key. Bob uses his secret key to open the message and Alice's public key
+//! to verify her signature. Both should confirm the other's complete
+//! [`PublicKey`] over a trusted channel first.
 //!
 //! ```
 //! use actual_trash::{SecretKey, decrypt, encrypt};
+//! use std::io::Cursor;
 //!
 //! let alice = SecretKey::generate()?;
 //! let bob = SecretKey::generate()?;
 //! let recipients = [bob.public_key()];
 //! let senders = [alice.public_key()];
-//! let mut message = std::io::Cursor::new(Vec::new());
-//! encrypt(&alice, &recipients, &b"hello Bob"[..], &mut message)?;
+//! let mut message = Cursor::new(Vec::new());
+//! encrypt(&alice, &recipients, b"Hello, Bob.".as_slice(), &mut message)?;
 //!
-//! let mut body = Vec::new();
-//! let matched = decrypt(&[bob], &senders, message.into_inner().as_slice(), &mut body)?;
+//! let mut file = Vec::new();
+//! let matched = decrypt(&[bob], &senders, message.get_ref().as_slice(), &mut file)?;
 //! assert_eq!(matched.sender, senders[0]);
 //! assert_eq!(matched.recipient, recipients[0]);
-//! assert_eq!(body, b"hello Bob");
+//! assert_eq!(file, b"Hello, Bob.");
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! [`encrypt`] needs a seekable destination. [`decrypt`] and [`authenticate`]
-//! accept streaming inputs. Only success verifies the complete frame.
-//! [`decrypt_reader`] authenticates requested ranges on seekable input.
+//! Add more public keys to `recipients` to share the same encrypted file.
+//! Include Alice's own public key if she needs to decrypt it later. Use
+//! [`encrypt_with_padding`] to disguise the recipient count or file size.
+//!
+//! [`encrypt`] reads the file once and needs a seekable destination.
+//! [`decrypt`] can read from a pipe and write to another pipe. It verifies
+//! each chunk before writing it, but a later check can still fail. Always
+//! check the result, even if you've received the whole file.
+//!
+//! Use [`authenticate`] to check the entire message without decrypting the
+//! file contents, or [`decrypt_reader`] to read part of a seekable file.
+//! Both require the same keys as [`decrypt`].
+//!
+//! Encryption, decryption and whole-message verification buffer up to
+//! 1 MiB of file data per Rayon worker, capped at 8 MiB per operation,
+//! plus metadata. [`DecryptReader`] caches one chunk of up to 1 MiB.
 //!
 //! # Sign and verify a file
 //!
-//! A detached signature covers the file contents. [`verify`] returns the
-//! first matching key from the supplied list. [`verify_many`] checks a
-//! threshold of distinct signers while reading the file once.
+//! [`SecretKey::sign`] creates a separate signature without encrypting the
+//! file. Anyone with the file, signature and signer's public key can use
+//! [`verify`] to check it. Use [`verify_many`] to require signatures from
+//! several distinct keys in one pass over the file.
 //!
 //! ```
 //! use actual_trash::{SecretKey, verify};
@@ -47,20 +68,18 @@
 //!
 //! # Store and reload keys
 //!
-//! The caller supplies `password` as a `&str`. Keep the encrypted secret key
-//! and its passphrase private. [`SecretKey::encrypt`] uses the default
-//! [`Argon2Params`]. To select different costs, use [`SecretKey::encrypt_with_params`].
-//! [`SecretKey::decrypt`] reads the costs from the stored key.
+//! Share the text returned by [`PublicKey::encode`]. Keep the encrypted
+//! secret key returned by [`SecretKey::encrypt`] and its passphrase private.
+//! To choose your own Argon2id settings, use [`SecretKey::encrypt_with_params`].
+//! [`SecretKey::decrypt`] reads the settings from the stored key.
 //!
 //! ```
-//! use actual_trash::{Argon2Params, Passphrase, PublicKey, SecretKey};
+//! use actual_trash::{Passphrase, PublicKey, SecretKey};
 //!
-//! # let password = "example only";
-//! let passphrase = Passphrase::new(password)?;
+//! let passphrase = Passphrase::new("example only")?;
 //! let key = SecretKey::generate()?;
 //! let public = key.public_key().encode();
-//! let params = Argon2Params::new(65536, 4, 4)?;
-//! let stored = key.encrypt_with_params(&passphrase, params)?;
+//! let stored = key.encrypt(&passphrase)?;
 //!
 //! let restored = SecretKey::decrypt(stored.as_bytes(), &passphrase)?;
 //! assert_eq!(restored.public_key(), PublicKey::decode(public.as_bytes())?);
@@ -87,14 +106,15 @@ pub use signcryption::{
     decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding,
 };
 
-/// Maximum number of distinct recipients for [`encrypt`].
+/// Maximum number of recipients, including any dummy recipients added by
+/// [`encrypt_with_padding`].
 pub const MAX_RECIPIENTS: usize = 1024;
 
-/// Maximum plaintext size in bytes for [`encrypt`]. Detached signatures
-/// support files up to `u64::MAX` bytes.
+/// Largest file you can encrypt, in bytes (256 TiB).
+/// Detached signatures support files up to `u64::MAX` bytes.
 pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 
-/// Maximum v2 frame size, including all padding, in bytes.
+/// Maximum encrypted message size in bytes, including all padding (512 TiB).
 pub const MAX_MESSAGE_LEN: u64 = layout::MAX_MESSAGE;
 
 const SEGMENT_SIZE: usize = 1 << 20;

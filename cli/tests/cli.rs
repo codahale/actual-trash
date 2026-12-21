@@ -178,7 +178,7 @@ fn generated_keys_and_multiple_recipients_round_trip_through_files() {
     assert_eq!(recovered.stdout, body);
     assert_eq!(
         recovered.stderr,
-        b"Authenticated \"alice.pub\" for \"bob\"\n"
+        b"Verified message from \"alice.pub\" for \"bob\"\n"
     );
     let quiet = run(dir, &[decrypt.as_slice(), &["-q"]].concat(), b"", true);
     assert!(quiet.stderr.is_empty());
@@ -207,7 +207,7 @@ fn check_reports_authenticated_size_without_writing_output() {
     assert!(quiet.stderr.is_empty() && quiet.stdout.is_empty());
     assert_eq!(
         checked.stderr,
-        b"Authenticated \"pub\" for \"key\"\nPayload: 11 bytes\n"
+        b"Verified message from \"pub\" for \"key\"\nOriginal file size: 11 bytes\n"
     );
     run(
         dir,
@@ -281,7 +281,7 @@ fn signing_and_verification_report_the_matching_signer_unless_quiet() {
     );
     let verify = ["verify", "-s", "other.pub", "-s", "pub", "-S", "sig"];
     let ok = run(dir, &verify, body, true);
-    assert_eq!(ok.stderr, b"Verified signature from \"pub\"\n");
+    assert_eq!(ok.stderr, b"Verified signature with \"pub\"\n");
     fs::copy(dir.join("pub"), dir.join("alias.pub")).unwrap();
     let duplicate = [verify.as_slice(), &["-s", "alias.pub"]].concat();
     assert_eq!(run(dir, &duplicate, body, true).stderr, ok.stderr);
@@ -289,7 +289,7 @@ fn signing_and_verification_report_the_matching_signer_unless_quiet() {
     assert!(run(dir, &quiet, body, true).stderr.is_empty());
     assert_eq!(
         run(dir, &quiet, b"other", false).stderr,
-        b"actual-trash: invalid signature\n"
+        b"actual-trash: signature verification failed\n"
     );
     run(dir, &verify, b"other", false);
 }
@@ -318,12 +318,15 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
     let ok = run(dir, &args, body, true);
     assert_eq!(
         ok.stderr,
-        b"Verified signature from \"alice\"\nVerified signature from \"bob\"\n"
+        b"Verified signature with \"alice\"\nVerified signature with \"bob\"\n"
     );
     fs::copy(dir.join("alice.sig"), dir.join("bob.sig")).unwrap();
     let save = [args.as_slice(), &["-o", "verified"]].concat();
     let rejected = run(dir, &save, body, false);
-    assert_eq!(rejected.stderr, b"actual-trash: invalid signature\n");
+    assert_eq!(
+        rejected.stderr,
+        b"actual-trash: signature verification failed\n"
+    );
     assert!(!dir.join("verified").exists());
     run(
         dir,
@@ -334,7 +337,7 @@ fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
     assert_eq!(fs::read(dir.join("verified")).unwrap(), body);
     let one = [args.as_slice(), &["--threshold", "1"]].concat();
     let ok = run(dir, &one, body, true);
-    assert_eq!(ok.stderr, b"Verified signature from \"alice\"\n");
+    assert_eq!(ok.stderr, b"Verified signature with \"alice\"\n");
     run(dir, &one, b"changed", false);
 }
 
@@ -347,15 +350,15 @@ fn impossible_thresholds_report_the_limiting_count() {
     fs::copy(dir.join("pub"), dir.join("copy")).unwrap();
     let verify = ["verify", "-s", "pub", "-S", "first", "-S", "second"];
     for (flags, expected) in [
-        (&["--threshold", "0"][..], "threshold must be positive"),
+        (&["--threshold", "0"][..], "--threshold must be at least 1"),
         (
             &["--threshold", "3"],
-            "threshold 3 exceeds signature count (2)",
+            "need at least 3 signature files (-S), got 2",
         ),
-        (&[][..], "threshold 2 exceeds signer count (1)"),
+        (&[][..], "need at least 2 signer keys (-s), got 1"),
         (
             &["-s", "copy"],
-            "threshold 2 exceeds distinct signer count (1)",
+            "need 2 distinct signer keys, got 1 after removing duplicates",
         ),
     ] {
         let args = [verify.as_slice(), flags].concat();
@@ -418,7 +421,10 @@ fn verify_publishes_only_the_verified_bytes_from_a_pipe() {
     data[0] ^= 1;
     let rejected = run(dir, &args, &data, false);
     assert!(rejected.stdout.is_empty());
-    assert_eq!(rejected.stderr, b"actual-trash: invalid signature\n");
+    assert_eq!(
+        rejected.stderr,
+        b"actual-trash: signature verification failed\n"
+    );
     assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
     data[0] ^= 1;
     let ok = run(dir, &args, &data, true);
@@ -431,7 +437,7 @@ fn verify_publishes_only_the_verified_bytes_from_a_pipe() {
         false,
     );
     assert!(rejected.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("named output"));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("verify -o FILE"));
 }
 
 #[test]
@@ -500,12 +506,18 @@ fn invalid_keys_identify_the_failing_path() {
         b"",
         false,
     );
-    assert_eq!(bad.stderr, b"actual-trash: \"bad.pub\": invalid key\n");
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: \"bad.pub\": invalid public key\n"
+    );
     assert!(bad.stdout.is_empty());
 
     fs::write(dir.join("pw"), "different").unwrap();
     let bad = run(dir, &ENCRYPT, b"", false);
-    assert_eq!(bad.stderr, b"actual-trash: \"key\": invalid key\n");
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: \"key\": could not unlock secret key. Check the key file and passphrase\n"
+    );
 }
 
 #[test]
@@ -543,7 +555,7 @@ fn encrypt_to_self_alone_and_with_other_recipients() {
     );
     assert_eq!(
         bad.stderr,
-        b"actual-trash: --to-self duplicates recipient \"pub\"\n"
+        b"actual-trash: --to-self already includes the recipient key in \"pub\"\n"
     );
     assert!(bad.stdout.is_empty());
 }
@@ -574,7 +586,7 @@ fn duplicate_recipients_name_both_files_before_unlocking() {
     );
     assert_eq!(
         bad.stderr,
-        b"actual-trash: \"robert.pub\" duplicates recipient \"bob.pub\"\n"
+        b"actual-trash: \"robert.pub\" and \"bob.pub\" contain the same recipient key\n"
     );
     assert!(bad.stdout.is_empty());
 }
@@ -689,9 +701,11 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
     let args = [DECRYPT.as_slice(), &["message"]].concat();
     let extract =
         |flags: &[&str], success| run(dir, &[args.as_slice(), flags].concat(), b"", success);
+    let part = extract(&["--offset", "3", "--length", "2"], true);
+    assert_eq!(part.stdout, b"34");
     assert_eq!(
-        extract(&["--offset", "3", "--length", "2"], true).stdout,
-        b"34"
+        part.stderr,
+        b"Verified requested range from \"pub\" for \"key\"\n"
     );
     assert_eq!(extract(&["--offset", "7"], true).stdout, b"789");
     assert_eq!(extract(&["--length", "4"], true).stdout, b"0123");
@@ -700,13 +714,25 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
             .stdout
             .is_empty()
     );
-    for flags in [
-        ["--offset", "11"].as_slice(),
-        &["--offset", "1", "--length", "18446744073709551615"],
-        &["--check", "--length", "1"],
-        &["--check", "--offset", "0"],
+    for (flags, expected) in [
+        (
+            ["--offset", "11"].as_slice(),
+            "--offset 11 is past the end of the original file (maximum 10)",
+        ),
+        (
+            &["--offset", "1", "--length", "18446744073709551615"],
+            "--length 18446744073709551615 is too large at offset 1 (maximum 9)",
+        ),
     ] {
-        assert!(extract(flags, false).stdout.is_empty());
+        let rejected = extract(flags, false);
+        assert!(rejected.stdout.is_empty());
+        assert_eq!(
+            rejected.stderr,
+            format!("actual-trash: {expected}\n").as_bytes()
+        );
+    }
+    for flags in [["--check", "--length", "1"], ["--check", "--offset", "0"]] {
+        assert!(extract(&flags, false).stdout.is_empty());
     }
     *msg.last_mut().unwrap() ^= 1;
     fs::write(dir.join("message"), &msg).unwrap();

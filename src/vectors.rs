@@ -47,9 +47,9 @@ impl Vector {
         std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
     }
 
-    pub fn assigned_slots(&self) -> impl Iterator<Item = u16> {
-        let capacity = u16::from_be_bytes(self.bytes_at("metadata", 16));
-        (0..capacity).filter(|i| self.0.contains(&format!("recipient_{i} = ")))
+    pub fn recipient_indices(&self) -> impl Iterator<Item = u16> {
+        let padded_recipient_count = u16::from_be_bytes(self.bytes_at("metadata", 16));
+        (0..padded_recipient_count).filter(|i| self.0.contains(&format!("recipient_{i} = ")))
     }
 
     // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
@@ -82,7 +82,7 @@ fn message_primitive_vectors() {
         let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
         let signature = v.sign(&sender, b"actual-trash-v2 signcryption");
         assert_eq!(signature, v.bytes("signature"));
-        for i in v.assigned_slots() {
+        for i in v.recipient_indices() {
             let receiver =
                 crate::SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
             let (ss, ct) = receiver

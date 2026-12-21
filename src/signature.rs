@@ -23,12 +23,17 @@ fn context(pk: &PublicKey) -> [u8; CONTEXT_SIZE] {
 }
 
 impl SecretKey {
-    /// Sign the complete file with hedged ML-DSA-87.
+    /// Read the file once and return a detached ML-DSA-87 signature.
+    ///
+    /// Send the signature alongside the file. Anyone with your public key
+    /// can check the file contents with [`verify`]. The signature covers
+    /// the bytes read from `file`, excluding external metadata such as its
+    /// name and modification time. Each call uses fresh randomness.
     ///
     /// # Errors
-    /// Returns [`Error::Io`] on read failure, [`Error::InvalidLength`] if the
-    /// byte count exceeds `u64`, or [`Error::Randomness`] or [`Error::Cryptography`]
-    /// if signing fails.
+    /// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
+    /// files larger than `u64::MAX` bytes. Signing can fail with
+    /// [`Error::Randomness`] or [`Error::Cryptography`].
     pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
         let d = digest(file, io::sink())?;
         self.sign_digest(&d, &context(self.as_ref()))
@@ -47,12 +52,17 @@ impl SecretKey {
     }
 }
 
-/// Read the file once and return the first acceptable key that verifies it.
+/// Check a detached signature and return the first public key in `signers`
+/// that verifies it.
+///
+/// Supply the original file and the signature from [`SecretKey::sign`].
+/// This function reads the file once. To check an encrypted message with
+/// a recipient's secret key, use [`crate::authenticate`].
 ///
 /// # Errors
 /// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
-/// for a wrong length or no match, [`Error::Io`] on read failure, or
-/// [`Error::InvalidLength`] if the byte count exceeds `u64`.
+/// if the signature has the wrong length or no key matches, [`Error::Io`] on
+/// read failure, or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn verify<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
@@ -76,17 +86,22 @@ fn matching_key<'a>(
         .find(|pk| pk.vk().verify(digest, &context(pk), signature).is_ok())
 }
 
-/// Verify independent detached signatures in one pass over the file.
+/// Check for signatures from at least `threshold` distinct keys in one pass
+/// over the file.
 ///
 /// Supply the fixed-size arrays returned by [`SecretKey::sign`] or references
-/// to them. Each signature counts for its first matching key, as in [`verify`].
-/// Return all distinct matches in signature order if at least `threshold`
-/// keys match. To require a distinct signer per signature, use `signatures.len()`.
+/// to them. Each signature counts toward the first key in `signers` that
+/// verifies it. Multiple signatures from one key count only once. Set
+/// `threshold` to `signatures.len()` to require a different key for every
+/// signature.
+///
+/// On success, returns all matching keys in the order they first matched,
+/// even if more than `threshold` keys match.
 ///
 /// # Errors
 /// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
-/// for a zero or unmet threshold, [`Error::Io`]
-/// on read failure, or [`Error::InvalidLength`] if the byte count exceeds `u64`.
+/// if `threshold` is zero or too few distinct keys match, [`Error::Io`] on
+/// read failure, or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn verify_many<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
@@ -96,10 +111,12 @@ pub fn verify_many<'a>(
     verify_many_with_staging(signers, file, signatures, threshold, io::sink())
 }
 
-/// Like [`verify_many`], copying the file to temporary storage as it is hashed.
+/// Check signatures as in [`verify_many`] and copy the exact bytes being
+/// checked to `staging`.
 ///
-/// The staging writer receives unverified bytes. Keep them private until
-/// this function succeeds and discard them on any error.
+/// Use this to save a verified copy when reading from a pipe or a file
+/// that might change. The copy happens before verification finishes.
+/// Keep it private until this function succeeds and discard it on any error.
 ///
 /// # Errors
 /// In addition to [`verify_many`]'s errors, returns [`Error::Io`] on a

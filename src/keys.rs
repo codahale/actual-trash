@@ -45,10 +45,15 @@ fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
-/// An ML-KEM encapsulation key and an ML-DSA verification key.
-/// Authenticate the complete pair before trusting it as an identity.
-/// Clones share both components and the cached identity hash.
-/// Display uses the canonical encoding. Parsing accepts an optional final LF.
+/// A public key for encrypting files to someone and verifying their signatures.
+///
+/// Confirm the entire encoded key with its owner over a trusted channel.
+/// It contains both an ML-KEM encryption key and an ML-DSA verification
+/// key. Decoding a key tells you nothing about who owns it.
+///
+/// Clones share the key data and cached hash. [`Display`](fmt::Display)
+/// produces the same text as [`Self::encode`]. [`FromStr`] accepts the same
+/// input as [`Self::decode`].
 #[derive(Clone)]
 pub struct PublicKey(Arc<PublicKeyInner>);
 
@@ -109,7 +114,10 @@ impl PublicKey {
         }))
     }
 
-    /// Decode a canonical key, optionally followed by a single LF.
+    /// Read a public key from the bytes produced by [`Self::encode`].
+    ///
+    /// A single trailing newline (`\n`) is optional. Other whitespace,
+    /// including `\r\n`, is invalid.
     ///
     /// # Errors
     /// Returns [`Error::InvalidKey`] if the encoding is noncanonical or the
@@ -124,7 +132,8 @@ impl PublicKey {
         Ok(Self::from_parts(ek, vk))
     }
 
-    /// Encode both keys as unpadded URL-safe base64 without a trailing LF.
+    /// Return the complete public key as unpadded URL-safe base64 without
+    /// a trailing newline.
     pub fn encode(&self) -> String {
         let mut bytes = [0; PUBLIC_KEY_SIZE];
         bytes[..EncapsulationKey1024::SIZE].copy_from_slice(self.ek().as_bytes());
@@ -150,17 +159,21 @@ impl PublicKey {
     }
 }
 
-/// Argon2id costs stored with an encrypted secret key. The defaults are
-/// 65536 KiB of memory, three passes and four lanes.
+/// Settings that control the cost of trying a passphrase on a stored key.
+///
+/// [`SecretKey::encrypt`] uses 64 MiB of memory, three passes and four lanes.
+/// Pass custom settings to [`SecretKey::encrypt_with_params`] when saving
+/// the key. [`SecretKey::decrypt`] reads them back automatically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Argon2Params(argon2::Params);
 
 impl Argon2Params {
-    /// Select the memory cost in KiB, number of passes, and lane count.
+    /// Choose the total memory in KiB, the number of passes over that
+    /// memory and the number of Argon2id lanes.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidArgon2Params`] unless memory is 8192 to 2097152
-    /// KiB and iterations and lanes are each 1 to 16, inclusive.
+    /// Returns [`Error::InvalidArgon2Params`] if `memory_kib` is outside
+    /// `8192..=2_097_152` or either `iterations` or `lanes` is outside `1..=16`.
     pub fn new(memory_kib: u32, iterations: u32, lanes: u32) -> Result<Self, Error> {
         if !(8192..=2_097_152).contains(&memory_kib)
             || !(1..=16).contains(&iterations)
@@ -213,7 +226,11 @@ impl Default for Argon2Params {
     }
 }
 
-/// A seed and the two private keys derived from it (§4.1).
+/// A secret key for signing files and decrypting messages sent to you.
+///
+/// Create one with [`Self::generate`] and share its [`public key`](Self::public_key).
+/// Use [`Self::encrypt`] to protect it with a passphrase for storage.
+/// A single 32-byte seed determines both the signing and decryption keys.
 pub struct SecretKey(Box<SecretKeyInner>);
 
 struct SecretKeyInner {
@@ -244,7 +261,11 @@ impl SecretKey {
         Self::expand(seed)
     }
 
-    /// Import a uniformly random 32-byte seed.
+    /// Derive the same signing and decryption keys from the same 32-byte seed.
+    ///
+    /// Use a uniformly random seed and keep it private. Anyone with the
+    /// seed can recreate the key without a passphrase. To create a new key
+    /// using operating system randomness, use [`Self::generate`].
     ///
     /// # Errors
     /// Returns [`Error::Cryptography`] if key derivation fails.
@@ -281,7 +302,11 @@ impl SecretKey {
         &self.0.sk
     }
 
-    /// Encrypt the seed with the default [`Argon2Params`] and a fresh salt.
+    /// Return a passphrase-protected copy of this secret key as text.
+    ///
+    /// Save the returned string and use [`Self::decrypt`] to unlock it.
+    /// Each call uses the default [`Argon2Params`] and a fresh salt, so
+    /// saving the same key twice produces different encodings.
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if salt generation fails or
@@ -290,8 +315,10 @@ impl SecretKey {
         self.encrypt_with_params(passphrase, Argon2Params::default())
     }
 
-    /// Encrypt the seed with the supplied Argon2id costs and a fresh salt.
-    /// The encoded key includes the costs needed by [`Self::decrypt`].
+    /// Protect this secret key with a passphrase and custom Argon2id settings.
+    ///
+    /// As with [`Self::encrypt`], the returned text includes a fresh salt
+    /// and the settings [`Self::decrypt`] needs to unlock the key.
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if salt generation fails or
@@ -324,9 +351,13 @@ impl SecretKey {
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
     }
 
-    /// Authenticate the stored seed before deriving either private key.
-    /// Reads and validates the stored costs before running Argon2id. Even
-    /// an unauthenticated input can request up to 2 GiB and 16 passes.
+    /// Unlock a stored secret key with its passphrase.
+    ///
+    /// Pass the bytes returned by [`Self::encrypt`] or [`Self::encrypt_with_params`],
+    /// optionally followed by a single `\n`. This function checks the stored
+    /// settings before running Argon2id, then verifies the encrypted seed
+    /// before deriving either private key. Even an invalid key file can
+    /// request up to 2 GiB of memory and 16 passes.
     ///
     /// # Errors
     /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
@@ -349,12 +380,14 @@ impl SecretKey {
 
 const _: () = assert!(matches!(unicode_normalization::UNICODE_VERSION, (18, 0, 0)));
 
-/// A passphrase normalized to Unicode 18.0.0 NFC for at-rest format 1.
+/// A passphrase for protecting and unlocking a stored [`SecretKey`].
 #[derive(PartialEq, Eq)]
 pub struct Passphrase(Zeroizing<String>);
 
 impl Passphrase {
-    /// Normalize the supplied text without trimming whitespace.
+    /// Normalize the text to Unicode 18.0.0 NFC, preserving case and
+    /// whitespace. If you read a line from a file, remove the line ending
+    /// first unless it belongs to the passphrase.
     ///
     /// # Errors
     /// Returns [`Error::InvalidPassphrase`] for an initial byte-order mark or

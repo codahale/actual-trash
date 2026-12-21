@@ -9,7 +9,7 @@ const VALID_EMPTY: &[u8] = include_bytes!("../../corpus/message_bytes/valid_empt
 const VALID_PADDED: &[u8] = include_bytes!("../../corpus/message_bytes/valid_padded");
 const VALID_NONEMPTY: &[u8] = include_bytes!("../../corpus/message_bytes/valid_nonempty");
 const NONEMPTY_PLAINTEXT: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-const HEADER: usize = 4725 + 2032; // One slot in each reference frame.
+const HEADER: usize = 4725 + 2032; // One recipient entry per reference message.
 const MAX_INPUT: usize = 256 * 1024;
 const SEGMENT: usize = 1 << 20;
 const SCRIPT: &[u8] = b"mut";
@@ -81,11 +81,11 @@ impl Fixture {
                 let right = (left + 1 + usize::from(input[10] % 3)) % 4;
                 let left = 4725 + left * 2032;
                 let right = 4725 + right * 2032;
-                let slot = message[left..left + 2032].to_vec();
+                let recipient_entry = message[left..left + 2032].to_vec();
                 if operation == 3 {
                     message.copy_within(right..right + 2032, left);
                 }
-                message[right..right + 2032].copy_from_slice(&slot);
+                message[right..right + 2032].copy_from_slice(&recipient_entry);
             }
         }
 
