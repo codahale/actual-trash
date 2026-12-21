@@ -35,7 +35,9 @@ binary files per message. `ciphertext-<case>.bin` holds the encrypted tree
   and 3 lanes. Both authenticate the three big-endian u32 costs and the salt
   as the 28-byte GCM header.
 - `sign-<n>.txt` uses that seed and a file of `n` bytes. It records the
-  signing randomness, segment hashes, digest and full detached signature.
+  public salt, signing randomness, leaf hashes, root and both encodings.
+  `flat` is the first 4659 bytes of `indexed`. The remaining bytes are the
+  big-endian file length, root and preorder pairs of child hashes.
   The context is `actual-trash-v1 detached-sig` followed by SHA-512 of `pk`.
 
 ## Encrypted messages
@@ -93,7 +95,7 @@ filled with 01 and 02 respectively. A dash denotes a filler slot.
 ## Rejection and partial results
 
 - `reject.txt` exchanges the signature contexts for the empty inputs.
-  Verify must reject `signature` for the empty file. Replacing bytes
+  Verify must reject `flat` for the empty file. Replacing bytes
   `[64,4725)` of message 0 with `manifest` preserves the GCM tag's validity
   but must fail sender verification before any release.
 - In case 4194304, flip the final padding byte or remove it. Complete

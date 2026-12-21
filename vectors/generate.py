@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 SEGMENT = 1 << 20
 SPKI_PREFIX_LEN = 22
 SEED = bytes(range(32))
-LENGTHS = (0, SEGMENT - 1, SEGMENT, SEGMENT + 1, 2 * SEGMENT)
+LENGTHS = (0, SEGMENT - 1, SEGMENT, SEGMENT + 1, 2 * SEGMENT, 2 * SEGMENT + 1, 4 * SEGMENT + 1)
 OPENSSL = os.environ.get("OPENSSL", "openssl")
 LABEL = b"actual-trash-v1 "
 Q = 3329
@@ -132,6 +132,25 @@ def keys(public):
                 public=b64(public),
                 stored=stored_key(password, salt, 65536, 3, 4),
                 stored_custom=stored_key(password, salt, 81921, 2, 3))
+
+
+def file_tree(data, fields):
+    salt = fields["salt"]
+    leaves = []
+    for i, start in enumerate(range(0, len(data), SEGMENT)):
+        leaf = h(b"\x00" + salt + u64(i) + data[start:start + SEGMENT])
+        fields[f"leaf_{i}"] = leaf
+        leaves.append(leaf)
+
+    def subtree(nodes):
+        if len(nodes) == 1:
+            return nodes[0], b""
+        split = 1 << ((len(nodes) - 1).bit_length() - 1)
+        left, a = subtree(nodes[:split])
+        right, b = subtree(nodes[split:])
+        return h(b"\x01" + salt + left + right), left + right + a + b
+
+    return subtree(leaves) if leaves else (h(b"\x02" + salt), b"")
 
 
 def detached_digest(data, fields):
@@ -331,7 +350,15 @@ def generate(output):
     ctx = b"actual-trash-v1 detached-sig" + h(public)
     rnd = bytes(range(32, 64))
     for n in LENGTHS:
-        detached = dict(length=u64(n), rnd=rnd)
+        salt = h(b"signature salt" + u64(n))[:32]
+        detached = dict(length=u64(n), salt=salt, rnd=rnd)
+        root, outboard = file_tree(contents(n), detached)
+        message = salt + u64(n) + root
+        flat = salt + sign(private, ctx, message, rnd)
+        detached.update(root=root, flat=flat, indexed=flat + u64(n) + root + outboard)
+        if n == 0:
+            wrong_flat = salt + sign(private, LABEL + b"signcryption", message, rnd)
+        # Keep the digest fixtures until the Rust signer switches formats.
         d = detached_digest(contents(n), detached)
         detached.update(d=d, signature=sign(private, ctx, d, rnd))
         save(f"sign-{n}.txt", detached)
@@ -375,6 +402,7 @@ def generate(output):
             # Correct digests, exchanged signature contexts, valid manifest tag.
             wrong = sign(private, ctx, fields["d"], fields["rnd"])
             save("reject.txt", dict(
+                flat=wrong_flat,
                 signature=sign(private, LABEL + b"signcryption", h(b"\x01"), rnd),
                 manifest=seal(fields["a"], fields["cm"], fields["metadata"] + wrong),
             ))

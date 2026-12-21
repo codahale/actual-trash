@@ -702,7 +702,7 @@ Key derivation uses version-independent `K` labels. Both detached signature enco
 
 ## Appendix A. Test vectors
 
-The [reference vectors](vectors/README.md) cover key generation (§4.1) and stored keys (§4.3). For §4.2, encode the raw `pk` from `vectors/keys.txt`. The detached signature fixtures do not yet cover the salted tree in §§6.3–6.4.
+The [reference vectors](vectors/README.md) cover key generation (§4.1), stored keys (§4.3) and both encodings of detached signatures (§§6.3–6.4). For §4.2, encode the raw `pk` from `vectors/keys.txt`.
 
 For detached signatures, record the seed, salt, ML-DSA `rnd`, file length, leaf hashes, root and both encodings. Include empty files, partial and full leaves, and trees with three and five leaves. Check that stripping and rebuilding the index reproduces the exact bytes. Test invalid indexes, wrong file lengths, ranges crossing a subtree boundary and failure after a verified prefix.
 

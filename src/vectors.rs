@@ -3,12 +3,14 @@
 pub const KEYS: Vector = Vector(include_str!("../vectors/keys.txt"));
 pub const DEM: Vector = Vector(include_str!("../vectors/dem.txt"));
 pub const REJECT: Vector = Vector(include_str!("../vectors/reject.txt"));
-pub const SIGNATURES: [Vector; 5] = [
+pub const SIGNATURES: [Vector; 7] = [
     Vector(include_str!("../vectors/sign-0.txt")),
     Vector(include_str!("../vectors/sign-1048575.txt")),
     Vector(include_str!("../vectors/sign-1048576.txt")),
     Vector(include_str!("../vectors/sign-1048577.txt")),
     Vector(include_str!("../vectors/sign-2097152.txt")),
+    Vector(include_str!("../vectors/sign-2097153.txt")),
+    Vector(include_str!("../vectors/sign-4194305.txt")),
 ];
 
 pub const ENCRYPTION: [Vector; 10] = [
@@ -70,6 +72,7 @@ impl Vector {
         &self,
         key: &crate::SecretKey,
         ctx: &[u8],
+        message: &[u8],
     ) -> [u8; crate::signature::ML_DSA_SIGNATURE_SIZE] {
         use verified_garbage::hashes::sha3::Shake256;
         let mut tr = [0; 64];
@@ -78,7 +81,7 @@ impl Vector {
         h.update(&tr);
         h.update(&[0, ctx.len() as u8]);
         h.update(ctx);
-        h.update(&self.bytes::<64>("d"));
+        h.update(message);
         let mut mu = [0; 64];
         h.finalize(&mut mu);
         key.sk().sign_mu(&mu, &self.bytes("rnd")).unwrap()
@@ -97,7 +100,11 @@ pub fn contents(n: usize) -> Vec<u8> {
 fn message_primitive_vectors() {
     for v in ENCRYPTION {
         let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
-        let signature = v.sign(&sender, b"actual-trash-v1 signcryption");
+        let signature = v.sign(
+            &sender,
+            b"actual-trash-v1 signcryption",
+            &v.bytes::<64>("d"),
+        );
         assert_eq!(signature, v.bytes("signature"));
         for i in v.recipient_indices() {
             let receiver =

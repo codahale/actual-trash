@@ -170,7 +170,7 @@ mod tests {
         let other = SecretKey::from_seed(&ENCRYPTION[0].bytes("recipient_0")).unwrap();
         let signers = [other.public_key(), pk.clone(), pk];
         for vector in SIGNATURES {
-            let sig = vector.sign(&key, &ctx);
+            let sig = vector.sign(&key, &ctx, &vector.bytes::<64>("d"));
             assert_eq!(sig, vector.bytes("signature"));
             let file = vector.file();
             let matched = verify(&signers, file.as_slice(), &sig).unwrap();
