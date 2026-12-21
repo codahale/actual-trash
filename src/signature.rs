@@ -2,7 +2,7 @@
 use std::{
     borrow::Borrow,
     collections::HashMap,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
 };
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
@@ -11,6 +11,9 @@ use crate::{
     Error, PublicKey, SecretKey,
     digest::{self, Hash, Salt, Tree, batch},
 };
+
+mod index;
+pub use index::{index_signature, strip_index};
 
 pub(crate) const ML_DSA_SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
@@ -56,18 +59,39 @@ impl SecretKey {
     /// files larger than `u64::MAX` bytes. Signing can fail with
     /// [`Error::Randomness`] or [`Error::Cryptography`].
     pub fn sign(&self, file: impl Read) -> Result<[u8; FLAT_SIGNATURE_SIZE], Error> {
+        self.sign_file(file, io::sink()).map(|(flat, _, _)| flat)
+    }
+
+    /// Sign a file once and write its indexed signature to `output`.
+    ///
+    /// Supply dedicated, seekable scratch storage (for example, a temporary
+    /// file) opened for reading and writing. This overwrites it from offset
+    /// zero with pairs of child hashes, 128 bytes per internal node.
+    /// Both the input and output may be pipes. The index discloses the
+    /// file length and permits checking guesses about individual leaves.
+    ///
+    /// # Errors
+    /// As for [`Self::sign`]. Scratch and output failures return [`Error::Io`].
+    pub fn sign_indexed(
+        &self,
+        file: impl Read,
+        mut scratch: impl Read + Write + Seek,
+        output: impl Write,
+    ) -> Result<(), Error> {
+        scratch.rewind()?;
+        let (flat, length, root) = self.sign_file(file, &mut scratch)?;
+        index::write(&flat, length, &root, scratch, output)
+    }
+
+    fn sign_file(&self, file: impl Read, scratch: impl Write) -> Result<(Flat, u64, Hash), Error> {
         let mut salt = [0; 32];
         getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
-        let mut tree = Tree::default();
-        let length = batch::batches(digest::batch_size(), file, u64::MAX, |bytes| {
-            tree.update(&salt, bytes);
-            Ok(())
-        })?;
-        let message = transcript(&salt, length, tree.root(&salt));
+        let (length, root) = digest::build(&salt, file, scratch)?;
+        let message = transcript(&salt, length, root);
         let mut flat = [0; FLAT_SIGNATURE_SIZE];
         flat[..32].copy_from_slice(&salt);
         flat[32..].copy_from_slice(&self.sign_bytes(&message, &context(self.as_ref()))?);
-        Ok(flat)
+        Ok((flat, length, root))
     }
 
     pub(crate) fn sign_bytes(
@@ -172,7 +196,7 @@ pub fn verify_many_with_staging<'a>(
             }
         }
         for (salt, tree) in &mut trees {
-            tree.update(salt, bytes);
+            tree.update(salt, bytes, &mut io::sink())?;
         }
         staging.write_all(bytes)
     })?;
@@ -180,9 +204,10 @@ pub fn verify_many_with_staging<'a>(
     let mut remaining = signatures.iter();
     while let Some(signature) = remaining.next() {
         let (salt, sig) = split(signature.borrow());
-        let root = trees
-            .get(salt)
-            .map_or_else(|| digest::empty(salt), |tree| tree.root(salt));
+        let root = match trees.get(salt) {
+            Some(tree) => tree.root(salt, &mut io::sink())?,
+            None => digest::empty(salt),
+        };
         let message = transcript(salt, length, root);
         if let Some(pk) = matching_key(signers, &message, sig)
             && !matches.contains(&pk)

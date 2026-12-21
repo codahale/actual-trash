@@ -1,8 +1,10 @@
 //! Salted detached signature tree (§6.3).
+use std::io::{self, Read, Write};
+
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 
-use crate::SEGMENT_SIZE;
+use crate::{Error, SEGMENT_SIZE};
 
 pub(crate) mod batch;
 
@@ -46,7 +48,12 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    pub(crate) fn update(&mut self, salt: &Salt, bytes: &[u8]) {
+    pub(crate) fn update(
+        &mut self,
+        salt: &Salt,
+        bytes: &[u8],
+        scratch: &mut impl Write,
+    ) -> io::Result<()> {
         let first = self.count;
         let hashes: Vec<_> = bytes
             .par_chunks(SEGMENT_SIZE)
@@ -56,20 +63,40 @@ impl Tree {
         for mut hash in hashes {
             self.count += 1;
             for _ in 0..self.count.trailing_zeros() {
-                hash = node(salt, &[self.stack.pop().unwrap(), hash]);
+                hash = parent(salt, self.stack.pop().unwrap(), hash, scratch)?;
             }
             self.stack.push(hash);
         }
+        Ok(())
     }
 
-    pub(crate) fn root(&self, salt: &Salt) -> Hash {
-        self.stack
-            .iter()
-            .rev()
-            .copied()
-            .reduce(|right, left| node(salt, &[left, right]))
-            .unwrap_or_else(|| empty(salt))
+    pub(crate) fn root(&self, salt: &Salt, scratch: &mut impl Write) -> io::Result<Hash> {
+        let mut hashes = self.stack.iter().rev();
+        let Some(&right) = hashes.next() else {
+            return Ok(empty(salt));
+        };
+        hashes.try_fold(right, |right, &left| parent(salt, left, right, scratch))
     }
+}
+
+fn parent(salt: &Salt, left: Hash, right: Hash, scratch: &mut impl Write) -> io::Result<Hash> {
+    let children = [left, right];
+    scratch.write_all(children.as_flattened())?;
+    Ok(node(salt, &children))
+}
+
+pub(crate) fn build(
+    salt: &Salt,
+    file: impl Read,
+    mut scratch: impl Write,
+) -> Result<(u64, Hash), Error> {
+    let mut tree = Tree::default();
+    let length = batch::batches(batch_size(), file, u64::MAX, |bytes| {
+        tree.update(salt, bytes, &mut scratch)
+    })?;
+    let root = tree.root(salt, &mut scratch)?;
+    scratch.flush()?;
+    Ok((length, root))
 }
 
 #[cfg(test)]
@@ -124,9 +151,12 @@ mod tests {
                     leaf(&salt, i as u64, chunk),
                     vector.bytes(&format!("leaf_{i}"))
                 );
-                tree.update(&salt, chunk);
+                tree.update(&salt, chunk, &mut io::sink()).unwrap();
             }
-            assert_eq!(tree.root(&salt), vector.bytes("root"));
+            assert_eq!(
+                tree.root(&salt, &mut io::sink()).unwrap(),
+                vector.bytes("root")
+            );
         }
     }
 }

@@ -100,7 +100,10 @@ mod tree;
 
 pub use error::Error;
 pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
-pub use signature::{FLAT_SIGNATURE_SIZE, verify, verify_many, verify_many_with_staging};
+pub use signature::{
+    FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_many,
+    verify_many_with_staging,
+};
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, authenticate_frame, decrypt,
     decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding,
