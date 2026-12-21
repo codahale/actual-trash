@@ -11,16 +11,18 @@ Numeric suffixes in field names are decimal indices.
 
 ## Reproduction
 
-Run `python3 vectors/generate.py` to check every text fixture byte for byte.
-Use Python 3.9 or later and OpenSSL 4.1.0. Set `OPENSSL` to the executable
-and `LIBCRYPTO` to the shared library if the system defaults differ.
+Run `cargo xtask vectors` to check every text fixture byte for byte.
+Use Python 3.9 or later and OpenSSL 4.1.0. On macOS, `xtask` looks for
+Homebrew's `openssl@4` when neither `OPENSSL` nor `LIBCRYPTO` is set.
+To select an installation explicitly, set `OPENSSL` to the executable
+and `LIBCRYPTO` to the shared library.
 For example, with Homebrew OpenSSL on Apple Silicon,
 
 ```sh
 export OPENSSL=/opt/homebrew/bin/openssl
 export LIBCRYPTO=/opt/homebrew/opt/openssl/lib/libcrypto.dylib
-python3 vectors/generate.py
-python3 vectors/generate.py --output /tmp/actual-trash-vectors
+cargo xtask vectors
+cargo xtask vectors --output /tmp/actual-trash-vectors
 ```
 
 `--output` creates a new directory containing the text fixtures and two

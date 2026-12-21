@@ -376,42 +376,43 @@ writing.
 
 ## Tests and benchmarks
 
-Run these commands from the repository root.
+Run `cargo xtask --help` for the local development commands.
 
 ```sh
-cargo test --locked
-cargo test --locked --test properties
-cargo test --locked --manifest-path fuzz/Cargo.toml
+cargo xtask test
+cargo xtask test --release
+cargo xtask properties
+cargo xtask fuzz replay
 ```
 
-The first command runs the library and CLI tests, including the proptest
-properties in `tests/properties.rs` (64 generated cases per property). The
-second runs only those properties. The fuzz crate is a separate Cargo
-workspace. The third command replays its committed corpus through every
-fuzz target. Corpus replay checks known inputs but does not search for new
-ones.
+`test` runs the workspace tests and replays the committed corpus in the
+separate fuzz workspace. Use `properties` to run just the proptest suite
+(64 generated cases per property) or `fuzz replay` to check just the
+committed inputs.
 
-With `cargo-afl` installed, use a fresh output directory to try new inputs
-for five minutes.
+With `cargo-afl` installed, try new inputs for five minutes.
 
 ```sh
-cargo afl build --release --locked --manifest-path fuzz/Cargo.toml --bin message_bytes
-AFL_FUZZER_LOOPCOUNT=1 cargo afl fuzz \
-  -i fuzz/corpus/message_bytes -o fuzz/out -t 1000 -V 300 \
-  -- fuzz/target/release/message_bytes
+cargo xtask fuzz list
+cargo xtask fuzz run message_bytes
 ```
 
-The [fuzz target guide](fuzz/README.md) explains the other targets and
-their corpus directories. The
-[reference vectors](vectors/README.md) compare the Rust implementation
-with values generated separately using Python and OpenSSL. They check
-byte encodings, cryptographic operations, and rejection cases. The suite
-also exercises corrupted messages, segment boundaries, short reads,
-interrupted I/O, and random access.
+See the [fuzz target guide](fuzz/README.md) for run options and how to
+reproduce a single input.
+
+`cargo xtask ci` runs `fmt` and `clippy` across both workspaces, runs the
+main workspace tests with one Rayon worker in debug mode and four in
+release mode, then replays the fuzz corpus once. Use `cargo +stable xtask ci`
+to select the same toolchain as CI. Two checks have separate prerequisites.
+
+- `cargo xtask msrv` tests all main workspace targets with Rust 1.95.0
+  installed via rustup.
+- `cargo xtask vectors` independently reproduces the [reference vectors](vectors/README.md)
+  with Python and OpenSSL.
 
 ### Measuring performance
 
-`cargo bench --locked --bench protocol` reports how long the first call
+`cargo xtask bench` reports how long the first call
 takes, the average time for subsequent calls, throughput and peak resident
 memory. It requires `/usr/bin/time` on macOS or GNU time on Linux and
 about 128 MiB of temporary space.

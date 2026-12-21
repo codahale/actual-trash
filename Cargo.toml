@@ -1,5 +1,5 @@
 [workspace]
-members = ["cli"]
+members = ["cli", "xtask"]
 default-members = [".", "cli"]
 
 [workspace.package]
@@ -10,6 +10,7 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 zeroize = "1"
 
