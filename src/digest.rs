@@ -48,6 +48,13 @@ pub(crate) struct Tree {
 }
 
 pub(crate) fn leaves(salt: &Salt, first: u64, bytes: &[u8], hashes: &mut Vec<Hash>) {
+    if bytes.len() <= SEGMENT_SIZE {
+        hashes.clear();
+        if !bytes.is_empty() {
+            hashes.push(leaf(salt, first, bytes));
+        }
+        return;
+    }
     bytes
         .par_chunks(SEGMENT_SIZE)
         .enumerate()
@@ -94,7 +101,7 @@ pub(crate) fn build(
 ) -> Result<(u64, Hash), Error> {
     let mut tree = Tree::default();
     let mut hashes = Vec::new();
-    let length = batch::batches(batch_size(), file, u64::MAX, |bytes| {
+    let length = batch::batches(batch_size, file, u64::MAX, |bytes| {
         leaves(salt, tree.count, bytes, &mut hashes);
         tree.update(salt, &hashes, &mut scratch)?;
         Ok(())
@@ -116,10 +123,15 @@ mod tests {
         let limit = capacity as u64;
         for n in [limit, limit + 1] {
             let mut processed = 0;
-            let result = batch::batches(capacity, io::repeat(0).take(n), limit, |bytes| {
-                processed += bytes.len() as u64;
-                Ok(())
-            });
+            let result = batch::batches(
+                || capacity,
+                io::repeat(0).take(n),
+                limit,
+                |bytes| {
+                    processed += bytes.len() as u64;
+                    Ok(())
+                },
+            );
             assert_eq!(processed, limit);
             if n == limit {
                 assert_eq!(result.unwrap(), limit);
@@ -130,18 +142,22 @@ mod tests {
     }
 
     #[test]
-    fn staged_batch_reservation() {
-        let capacity = 4 * SEGMENT_SIZE;
-        for n in [1024, SEGMENT_SIZE, SEGMENT_SIZE + 1, capacity] {
-            let mut input = io::repeat(1).take(n as u64);
-            let mut buffer = Vec::new();
-            batch::read_batch(&mut input, &mut buffer, capacity).unwrap();
-            assert_eq!(buffer.len(), n);
-            if n <= SEGMENT_SIZE {
-                assert!(buffer.capacity() < capacity);
-            } else {
-                assert_eq!(buffer.capacity(), capacity);
-            }
+    fn single_leaf_inputs_skip_the_worker_query() {
+        for n in [0, 1024, SEGMENT_SIZE] {
+            let mut calls = 0;
+            let length = batch::batches(
+                || panic!("unexpected worker query"),
+                io::repeat(1).take(n as u64),
+                u64::MAX,
+                |bytes| {
+                    assert_eq!(bytes.len(), n);
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(length, n as u64);
+            assert_eq!(calls, usize::from(n != 0));
         }
     }
 

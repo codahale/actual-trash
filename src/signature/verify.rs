@@ -241,7 +241,7 @@ pub fn verify_readers<'a>(
     check_possible(&candidates, threshold)?;
 
     let mut first = 0;
-    let length = batch::batches(digest::batch_size(), file, u64::MAX, |bytes| {
+    let length = batch::batches(digest::batch_size, file, u64::MAX, |bytes| {
         for (salt, state) in &mut salts {
             digest::leaves(salt, first, bytes, &mut state.leaves);
             if let Some(tree) = &mut state.tree {

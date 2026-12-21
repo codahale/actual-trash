@@ -50,7 +50,7 @@ fn target() -> impl Fn(&[u8]) {
         let mut expected = body.chunks(capacity).take(calls).enumerate();
         let steps = [*a as usize, *b as usize * 4096, 4096];
         let result = batch::batches(
-            capacity,
+            || capacity,
             Scheduled::new(FailReadAfter(Cursor::new(body), read_after), &steps),
             limit as u64,
             |data| {
