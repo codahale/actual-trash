@@ -24,8 +24,10 @@ fn vector_index(vector: &str) -> Vec<u8> {
         .lines()
         .find_map(|line| line.strip_prefix("indexed = "))
         .unwrap();
-    hex.as_bytes()
-        .chunks_exact(2)
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty());
+    pairs
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -87,147 +89,95 @@ fn check_keys(result: Result<Vec<&PublicKey>, Error>, expected: Expected, keys: 
     }
 }
 
-fn stream(f: &Fixture, other_length: &Fixture, keys: &[PublicKey; 2], case: u8, steps: &[usize]) {
-    let case = case % 12;
-    let mut file = Cow::Borrowed(f.file.as_slice());
-    let mut first = Cow::Borrowed(f.index.as_slice());
-    let mut second = Cow::Borrowed(f.other.as_slice());
-    let mut fail_at = usize::MAX;
-    let last_start = (f.file.len() - 1) / S * S;
-    let (threshold, expected, released) = match case {
-        0 => (1, Expected::One, f.file.len()),
-        1 => (2, Expected::Two, f.file.len()),
-        2 => (2, Expected::InvalidSignature, 0),
-        3 => {
-            file.to_mut()[0] ^= 1;
-            (1, Expected::InvalidSignature, 0)
-        }
-        4 => {
-            *file.to_mut().last_mut().unwrap() ^= 1;
-            (1, Expected::InvalidSignature, last_start)
-        }
-        5 => {
-            first.to_mut()[4731] ^= 1;
-            (1, Expected::InvalidSignature, 0)
-        }
-        6 => {
-            first.to_mut().truncate(4731);
-            (1, Expected::InvalidSignature, 0)
-        }
-        7 => {
-            first.to_mut().push(0);
-            (1, Expected::InvalidSignature, f.file.len())
-        }
-        8 => {
-            file.to_mut().push(0);
-            (1, Expected::InvalidSignature, f.file.len())
-        }
-        9 => {
-            second = Cow::Borrowed(&f.other_wrong_last);
-            (2, Expected::InvalidSignature, last_start)
-        }
-        10 => {
-            second = Cow::Borrowed(&other_length.other);
-            (2, Expected::InvalidSignature, 0)
-        }
-        _ => {
-            fail_at = S;
-            (1, Expected::Io, S)
-        }
-    };
-    let signatures = if case == 2 {
-        vec![first.as_ref(), first.as_ref()]
-    } else if matches!(case, 1 | 9 | 10) {
-        vec![first.as_ref(), second.as_ref()]
-    } else {
-        vec![first.as_ref()]
-    };
-    let mut readers: Vec<_> = signatures
-        .iter()
-        .map(|sig| Scheduled::new(FailReadAfter(Cursor::new(*sig), usize::MAX), steps))
-        .collect();
-    let mut output = Vec::new();
-    let result = verify_stream(
-        keys,
-        Scheduled::new(FailReadAfter(Cursor::new(file.as_ref()), fail_at), steps),
-        &mut readers,
-        threshold,
-        &mut output,
-    );
-    check_keys(result, expected, keys);
-    assert_eq!(output, f.file[..released]);
+fn signature_readers<'a>(
+    first: &'a [u8],
+    second: Option<&'a [u8]>,
+    fail_at: usize,
+    steps: &'a [usize],
+) -> Vec<Scheduled<'a, FailReadAfter<'a>>> {
+    let reader = |sig, limit| Scheduled::new(FailReadAfter(Cursor::new(sig), limit), steps);
+    let first = reader(first, fail_at);
+    match second {
+        Some(sig) => vec![first, reader(sig, usize::MAX)],
+        None => vec![first],
+    }
 }
 
-fn full(f: &Fixture, other_length: &Fixture, keys: &[PublicKey; 2], case: u8, steps: &[usize]) {
-    let case = case % 12;
+fn sequential(
+    f: &Fixture,
+    other_length: &Fixture,
+    keys: &[PublicKey; 2],
+    case: u8,
+    steps: &[usize],
+    streaming: bool,
+) {
     let mut file = Cow::Borrowed(f.file.as_slice());
     let mut first = Cow::Borrowed(f.index.as_slice());
-    let mut second = Cow::Borrowed(f.other.as_slice());
     let mut fail_at = usize::MAX;
-    let (threshold, expected) = match case {
-        0 => (1, Expected::One),
-        1 => (2, Expected::Two),
-        2 => {
-            second = Cow::Borrowed(&f.other[..FLAT_SIGNATURE_SIZE]);
-            (2, Expected::Two)
-        }
+    let last_start = (f.file.len() - 1) / S * S;
+    let (second, expected, released) = match case % 12 {
+        0 => (None, Expected::One, f.file.len()),
+        1 => (Some(f.other.as_slice()), Expected::Two, f.file.len()),
+        // The stream case repeats a key. The staged case mixes encodings.
+        2 if streaming => (Some(f.index.as_slice()), Expected::InvalidSignature, 0),
+        2 => (
+            Some(&f.other[..FLAT_SIGNATURE_SIZE]),
+            Expected::Two,
+            f.file.len(),
+        ),
         3 => {
             file.to_mut()[0] ^= 1;
-            (1, Expected::InvalidSignature)
+            (None, Expected::InvalidSignature, 0)
         }
         4 => {
             *file.to_mut().last_mut().unwrap() ^= 1;
-            (1, Expected::InvalidSignature)
+            (None, Expected::InvalidSignature, last_start)
         }
         5 => {
             first.to_mut()[4731] ^= 1;
-            (1, Expected::InvalidSignature)
+            (None, Expected::InvalidSignature, 0)
         }
         6 => {
             first.to_mut().truncate(4731);
-            (1, Expected::InvalidSignature)
+            (None, Expected::InvalidSignature, 0)
         }
         7 => {
             first.to_mut().push(0);
-            (1, Expected::InvalidSignature)
+            (None, Expected::InvalidSignature, f.file.len())
         }
         8 => {
             file.to_mut().push(0);
-            (1, Expected::InvalidSignature)
+            (None, Expected::InvalidSignature, f.file.len())
         }
-        9 => {
-            second = Cow::Borrowed(&f.other_wrong_last);
-            (2, Expected::InvalidSignature)
-        }
-        10 => {
-            second = Cow::Borrowed(&other_length.other);
-            (2, Expected::InvalidSignature)
-        }
+        9 => (
+            Some(f.other_wrong_last.as_slice()),
+            Expected::InvalidSignature,
+            last_start,
+        ),
+        10 => (
+            Some(other_length.other.as_slice()),
+            Expected::InvalidSignature,
+            0,
+        ),
         _ => {
             fail_at = S;
-            (1, Expected::Io)
+            (None, Expected::Io, S)
         }
     };
-    let signatures = if matches!(case, 1 | 2 | 9 | 10) {
-        vec![first.as_ref(), second.as_ref()]
+    let mut readers = signature_readers(&first, second, usize::MAX, steps);
+    let threshold = readers.len();
+    let input = Scheduled::new(FailReadAfter(Cursor::new(file.as_ref()), fail_at), steps);
+    let mut output = Vec::new();
+    if streaming {
+        let result = verify_stream(keys, input, &mut readers, threshold, &mut output);
+        check_keys(result, expected, keys);
+        assert_eq!(output, f.file[..released]);
     } else {
-        vec![first.as_ref()]
-    };
-    let mut readers: Vec<_> = signatures
-        .iter()
-        .map(|sig| Scheduled::new(FailReadAfter(Cursor::new(*sig), usize::MAX), steps))
-        .collect();
-    let mut staged = Vec::new();
-    let result = verify_readers(
-        keys,
-        Scheduled::new(FailReadAfter(Cursor::new(file.as_ref()), fail_at), steps),
-        &mut readers,
-        threshold,
-        &mut staged,
-    );
-    check_keys(result, expected, keys);
-    if matches!(expected, Expected::One | Expected::Two) {
-        assert_eq!(staged, f.file);
+        let result = verify_readers(keys, input, &mut readers, threshold, &mut output);
+        check_keys(result, expected, keys);
+        if matches!(expected, Expected::One | Expected::Two) {
+            assert_eq!(output, f.file);
+        }
     }
 }
 
@@ -235,75 +185,61 @@ fn range(f: &Fixture, keys: &[PublicKey; 2], case: u8, position: u8, steps: &[us
     let case = case % 13;
     let mut file = Cow::Borrowed(f.file.as_slice());
     let mut first = Cow::Borrowed(f.index.as_slice());
-    let mut second = Cow::Borrowed(f.other.as_slice());
     let last_start = (f.file.len() - 1) / S * S;
     let size = f.file.len() as u64;
     let mut sig_fail_at = usize::MAX;
-    let (offset, length) = match position % 8 {
-        0 => (0, Some(1)),
-        1 => ((S - 1) as u64, Some(2)),
-        2 => ((2 * S - 1) as u64, Some(2)),
-        3 => (last_start as u64, Some(1)),
-        4 => (size - 1, Some(1)),
-        5 => (size, Some(0)),
-        6 => (size + 1, Some(0)),
-        _ => (S as u64, None),
-    };
+    let empty: &[u8] = &[];
+    let invalid = (
+        last_start as u64,
+        Some(1),
+        1,
+        Expected::InvalidSignature,
+        empty,
+    );
     let (offset, length, threshold, expected, released) = match case {
-        0 => {
+        0 | 1 => {
+            let (offset, length) = match position % 8 {
+                0 => (0, Some(1)),
+                1 => ((S - 1) as u64, Some(2)),
+                2 => ((2 * S - 1) as u64, Some(2)),
+                3 => (last_start as u64, Some(1)),
+                4 => (size - 1, Some(1)),
+                5 => (size, Some(0)),
+                6 => (size + 1, Some(0)),
+                _ => (S as u64, None),
+            };
+            let (threshold, expected) = if case == 0 {
+                (1, Expected::One)
+            } else {
+                (2, Expected::Two)
+            };
             if offset > size {
-                (offset, length, 1, Expected::InvalidLength, Vec::new())
+                (offset, length, threshold, Expected::InvalidLength, empty)
             } else {
                 let end = offset + length.unwrap_or(size - offset);
                 (
                     offset,
                     length,
-                    1,
-                    Expected::One,
-                    f.file[offset as usize..end as usize].to_vec(),
+                    threshold,
+                    expected,
+                    &f.file[offset as usize..end as usize],
                 )
             }
         }
-        1 => {
-            if offset > size {
-                (offset, length, 2, Expected::InvalidLength, Vec::new())
-            } else {
-                let end = offset + length.unwrap_or(size - offset);
-                (
-                    offset,
-                    length,
-                    2,
-                    Expected::Two,
-                    f.file[offset as usize..end as usize].to_vec(),
-                )
-            }
-        }
-        2 => (
+        2 | 9 => (
             last_start as u64,
             Some(1),
             2,
             Expected::InvalidSignature,
-            Vec::new(),
+            empty,
         ),
         3 => {
             *file.to_mut().last_mut().unwrap() ^= 1;
-            (
-                last_start as u64,
-                Some(1),
-                1,
-                Expected::InvalidSignature,
-                Vec::new(),
-            )
+            invalid
         }
         4 => {
             first.to_mut()[4731] ^= 1;
-            (
-                last_start as u64,
-                Some(1),
-                1,
-                Expected::InvalidSignature,
-                Vec::new(),
-            )
+            invalid
         }
         5 => {
             first.to_mut()[4731 + 128] ^= 1;
@@ -312,83 +248,44 @@ fn range(f: &Fixture, keys: &[PublicKey; 2], case: u8, position: u8, steps: &[us
                 Some(1),
                 1,
                 Expected::One,
-                vec![f.file[last_start]],
+                &f.file[last_start..=last_start],
             )
         }
         6 => {
             first.to_mut().truncate(4731);
-            (
-                last_start as u64,
-                Some(1),
-                1,
-                Expected::InvalidSignature,
-                Vec::new(),
-            )
+            invalid
         }
         7 => {
             first.to_mut().push(0);
-            (
-                last_start as u64,
-                Some(1),
-                1,
-                Expected::InvalidSignature,
-                Vec::new(),
-            )
+            invalid
         }
         8 => {
             file.to_mut().push(0);
-            (
-                last_start as u64,
-                Some(1),
-                1,
-                Expected::InvalidSignature,
-                Vec::new(),
-            )
+            invalid
         }
-        9 => {
-            second = Cow::Borrowed(&f.other_wrong_last);
-            (
-                last_start as u64,
-                Some(1),
-                2,
-                Expected::InvalidSignature,
-                Vec::new(),
-            )
-        }
-        10 => {
-            second = Cow::Borrowed(&f.other_wrong_last);
-            (
-                last_start as u64 - 1,
-                Some(2),
-                2,
-                Expected::InvalidSignature,
-                vec![f.file[last_start - 1]],
-            )
-        }
+        10 => (
+            last_start as u64 - 1,
+            Some(2),
+            2,
+            Expected::InvalidSignature,
+            &f.file[last_start - 1..last_start],
+        ),
         11 => {
             first.to_mut()[4731 + 128] ^= 1;
-            (size, Some(0), 1, Expected::One, Vec::new())
+            (size, Some(0), 1, Expected::One, empty)
         }
         _ => {
             sig_fail_at = 4731;
-            (last_start as u64, Some(1), 1, Expected::Io, Vec::new())
+            (last_start as u64, Some(1), 1, Expected::Io, empty)
         }
     };
-    let signatures = if case == 2 {
-        vec![first.as_ref(), first.as_ref()]
-    } else if matches!(case, 1 | 9 | 10) {
-        vec![first.as_ref(), second.as_ref()]
-    } else {
-        vec![first.as_ref()]
+    let second = match case {
+        1 => Some(f.other.as_slice()),
+        2 => Some(first.as_ref()),
+        9 | 10 => Some(f.other_wrong_last.as_slice()),
+        _ => None,
     };
-    let mut readers: Vec<_> = signatures
-        .iter()
-        .enumerate()
-        .map(|(i, sig)| {
-            let fail_at = if i == 0 { sig_fail_at } else { usize::MAX };
-            Scheduled::new(FailReadAfter(Cursor::new(*sig), fail_at), steps)
-        })
-        .collect();
+    let mut readers = signature_readers(&first, second, sig_fail_at, steps);
     let mut output = Vec::new();
     let result = verify_range(
         keys,
@@ -458,21 +355,15 @@ fn target() -> impl Fn(&[u8]) {
         let selected = *choice as usize % fixtures.len();
         let steps = [0, 1 + (*schedule as usize % 16), 64 * 1024];
         match mode % 4 {
-            0 => stream(
-                &fixtures[selected],
-                &fixtures[(selected + 1) % fixtures.len()],
-                &keys,
-                *case,
-                &steps,
-            ),
             1 => range(&fixtures[selected], &keys, *case, *position, &steps),
             2 => build(&fixtures[selected], &keys, *case, *position, &steps),
-            _ => full(
+            mode => sequential(
                 &fixtures[selected],
                 &fixtures[(selected + 1) % fixtures.len()],
                 &keys,
                 *case,
                 &steps,
+                mode == 0,
             ),
         }
     }
@@ -493,19 +384,19 @@ fn control_cases_have_consistent_oracles() {
     for choice in 0..3 {
         for case in 0..12 {
             check(&[0, choice, case, 0, 0]);
+            check(&[3, choice, case, 0, 0]);
         }
+        // Only the two unmodified range cases use the position byte.
         for case in 0..13 {
-            for position in 0..8 {
+            let positions = if case < 2 { 8 } else { 1 };
+            for position in 0..positions {
                 check(&[1, choice, case, position, 0]);
             }
         }
-        for case in 0..2 {
-            for position in 0..3 {
-                check(&[2, choice, case, position, 0]);
-            }
-        }
-        for case in 0..12 {
-            check(&[3, choice, case, 0, 0]);
+        // Rebuilding always uses the entire fixture. Signing varies the length.
+        check(&[2, choice, 0, 0, 0]);
+        for position in 0..3 {
+            check(&[2, choice, 1, position, 0]);
         }
     }
 }
