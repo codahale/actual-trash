@@ -231,11 +231,9 @@ impl Pending<'_> {
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
     pub(crate) total: u64,
-    pub(crate) body: Body,
+    pub(crate) tree: tree::Tree,
     pub(crate) padding: u64,
     pub(crate) padded_recipient_count: usize,
-    pub(crate) dem: Dem,
-    pub(crate) root: [u8; 64],
     pub(crate) retained: Vec<u8>,
 }
 
@@ -366,11 +364,13 @@ fn read_inner(
     Ok(Opened {
         identities,
         total,
-        body,
+        tree: tree::Tree {
+            body,
+            dem: Dem::new(&keys.stream),
+            root,
+        },
         padding,
         padded_recipient_count,
-        dem: Dem::new(&keys.stream),
-        root,
         retained,
     })
 }

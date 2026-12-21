@@ -163,13 +163,13 @@ pub(crate) fn write(
 }
 
 /// The caller authenticates the root and lengths before traversal.
-pub(crate) struct Tree<'a> {
+pub(crate) struct Tree {
     pub(crate) body: Body,
-    pub(crate) dem: &'a Dem,
+    pub(crate) dem: Dem,
     pub(crate) root: Hash,
 }
 
-impl Tree<'_> {
+impl Tree {
     fn read_node(
         &self,
         input: &mut impl Read,
@@ -427,11 +427,7 @@ mod tests {
             assert_eq!(Sha512::digest(ciphertext), v.bytes("ciphertext_sha512"));
             assert_eq!(Sha512::digest(suffix), v.bytes("padding_sha512"));
 
-            let tree = Tree {
-                body,
-                dem: &dem,
-                root,
-            };
+            let tree = Tree { body, dem, root };
             // The opener has already consumed and retained the root node.
             let (retained, rest) = data.split_at(ciphertext.len().min(NODE_SIZE));
             let mut input = retained.chain(rest);
@@ -439,7 +435,7 @@ mod tests {
             tree.verify(&mut input, Some(&mut output)).unwrap();
             assert_eq!(output, plain);
             assert_eq!(*input.get_ref().1, suffix);
-            verify_padding(&mut input, &dem, padding).unwrap();
+            verify_padding(&mut input, &tree.dem, padding).unwrap();
             assert!(input.get_ref().1.is_empty());
             tree.verify(&mut &*ciphertext, None).unwrap();
 
@@ -460,7 +456,7 @@ mod tests {
         let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
         let tree = Tree {
             body: Body::new(length).unwrap(),
-            dem: &dem,
+            dem,
             root,
         };
         let mut output = Vec::new();
@@ -497,7 +493,7 @@ mod tests {
         let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
         let tree = Tree {
             body: Body::new(length).unwrap(),
-            dem: &dem,
+            dem,
             root,
         };
         let mut bytes = message.into_inner();
@@ -573,7 +569,7 @@ mod tests {
         dem.node(0, &mut node);
         let tree = Tree {
             body: Body::new(1).unwrap(),
-            dem: &dem,
+            dem,
             root: node_hash(&node),
         };
         assert!(matches!(
@@ -589,7 +585,7 @@ mod tests {
         let (length, root) = write(&b"hello"[..], &mut message, &dem).unwrap();
         let tree = Tree {
             body: Body::new(length).unwrap(),
-            dem: &dem,
+            dem,
             root,
         };
         let mut truncated = message.get_ref().split_last().unwrap().1;
@@ -600,14 +596,14 @@ mod tests {
         ));
         assert!(output.is_empty());
         let mut padding = Vec::new();
-        write_padding(&mut padding, &dem, 17).unwrap();
+        write_padding(&mut padding, &tree.dem, 17).unwrap();
         assert!(matches!(
-            verify_padding(&mut &padding[..16], &dem, 17),
+            verify_padding(&mut &padding[..16], &tree.dem, 17),
             Err(Error::InvalidMessage)
         ));
         padding[16] ^= 1;
         assert!(matches!(
-            verify_padding(&mut padding.as_slice(), &dem, 17),
+            verify_padding(&mut padding.as_slice(), &tree.dem, 17),
             Err(Error::InvalidMessage)
         ));
     }

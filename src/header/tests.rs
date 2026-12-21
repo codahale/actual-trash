@@ -104,22 +104,16 @@ fn random_assignment_and_streaming_round_trip() {
         assert_eq!(
             (
                 opened.total,
-                opened.body.plaintext_len(),
+                opened.tree.body.plaintext_len(),
                 opened.padded_recipient_count
             ),
             (total, length, 5)
         );
         let mut stream = opened.retained.as_slice().chain(input);
         let mut plain = Vec::new();
-        tree::Tree {
-            body: Body::new(length).unwrap(),
-            dem: &opened.dem,
-            root: opened.root,
-        }
-        .verify(&mut stream, Some(&mut plain))
-        .unwrap();
+        opened.tree.verify(&mut stream, Some(&mut plain)).unwrap();
         assert_eq!(plain, b"hello");
-        tree::verify_padding(&mut stream, &opened.dem, 17).unwrap();
+        tree::verify_padding(&mut stream, &opened.tree.dem, 17).unwrap();
     }
 }
 
@@ -434,7 +428,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
             u64::from_be_bytes(fields[..8].try_into().unwrap())
         );
         assert_eq!(
-            opened.body.plaintext_len(),
+            opened.tree.body.plaintext_len(),
             u64::from_be_bytes(fields[8..16].try_into().unwrap())
         );
     }

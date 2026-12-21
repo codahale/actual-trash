@@ -4,10 +4,8 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, PublicKey, SEGMENT_SIZE, SecretKey,
-    dem::Dem,
-    header,
-    layout::{Body, header_len},
+    Error, PublicKey, SEGMENT_SIZE, SecretKey, header,
+    layout::header_len,
     tree::{self, Tree},
 };
 
@@ -153,20 +151,15 @@ fn verify_message(
     if frame_len.is_some_and(|len| len != message.total) {
         return Err(Error::InvalidMessage);
     }
-    let tree = Tree {
-        body: message.body,
-        dem: &message.dem,
-        root: message.root,
-    };
     let mut stream = message.retained.as_slice().chain(input);
-    tree.verify(&mut stream, output)?;
-    tree::verify_padding(&mut stream, &message.dem, message.padding)?;
+    message.tree.verify(&mut stream, output)?;
+    tree::verify_padding(&mut stream, &message.tree.dem, message.padding)?;
     if io::copy(&mut stream.take(1), &mut io::sink())? != 0 {
         return Err(Error::InvalidMessage);
     }
     Ok(Authentication {
         identities: message.identities,
-        payload_len: message.body.plaintext_len(),
+        payload_len: message.tree.body.plaintext_len(),
     })
 }
 
@@ -291,10 +284,8 @@ pub fn decrypt_frame(
 /// the bytes from the current position to the end of the cached chunk.
 pub struct DecryptReader<R> {
     input: R,
-    dem: Dem,
-    root: [u8; 64],
+    tree: Tree,
     start: u64,
-    body: Body,
     position: u64,
     cached: Option<u64>,
     buffer: Zeroizing<Vec<u8>>,
@@ -347,13 +338,11 @@ pub fn decrypt_reader<R: Read + Seek>(
     if end.checked_sub(base) != Some(message.total) {
         return Err(Error::InvalidMessage);
     }
-    let capacity = message.body.plaintext_len().min(SEGMENT_SIZE as u64) as usize;
+    let capacity = message.tree.body.plaintext_len().min(SEGMENT_SIZE as u64) as usize;
     let reader = DecryptReader {
         input,
-        dem: message.dem,
-        root: message.root,
+        tree: message.tree,
         start: base + header_len(message.padded_recipient_count)?,
-        body: message.body,
         position: 0,
         cached: None,
         buffer: Zeroizing::new(vec![0; capacity]),
@@ -364,7 +353,7 @@ pub fn decrypt_reader<R: Read + Seek>(
 impl<R> DecryptReader<R> {
     /// Size of the original file in bytes, as signed by the sender.
     pub fn payload_len(&self) -> u64 {
-        self.body.plaintext_len()
+        self.tree.body.plaintext_len()
     }
 
     /// Return the underlying encrypted input without changing its position.
@@ -395,16 +384,12 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
             return Ok(&[]);
         }
         let index = self.position / SEGMENT_SIZE as u64;
-        let len = self.body.leaf_len(index).unwrap();
+        let len = self.tree.body.leaf_len(index).unwrap();
         if self.cached != Some(index) {
             // A failed read may have overwritten the previously cached leaf.
             self.cached = None;
-            let tree = Tree {
-                body: self.body,
-                dem: &self.dem,
-                root: self.root,
-            };
-            tree.read_path(&mut self.input, self.start, index, &mut self.buffer[..len])
+            self.tree
+                .read_path(&mut self.input, self.start, index, &mut self.buffer[..len])
                 .map_err(|err| match err {
                     Error::Io(e) => e,
                     _ => io::Error::new(io::ErrorKind::InvalidData, Error::InvalidMessage),
