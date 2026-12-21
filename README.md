@@ -230,8 +230,9 @@ Run `actual-trash <command> --help` for the full options.
 
 By default the CLI prompts for each key's passphrase. For unattended use,
 `--passphrase-file PATH` reads the first line and uses it for every secret
-key in that command. The CLI preserves case and spaces and normalizes
-passphrases to Unicode 18.0.0 NFC.
+key in that command. The first line may contain up to 64 KiB of UTF-8,
+excluding the line ending, before normalization. The CLI preserves case
+and spaces and normalizes passphrases to Unicode 18.0.0 NFC.
 
 `keygen` uses Argon2id to derive an encryption key from the passphrase,
 then encrypts the seed with AES-256-GCM. The settings below control how

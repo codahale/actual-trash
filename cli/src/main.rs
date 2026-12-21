@@ -284,23 +284,30 @@ impl Output {
 struct Password {
     /// Use the first line for all secret keys. Otherwise prompt for each key.
     ///
-    /// Passphrases are normalized to Unicode 18.0.0 NFC.
+    /// The first line may contain up to 64 KiB of UTF-8, excluding the line
+    /// ending, before normalization to Unicode 18.0.0 NFC.
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
 }
 
 impl Password {
     fn read_file(&self) -> Result<Option<Passphrase>> {
+        const LIMIT: usize = 64 * 1024;
         let Some(path) = &self.passphrase_file else {
             return Ok(None);
         };
         let mut text = Zeroizing::new(String::new());
-        BufReader::new(open_input(path)?).read_line(&mut text)?;
+        // Allow a full line plus CRLF without reading an unbounded line.
+        let input = open_input(path)?.take((LIMIT + 2) as u64);
+        BufReader::new(input).read_line(&mut text)?;
         if text.ends_with('\n') {
             text.pop();
         }
         if text.ends_with('\r') {
             text.pop();
+        }
+        if text.len() > LIMIT {
+            return Err(format!("{path:?}: passphrase exceeds 64 KiB").into());
         }
         Ok(Some(Passphrase::new(&text)?))
     }

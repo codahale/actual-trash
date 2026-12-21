@@ -685,6 +685,37 @@ fn missing_body_is_reported_before_reading_the_passphrase() {
 }
 
 #[test]
+fn passphrase_file_limits_the_first_line_before_normalization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pw");
+    let args = [
+        "keygen",
+        "--passphrase-file",
+        "pw",
+        "--memory-kib",
+        "8192",
+        "--iterations",
+        "1",
+    ];
+    let limit = "é".repeat(32 * 1024);
+    let pw = actual_trash::Passphrase::new(&limit).unwrap();
+    for suffix in ["", "\nignored", "\r\nignored"] {
+        fs::write(&path, format!("{limit}{suffix}")).unwrap();
+        let stored = run(tmp.path(), &args, b"", true).stdout;
+        actual_trash::SecretKey::decrypt(&stored, &pw).unwrap();
+    }
+
+    // Decomposing the last character adds one byte but leaves NFC unchanged.
+    let oversized = format!("{}e\u{301}", &limit[..limit.len() - 2]);
+    for suffix in ["", "\n", "\r\n"] {
+        fs::write(&path, format!("{oversized}{suffix}")).unwrap();
+        let result = run(tmp.path(), &args, b"", false);
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("64 KiB"));
+    }
+}
+
+#[test]
 fn rejects_empty_bom_and_invalid_utf8_passphrases() {
     let tmp = tempfile::tempdir().unwrap();
     for pw in [b"\n".as_slice(), b"\xef\xbb\xbfpass", b"\xff"] {
