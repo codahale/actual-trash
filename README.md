@@ -22,51 +22,89 @@ the `actual-trash` command line tool.
 
 ## What the experiment explores
 
+Alice wants to send the same file to Bob and a few hundred other people.
+Bob should be able to verify that Alice sent it without learning who else
+received it. To an outside observer, the entire encrypted file should
+look like random bytes of the same length.
+
 Actual Trash combines signing and encryption in one operation called
-*signcryption*. Alice encrypts a file once for up to 1,024 recipients.
-Every message carries her signature. The design aims to let Bob identify
-Alice while keeping her identity private from outside observers and the
-other recipients' identities private from Bob.
+*signcryption*. Alice encrypts the file once for up to 1,024 recipients.
+The [v2 format](DESIGN.md#5-encrypted-message-format) lets Bob start
+verifying the file as it arrives, or jump straight to the part he needs.
 
-The message carries no public keys or key IDs. Bob supplies his own secret
-key and a list of public keys for senders he's willing to accept. He tries
-the recipient blocks until he finds his, then uses the recovered secret
-to match the sender against his list and verify the signature.
+### Hiding the sender and recipients
 
-The Rust implementation reads and writes [v2 messages](DESIGN.md#5-encrypted-message-format).
+The header contains no public keys, key IDs or visible signature. Alice
+generates a fresh master secret for the file and uses ML-KEM-1024 to
+establish a separate encryption key for each recipient. Each recipient
+adds 2,032 bytes to the header, enough for an encoded ML-KEM ciphertext,
+a commitment and a copy of the master secret encrypted with AES-256-GCM.
 
-- **Header.** Each 2,032-byte recipient slot contains a Kemeleon encoding of
-  an ML-KEM-1024 ciphertext, a commitment and a wrapped message secret.
-  The encrypted manifest holds the lengths, slot capacity and ML-DSA-87
-  signature. The signature covers the recipient region and the tree root.
-- **Body.** The sender reads up to 256 TiB of plaintext in one pass.
-  A recipient checks the encrypted Merkle tree as it arrives and verifies
-  each ciphertext leaf before releasing up to 1 MiB of plaintext.
-- **Padding.** Applications can add filler slots and trailing padding.
-  The CLI uses one slot per recipient and no trailing padding.
+Even without key IDs, ML-KEM's compression leaves a statistical pattern
+in the ciphertext. [Kemeleon](DESIGN.md#52-message-keys-and-recipient-slots)
+uses fresh randomness to encode the 1,568-byte ciphertext in 1,920 bytes.
+The goal is for those bytes to be indistinguishable from random noise.
+Alice can also disguise the recipient count by mixing in dummy recipients,
+each represented by 2,032 random bytes.
 
-The same identity can also sign a file without encrypting it. These
-detached signatures use a separate ML-DSA context. The verifier can check
-several signatures in one pass over the file and require a minimum number
-of distinct signing keys.
+Without a key ID to look up, Bob's software may have to try his secret key
+against all 1,024 entries. It can try several in parallel. Once it recovers
+the master secret, it uses a commitment in the header to identify Alice's
+public key among the keys Bob trusts, then verifies her signature.
+
+### Verifying a file as it arrives
+
+Alice's ML-DSA-87 signature appears near the beginning of the file, inside
+an encrypted manifest. The signature covers the message commitment, all
+recipient entries, the padded recipient count, the original and encrypted
+file sizes, and the root of a Merkle tree.
+The tree lets one signature authenticate up to 256 TiB of file contents
+in chunks of up to 1 MiB.
+
+The [encrypted tree](DESIGN.md#53-fixed-depth-tree-and-padding) interleaves
+hashes with file data. Each hash arrives before the data it authenticates,
+so Bob can verify each encrypted chunk before decrypting it. To read a
+few bytes in the middle of a file, he can follow the tree from the signed
+root to the chunks containing those bytes. He can also check the entire
+encrypted file without decrypting its contents.
+
+Alice can read from a pipe once, without knowing the file size in advance.
+The tree has a fixed depth of 28, so she knows where to write each chunk
+as it arrives. Separate AES-256-CTR streams for file data, tree nodes and
+padding let her write them out of order. She needs a seekable destination
+to go back and fill in the hashes and signature. Bob can decrypt from one
+pipe to another.
+
+### Signing without encryption
+
+Alice can also use the same key to produce a separate signature file.
+These *detached signatures* use a distinct ML-DSA signing context. Anyone
+with the file and the signers' public keys can check several signatures
+in one pass and require a minimum number of distinct keys to match.
 
 ## Limits of the design
 
-- **Key ownership.** Authenticate the complete public key, including both the
-  encryption and verification components. The protocol has no key distribution,
-  expiry, or revocation mechanism.
-- **Key compromise.** One 32-byte seed determines both private keys. Anyone
-  who obtains it can sign as that identity and decrypt past messages sent
-  to it. There is no forward secrecy.
-- **Privacy.** Observers see the transmitted length, which constrains the
-  possible plaintext lengths and recipient counts. Recipients learn the
-  plaintext length and slot capacity. Timing and responses to replayed
-  messages can reveal which keys a receiver holds or which senders it accepts.
+- **Key ownership.** Before using Bob's public key, confirm with Bob over
+  a channel you trust that the entire file is his. It contains both his
+  encryption key and his signature verification key. Actual Trash has no
+  mechanism for distributing, expiring or revoking keys.
+- **Key compromise.** A single 32-byte seed determines both private keys.
+  Anyone who gets Alice's seed can sign as Alice and decrypt past messages
+  sent to her. There is no forward secrecy.
+- **File size and recipient count.** Observers see the encrypted file size,
+  which limits the possible original sizes and recipient counts. Recipients
+  learn the exact original size and the total number of real and dummy
+  recipients combined. Knowing how the sender chooses that total can
+  narrow down the real count. The CLI adds no dummy recipients or extra
+  bytes at the end, so its recipients can determine the exact count.
+- **Traffic analysis.** The format can't hide who connects to whom.
+  Timing and responses to replayed messages can reveal which keys a
+  recipient holds or which senders they accept.
 - **Replay.** Old messages remain valid. Detached signatures cover only
   the file bytes. They say nothing about the filename, release version,
   or signing time, so an older signed file can still pass verification.
 
-## Try it locally
+## Using the CLI
 
 Build from the repository root with Rust 1.95 or later. The default workspace
 members are the `actual-trash` library and the `actual-trash-cli` package.
@@ -78,7 +116,7 @@ export PATH="$PWD/target/release:$PATH"
 
 To install the command locally, run `cargo install --locked --path cli`.
 
-### Create two test identities
+### Create keys for Alice and Bob
 
 Run the examples in an empty directory. The CLI prompts on the terminal
 for a passphrase when creating or unlocking each secret key.
@@ -91,44 +129,63 @@ actual-trash keygen -o bob.key
 actual-trash public-key -i bob.key -o bob.pub
 ```
 
-Public key files now encode the raw encryption and verification keys.
-If you have an older self-signed file, regenerate it from the same stored
-secret key with `actual-trash public-key` and authenticate the new file.
+Share the `.pub` files. Keep the `.key` files and their passphrases private.
+If you have a self-signed public key file, run `actual-trash public-key`
+with the same secret key to generate a new public key file. Anyone using
+the new file should confirm it with you.
 
-### Encrypt as Alice and decrypt as Bob
+### Send a file to Bob
+
+Alice signs with her secret key and encrypts for Bob using his public key.
 
 ```sh
 actual-trash encrypt -i alice.key -r bob.pub -o note.at note.txt
+```
+
+Bob is the only recipient. Repeat `-r` for each additional recipient.
+If Alice wants to decrypt the file later, she can include herself with
+`--to-self`. Each public key can appear only once, including Alice's.
+
+```sh
+actual-trash encrypt -i alice.key -r bob.pub --to-self -o shared.at note.txt
+```
+
+### Check or decrypt a file from Alice
+
+Bob needs his own secret key and a trusted copy of Alice's public key for
+both commands. Use `--check` to verify the entire message and report the
+matching key files and original file size without extracting the contents.
+To save the file, use `-o`. Decryption also verifies the message, so there's
+no need to run `--check` first.
+
+```sh
 actual-trash decrypt --check -i bob.key -s alice.pub note.at
 actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
 cmp note.txt received.txt
 ```
 
-Alice signs the message but only Bob can open it with these keys. Repeat
-`-r` for additional recipients or add `--to-self` to include Alice. Each
-recipient must appear exactly once. On decryption, repeat `-i` to try
-several identities and `-s` to accept several senders.
+Repeat `-i` to try several of your secret keys. Repeat `-s` to accept a
+message from any of several trusted senders.
 
-Encryption, decryption and `--check` accept piped input. Encryption to stdout
-stages the ciphertext in a temporary file so the sender can finish the
-manifest and tree. Decryption to stdout releases verified leaves in order
-without waiting for a full batch.
-A later error can leave a partial result. Use a named output to publish only
-after complete verification. `--check` verifies the whole message and reports
-the matched key paths and payload size without writing plaintext.
+### Read part of an encrypted file
 
-For a byte range, use `--offset` (zero-based), `--length`, or both. The input
-must be seekable and the range must fit within the payload. The CLI checks
-the signed opening, frame length and requested leaves with their paths.
-Unrelated leaves and padding are outside this check.
+Use `--offset` to skip bytes from the start of the original file and
+`--length` to limit how many bytes to extract. This prints `Bob`.
 
 ```sh
 actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 note.at
 ```
 
-This prints `Bob`.
+The encrypted input must support seeking, so a pipe won't work here.
+The requested bytes must fit within the original file. The CLI checks
+Alice's signature, the encrypted file size and the chunks containing those
+bytes. It skips unrelated chunks and padding. Use `--check` to verify
+the whole file.
 
-### Sign and verify the same file
+### Sign a file that anyone can read
+
+Alice sends `note.txt` and `note.sig` together. Bob needs only Alice's
+public key to check the signature against the file.
 
 ```sh
 actual-trash sign -i alice.key -o note.sig note.txt
@@ -142,29 +199,40 @@ default, every signature must verify under a distinct key. With
 multiple signatures from one key count once. Every signature file must
 be readable and exactly 4,627 bytes.
 
-`verify -o FILE` stages a copy in the destination directory as it reads
-the input. It publishes the exact bytes verified only on success. Omit
-`-o` to verify without saving a copy.
+`verify -o FILE` saves a copy of the exact bytes it checked, even when
+reading from a pipe. It requires a new filename and makes the copy
+available only after verification succeeds. Omit `-o` to check the
+signature without saving a copy.
 
-### Files and streams
+### Use pipes and save output
 
-Use `-` for stdin or stdout. Only one input can use stdin. Named outputs
-must be new files. The CLI publishes them on success and never overwrites
-existing files. Discard partial stdout on a nonzero exit.
+Use `-` for stdin. Only one input can use it. Commands that produce a
+file write to stdout by default (`-o -`). The exception is `verify`, which
+requires a filename to save a copy. With `-o FILE`, the CLI creates the
+named file only on success and never overwrites an existing file.
+
+- When encrypting to stdout, the CLI needs temporary disk space for the
+  whole encrypted file. It finishes the signature and tree before copying
+  the result to stdout.
+- When decrypting to stdout, the CLI writes each chunk after verifying it.
+  A later check can still fail, even after the last byte of the original
+  file reaches stdout. Discard the output if the command fails.
 
 `decrypt` and `verify` report matching key paths on stderr. Use `--quiet`
 to suppress success messages, including the `--check` size report.
 Run `actual-trash <command> --help` for the full options.
 
-### Secret key storage
+### Protect a secret key with a passphrase
 
-The `.key` file contains the seed encrypted with AES-256-GCM under a key
-derived from the passphrase with Argon2id. The CLI normalizes passphrases
-to Unicode 18.0.0 NFC and preserves case and spaces. `--passphrase-file PATH`
-uses the first line for every secret key in the invocation.
+By default the CLI prompts for each key's passphrase. For unattended use,
+`--passphrase-file PATH` reads the first line and uses it for every secret
+key in that command. The CLI preserves case and spaces and normalizes
+passphrases to Unicode 18.0.0 NFC.
 
-`keygen` stores the following costs in each key file. Unlocking reads them
-back automatically.
+`keygen` uses Argon2id to derive an encryption key from the passphrase,
+then encrypts the seed with AES-256-GCM. The settings below control how
+much work it takes to try a passphrase. The CLI saves them in the `.key`
+file and reads them automatically when you unlock it.
 
 | Option | Default | Accepted range |
 |---|---:|---:|
@@ -172,33 +240,92 @@ back automatically.
 | `--iterations` | 3 | 1–16 |
 | `--lanes` | 4 | 1–16 |
 
-Memory is the total across all lanes, which run serially. An untrusted key
-file can request up to 2 GiB and 16 passes before authentication.
+`--memory-kib` sets the total memory across all lanes. The implementation
+processes one lane at a time. The CLI has to run Argon2id before it can
+check the key file's authenticity, so even a bogus key file can make it
+allocate up to 2 GiB and run 16 passes.
 
-## Rust library
+## Using the Rust library
 
-Use the repository root as a Cargo path dependency. The [library examples](src/lib.rs)
-cover key storage, encryption, decryption, and detached signatures.
+Use the repository root as a Cargo path dependency. The [crate examples](src/lib.rs)
+cover key storage, encryption, decryption and detached signatures. Run
+`cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
 
-- `encrypt` accepts a streaming input and a seekable output such as a new file
-  or a `Cursor<Vec<u8>>`. It uses one slot per recipient and no trailing padding.
-  `encrypt_with_padding` takes a slot capacity and a function mapping the
-  minimum frame length to the desired total length at plaintext EOF.
-- `decrypt` and `authenticate` consume one frame through EOF. Only success
-  confirms the complete message. `authenticate` returns the matched identities
-  and payload length without decrypting the payload.
-- For externally framed streams, pass the exact byte count to `decrypt_frame`
-  or `authenticate_frame`. Both check the signed length and stop at the frame
-  boundary. After an error, the frame may still contain unread bytes.
-- `decrypt_reader` provides a seekable plaintext view with on-demand path
-  verification. Reading through EOF in this view skips padding verification.
-- `verify_many` checks a threshold of distinct signing keys.
+### Disguise the recipient count and file size
 
-Run `cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
+`encrypt` signs and encrypts a file without padding, just like the CLI.
+With `encrypt_with_padding` you can make two independent choices.
+
+1. **Pad the recipient count.** Supply only the real recipients' public
+   keys. Choose a total between the number of keys and 1,024. The library
+   adds dummy recipients to reach that total. Pass the number of real
+   recipients to skip this step.
+2. **Pad the encrypted file.** After reading the input, the library calls
+   your function with the encrypted size in bytes, including any dummy
+   recipients. Return that size unchanged or a larger size up to
+   `MAX_MESSAGE_LEN`. The library appends enough padding to reach the
+   size you choose.
+
+Here Alice sends a file to Bob and pads the recipient count to four.
+The library adds three dummy recipients, then rounds the encrypted size
+up to a power of two. Bob can tell there are at most four real recipients.
+
+```rust
+use actual_trash::{SecretKey, encrypt_with_padding};
+use std::io::Cursor;
+
+fn main() -> Result<(), actual_trash::Error> {
+    let alice = SecretKey::generate()?;
+    let bob = SecretKey::generate()?;
+    let mut message = Cursor::new(Vec::new());
+    encrypt_with_padding(
+        &alice,
+        &[bob.public_key()],
+        4,
+        |bytes| bytes.next_power_of_two(),
+        b"Hello, Bob.".as_slice(),
+        &mut message,
+    )?;
+    assert!(message.get_ref().len().is_power_of_two());
+    Ok(())
+}
+```
+
+Both functions read the input once and need a destination that supports
+seeking. Use a new file or a `Cursor<Vec<u8>>` and discard the output on
+error.
+
+### Check or decrypt an encrypted message
+
+Supply your secret keys and the public keys of senders you trust.
+
+- **Save the whole file** with `decrypt`. It verifies each chunk before
+  writing it. Check the result even if you received all the file data.
+  Corrupt padding or extra bytes can still cause an error.
+- **Check the whole message** with `authenticate`. It returns the matching
+  sender and recipient public keys and the original file size without
+  decrypting the file contents.
+- **Read part of a file** with `decrypt_reader`. Seek to offsets in the
+  original file. The reader verifies the chunks you read and skips the
+  padding, even if you read to the end.
+
+`decrypt` and `authenticate` expect the input to end after one message.
+If several messages share a stream and you know the exact size of the next
+encrypted message, pass that byte count to `decrypt_frame` or
+`authenticate_frame`. Both check the size against the length the sender
+signed and never read past it. On error, some of the message may remain
+unread.
+
+### Check signatures on an unencrypted file
+
+Use `SecretKey::sign` to create a detached signature. To check it, pass the
+signers' public keys, the file and the signature to `verify`. It returns
+the first key that verifies the signature. Use `verify_many` to check
+several signatures in one pass and choose how many distinct keys must match.
 
 ## Tests and benchmarks
 
-Run tests from the repository root:
+Run these commands from the repository root.
 
 ```sh
 cargo test --locked
@@ -209,12 +336,12 @@ cargo test --locked --manifest-path fuzz/Cargo.toml
 The first command runs the library and CLI tests, including the proptest
 properties in `tests/properties.rs` (64 generated cases per property). The
 second runs only those properties. The fuzz crate is a separate Cargo
-workspace; the third command replays its committed corpus through every
+workspace. The third command replays its committed corpus through every
 fuzz target. Corpus replay checks known inputs but does not search for new
 ones.
 
-With `cargo-afl` installed, build an instrumented target and run a bounded
-AFL campaign, using a fresh output directory:
+With `cargo-afl` installed, use a fresh output directory to try new inputs
+for five minutes.
 
 ```sh
 cargo afl build --release --locked --manifest-path fuzz/Cargo.toml --bin message_bytes
@@ -223,45 +350,57 @@ AFL_FUZZER_LOOPCOUNT=1 cargo afl fuzz \
   -- fuzz/target/release/message_bytes
 ```
 
-`-V 300` stops after five minutes. The [fuzz target guide](fuzz/README.md)
-explains the other targets and their corpus directories. The
+The [fuzz target guide](fuzz/README.md) explains the other targets and
+their corpus directories. The
 [reference vectors](vectors/README.md) compare the Rust implementation
 with values generated separately using Python and OpenSSL. They check
 byte encodings, cryptographic operations, and rejection cases. The suite
 also exercises corrupted messages, segment boundaries, short reads,
 interrupted I/O, and random access.
 
-`cargo bench --locked --bench protocol` reports first-call latency, warm
-mean latency, throughput and peak resident memory. It requires
-`/usr/bin/time` on macOS or GNU time on Linux and about 128 MiB of
-temporary space.
+### Measuring performance
 
-- The public API measurements cover key unlocking, signing, verification,
-  encryption, decryption and authentication. Payloads range from 1 KiB to
-  64 MiB. Encryption, decryption and authentication include sizes one byte
-  below, at and one byte above 1, 2, 4 and 8 MiB. Encryption scales up to
-  1,024 recipients.
-- Discovery authenticates empty in-memory frames with 1,024 slots and one
-  receiver key. The match is in slot 1, 512 or 1,024, or absent.
-- The 4 KiB reads use an open reader on a 64 MiB file. Each read either
-  changes leaves or stays in the cached leaf. The OS file cache stays warm.
-- Single operations time Kemeleon and ML-KEM separately. The `encap+encode`
-  and `decode+decap` rows run independent batches with one and four Rayon
-  workers. These experiments exclude the rest of the protocol. The worker
-  count sets the Rayon pool size. The library uses Rayon for detached
-  signature hashing, recipient slot generation, ordered discovery and
-  payload processing.
-- Recipient generation batches up to 128 slots per write. With multiple
-  workers, the calling thread hashes and writes each completed batch while
-  Rayon generates the next. Discovery checks one slot first, then grows
-  read-ahead to 8, 32 and finally 128 slots. The caller hashes the available
-  slots while Rayon checks them. A pipe only needs to supply one complete
-  slot at a time.
-- Payload encryption, decryption and authentication use up to 1 MiB per
-  worker for leaf data, capped at 8 MiB per operation, plus tree metadata.
-  Encryption probes for one byte before allocating each additional leaf
-  buffer, then processes the first batch in parallel. Decryption and
-  authentication process the complete leaves available in each read.
+`cargo bench --locked --bench protocol` reports how long the first call
+takes, the average time for subsequent calls, throughput and peak resident
+memory. It requires `/usr/bin/time` on macOS or GNU time on Linux and
+about 128 MiB of temporary space.
+
+- **File size.** The suite measures key unlocking, signing, verification,
+  encryption, decryption and authentication. Files range from 1 KiB to
+  64 MiB. To show the cost of starting another chunk or batch, it tests
+  encryption, decryption and authentication one byte below, at and one
+  byte above 1, 2, 4 and 8 MiB.
+- **Recipient count.** Encrypting the same 1 KiB file for up to 1,024
+  recipients isolates the cost of adding recipients. To measure the cost
+  of finding a match, the suite checks empty messages with one real
+  recipient and 1,023 dummies in memory. It tries a key that matches the
+  first, 512th or last entry, or none of them.
+- **Random access.** Each test reads 4 KiB at a time from a 64 MiB file.
+  One moves to a different chunk on every read. The other stays in the
+  chunk the reader has already verified and cached. Both use a warm OS
+  file cache.
+- **Cryptographic operations.** The suite times ML-KEM and Kemeleon
+  separately. The `encap+encode` and `decode+decap` rows measure the two
+  together in batches of 8, 32 and 1,024, excluding file I/O and the
+  rest of the protocol.
+
+### Parallelism and memory use
+
+The benchmarks compare one and four Rayon workers. The library uses
+Rayon to hash files for detached signatures, prepare and search recipient
+entries, and process chunks of file data in parallel.
+
+When encrypting for many recipients, the calling thread hashes and writes
+up to 128 entries while Rayon prepares the next batch. When looking for a
+matching key, the reader tries one entry first. If it misses, it reads
+ahead by up to 8, then 32, then 128 entries. It can hash the entries while
+Rayon checks them. A pipe only needs to supply one complete entry at a time.
+
+Encryption, decryption and authentication buffer up to 1 MiB of file data
+per worker, capped at 8 MiB per operation, plus tree metadata. Encryption
+checks for another byte of input before allocating each additional buffer.
+Decryption and authentication process the complete chunks available on
+each read without waiting for a full batch.
 
 ## License and contributions
 
