@@ -439,7 +439,7 @@ fn verify_reports_the_malformed_signature_before_opening_later_inputs() {
         );
         assert_eq!(
             result.stderr,
-            b"actual-trash: \"bad.sig\": expected a 4627-byte signature\n"
+            b"actual-trash: \"bad.sig\": expected a 4659-byte signature\n"
         );
         assert!(!dir.join("out").exists());
     }

@@ -25,7 +25,7 @@ pub(super) fn read_batch(
     Ok(())
 }
 
-pub(super) fn batches(
+pub(crate) fn batches(
     capacity: usize,
     mut input: impl Read,
     limit: u64,

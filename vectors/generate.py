@@ -153,14 +153,6 @@ def file_tree(data, fields):
     return subtree(leaves) if leaves else (h(b"\x02" + salt), b"")
 
 
-def detached_digest(data, fields):
-    outer = sha512(b"\x01")
-    for i, start in enumerate(range(0, len(data), SEGMENT)):
-        leaf = fields[f"h_{i}"] = h(b"\x00" + data[start:start + SEGMENT])
-        outer.update(leaf)
-    return outer.digest()
-
-
 def u64(n):
     return n.to_bytes(8, "big")
 
@@ -358,9 +350,6 @@ def generate(output):
         detached.update(root=root, flat=flat, indexed=flat + u64(n) + root + outboard)
         if n == 0:
             wrong_flat = salt + sign(private, LABEL + b"signcryption", message, rnd)
-        # Keep the digest fixtures until the Rust signer switches formats.
-        d = detached_digest(contents(n), detached)
-        detached.update(d=d, signature=sign(private, ctx, d, rnd))
         save(f"sign-{n}.txt", detached)
 
     def recipient(i):
@@ -399,11 +388,10 @@ def generate(output):
         fields, ciphertext, message = encrypt(name, contents(n), public, private, slots, pad)
         save(f"encrypt-{name}.txt", fields)
         if name == "0":
-            # Correct digests, exchanged signature contexts, valid manifest tag.
+            # Correct messages, exchanged signature contexts, valid manifest tag.
             wrong = sign(private, ctx, fields["d"], fields["rnd"])
             save("reject.txt", dict(
                 flat=wrong_flat,
-                signature=sign(private, LABEL + b"signcryption", h(b"\x01"), rnd),
                 manifest=seal(fields["a"], fields["cm"], fields["metadata"] + wrong),
             ))
         if output:

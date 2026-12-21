@@ -1,48 +1,82 @@
-//! Detached signature digest (§3.1).
-use std::io::{Read, Write};
-
+//! Salted detached signature tree (§6.3).
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 
-use crate::{Error, SEGMENT_SIZE};
+use crate::SEGMENT_SIZE;
 
-mod batch;
+pub(crate) mod batch;
 
-const BATCH_SEGMENTS: usize = 8;
+pub(crate) type Salt = [u8; 32];
+pub(crate) type Hash = [u8; 64];
 
-fn batch_size() -> usize {
-    rayon::current_num_threads().min(BATCH_SEGMENTS) * SEGMENT_SIZE
+pub(crate) fn batch_size() -> usize {
+    rayon::current_num_threads().min(8) * SEGMENT_SIZE
 }
 
-fn leaf(segment: &[u8]) -> [u8; 64] {
+pub(crate) fn leaf(salt: &Salt, i: u64, segment: &[u8]) -> Hash {
     let mut h = Sha512::default();
     h.update(&[0]);
+    h.update(salt);
+    h.update(&i.to_be_bytes());
     h.update(segment);
     h.finalize()
 }
 
-pub(crate) fn digest(input: impl Read, mut staging: impl Write) -> Result<[u8; 64], Error> {
-    let mut root = Sha512::default();
-    root.update(&[1]);
-    let mut hashes = Vec::new();
-    batch::batches(batch_size(), input, u64::MAX, |bytes| {
-        bytes
+pub(crate) fn node(salt: &Salt, children: &[Hash; 2]) -> Hash {
+    let mut h = Sha512::default();
+    h.update(&[1]);
+    h.update(salt);
+    h.update(children.as_flattened());
+    h.finalize()
+}
+
+pub(crate) fn empty(salt: &Salt) -> Hash {
+    let mut h = Sha512::default();
+    h.update(&[2]);
+    h.update(salt);
+    h.finalize()
+}
+
+// Each set bit of the leaf count corresponds to one complete subtree,
+// largest first. The final fold combines the smaller right subtrees first.
+#[derive(Default)]
+pub(crate) struct Tree {
+    count: u64,
+    stack: Vec<Hash>,
+}
+
+impl Tree {
+    pub(crate) fn update(&mut self, salt: &Salt, bytes: &[u8]) {
+        let first = self.count;
+        let hashes: Vec<_> = bytes
             .par_chunks(SEGMENT_SIZE)
-            .map(leaf)
-            .collect_into_vec(&mut hashes);
-        for hash in &hashes {
-            root.update(hash);
+            .enumerate()
+            .map(|(j, chunk)| leaf(salt, first + j as u64, chunk))
+            .collect();
+        for mut hash in hashes {
+            self.count += 1;
+            for _ in 0..self.count.trailing_zeros() {
+                hash = node(salt, &[self.stack.pop().unwrap(), hash]);
+            }
+            self.stack.push(hash);
         }
-        staging.write_all(bytes)
-    })?;
-    Ok(root.finalize())
+    }
+
+    pub(crate) fn root(&self, salt: &Salt) -> Hash {
+        self.stack
+            .iter()
+            .rev()
+            .copied()
+            .reduce(|right, left| node(salt, &[left, right]))
+            .unwrap_or_else(|| empty(salt))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::SIGNATURES;
-    use std::io;
+    use crate::{Error, vectors::SIGNATURES};
+    use std::io::{self, Read};
 
     #[test]
     fn length_limit_is_checked_before_processing_a_batch() {
@@ -83,10 +117,16 @@ mod tests {
     fn digest_vectors() {
         for vector in SIGNATURES {
             let file = vector.file();
+            let salt = vector.bytes("salt");
+            let mut tree = Tree::default();
             for (i, chunk) in file.chunks(SEGMENT_SIZE).enumerate() {
-                assert_eq!(leaf(chunk), vector.bytes(&format!("h_{i}")));
+                assert_eq!(
+                    leaf(&salt, i as u64, chunk),
+                    vector.bytes(&format!("leaf_{i}"))
+                );
+                tree.update(&salt, chunk);
             }
-            assert_eq!(digest(&file[..], io::sink()).unwrap(), vector.bytes("d"));
+            assert_eq!(tree.root(&salt), vector.bytes("root"));
         }
     }
 }

@@ -32,7 +32,7 @@ fn generated_key_round_trip() {
     assert_eq!(restored.public_key().encode(), encoded);
     let file = b"some contents".as_slice();
     let sig = restored.sign(file).unwrap();
-    assert_eq!(sig.len(), 4627);
+    assert_eq!(sig.len(), 4659);
     assert_ne!(sig, key.sign(file).unwrap());
     verify(&[pk], file, &sig).unwrap();
 }

@@ -1,17 +1,21 @@
 //! Detached signatures (§6.3–6.4).
 use std::{
     borrow::Borrow,
+    collections::HashMap,
     io::{self, Read, Write},
 };
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
-use crate::{Error, PublicKey, SecretKey, digest::digest};
+use crate::{
+    Error, PublicKey, SecretKey,
+    digest::{self, Hash, Salt, Tree, batch},
+};
 
 pub(crate) const ML_DSA_SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
 /// The length of a flat detached signature in bytes.
-pub const FLAT_SIGNATURE_SIZE: usize = ML_DSA_SIGNATURE_SIZE;
+pub const FLAT_SIGNATURE_SIZE: usize = 32 + ML_DSA_SIGNATURE_SIZE;
 
 const LABEL: &[u8] = b"actual-trash-v1 detached-sig";
 const CONTEXT_SIZE: usize = LABEL.len() + 64;
@@ -22,6 +26,21 @@ fn context(pk: &PublicKey) -> [u8; CONTEXT_SIZE] {
     ctx[..LABEL.len()].copy_from_slice(LABEL);
     ctx[LABEL.len()..].copy_from_slice(pk.hash());
     ctx
+}
+
+type Flat = [u8; FLAT_SIGNATURE_SIZE];
+
+fn transcript(salt: &Salt, length: u64, root: Hash) -> [u8; 104] {
+    let mut message = [0; 104];
+    message[..32].copy_from_slice(salt);
+    message[32..40].copy_from_slice(&length.to_be_bytes());
+    message[40..].copy_from_slice(&root);
+    message
+}
+
+fn split(signature: &Flat) -> (&Salt, &[u8; ML_DSA_SIGNATURE_SIZE]) {
+    let (salt, sig) = signature.split_at(32);
+    (salt.try_into().unwrap(), sig.try_into().unwrap())
 }
 
 impl SecretKey {
@@ -37,8 +56,18 @@ impl SecretKey {
     /// files larger than `u64::MAX` bytes. Signing can fail with
     /// [`Error::Randomness`] or [`Error::Cryptography`].
     pub fn sign(&self, file: impl Read) -> Result<[u8; FLAT_SIGNATURE_SIZE], Error> {
-        let d = digest(file, io::sink())?;
-        self.sign_bytes(&d, &context(self.as_ref()))
+        let mut salt = [0; 32];
+        getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
+        let mut tree = Tree::default();
+        let length = batch::batches(digest::batch_size(), file, u64::MAX, |bytes| {
+            tree.update(&salt, bytes);
+            Ok(())
+        })?;
+        let message = transcript(&salt, length, tree.root(&salt));
+        let mut flat = [0; FLAT_SIGNATURE_SIZE];
+        flat[..32].copy_from_slice(&salt);
+        flat[32..].copy_from_slice(&self.sign_bytes(&message, &context(self.as_ref()))?);
+        Ok(flat)
     }
 
     pub(crate) fn sign_bytes(
@@ -73,19 +102,18 @@ pub fn verify<'a>(
     if signers.is_empty() {
         return Err(Error::InvalidKey);
     }
-    let signature = signature.try_into().map_err(|_| Error::InvalidSignature)?;
-    let d = digest(file, io::sink())?;
-    matching_key(signers, &d, signature).ok_or(Error::InvalidSignature)
+    let signature: &Flat = signature.try_into().map_err(|_| Error::InvalidSignature)?;
+    Ok(verify_many(signers, file, &[signature], 1)?[0])
 }
 
 fn matching_key<'a>(
     signers: &'a [PublicKey],
-    digest: &[u8; 64],
-    signature: &[u8; FLAT_SIGNATURE_SIZE],
+    message: &[u8; 104],
+    signature: &[u8; ML_DSA_SIGNATURE_SIZE],
 ) -> Option<&'a PublicKey> {
     signers
         .iter()
-        .find(|pk| pk.vk().verify(digest, &context(pk), signature).is_ok())
+        .find(|pk| pk.vk().verify(message, &context(pk), signature).is_ok())
 }
 
 /// Check for signatures from at least `threshold` distinct keys in one pass
@@ -136,11 +164,27 @@ pub fn verify_many_with_staging<'a>(
     if threshold == 0 || threshold > signatures.len() || threshold > signers.len() {
         return Err(Error::InvalidSignature);
     }
-    let d = digest(file, &mut staging)?;
+    let mut trees = HashMap::<Salt, Tree>::new();
+    let length = batch::batches(digest::batch_size(), file, u64::MAX, |bytes| {
+        if trees.is_empty() {
+            for signature in signatures {
+                trees.entry(*split(signature.borrow()).0).or_default();
+            }
+        }
+        for (salt, tree) in &mut trees {
+            tree.update(salt, bytes);
+        }
+        staging.write_all(bytes)
+    })?;
     let mut matches = Vec::new();
     let mut remaining = signatures.iter();
     while let Some(signature) = remaining.next() {
-        if let Some(pk) = matching_key(signers, &d, signature.borrow())
+        let (salt, sig) = split(signature.borrow());
+        let root = trees
+            .get(salt)
+            .map_or_else(|| digest::empty(salt), |tree| tree.root(salt));
+        let message = transcript(salt, length, root);
+        if let Some(pk) = matching_key(signers, &message, sig)
             && !matches.contains(&pk)
         {
             matches.push(pk);
@@ -170,8 +214,11 @@ mod tests {
         let other = SecretKey::from_seed(&ENCRYPTION[0].bytes("recipient_0")).unwrap();
         let signers = [other.public_key(), pk.clone(), pk];
         for vector in SIGNATURES {
-            let sig = vector.sign(&key, &ctx, &vector.bytes::<64>("d"));
-            assert_eq!(sig, vector.bytes("signature"));
+            let sig = vector.bytes("flat");
+            let (salt, raw) = split(&sig);
+            assert_eq!(salt, &vector.bytes("salt"));
+            let message = transcript(salt, vector.u64("length"), vector.bytes("root"));
+            assert_eq!(&vector.sign(&key, &ctx, &message), raw);
             let file = vector.file();
             let matched = verify(&signers, file.as_slice(), &sig).unwrap();
             assert!(std::ptr::eq(matched, &signers[1]));
@@ -180,7 +227,7 @@ mod tests {
                 Err(Error::InvalidSignature)
             ));
         }
-        let wrong_context = REJECT.bytes::<FLAT_SIGNATURE_SIZE>("signature");
+        let wrong_context = REJECT.bytes::<FLAT_SIGNATURE_SIZE>("flat");
         assert!(matches!(
             verify(&signers, std::io::empty(), &wrong_context),
             Err(Error::InvalidSignature)
@@ -196,8 +243,14 @@ mod tests {
         let file = b"example".as_slice();
         let sig = key.sign(file).unwrap();
         assert!(verify(&[mixed], file, &sig).is_err());
-        let d = digest(file, io::sink()).unwrap();
-        let sig = key.sk().sign(&d, b"actual-trash-v1 signcryption").unwrap();
+        let mut sig = sig;
+        let salt = split(&sig).0;
+        let message = transcript(salt, file.len() as u64, digest::leaf(salt, 0, file));
+        sig[32..].copy_from_slice(
+            &key.sk()
+                .sign(&message, b"actual-trash-v1 signcryption")
+                .unwrap(),
+        );
         assert!(verify(&[pk], file, &sig).is_err());
     }
 }
