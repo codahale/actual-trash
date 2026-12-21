@@ -45,6 +45,8 @@ jobs:
       - run: sudo sysctl -w kernel.core_pattern=core
       - name: Fuzz for five minutes
         timeout-minutes: 20
+        env:
+          AFL_SKIP_CPUFREQ: '1'
         run: cargo +stable xtask fuzz run "$TARGET" --seconds "$FUZZ_SECONDS" --output fuzz/out
       - name: Archive inputs and check AFL results
         if: always()
