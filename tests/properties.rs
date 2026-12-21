@@ -103,6 +103,13 @@ fn keys() -> ([SecretKey; 1], [PublicKey; 1]) {
     ([key], [public])
 }
 
+fn indexed(key: &SecretKey, file: &[u8]) -> Vec<u8> {
+    let mut signature = Vec::new();
+    key.sign_indexed(file, Cursor::new(Vec::new()), &mut signature)
+        .unwrap();
+    signature
+}
+
 fn check_signature(body: &[u8], sign: &[usize], check: &[usize]) {
     let (keys, public) = keys();
     let sig = keys[0].sign(Scheduled::new(body, sign)).unwrap();
@@ -379,6 +386,17 @@ macro_rules! property {
             .cloned()
     };
 }
+
+#[path = "properties/index_io.rs"]
+mod index_io;
+#[path = "properties/key_text.rs"]
+mod key_text;
+#[path = "properties/messages.rs"]
+mod messages;
+#[path = "properties/ranges.rs"]
+mod ranges;
+#[path = "properties/signatures.rs"]
+mod signatures;
 
 #[test]
 fn public_key_encoding_is_canonical() {

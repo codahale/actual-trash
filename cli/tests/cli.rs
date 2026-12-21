@@ -788,12 +788,74 @@ fn rejects_empty_bom_and_invalid_utf8_passphrases() {
     }
 }
 
+#[test]
+fn key_file_and_passphrase_limits_precede_output_publication() {
+    use actual_trash::{Argon2Params, Passphrase, PublicKey, SecretKey};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let line = "x".repeat(64 * 1024);
+    let password = Passphrase::new(&line).unwrap();
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let stored = key
+        .encrypt_with_params(&password, Argon2Params::new(8192, 1, 1).unwrap())
+        .unwrap();
+    let public = key.public_key().encode();
+    assert_eq!(stored.len(), SecretKey::ENCRYPTED_LEN);
+    assert_eq!(public.len(), PublicKey::ENCODED_LEN);
+    fs::write(dir.join("pw"), format!("{line}\r\nignored")).unwrap();
+    let args = [ENCRYPT.as_slice(), &["-o", "message"]].concat();
+    for (path, text, error) in [
+        ("pub", &public, "invalid public key"),
+        (
+            "key",
+            &stored,
+            "could not unlock secret key. Check the key file and passphrase",
+        ),
+    ] {
+        fs::write(dir.join("key"), &stored).unwrap();
+        fs::write(dir.join("pub"), &public).unwrap();
+        for invalid in [text[..text.len() - 1].to_owned(), format!("{text}\nX")] {
+            fs::write(dir.join(path), invalid).unwrap();
+            let result = run(dir, &args, b"", false);
+            assert_eq!(result.status.code(), Some(1));
+            assert_eq!(
+                result.stderr,
+                format!("actual-trash: {path:?}: {error}\n").as_bytes()
+            );
+            assert!(result.stdout.is_empty());
+            assert!(!dir.join("message").exists());
+        }
+    }
+    fs::write(dir.join("key"), format!("{stored}\n")).unwrap();
+    fs::write(dir.join("pub"), format!("{public}\n")).unwrap();
+    fs::write(dir.join("pw"), format!("{line}x\n")).unwrap();
+    let bad = run(dir, &args, b"", false);
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: \"pw\": passphrase exceeds 64 KiB\n"
+    );
+    assert!(bad.stdout.is_empty());
+    assert!(!dir.join("message").exists());
+    fs::write(dir.join("pw"), format!("{line}\r\nignored")).unwrap();
+    let good = run(dir, &args, b"data", true);
+    assert_eq!(good.status.code(), Some(0));
+    assert!(good.stderr.is_empty() && good.stdout.is_empty());
+    let message = fs::read(dir.join("message")).unwrap();
+    let mut out = Vec::new();
+    let sender = key.public_key();
+    actual_trash::decrypt(&[key], &[sender], message.as_slice(), &mut out).unwrap();
+    assert_eq!(out, b"data");
+}
+
 fn keypair_dir() -> tempfile::TempDir {
     const PASSWORD: &str = "password";
     static PAIR: LazyLock<(String, String)> = LazyLock::new(|| {
         let key = actual_trash::SecretKey::generate().unwrap();
         let pw = actual_trash::Passphrase::new(PASSWORD).unwrap();
-        let encrypted = key.encrypt(&pw).unwrap();
+        let params = actual_trash::Argon2Params::new(8192, 1, 1).unwrap();
+        let encrypted = key.encrypt_with_params(&pw, params).unwrap();
         (format!("{encrypted}\n"), format!("{}\n", key.public_key()))
     });
     let tmp = tempfile::tempdir().unwrap();
@@ -953,6 +1015,95 @@ fn range_output_spans_partial_and_full_segments() {
     let result = run(dir, &args, b"", true);
     assert!(result.stdout.is_empty());
     assert!(fs::read(dir.join("out")).unwrap() == body[offset..offset + length]);
+}
+
+#[test]
+fn range_commands_publish_only_after_the_last_requested_segment_verifies() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let body: Vec<_> = (0..=250u8).cycle().take((1 << 20) + 7).collect();
+    fs::write(dir.join("body"), &body).unwrap();
+    encrypt(dir, &body);
+    let sign = [
+        "sign",
+        "-i",
+        "key",
+        "--passphrase-file",
+        "pw",
+        "--indexed",
+        "-o",
+        "sig",
+        "body",
+    ];
+    run(dir, &sign, b"", true);
+    let verify = ["verify", "-s", "pub", "-S", "sig"];
+    let invalid = "file size, encrypted message size or output position out of bounds";
+    for (command, path, past_end, too_long, rejected, verified) in [
+        (
+            DECRYPT.as_slice(),
+            "message",
+            "--offset 1048584 is past the end of the original file (maximum 1048583)",
+            "--length 8 is too large at offset 1048576 (maximum 7)",
+            "message rejected",
+            "Verified requested range from \"pub\" for \"key\"",
+        ),
+        (
+            verify.as_slice(),
+            "body",
+            invalid,
+            invalid,
+            "signature verification failed",
+            "Verified requested range with \"pub\"",
+        ),
+    ] {
+        let extract = |start: &str, len: &str, output: &str, success| {
+            let flags = [path, "--offset", start, "--length", len, "-o", output];
+            let result = run(dir, &[command, &flags].concat(), b"", success);
+            assert!(result.stdout.is_empty());
+            if !success {
+                assert!(!dir.join(output).exists());
+            }
+            result
+        };
+        for (start, len, reason) in [("1048584", "0", past_end), ("1048576", "8", too_long)] {
+            let bad = extract(start, len, "out", false);
+            assert_eq!(bad.status.code(), Some(1));
+            assert_eq!(bad.stderr, format!("actual-trash: {reason}\n").as_bytes());
+        }
+        for (start, len, flag) in [
+            ("18446744073709551616", "1", "--offset"),
+            ("0", "18446744073709551616", "--length"),
+        ] {
+            let bad = extract(start, len, "out", false);
+            assert_eq!(bad.status.code(), Some(2));
+            let error = String::from_utf8(bad.stderr).unwrap();
+            assert!(
+                error.contains(flag) && error.contains("18446744073709551616"),
+                "{error}"
+            );
+        }
+        let empty = extract("1048583", "0", "empty", true);
+        assert_eq!(empty.stderr, format!("{verified}\n").as_bytes());
+        assert_eq!(fs::read(dir.join("empty")).unwrap(), b"");
+        fs::remove_file(dir.join("empty")).unwrap();
+
+        // The first three bytes pass before the next segment fails.
+        let mut bytes = fs::read(dir.join(path)).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(dir.join(path), &bytes).unwrap();
+        let count = fs::read_dir(dir).unwrap().count();
+        let bad = extract("1048573", "4", "out", false);
+        assert_eq!(bad.status.code(), Some(1));
+        assert_eq!(bad.stderr, format!("actual-trash: {rejected}\n").as_bytes());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), count);
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(dir.join(path), &bytes).unwrap();
+        let ok = extract("1048573", "4", "out", true);
+        assert_eq!(ok.status.code(), Some(0));
+        assert_eq!(ok.stderr, format!("{verified}\n").as_bytes());
+        assert_eq!(fs::read(dir.join("out")).unwrap(), &body[1048573..1048577]);
+        fs::remove_file(dir.join("out")).unwrap();
+    }
 }
 
 #[test]
