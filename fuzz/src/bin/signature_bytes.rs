@@ -23,7 +23,7 @@ fn target() -> impl Fn(&[u8]) {
         let result = verify(&signers, file, signature);
         match &result {
             Ok(key) => {
-                assert_eq!(signature.len(), FLAT_SIGNATURE_SIZE);
+                assert!(matches!(signature.len(), FLAT_SIGNATURE_SIZE | 4731));
                 if signature == &VALID[2..] {
                     assert!(file.is_empty());
                 }
@@ -38,13 +38,11 @@ fn target() -> impl Fn(&[u8]) {
             }
             Err(error) => panic!("unexpected signature error: {error}"),
         }
-        if let Ok(signature) = <&[u8; FLAT_SIGNATURE_SIZE]>::try_from(signature) {
-            let mut staged = Vec::new();
-            let many = verify_many_with_staging(&signers, file, &[signature], 1, &mut staged);
-            assert_eq!(many.is_ok(), result.is_ok());
-            if many.is_ok() {
-                assert_eq!(staged, file);
-            }
+        let mut staged = Vec::new();
+        let many = verify_many_with_staging(&signers, file, &[signature], 1, &mut staged);
+        assert_eq!(many.is_ok(), result.is_ok());
+        if many.is_ok() {
+            assert_eq!(staged, file);
         }
     }
 }

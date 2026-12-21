@@ -18,8 +18,8 @@ pub enum Error {
     InvalidArgon2Params,
     /// The file size, encrypted message size or output position is out of bounds.
     InvalidLength,
-    /// A detached signature has the wrong length, too few distinct keys
-    /// matched, or the required number of signatures is zero.
+    /// A detached signature or index is invalid, or the supplied signer
+    /// threshold is invalid or unmet.
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,

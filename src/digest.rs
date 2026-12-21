@@ -47,20 +47,22 @@ pub(crate) struct Tree {
     stack: Vec<Hash>,
 }
 
+pub(crate) fn leaves(salt: &Salt, first: u64, bytes: &[u8], hashes: &mut Vec<Hash>) {
+    bytes
+        .par_chunks(SEGMENT_SIZE)
+        .enumerate()
+        .map(|(j, chunk)| leaf(salt, first + j as u64, chunk))
+        .collect_into_vec(hashes);
+}
+
 impl Tree {
     pub(crate) fn update(
         &mut self,
         salt: &Salt,
-        bytes: &[u8],
+        hashes: &[Hash],
         scratch: &mut impl Write,
     ) -> io::Result<()> {
-        let first = self.count;
-        let hashes: Vec<_> = bytes
-            .par_chunks(SEGMENT_SIZE)
-            .enumerate()
-            .map(|(j, chunk)| leaf(salt, first + j as u64, chunk))
-            .collect();
-        for mut hash in hashes {
+        for mut hash in hashes.iter().copied() {
             self.count += 1;
             for _ in 0..self.count.trailing_zeros() {
                 hash = parent(salt, self.stack.pop().unwrap(), hash, scratch)?;
@@ -91,8 +93,11 @@ pub(crate) fn build(
     mut scratch: impl Write,
 ) -> Result<(u64, Hash), Error> {
     let mut tree = Tree::default();
+    let mut hashes = Vec::new();
     let length = batch::batches(batch_size(), file, u64::MAX, |bytes| {
-        tree.update(salt, bytes, &mut scratch)
+        leaves(salt, tree.count, bytes, &mut hashes);
+        tree.update(salt, &hashes, &mut scratch)?;
+        Ok(())
     })?;
     let root = tree.root(salt, &mut scratch)?;
     scratch.flush()?;
@@ -151,7 +156,8 @@ mod tests {
                     leaf(&salt, i as u64, chunk),
                     vector.bytes(&format!("leaf_{i}"))
                 );
-                tree.update(&salt, chunk, &mut io::sink()).unwrap();
+                tree.update(&salt, &[leaf(&salt, i as u64, chunk)], &mut io::sink())
+                    .unwrap();
             }
             assert_eq!(
                 tree.root(&salt, &mut io::sink()).unwrap(),

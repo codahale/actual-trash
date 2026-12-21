@@ -57,7 +57,7 @@ fn target() -> impl Fn(&[u8]) {
                 let (i, chunk) = expected.next().unwrap();
                 assert!(data == chunk);
                 if i + 1 == fail_at {
-                    return Err(io::Error::other("callback failed"));
+                    return Err(io::Error::other("callback failed").into());
                 }
                 Ok(())
             },

@@ -29,7 +29,7 @@ pub(crate) fn batches(
     capacity: usize,
     mut input: impl Read,
     limit: u64,
-    mut process: impl FnMut(&[u8]) -> io::Result<()>,
+    mut process: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let mut buffer = Zeroizing::new(Vec::new());
     let mut total = 0u64;

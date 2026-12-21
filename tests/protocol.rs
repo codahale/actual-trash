@@ -70,35 +70,6 @@ fn signature_threshold_counts_distinct_keys_in_signature_order() {
 }
 
 #[test]
-fn verification_stops_only_when_the_result_is_decided() {
-    struct Signature<'a>(Option<&'a [u8; actual_trash::FLAT_SIGNATURE_SIZE]>);
-
-    impl std::borrow::Borrow<[u8; actual_trash::FLAT_SIGNATURE_SIZE]> for Signature<'_> {
-        fn borrow(&self) -> &[u8; actual_trash::FLAT_SIGNATURE_SIZE] {
-            self.0.expect("unnecessary signature check")
-        }
-    }
-
-    let alice = SecretKey::generate().unwrap();
-    let bob = SecretKey::generate().unwrap();
-    let signers = [alice.public_key(), bob.public_key()];
-    let a = alice.sign(io::empty()).unwrap();
-    let b = bob.sign(io::empty()).unwrap();
-    let signatures = [Signature(Some(&b)), Signature(Some(&a)), Signature(None)];
-    assert_eq!(
-        verify_many(&signers, io::empty(), &signatures, 1).unwrap(),
-        [&signers[1], &signers[0]]
-    );
-
-    let wrong = alice.sign(b"other".as_slice()).unwrap();
-    let signatures = [Signature(Some(&wrong)), Signature(None)];
-    assert!(matches!(
-        verify_many(&signers, io::empty(), &signatures, 2),
-        Err(Error::InvalidSignature)
-    ));
-}
-
-#[test]
 fn multiple_recipients_and_batches() {
     let sender = SecretKey::generate().unwrap();
     let receivers = [

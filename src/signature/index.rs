@@ -107,10 +107,15 @@ mod tests {
     #[test]
     fn rebuild_reference_indexes_and_strip_prefix() {
         let mut scratch = Cursor::new(Vec::new());
+        let signers = [SecretKey::from_seed(&KEYS.bytes("seed"))
+            .unwrap()
+            .public_key()];
         for vector in SIGNATURES {
+            let file = vector.file();
             let flat = vector.bytes("flat");
             let mut indexed = Vec::new();
-            index_signature(&flat, vector.file().as_slice(), &mut scratch, &mut indexed).unwrap();
+            index_signature(&flat, file.as_slice(), &mut scratch, &mut indexed).unwrap();
+            verify(&signers, file.as_slice(), &indexed).unwrap();
             let expected = vector.field("indexed");
             assert_eq!(indexed.len() * 2, expected.len());
             for (i, byte) in indexed.iter().enumerate() {

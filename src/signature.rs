@@ -1,19 +1,17 @@
 //! Detached signatures (§6.3–6.4).
-use std::{
-    borrow::Borrow,
-    collections::HashMap,
-    io::{self, Read, Seek, Write},
-};
+use std::io::{self, Read, Seek, Write};
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
 use crate::{
     Error, PublicKey, SecretKey,
-    digest::{self, Hash, Salt, Tree, batch},
+    digest::{self, Hash, Salt},
 };
 
 mod index;
+mod verify;
 pub use index::{index_signature, strip_index};
+pub use verify::verify_readers;
 
 pub(crate) const ML_DSA_SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
@@ -110,7 +108,7 @@ impl SecretKey {
 /// Check a detached signature and return the first public key in `signers`
 /// that verifies it.
 ///
-/// Supply the original file and the signature from [`SecretKey::sign`].
+/// Supply the original file and either a flat or an indexed signature.
 /// This function reads the file once. To check an encrypted message with
 /// a recipient's secret key, use [`crate::authenticate`].
 ///
@@ -123,10 +121,6 @@ pub fn verify<'a>(
     file: impl Read,
     signature: &[u8],
 ) -> Result<&'a PublicKey, Error> {
-    if signers.is_empty() {
-        return Err(Error::InvalidKey);
-    }
-    let signature: &Flat = signature.try_into().map_err(|_| Error::InvalidSignature)?;
     Ok(verify_many(signers, file, &[signature], 1)?[0])
 }
 
@@ -143,9 +137,9 @@ fn matching_key<'a>(
 /// Check for signatures from at least `threshold` distinct keys in one pass
 /// over the file.
 ///
-/// Supply the fixed-size arrays returned by [`SecretKey::sign`] or references
-/// to them. Each signature counts toward the first key in `signers` that
-/// verifies it. Multiple signatures from one key count only once. Set
+/// Supply flat or indexed signatures in any combination. Each signature
+/// counts toward the first key in `signers` that verifies it.
+/// Multiple signatures from one key count only once. Set
 /// `threshold` to `signatures.len()` to require a different key for every
 /// signature.
 ///
@@ -159,7 +153,7 @@ fn matching_key<'a>(
 pub fn verify_many<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
-    signatures: &[impl Borrow<[u8; FLAT_SIGNATURE_SIZE]>],
+    signatures: &[impl AsRef<[u8]>],
     threshold: usize,
 ) -> Result<Vec<&'a PublicKey>, Error> {
     verify_many_with_staging(signers, file, signatures, threshold, io::sink())
@@ -178,52 +172,12 @@ pub fn verify_many<'a>(
 pub fn verify_many_with_staging<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
-    signatures: &[impl Borrow<[u8; FLAT_SIGNATURE_SIZE]>],
+    signatures: &[impl AsRef<[u8]>],
     threshold: usize,
-    mut staging: impl Write,
+    staging: impl Write,
 ) -> Result<Vec<&'a PublicKey>, Error> {
-    if signers.is_empty() {
-        return Err(Error::InvalidKey);
-    }
-    if threshold == 0 || threshold > signatures.len() || threshold > signers.len() {
-        return Err(Error::InvalidSignature);
-    }
-    let mut trees = HashMap::<Salt, Tree>::new();
-    let length = batch::batches(digest::batch_size(), file, u64::MAX, |bytes| {
-        if trees.is_empty() {
-            for signature in signatures {
-                trees.entry(*split(signature.borrow()).0).or_default();
-            }
-        }
-        for (salt, tree) in &mut trees {
-            tree.update(salt, bytes, &mut io::sink())?;
-        }
-        staging.write_all(bytes)
-    })?;
-    let mut matches = Vec::new();
-    let mut remaining = signatures.iter();
-    while let Some(signature) = remaining.next() {
-        let (salt, sig) = split(signature.borrow());
-        let root = match trees.get(salt) {
-            Some(tree) => tree.root(salt, &mut io::sink())?,
-            None => digest::empty(salt),
-        };
-        let message = transcript(salt, length, root);
-        if let Some(pk) = matching_key(signers, &message, sig)
-            && !matches.contains(&pk)
-        {
-            matches.push(pk);
-            // Return all matches, even beyond the threshold.
-            if matches.len() == signers.len() {
-                break;
-            }
-        }
-        if matches.len() + remaining.len() < threshold {
-            return Err(Error::InvalidSignature);
-        }
-    }
-    staging.flush()?;
-    Ok(matches)
+    let mut readers: Vec<_> = signatures.iter().map(AsRef::as_ref).collect();
+    verify_readers(signers, file, &mut readers, threshold, staging)
 }
 
 #[cfg(test)]
