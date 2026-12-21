@@ -982,6 +982,35 @@ fn rejects_stdin_conflicts_before_reading() {
 }
 
 #[test]
+#[cfg(any(unix, windows))]
+fn write_only_stdin_does_not_sign_an_empty_file() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let result = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
+        .current_dir(dir)
+        .args(["sign", "-i", "key", "--passphrase-file", "pw"])
+        .stdin(fs::File::create(dir.join("write-only")).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn read_only_stdout_fails_the_command() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let result = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
+        .current_dir(dir)
+        .args(["public-key", "-i", "key", "--passphrase-file", "pw"])
+        .stdout(fs::File::open(dir.join("pub")).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+}
+
+#[test]
 fn closed_stderr_does_not_change_the_exit_status() {
     let tmp = keypair_dir();
     let dir = tmp.path();

@@ -255,7 +255,7 @@ impl Output {
         f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
     ) -> Result<T> {
         if self.output == Path::new("-") {
-            let mut out = io::stdout().lock();
+            let mut out = open_stdout()?;
             let result = f(&mut out)?;
             out.flush()?;
             Ok(result)
@@ -360,16 +360,20 @@ impl Signer {
 }
 
 fn open_input(path: &Path) -> Result<Box<dyn Read + '_>> {
-    if path == Path::new("-") {
-        Ok(Box::new(io::stdin().lock()))
-    } else {
-        Ok(Box::new(WithPath(path, open_file(path)?)))
+    #[cfg(windows)]
+    if path == Path::new("-") && winapi_util::console::mode(io::stdin()).is_ok() {
+        return Ok(Box::new(io::stdin().lock()));
     }
+    #[cfg(not(any(unix, windows)))]
+    if path == Path::new("-") {
+        return Ok(Box::new(io::stdin().lock()));
+    }
+    Ok(Box::new(open_input_file(path, false)?))
 }
 
-fn open_message_input(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
+fn open_input_file(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
     let mut file = if path == Path::new("-") {
-        stdin_file().map_err(|e| file_error(path, e))?
+        duplicate(io::stdin()).map_err(|e| file_error(path, e))?
     } else {
         open_file(path)?
     };
@@ -468,23 +472,33 @@ fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<Secre
         .collect()
 }
 
-// Duplicating stdin preserves the offset set by the caller, unlike reopening it.
-fn stdin_file() -> io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd;
-        io::stdin().as_fd().try_clone_to_owned().map(File::from)
-    }
+// File reports bad descriptors that stdio treats as EOF or successful writes.
+// Duplicating a stream also preserves its offset. Keep Rust's UTF-16 handling
+// for Windows consoles.
+#[cfg(unix)]
+fn duplicate(stream: impl std::os::fd::AsFd) -> io::Result<File> {
+    stream.as_fd().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(windows)]
+fn duplicate(stream: impl std::os::windows::io::AsHandle) -> io::Result<File> {
+    stream.as_handle().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn duplicate(_: io::Stdin) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn open_stdout() -> io::Result<Box<dyn Write>> {
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsHandle;
-        io::stdin().as_handle().try_clone_to_owned().map(File::from)
+    if winapi_util::console::mode(io::stdout()).is_ok() {
+        return Ok(Box::new(io::stdout().lock()));
     }
+    #[cfg(any(unix, windows))]
+    return Ok(Box::new(duplicate(io::stdout())?));
     #[cfg(not(any(unix, windows)))]
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "reading part of an encrypted file requires a seekable input file",
-    ))
+    Ok(Box::new(io::stdout().lock()))
 }
 
 /// Print a message, ignoring failure. The exit status reports the outcome.
@@ -581,7 +595,7 @@ impl DecryptArgs {
             out.check()?;
         }
         let range = self.offset.is_some() || self.length.is_some();
-        let file = open_message_input(&self.input, range)?;
+        let file = open_input_file(&self.input, range)?;
         let senders = read_public_keys(&self.sender)?;
         let identities = unlock_identities(&self.identity, &self.password)?;
         let (matched, original_size) = match output {
