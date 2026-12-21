@@ -4,6 +4,8 @@ use actual_trash::{
     Error, Passphrase, PublicKey, SecretKey, authenticate, authenticate_frame, decrypt,
     decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many,
 };
+// cargo bolero instruments all integration binaries, even those without properties.
+use bolero as _;
 
 #[path = "support/scheduled.rs"]
 mod scheduled;

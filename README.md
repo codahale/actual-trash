@@ -404,6 +404,31 @@ have separate prerequisites.
 - `cargo xtask vectors` independently reproduces the [reference vectors](vectors/README.md)
   with Python and OpenSSL.
 
+### Longer Bolero runs
+
+Run a short trial on Linux or macOS with the same CLI and engine as the
+Weekly Bolero workflow. The local install leaves your global CLI unchanged.
+
+```sh
+cargo +stable install cargo-bolero --version '=0.13.5' --locked \
+  --no-default-features --features libfuzzer --root target/weekly-cli
+trial=$(mktemp -d "$PWD/target/bolero.XXXXXX")
+PATH="$PWD/target/weekly-cli/bin:$PATH" \
+  python3 .github/weekly-bolero.py "$trial" --seconds 3
+```
+
+The default budget is 120 seconds per target, including corpus replay.
+The runner checks that discovery includes every name in
+`.github/bolero-targets.txt` and runs all discovered targets. Update the list
+when adding, renaming or removing properties. Each target must execute at
+least one input after replay.
+
+The `report/` directory contains the target list, results, logs and failure
+inputs. GitHub Actions restores up to 256 inputs per target from the last
+successful default branch run. To keep a regression after review, copy its
+input into `__fuzz__/<target>/corpus/` next to the Rust source containing the
+property, replacing `::` with `__`. Verify replay with `cargo xtask properties`.
+
 ### Measuring performance
 
 `cargo xtask bench` reports how long the first call

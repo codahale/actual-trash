@@ -1,0 +1,90 @@
+name: Weekly Bolero
+
+on:
+  workflow_dispatch:
+  # Enable after validating the manual run on main.
+  # schedule:
+  #   - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  properties:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOLERO_VERSION: 0.13.5
+      CORPUS: bolero-corpus-v1
+    steps:
+      - name: Reserve ten minutes for reporting
+        run: |
+          echo "BOLERO_DEADLINE=$(( $(date +%s) + 80 * 60 ))" >> "$GITHUB_ENV"
+          echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/weekly-bolero/report"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install and verify cargo-bolero
+        timeout-minutes: 10
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-bolero --locked --version "=$BOLERO_VERSION" \
+            --no-default-features --features libfuzzer
+          rustc +stable --version | tee "$WORK/report/versions.log"
+          cargo +stable bolero --version | tee -a "$WORK/report/versions.log"
+          grep -Fx "cargo-bolero $BOLERO_VERSION" "$WORK/report/versions.log"
+
+      - name: Restore the last successful corpus from the default branch
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          previous=$(gh run list --workflow weekly-bolero.yml --branch "$DEFAULT_BRANCH" \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -z "$previous" ]]; then
+            echo "No previous successful run"
+            exit 0
+          fi
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" \
+            --jq '.artifacts[] | select(.expired == false) | .name')
+          if grep -Fxq "$CORPUS" <<< "$names"; then
+            gh run download "$previous" --name "$CORPUS" --dir "$WORK/corpus"
+          else
+            echo "::warning::No current $CORPUS artifact in run $previous"
+          fi
+
+      - name: Check all Bolero targets
+        run: python3 .github/weekly-bolero.py "$WORK" 2>&1 | tee "$WORK/report/runner.log"
+
+      - name: Summarize results
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -f "$WORK/report/summary.md" ]]; then
+            cat "$WORK/report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload targets, logs and failure inputs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bolero-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-bolero/report
+          if-no-files-found: error
+          retention-days: 21
+
+      - name: Save successful corpus for the next run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.CORPUS }}
+          path: ${{ runner.temp }}/weekly-bolero/snapshot
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 21
