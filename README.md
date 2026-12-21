@@ -384,8 +384,15 @@ cargo xtask test --release
 cargo xtask properties
 ```
 
-`test` runs the workspace tests. Use `properties` to run just the proptest
-suite (64 generated cases per property).
+`test` runs the workspace tests. Use `properties` to run just the property
+suite. Bolero generates 64 cases per property by default. To replay a
+failure without generating additional cases, substitute the reported
+seed and test name below.
+
+```sh
+BOLERO_RANDOM_SEED=123 BOLERO_RANDOM_ITERATIONS=0 \
+  cargo test --locked --test properties public_key_encoding_is_canonical
+```
 
 `cargo xtask ci` checks formatting, runs Clippy, then runs the workspace
 tests with one Rayon worker in debug mode and four in release mode.
