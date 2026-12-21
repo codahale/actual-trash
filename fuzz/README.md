@@ -27,6 +27,12 @@ exercise its read/seek/I/O operation stream.
 `decrypt` accepts 17-byte `frm` scripts that vary the externally declared frame
 length and the caller's acceptable receiver and sender lists, with a following
 frame marker to detect accidental over-read.
+`indexed_signatures` accepts five-byte controls for whole-file, stream and range
+verification and index construction. Its setup loads independent three- and
+five-leaf indexes and creates a seven-leaf index to cover internal right
+subtrees. AFL can vary tree paths, signer thresholds, range bounds and late
+failures without storing multi-megabyte inputs in the corpus.
+`signature_bytes` still accepts raw signature and file bytes.
 On macOS, `AFL_FUZZER_LOOPCOUNT=1` gave stable calibration for these targets
 when persistent execution reported variable instrumentation.
 If AFL refuses to start because macOS forwards crashes to a system reporter,

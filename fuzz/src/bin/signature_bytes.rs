@@ -25,7 +25,9 @@ fn target() -> impl Fn(&[u8]) {
         let result = verify(&signers, file, signature);
         match &result {
             Ok(key) => {
-                assert!(matches!(signature.len(), FLAT_SIGNATURE_SIZE | 4731));
+                let leaves = file.len().div_ceil(1 << 20);
+                let indexed_len = 4731 + 128 * leaves.saturating_sub(1);
+                assert!(signature.len() == FLAT_SIGNATURE_SIZE || signature.len() == indexed_len);
                 if known_empty {
                     assert!(file.is_empty());
                 }
@@ -56,12 +58,48 @@ fn main() {
 #[test]
 fn accepts_fresh_signatures() {
     let key = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
+    let signers = [key.public_key()];
     let check = target();
     for file in [b"".as_slice(), b"contents"] {
-        let mut input = (FLAT_SIGNATURE_SIZE as u16).to_le_bytes().to_vec();
-        input.extend_from_slice(&key.sign(file).unwrap());
-        input.extend_from_slice(file);
-        check(&input);
+        let flat = key.sign(file).unwrap();
+        let mut indexed = Vec::new();
+        key.sign_indexed(file, std::io::Cursor::new(Vec::new()), &mut indexed)
+            .unwrap();
+        for signature in [flat.as_slice(), indexed.as_slice()] {
+            assert!(std::ptr::eq(
+                verify(&signers, file, signature).unwrap(),
+                &signers[0]
+            ));
+            let mut changed = signature.to_vec();
+            changed[32] ^= 1;
+            assert!(matches!(
+                verify(&signers, file, &changed),
+                Err(Error::InvalidSignature)
+            ));
+            if signature.len() > FLAT_SIGNATURE_SIZE {
+                changed.copy_from_slice(signature);
+                changed[FLAT_SIGNATURE_SIZE] ^= 1;
+                assert!(matches!(
+                    verify(&signers, file, &changed),
+                    Err(Error::InvalidSignature)
+                ));
+            }
+            let mut staged = Vec::new();
+            verify_many_with_staging(&signers, file, &[signature], 1, &mut staged).unwrap();
+            assert_eq!(staged, file);
+            let mut input = (signature.len() as u16).to_le_bytes().to_vec();
+            input.extend_from_slice(signature);
+            input.extend_from_slice(file);
+            check(&input);
+            if !file.is_empty() {
+                input.push(0);
+                check(&input);
+                assert!(matches!(
+                    verify(&signers, &input[2 + signature.len()..], signature),
+                    Err(Error::InvalidSignature)
+                ));
+            }
+        }
     }
 }
 
