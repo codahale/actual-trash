@@ -162,6 +162,25 @@ mod tests {
     }
 
     #[test]
+    fn staged_batch_reservation() {
+        let capacity = 8 * SEGMENT_SIZE;
+        let probe = SEGMENT_SIZE + 1;
+        let two = 2 * SEGMENT_SIZE;
+        for (n, expected) in [
+            (probe, two),
+            (two, two),
+            (two + 1, capacity),
+            (capacity, capacity),
+        ] {
+            let mut input = io::repeat(1).take((n - probe) as u64);
+            let mut buffer = vec![1; probe];
+            batch::fill_batch(&mut input, &mut buffer, capacity).unwrap();
+            assert_eq!(buffer.len(), n);
+            assert_eq!(buffer.capacity(), expected);
+        }
+    }
+
+    #[test]
     fn digest_vectors() {
         for vector in SIGNATURES {
             let file = vector.file();

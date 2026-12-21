@@ -1,8 +1,46 @@
-use std::io::Read;
+use std::io::{self, Read};
 
 use zeroize::Zeroizing;
 
 use crate::{Error, SEGMENT_SIZE};
+
+pub(crate) fn next_byte(input: &mut impl Read) -> io::Result<Option<u8>> {
+    let mut buf = [0];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(buf[0])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub(super) fn fill_batch(
+    input: &mut impl Read,
+    buffer: &mut Vec<u8>,
+    capacity: usize,
+) -> io::Result<()> {
+    // Fill two leaves before reserving a whole batch. Further growth steps
+    // would repeatedly copy the first batch on large inputs.
+    if capacity > 2 * SEGMENT_SIZE && buffer.capacity() < capacity {
+        let remaining = 2 * SEGMENT_SIZE - buffer.len();
+        buffer.reserve_exact(remaining);
+        if input.take(remaining as u64).read_to_end(buffer)? < remaining {
+            return Ok(());
+        }
+        let Some(byte) = next_byte(input)? else {
+            return Ok(());
+        };
+        buffer.reserve_exact(capacity - buffer.len());
+        buffer.push(byte);
+    } else {
+        buffer.reserve_exact(capacity - buffer.len());
+    }
+    let remaining = capacity - buffer.len();
+    input.take(remaining as u64).read_to_end(buffer)?;
+    Ok(())
+}
 
 pub(crate) fn batches(
     capacity: impl FnOnce() -> usize,
@@ -42,13 +80,8 @@ pub(crate) fn batches(
         buffer.drain(..SEGMENT_SIZE);
     }
     probe?;
-    let remaining = capacity - buffer.len();
-    buffer.reserve_exact(remaining);
     loop {
-        input
-            .by_ref()
-            .take((capacity - buffer.len()) as u64)
-            .read_to_end(&mut buffer)?;
+        fill_batch(&mut input, &mut buffer, capacity)?;
         let n = buffer.len();
         if n == 0 {
             break;

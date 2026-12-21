@@ -14,20 +14,11 @@ use super::{
 };
 use crate::{
     Error, PublicKey, SEGMENT_SIZE,
-    digest::{self, Hash, Salt, Tree, batch},
+    digest::{
+        self, Hash, Salt, Tree,
+        batch::{self, next_byte},
+    },
 };
-
-fn next_byte(input: &mut impl Read) -> io::Result<Option<u8>> {
-    let mut buf = [0];
-    loop {
-        match input.read(&mut buf) {
-            Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(buf[0])),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
 
 struct Index<'a, R> {
     key: &'a PublicKey,
