@@ -196,13 +196,14 @@ fn generated_keys_and_multiple_recipients_round_trip_through_files() {
         "message",
     ];
     assert!(enc.stdout.is_empty());
-    let recovered = run(dir, &decrypt, b"", true);
+    let stdout = [decrypt.as_slice(), &["-o", "-"]].concat();
+    let recovered = run(dir, &stdout, b"", true);
     assert_eq!(recovered.stdout, body);
     assert_eq!(
         recovered.stderr,
         b"Verified message from \"alice.pub\" for \"bob\"\n"
     );
-    let quiet = run(dir, &[decrypt.as_slice(), &["-q"]].concat(), b"", true);
+    let quiet = run(dir, &[stdout.as_slice(), &["-q"]].concat(), b"", true);
     assert!(quiet.stderr.is_empty());
     assert_eq!(quiet.stdout, body);
     let mut file_args = decrypt.to_vec();
@@ -213,6 +214,18 @@ fn generated_keys_and_multiple_recipients_round_trip_through_files() {
     let exists = run(dir, &file_args, b"", false);
     assert!(String::from_utf8_lossy(&exists.stderr).contains("\"out\""));
     assert_eq!(fs::read(dir.join("out")).unwrap(), b"keep");
+}
+
+#[test]
+fn decrypt_requires_explicit_output_before_opening_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    for flags in [[].as_slice(), &["--offset", "0"], &["--length", "1"]] {
+        let args = [DECRYPT.as_slice(), flags].concat();
+        let result = run(tmp.path(), &args, b"", false);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--output <FILE>"));
+    }
 }
 
 #[test]
@@ -230,12 +243,12 @@ fn check_reports_authenticated_size_without_writing_output() {
         checked.stderr,
         b"Verified message from \"pub\" for \"key\"\nOriginal file size: 11 bytes\n"
     );
-    run(
-        dir,
-        &[check.as_slice(), &["-o", "out"]].concat(),
-        b"",
-        false,
-    );
+    for path in ["out", "-"] {
+        let args = [check.as_slice(), &["-o", path]].concat();
+        let rejected = run(dir, &args, b"", false);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
+    }
     assert!(!dir.join("out").exists());
 }
 
@@ -249,8 +262,8 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
     *invalid.last_mut().unwrap() ^= 1;
     fs::write(dir.join("message"), invalid).unwrap();
     for flags in [
-        [].as_slice(),
-        &["--quiet"],
+        ["-o", "-"].as_slice(),
+        &["--quiet", "-o", "-"],
         &["--check"],
         &["--check", "--quiet"],
         &["-o", "rejected"],
@@ -276,7 +289,7 @@ fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     let files = fs::read_dir(dir).unwrap().count();
 
     for (flags, expected) in [
-        (&[][..], &body[..segment]),
+        (&["-o", "-"][..], &body[..segment]),
         (&["--check"][..], &[][..]),
         (&["-o", "rejected"][..], &[][..]),
     ] {
@@ -566,7 +579,12 @@ fn encrypt_to_self_alone_and_with_other_recipients() {
     let shared = [to_self.as_slice(), &["-r", "bob.pub"]].concat();
     for (args, path) in [(&to_self, "self"), (&shared, "shared")] {
         run(dir, &[args.as_slice(), &["-o", path]].concat(), body, true);
-        let plain = run(dir, &[DECRYPT.as_slice(), &[path]].concat(), b"", true);
+        let plain = run(
+            dir,
+            &[DECRYPT.as_slice(), &[path, "-o", "-"]].concat(),
+            b"",
+            true,
+        );
         assert_eq!(plain.stdout, body);
     }
     let sender = actual_trash::PublicKey::decode(&fs::read(dir.join("pub")).unwrap()).unwrap();
@@ -634,7 +652,7 @@ fn all_secret_key_files_are_read_before_the_passphrase() {
         ["public-key"].as_slice(),
         &["sign"],
         &["encrypt", "-r", "pub", "-o", "message"],
-        &["decrypt", "-s", "pub", "-i", "key", "msg"],
+        &["decrypt", "-s", "pub", "-i", "key", "-o", "-", "msg"],
     ] {
         let args = [
             args,
@@ -722,7 +740,7 @@ fn range_decryption_rejects_piped_input_before_opening_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let result = run(
         tmp.path(),
-        &[DECRYPT.as_slice(), &["--offset", "0"]].concat(),
+        &[DECRYPT.as_slice(), &["--offset", "0", "-o", "-"]].concat(),
         b"",
         false,
     );
@@ -739,8 +757,14 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
     encrypt(dir, body);
     let mut msg = fs::read(dir.join("message")).unwrap();
     let args = [DECRYPT.as_slice(), &["message"]].concat();
-    let extract =
-        |flags: &[&str], success| run(dir, &[args.as_slice(), flags].concat(), b"", success);
+    let extract = |flags: &[&str], success| {
+        run(
+            dir,
+            &[args.as_slice(), &["-o", "-"], flags].concat(),
+            b"",
+            success,
+        )
+    };
     let part = extract(&["--offset", "3", "--length", "2"], true);
     assert_eq!(part.stdout, b"34");
     assert_eq!(
@@ -772,11 +796,18 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
         );
     }
     for flags in [["--check", "--length", "1"], ["--check", "--offset", "0"]] {
-        assert!(extract(&flags, false).stdout.is_empty());
+        let rejected = run(dir, &[args.as_slice(), &flags].concat(), b"", false);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
     }
     *msg.last_mut().unwrap() ^= 1;
     fs::write(dir.join("message"), &msg).unwrap();
-    let rejected = extract(&["--offset", "5", "-o", "out"], false);
+    let rejected = run(
+        dir,
+        &[args.as_slice(), &["--offset", "5", "-o", "out"]].concat(),
+        b"",
+        false,
+    );
     assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
     assert!(!dir.join("out").exists());
 }
@@ -797,7 +828,7 @@ fn decrypted_ranges_match_plaintext_slices() {
             let count = length.to_string();
             let args = [
                 DECRYPT.as_slice(),
-                &["message", "--offset", &start, "--length", &count],
+                &["message", "--offset", &start, "--length", &count, "-o", "-"],
             ]
             .concat();
             let result = run(dir, &args, b"", expected.is_some());
@@ -836,7 +867,12 @@ fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
     let body = vec![7; 9 << 20];
     encrypt(dir, &body);
     let message = fs::read(dir.join("message")).unwrap();
-    let dec = run(dir, &DECRYPT, &message, true);
+    let dec = run(
+        dir,
+        &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
+        &message,
+        true,
+    );
     let check = run(
         dir,
         &[DECRYPT.as_slice(), &["--check"]].concat(),
@@ -864,6 +900,7 @@ fn redirected_file_preserves_the_starting_offset() {
     let result = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
         .current_dir(dir)
         .args(DECRYPT)
+        .args(["-o", "-"])
         .env("TMPDIR", dir.join("missing"))
         .env("TMP", dir.join("missing"))
         .stdin(file)
@@ -898,8 +935,8 @@ fn rejects_stdin_conflicts_before_reading() {
             "-o",
             "message",
         ],
-        &["decrypt", "-i", "-", "-s", "pub"],
-        &["decrypt", "-i", "key", "-s", "-", "-"],
+        &["decrypt", "-i", "-", "-s", "pub", "-o", "-"],
+        &["decrypt", "-i", "key", "-s", "-", "-o", "-", "-"],
         &["sign", "-i", "key", "--passphrase-file", "-"],
         &["verify", "-s", "pub", "-S", "-"],
         &["verify", "-s", "pub", "-S", "-", "-S", "-", "body"],

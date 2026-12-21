@@ -155,8 +155,9 @@ actual-trash encrypt -i alice.key -r bob.pub --to-self -o shared.at note.txt
 Bob needs his own secret key and a trusted copy of Alice's public key for
 both commands. Use `--check` to verify the entire message and report the
 matching key files and original file size without extracting the contents.
-To save the file, use `-o`. Decryption also verifies the message, so there's
-no need to run `--check` first.
+To decrypt, use `-o FILE` to save the file or `-o -` to stream it to stdout.
+Decryption also verifies the message, so there's no need to run `--check`
+first.
 
 ```sh
 actual-trash decrypt --check -i bob.key -s alice.pub note.at
@@ -173,7 +174,7 @@ Use `--offset` to skip bytes from the start of the original file and
 `--length` to limit how many bytes to extract. This prints `Bob`.
 
 ```sh
-actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 note.at
+actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 -o - note.at
 ```
 
 The encrypted input must support seeking, so a pipe won't work here.
@@ -211,9 +212,11 @@ the named file only on success and never overwrites an existing file.
 
 - `encrypt` accepts piped input and requires `-o FILE` because it needs
   seekable output to finish the signature and tree.
+- `decrypt` requires `-o FILE` or `-o -`, including for range reads.
+  With `--check`, omit `-o`.
 - `verify` requires a filename to save a copy. Omit `-o` to check without
   saving.
-- Other commands write to stdout by default (`-o -`).
+- `keygen`, `public-key` and `sign` write to stdout by default (`-o -`).
 
 When decrypting to stdout, the CLI writes each chunk after verifying it.
 A later check can still fail, even after the last byte of the original
@@ -432,7 +435,7 @@ command in the pipeline fails, since extraction starts before verification finis
 ```sh
 set -o pipefail
 mkdir received &&
-    actual-trash decrypt -i bob.key -s alice.pub dist.at | tar -xf - -C received
+    actual-trash decrypt -i bob.key -s alice.pub -o - dist.at | tar -xf - -C received
 ```
 
 ### Sign a directory manifest

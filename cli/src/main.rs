@@ -101,6 +101,7 @@ enum Command {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("action").required(true).args(["check", "output"])))]
 struct DecryptArgs {
     /// Your secret key file. Repeat to try more keys.
     #[arg(short, long, required = true, value_name = "FILE")]
@@ -114,7 +115,7 @@ struct DecryptArgs {
     /// Verify the whole message without extracting the file.
     ///
     /// Report the matching key paths and the original file size on stderr.
-    #[arg(long, conflicts_with_all = ["output", "offset", "length"])]
+    #[arg(long, conflicts_with_all = ["offset", "length"])]
     check: bool,
     /// Skip this many bytes from the start of the original file (default 0).
     #[arg(long, value_name = "BYTES")]
@@ -124,8 +125,11 @@ struct DecryptArgs {
     length: Option<u64>,
     #[command(flatten)]
     password: Password,
-    #[command(flatten)]
-    output: Output,
+    /// Write to a new file or use -o - to stream to stdout. Required unless using --check.
+    ///
+    /// Each chunk is verified before reaching stdout. A later check can still fail.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
     /// Encrypted file or - for stdin.
     ///
     /// Using --offset or --length requires seekable input. Only the chunks
@@ -565,23 +569,29 @@ impl DecryptArgs {
                 .chain(&self.password.passphrase_file)
                 .chain([&self.input]),
         )?;
-        self.output.check()?;
+        let output = self.output.map(|output| Output { output });
+        if let Some(out) = &output {
+            out.check()?;
+        }
         let range = self.offset.is_some() || self.length.is_some();
         let file = open_message_input(&self.input, range)?;
         let senders = read_public_keys(&self.sender)?;
         let identities = unlock_identities(&self.identity, &self.password)?;
-        let (matched, original_size) = if self.check {
-            let result = actual_trash::authenticate(&identities, &senders, file)?;
-            (result.identities, Some(result.payload_len))
-        } else if range {
-            let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
-            self.copy_range(reader)?;
-            (matched, None)
-        } else {
-            let matched = self
-                .output
-                .write(|out| actual_trash::decrypt(&identities, &senders, file, out))?;
-            (matched, None)
+        let (matched, original_size) = match output {
+            None => {
+                let result = actual_trash::authenticate(&identities, &senders, file)?;
+                (result.identities, Some(result.payload_len))
+            }
+            Some(output) if range => {
+                let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
+                Self::copy_range(reader, self.offset.unwrap_or(0), self.length, output)?;
+                (matched, None)
+            }
+            Some(output) => {
+                let matched =
+                    output.write(|out| actual_trash::decrypt(&identities, &senders, file, out))?;
+                (matched, None)
+            }
         };
         if self.quiet {
             return Ok(());
@@ -601,13 +611,17 @@ impl DecryptArgs {
         Ok(())
     }
 
-    fn copy_range(&self, mut reader: actual_trash::DecryptReader<impl Read + Seek>) -> Result<()> {
-        let offset = self.offset.unwrap_or(0);
+    fn copy_range(
+        mut reader: actual_trash::DecryptReader<impl Read + Seek>,
+        offset: u64,
+        length: Option<u64>,
+        output: Output,
+    ) -> Result<()> {
         let file_size = reader.payload_len();
         let remaining = file_size.checked_sub(offset).ok_or_else(|| {
             format!("--offset {offset} is past the end of the original file (maximum {file_size})")
         })?;
-        let length = self.length.unwrap_or(remaining);
+        let length = length.unwrap_or(remaining);
         if length > remaining {
             return Err(format!(
                 "--length {length} is too large at offset {offset} (maximum {remaining})"
@@ -615,7 +629,7 @@ impl DecryptArgs {
             .into());
         }
         reader.seek(SeekFrom::Start(offset))?;
-        self.output.write(|out| {
+        output.write(|out| {
             let mut range = reader.take(length);
             loop {
                 let bytes = match range.fill_buf() {
