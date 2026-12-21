@@ -370,6 +370,41 @@ fn range_offsets_are_relative_to_the_current_positions() {
 }
 
 #[test]
+fn range_paths_seek_only_to_roots_and_right_subtrees() {
+    struct Tracked(Cursor<Vec<u8>>, Vec<u64>);
+    impl Read for Tracked {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.0.read(bytes)
+        }
+    }
+    impl Seek for Tracked {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if let SeekFrom::Start(offset) = pos {
+                self.1.push(offset);
+            }
+            self.0.seek(pos)
+        }
+    }
+
+    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let file = vec![17; 3 * S + 1];
+    let mut index = Tracked(Cursor::new(indexed(&key, &file)), Vec::new());
+    verify_range(
+        &[key.public_key()],
+        Cursor::new(file),
+        std::slice::from_mut(&mut index),
+        1,
+        0,
+        None,
+        io::sink(),
+    )
+    .unwrap();
+    let root = 4731;
+    let right = root + 2 * 128;
+    assert_eq!(index.1, [root, root, root, right, root, right]);
+}
+
+#[test]
 fn a_range_rechecks_the_original_root_after_an_index_changes() {
     struct Changed(Cursor<Vec<u8>>);
     impl Seek for Changed {

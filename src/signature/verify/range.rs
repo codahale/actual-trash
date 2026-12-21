@@ -110,11 +110,14 @@ impl<R: Read + Seek> Index<'_, R> {
     fn path(&mut self, mut i: u64, actual: Hash) -> Result<(), Error> {
         let (mut leaves, mut expected) = self.pending[0];
         let mut pos = self.outboard;
-        while leaves > 1 {
+        if leaves > 1 {
             self.input.seek(SeekFrom::Start(pos))?;
+        }
+        while leaves > 1 {
             let [left, right] = self.children(expected)?;
             let k = left_count(leaves);
             if i < k {
+                // In preorder the left subtree immediately follows its parent.
                 expected = left;
                 leaves = k;
                 pos += NODE_SIZE;
@@ -122,7 +125,10 @@ impl<R: Read + Seek> Index<'_, R> {
                 expected = right;
                 leaves -= k;
                 i -= k;
-                pos += k * NODE_SIZE;
+                if leaves > 1 {
+                    pos += k * NODE_SIZE;
+                    self.input.seek(SeekFrom::Start(pos))?;
+                }
             }
         }
         if expected != actual {
