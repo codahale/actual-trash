@@ -64,8 +64,8 @@ fn write_node(
 pub(crate) fn write(
     input: impl Read,
     output: &mut (impl Write + Seek),
-    dem: &Dem,
-) -> Result<(u64, Hash), Error> {
+    dem: Dem,
+) -> Result<Tree, Error> {
     let base = output.stream_position()?;
     let mut input = input.take(MAX_PAYLOAD_LEN + 1);
     let mut leaves = vec![(Zeroizing::new(Vec::with_capacity(SEGMENT_SIZE)), [0; 64])];
@@ -137,7 +137,7 @@ pub(crate) fn write(
             root = *hash;
             for height in 1..=(i + 1).trailing_zeros() {
                 let node = Node::ancestor(i, height);
-                root = write_node(output, base, dem, node, stack.pop().unwrap(), root)?;
+                root = write_node(output, base, &dem, node, stack.pop().unwrap(), root)?;
             }
         }
     }
@@ -154,12 +154,12 @@ pub(crate) fn write(
             } else {
                 (root, [0; 64])
             };
-            root = write_node(output, base, dem, node, left, right)?;
+            root = write_node(output, base, &dem, node, left, right)?;
         }
         debug_assert!(stack.is_empty());
         seek(output, base, body.len())?;
     }
-    Ok((length, root))
+    Ok(Tree { body, dem, root })
 }
 
 /// The caller authenticates the root and lengths before traversal.
@@ -391,13 +391,12 @@ mod tests {
         }
 
         let mut output = Output(u64::MAX - leaf_offset(0));
-        let dem = Dem::new(&[0; 32]);
         assert!(matches!(
-            write(&[1][..], &mut output, &dem),
+            write(&[1][..], &mut output, Dem::new(&[0; 32])),
             Err(Error::InvalidLength)
         ));
         let mut output = Output(u64::MAX - leaf_offset(0) - 1);
-        write(&[1][..], &mut output, &dem).unwrap();
+        write(&[1][..], &mut output, Dem::new(&[0; 32])).unwrap();
         assert_eq!(output.0, u64::MAX);
     }
 
@@ -410,24 +409,22 @@ mod tests {
             let mut message = Cursor::new(vec![0; base as usize]);
             message.set_position(base);
             let (first, rest) = plain.split_at(plain.len().min(13));
-            let (length, root) = write(first.chain(rest), &mut message, &dem).unwrap();
-            assert_eq!(length, plain.len() as u64);
-            assert_eq!(root, v.bytes("root"));
-            let body = Body::new(length).unwrap();
-            let end = base + body.len();
+            let tree = write(first.chain(rest), &mut message, dem).unwrap();
+            assert_eq!(tree.body.plaintext_len(), plain.len() as u64);
+            assert_eq!(tree.root, v.bytes("root"));
+            let end = base + tree.body.len();
             assert_eq!(message.position(), end);
             let padding = u64::from_be_bytes(v.bytes("padding_length"));
-            write_padding(&mut message, &dem, padding).unwrap();
+            write_padding(&mut message, &tree.dem, padding).unwrap();
             assert_eq!(
                 message.position(),
                 u64::from_be_bytes(v.bytes_at("metadata", 0))
             );
             let data = &message.get_ref()[base as usize..];
-            let (ciphertext, suffix) = data.split_at(body.len() as usize);
+            let (ciphertext, suffix) = data.split_at(tree.body.len() as usize);
             assert_eq!(Sha512::digest(ciphertext), v.bytes("ciphertext_sha512"));
             assert_eq!(Sha512::digest(suffix), v.bytes("padding_sha512"));
 
-            let tree = Tree { body, dem, root };
             // The opener has already consumed and retained the root node.
             let (retained, rest) = data.split_at(ciphertext.len().min(NODE_SIZE));
             let mut input = retained.chain(rest);
@@ -453,12 +450,7 @@ mod tests {
         let dem = Dem::new(&[1; 32]);
         let plain = contents(2 * SEGMENT_SIZE + 1);
         let mut message = Cursor::new(Vec::new());
-        let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
-        let tree = Tree {
-            body: Body::new(length).unwrap(),
-            dem,
-            root,
-        };
+        let tree = write(plain.as_slice(), &mut message, dem).unwrap();
         let mut output = Vec::new();
         tree.verify(&mut message.get_ref().as_slice(), Some(&mut output))
             .unwrap();
@@ -490,12 +482,7 @@ mod tests {
         let dem = Dem::new(&[4; 32]);
         let plain = contents(5 * SEGMENT_SIZE + 17);
         let mut message = Cursor::new(Vec::new());
-        let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
-        let tree = Tree {
-            body: Body::new(length).unwrap(),
-            dem,
-            root,
-        };
+        let tree = write(plain.as_slice(), &mut message, dem).unwrap();
         let mut bytes = message.into_inner();
         let mut output = Vec::new();
 
@@ -540,7 +527,6 @@ mod tests {
 
     #[test]
     fn parallel_leaves_match_serial_tree_bytes() {
-        let dem = Dem::new(&[5; 32]);
         let plain = contents(9 * SEGMENT_SIZE + 17);
         let run = |workers| {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -549,9 +535,9 @@ mod tests {
                 .unwrap();
             pool.install(|| {
                 let mut message = Cursor::new(Vec::new());
-                let (length, root) = write(plain.as_slice(), &mut message, &dem).unwrap();
-                assert_eq!(length, plain.len() as u64);
-                (root, message.into_inner())
+                let tree = write(plain.as_slice(), &mut message, Dem::new(&[5; 32])).unwrap();
+                assert_eq!(tree.body.plaintext_len(), plain.len() as u64);
+                (tree.root, message.into_inner())
             })
         };
         let (root, bytes) = run(1);
@@ -582,12 +568,7 @@ mod tests {
     fn truncated_tree_and_invalid_padding() {
         let dem = Dem::new(&[3; 32]);
         let mut message = Cursor::new(Vec::new());
-        let (length, root) = write(&b"hello"[..], &mut message, &dem).unwrap();
-        let tree = Tree {
-            body: Body::new(length).unwrap(),
-            dem,
-            root,
-        };
+        let tree = write(&b"hello"[..], &mut message, dem).unwrap();
         let mut truncated = message.get_ref().split_last().unwrap().1;
         let mut output = Vec::new();
         assert!(matches!(

@@ -100,8 +100,8 @@ pub fn encrypt_with_padding(
     mut output: impl Write + Seek,
 ) -> Result<(), Error> {
     let pending = header::write(&mut output, sender, recipients, padded_recipient_count)?;
-    let (length, root) = tree::write(body, &mut output, &pending.dem())?;
-    pending.finish(&mut output, length, &root, padded_len)
+    let tree = tree::write(body, &mut output, pending.dem())?;
+    pending.finish(&mut output, &tree, padded_len)
 }
 
 /// The result of checking a whole message with [`authenticate`] or [`authenticate_frame`].

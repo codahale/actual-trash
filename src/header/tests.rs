@@ -30,15 +30,15 @@ fn reference_messages() {
         let mut frame = Cursor::new(header);
         frame.seek(SeekFrom::End(0)).unwrap();
         let file = v.file();
-        let dem = Dem::new(&keys.stream);
-        let (length, root) = tree::write(file.as_slice(), &mut frame, &dem).unwrap();
+        let tree = tree::write(file.as_slice(), &mut frame, Dem::new(&keys.stream)).unwrap();
+        let length = tree.body.plaintext_len();
         let padding = u64::from_be_bytes(v.bytes("padding_length"));
-        tree::write_padding(&mut frame, &dem, padding).unwrap();
+        tree::write_padding(&mut frame, &tree.dem, padding).unwrap();
         let total = frame.position();
         let padded_recipient_count = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
         let fields = metadata(total, length, padded_recipient_count);
         assert_eq!(fields, v.bytes("metadata"));
-        assert_eq!(digest(&keys.cm, &region, &fields, &root), v.bytes("d"));
+        assert_eq!(digest(&keys.cm, &region, &fields, &tree.root), v.bytes("d"));
         assert_eq!(
             manifest(&keys, &fields, &v.bytes("signature")),
             v.bytes_at("header", 64)
@@ -80,12 +80,9 @@ fn random_assignment_and_streaming_round_trip() {
     let base = frame.seek(SeekFrom::End(0)).unwrap();
     let pending = write(&mut frame, &sender, &recipients, 5).unwrap();
     assert_eq!(frame.position(), base + header_len(5).unwrap());
-    let dem = pending.dem();
-    let (length, root) = tree::write(b"hello".as_slice(), &mut frame, &dem).unwrap();
+    let tree = tree::write(b"hello".as_slice(), &mut frame, pending.dem()).unwrap();
     let total = frame.position() - base + 17;
-    pending
-        .finish(&mut frame, length, &root, |n| n + 17)
-        .unwrap();
+    pending.finish(&mut frame, &tree, |n| n + 17).unwrap();
     assert_eq!(frame.position(), base + total);
     assert_eq!(&frame.get_ref()[..base as usize], b"prefix");
     let message = &frame.get_ref()[base as usize..];
@@ -107,7 +104,7 @@ fn random_assignment_and_streaming_round_trip() {
                 opened.tree.body.plaintext_len(),
                 opened.padded_recipient_count
             ),
-            (total, length, 5)
+            (total, tree.body.plaintext_len(), 5)
         );
         let mut stream = opened.retained.as_slice().chain(input);
         let mut plain = Vec::new();
@@ -207,7 +204,7 @@ fn wire_order_precedes_identity_order() {
     let receivers = [b, a];
     let mut frame = Cursor::new(reference_header(v));
     frame.seek(SeekFrom::End(0)).unwrap();
-    tree::write(v.file().as_slice(), &mut frame, &Dem::new(&v.bytes("k"))).unwrap();
+    tree::write(v.file().as_slice(), &mut frame, Dem::new(&v.bytes("k"))).unwrap();
     let mut bytes = frame.into_inner();
     let senders = [sender.public_key(), sender.public_key()];
     let body = PREFIX + 4 * RECIPIENT_ENTRY_SIZE;
@@ -385,8 +382,8 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
     let mut frame = Cursor::new(reference_header(v));
     frame.seek(SeekFrom::End(0)).unwrap();
-    let (length, root) =
-        tree::write(v.file().as_slice(), &mut frame, &Dem::new(&keys.stream)).unwrap();
+    let tree = tree::write(v.file().as_slice(), &mut frame, Dem::new(&keys.stream)).unwrap();
+    let length = tree.body.plaintext_len();
     let mut frame = frame.into_inner();
     let total = u64::from_be_bytes(v.bytes_at("metadata", 0));
     let padded_recipient_count = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
@@ -414,7 +411,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
 
         // Re-signing the same fields makes the opening valid; the prior failure
         // therefore comes from the sender signature, not the metadata bounds.
-        let d = digest(&keys.cm, &region, &fields, &root);
+        let d = digest(&keys.cm, &region, &fields, &tree.root);
         let signature = sender.sign_digest(&d, CONTEXT).unwrap();
         frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &signature));
         let opened = read(
@@ -440,20 +437,20 @@ fn signed_root_with_an_absent_child_hash_rejects_before_plaintext_release() {
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
     let receiver = SecretKey::from_seed(&v.bytes("recipient_0")).unwrap();
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
-    let dem = Dem::new(&keys.stream);
     let mut frame = Cursor::new(reference_header(v));
     frame.seek(SeekFrom::End(0)).unwrap();
-    let (length, original_root) = tree::write(v.file().as_slice(), &mut frame, &dem).unwrap();
+    let tree = tree::write(v.file().as_slice(), &mut frame, Dem::new(&keys.stream)).unwrap();
+    let length = tree.body.plaintext_len();
     let mut frame = frame.into_inner();
     let start = PREFIX + RECIPIENT_ENTRY_SIZE;
     let mut node: [u8; NODE_SIZE] = frame[start..start + NODE_SIZE].try_into().unwrap();
-    dem.node(0, &mut node);
+    tree.dem.node(0, &mut node);
     assert_eq!(&node[64..], &[0; 64]);
     node[64] = 1;
-    dem.node(0, &mut node);
+    tree.dem.node(0, &mut node);
     frame[start..start + NODE_SIZE].copy_from_slice(&node);
     let root = tree::node_hash(&node);
-    assert_ne!(root, original_root);
+    assert_ne!(root, tree.root);
 
     // The malicious sender signs the modified root, so the opening succeeds.
     let fields = metadata(frame.len() as u64, length, 1);
@@ -501,10 +498,9 @@ fn signed_internal_node_with_an_absent_child_hash_rejects_after_two_leaves() {
     let mut frame = Cursor::new(Vec::new());
     let pending = write(&mut frame, &sender, &[receiver.public_key()], 1).unwrap();
     let base = frame.position() as usize;
-    let dem = pending.dem();
     let prefix = 2 * SEGMENT_SIZE;
     let plain = contents(prefix + 1);
-    let (length, original_root) = tree::write(plain.as_slice(), &mut frame, &dem).unwrap();
+    let mut tree = tree::write(plain.as_slice(), &mut frame, pending.dem()).unwrap();
 
     // Replace the missing fourth leaf's hash and propagate the change to
     // the root. Check the original chain as we go.
@@ -518,7 +514,7 @@ fn signed_internal_node_with_an_absent_child_hash_rejects_after_two_leaves() {
             .first_chunk_mut::<NODE_SIZE>()
             .unwrap();
         let old_hash = tree::node_hash(bytes);
-        dem.node(node.index(), bytes);
+        tree.dem.node(node.index(), bytes);
         let child = if missing >= node.right() {
             &mut bytes[64..]
         } else {
@@ -526,14 +522,13 @@ fn signed_internal_node_with_an_absent_child_hash_rejects_after_two_leaves() {
         };
         assert_eq!(child, original);
         child.copy_from_slice(&replacement);
-        dem.node(node.index(), bytes);
+        tree.dem.node(node.index(), bytes);
         original = old_hash;
         replacement = tree::node_hash(bytes);
     }
-    assert_eq!(original, original_root);
-    pending
-        .finish(&mut frame, length, &replacement, |n| n)
-        .unwrap();
+    assert_eq!(original, tree.root);
+    tree.root = replacement;
+    pending.finish(&mut frame, &tree, |n| n).unwrap();
 
     let receivers = &[receiver];
     let senders = &[sender.public_key()];

@@ -199,23 +199,23 @@ impl Pending<'_> {
     pub(crate) fn finish(
         self,
         output: &mut (impl Write + Seek),
-        length: u64,
-        root: &[u8; 64],
+        tree: &tree::Tree,
         padded_len: impl FnOnce(u64) -> u64,
     ) -> Result<(), Error> {
-        let body = Body::new(length)?;
-        let minimum = header_len(self.padded_recipient_count)? + body.len();
+        let minimum = header_len(self.padded_recipient_count)? + tree.body.len();
         let total = padded_len(minimum);
-        let padding = body.padding_len(self.padded_recipient_count, total)?;
+        let padding = tree.body.padding_len(self.padded_recipient_count, total)?;
         let end = self.base.checked_add(total).ok_or(Error::InvalidLength)?;
         if output.stream_position()? != end - padding {
             return Err(Error::InvalidLength);
         }
-        if padding != 0 {
-            tree::write_padding(output, &self.dem(), padding)?;
-        }
-        let metadata = metadata(total, length, self.padded_recipient_count);
-        let d = digest(&self.keys.cm, &self.region, &metadata, root);
+        tree::write_padding(output, &tree.dem, padding)?;
+        let metadata = metadata(
+            total,
+            tree.body.plaintext_len(),
+            self.padded_recipient_count,
+        );
+        let d = digest(&self.keys.cm, &self.region, &metadata, &tree.root);
         let signature = Zeroizing::new(self.sender.sign_digest(&d, CONTEXT)?);
         let sealed = manifest(&self.keys, &metadata, &signature);
         output.seek(SeekFrom::Start(self.base + 64))?;
