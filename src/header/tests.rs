@@ -587,9 +587,42 @@ fn invalid_recipients_do_not_write_a_header() {
 }
 
 #[test]
-fn recipient_equality_uses_both_keys() {
-    let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
-    let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
-    let mixed = PublicKey::from_parts(a.ek().clone(), b.vk().clone());
-    assert!(recipients::assign(&[a, mixed, b], 3).is_ok());
+fn recipient_assignment_and_opening_use_both_keys() {
+    let a = SecretKey::from_seed(&[1; 32]).unwrap();
+    let b = SecretKey::from_seed(&[2; 32]).unwrap();
+    let mixed = PublicKey::from_parts(a.as_ref().ek().clone(), b.as_ref().vk().clone());
+    assert!(recipients::assign(&[a.public_key(), mixed.clone(), b.public_key()], 3).is_ok());
+
+    let sender = SecretKey::generate().unwrap();
+    let senders = &[sender.public_key()];
+    let encrypt = |recipients: &[PublicKey]| {
+        let mut frame = Cursor::new(Vec::new());
+        crate::encrypt(&sender, recipients, io::empty(), &mut frame).unwrap();
+        frame.into_inner()
+    };
+    let both = encrypt(&[a.public_key(), mixed.clone()]);
+    let receiver = std::slice::from_ref(&a);
+    let verified = crate::authenticate(receiver, senders, both.as_slice()).unwrap();
+    assert_eq!(verified.identities.recipient, a.public_key());
+
+    // Discovery stops at the first match. Check both shuffled entries separately.
+    let cm = both.first_chunk().unwrap();
+    let (entries, _) = both[PREFIX..].as_chunks::<RECIPIENT_ENTRY_SIZE>();
+    let matches = entries
+        .iter()
+        .filter(|entry| {
+            recipients::find(entry, cm, receiver, senders)
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    assert_eq!(matches, 1);
+
+    let mixed_only = encrypt(&[mixed]);
+    for key in [a, b] {
+        assert!(matches!(
+            crate::authenticate(&[key], senders, mixed_only.as_slice()),
+            Err(Error::InvalidMessage)
+        ));
+    }
 }
