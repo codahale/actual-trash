@@ -524,7 +524,7 @@ proptest! {
         padding in prop_oneof![4 => 0usize..=128, 1 => SEGMENT - 1..=SEGMENT + 1],
     ) {
         let sender = SecretKey::from_seed(&[0; 32]).unwrap();
-        let keys: Vec<_> = (1..=recipients)
+        let mut keys: Vec<_> = (1..=recipients)
             .map(|i| SecretKey::from_seed(&[i as u8; 32]).unwrap())
             .collect();
         let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
@@ -533,7 +533,8 @@ proptest! {
         let body = payload(seed, len);
         let leaves = len.div_ceil(SEGMENT);
         let minimum = 4725 + padded_recipient_count * 2032 + len + tree_nodes(leaves) * 128;
-        let mut frame = Vec::new();
+        let suffix = b"next";
+        let mut frame = Vec::with_capacity(minimum + padding + suffix.len());
         encrypt_with_padding(
             &sender,
             &public,
@@ -558,11 +559,10 @@ proptest! {
             prop_assert_eq!(out.as_slice(), body.as_slice());
         }
 
-        let reversed: Vec<_> = (1..=recipients).rev()
-            .map(|i| SecretKey::from_seed(&[i as u8; 32]).unwrap())
-            .collect();
         let first = authenticate(&keys, &senders, frame.as_slice()).unwrap();
-        let reordered = authenticate(&reversed, &senders, frame.as_slice()).unwrap();
+        keys.reverse();
+        let reordered = authenticate(&keys, &senders, frame.as_slice()).unwrap();
+        keys.reverse();
         prop_assert_eq!(first, reordered);
         let outsider = SecretKey::from_seed(&[8; 32]).unwrap();
         prop_assert!(matches!(
@@ -576,27 +576,28 @@ proptest! {
         ));
         prop_assert!(out.is_empty());
 
-        let mut framed = frame.clone();
-        framed.extend_from_slice(b"next");
-        let mut input = framed.as_slice();
+        let frame_len = frame.len() as u64;
+        frame.extend_from_slice(suffix);
+        let framed = frame.as_slice();
+        let mut input = framed;
         let mut out = Vec::new();
-        let identities = decrypt_frame(&keys[..1], &senders, &mut input, frame.len() as u64, &mut out).unwrap();
+        let identities = decrypt_frame(&keys[..1], &senders, &mut input, frame_len, &mut out).unwrap();
         prop_assert_eq!(identities.recipient, public[0].clone());
         prop_assert_eq!(out.as_slice(), body.as_slice());
-        prop_assert_eq!(input, b"next");
-        let mut input = framed.as_slice();
-        let authenticated = authenticate_frame(&keys[..1], &senders, &mut input, frame.len() as u64).unwrap();
+        prop_assert_eq!(input, suffix);
+        let mut input = framed;
+        let authenticated = authenticate_frame(&keys[..1], &senders, &mut input, frame_len).unwrap();
         prop_assert_eq!(authenticated.payload_len, len as u64);
-        prop_assert_eq!(input, b"next");
-        for declared in [frame.len() as u64 - 1, frame.len() as u64 + 1] {
+        prop_assert_eq!(input, suffix);
+        for declared in [frame_len - 1, frame_len + 1] {
             let mut out = Vec::new();
             prop_assert!(matches!(
-                decrypt_frame(&keys[..1], &senders, framed.as_slice(), declared, &mut out),
+                decrypt_frame(&keys[..1], &senders, framed, declared, &mut out),
                 Err(Error::InvalidMessage)
             ));
             prop_assert!(out.is_empty());
             prop_assert!(matches!(
-                authenticate_frame(&keys[..1], &senders, framed.as_slice(), declared),
+                authenticate_frame(&keys[..1], &senders, framed, declared),
                 Err(Error::InvalidMessage)
             ));
         }
