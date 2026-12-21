@@ -382,30 +382,17 @@ Run `cargo xtask --help` for the local development commands.
 cargo xtask test
 cargo xtask test --release
 cargo xtask properties
-cargo xtask fuzz replay
 ```
 
-`test` runs the workspace tests and replays the committed corpus in the
-separate fuzz workspace. Use `properties` to run just the proptest suite
-(64 generated cases per property) or `fuzz replay` to check just the
-committed inputs.
+`test` runs the workspace tests. Use `properties` to run just the proptest
+suite (64 generated cases per property).
 
-With `cargo-afl` installed, try new inputs for five minutes.
+`cargo xtask ci` checks formatting, runs Clippy, then runs the workspace
+tests with one Rayon worker in debug mode and four in release mode.
+Use `cargo +stable xtask ci` to select the same toolchain as CI. Two checks
+have separate prerequisites.
 
-```sh
-cargo xtask fuzz list
-cargo xtask fuzz run message_bytes
-```
-
-See the [fuzz target guide](fuzz/README.md) for run options and how to
-reproduce a single input.
-
-`cargo xtask ci` runs `fmt` and `clippy` across both workspaces, runs the
-main workspace tests with one Rayon worker in debug mode and four in
-release mode, then replays the fuzz corpus once. Use `cargo +stable xtask ci`
-to select the same toolchain as CI. Two checks have separate prerequisites.
-
-- `cargo xtask msrv` tests all main workspace targets with Rust 1.95.0
+- `cargo xtask msrv` tests all workspace targets with Rust 1.95.0
   installed via rustup.
 - `cargo xtask vectors` independently reproduces the [reference vectors](vectors/README.md)
   with Python and OpenSSL.
