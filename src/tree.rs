@@ -1,4 +1,4 @@
-//! Streaming construction and authenticated traversal of the v2 tree (§§5.3, 6).
+//! Streaming construction and authenticated traversal of the encrypted tree (§§5.3, 6).
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use rayon::prelude::*;
@@ -19,19 +19,19 @@ fn batch_size() -> usize {
 }
 
 pub(crate) fn empty() -> Hash {
-    Sha512::digest(b"actual-trash-v2 empty")
+    Sha512::digest(b"actual-trash-v1 empty")
 }
 
 pub(crate) fn node_hash(bytes: &[u8; NODE_SIZE]) -> Hash {
     let mut h = Sha512::default();
-    h.update(b"actual-trash-v2 node");
+    h.update(b"actual-trash-v1 node");
     h.update(bytes);
     h.finalize()
 }
 
 fn leaf_hash(i: u64, bytes: &[u8]) -> Hash {
     let mut h = Sha512::default();
-    h.update(b"actual-trash-v2 leaf");
+    h.update(b"actual-trash-v1 leaf");
     h.update(&i.to_be_bytes());
     h.update(&(bytes.len() as u64).to_be_bytes());
     h.update(bytes);

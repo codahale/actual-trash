@@ -1,4 +1,4 @@
-//! V2 message lengths and preorder positions (§§5.1, 5.3).
+//! Message lengths and preorder positions (§§5.1, 5.3).
 use crate::{Error, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, SEGMENT_SIZE, kemeleon};
 
 pub(crate) const PREFIX: usize = 4725;

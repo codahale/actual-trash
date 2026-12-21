@@ -80,7 +80,7 @@ pub fn contents(n: usize) -> Vec<u8> {
 fn message_primitive_vectors() {
     for v in ENCRYPTION {
         let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
-        let signature = v.sign(&sender, b"actual-trash-v2 signcryption");
+        let signature = v.sign(&sender, b"actual-trash-v1 signcryption");
         assert_eq!(signature, v.bytes("signature"));
         for i in v.recipient_indices() {
             let receiver =

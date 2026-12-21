@@ -11,7 +11,7 @@ use crate::{
     layout::RECIPIENT_ENTRY_SIZE,
 };
 
-const RECIPIENT: &[u8] = b"actual-trash-v2 recipient";
+const RECIPIENT: &[u8] = b"actual-trash-v1 recipient";
 
 pub(super) fn assign(
     recipients: &[PublicKey],

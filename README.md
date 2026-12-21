@@ -29,7 +29,7 @@ look like random bytes of the same length.
 
 Actual Trash combines signing and encryption in one operation called
 *signcryption*. Alice encrypts the file once for up to 1,024 recipients.
-The [v2 format](DESIGN.md#5-encrypted-message-format) lets Bob start
+The [v1 format](DESIGN.md#5-encrypted-message-format) lets Bob start
 verifying the file as it arrives, or jump straight to the part he needs.
 
 ### Hiding the sender and recipients

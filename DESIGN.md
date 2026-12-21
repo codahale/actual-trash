@@ -141,7 +141,7 @@ W                    = 28               ; root height in edges
 ARGON2               = Argon2id v0x13, 16-byte salt, 32-byte tag, no secret,
                        empty associated data, costs m, t and p from §4.3
 
-Label(purpose) = NAME ‖ "-v2 " ‖ purpose
+Label(purpose) = NAME ‖ "-v1 " ‖ purpose
 DETACHED       = NAME ‖ "-v1 detached-sig"
 K(purpose)     = NAME ‖ " " ‖ purpose
 pkh(pk)        = SHA-512(pk)     ; pk = ek ‖ vk
@@ -612,7 +612,7 @@ A sender MUST NOT reuse `Z`, encapsulation state or manifest encryption state, i
 
 ## 8. Versioning
 
-The sender and receiver select the encrypted message suite out of band. The message carries no version byte. Version-specific `Label` values distinguish the message and recipient key schedules, the three CTR streams, the tree hashes, the signed transcript and the signcryption context. Incompatible message formats MUST use distinct labels.
+This specification defines version 1 (v1) of the encrypted message format. The sender and receiver select the encrypted message suite out of band. The message carries no version byte. Version-specific `Label` values distinguish the message and recipient key schedules, the three CTR streams, the tree hashes, the signed transcript and the signcryption context. Incompatible message formats MUST use distinct labels.
 
 Key derivation uses version-independent `K` labels. Detached signatures use the `DETACHED` context prefix from §3.1. The stored-key format (§4.3) is versioned independently.
 

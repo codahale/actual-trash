@@ -1,4 +1,4 @@
-//! Payload transforms. V2 interleaves three independently keyed streams (§5.3).
+//! Payload transforms for the three independently keyed streams (§5.3).
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
@@ -6,9 +6,9 @@ use crate::{SEGMENT_SIZE, keys::hkdf_expand, layout::NODE_SIZE};
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
-const LEAF: &[u8] = b"actual-trash-v2 leaf-segment";
-const NODE: &[u8] = b"actual-trash-v2 node-segment";
-const PADDING: &[u8] = b"actual-trash-v2 padding-segment";
+const LEAF: &[u8] = b"actual-trash-v1 leaf-segment";
+const NODE: &[u8] = b"actual-trash-v1 node-segment";
+const PADDING: &[u8] = b"actual-trash-v1 padding-segment";
 const NODES_PER_SEGMENT: u64 = (SEGMENT_SIZE / NODE_SIZE) as u64;
 
 impl Dem {

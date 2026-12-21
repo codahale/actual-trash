@@ -1,4 +1,4 @@
-//! V2 message header and signed manifest (§§5.2, 5.4, 6).
+//! Message header and signed manifest (§§5.2, 5.4, 6).
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use rayon::prelude::*;
@@ -16,8 +16,8 @@ use crate::{
 
 mod recipients;
 
-const MESSAGE: &[u8] = b"actual-trash-v2 message";
-const CONTEXT: &[u8] = b"actual-trash-v2 signcryption";
+const MESSAGE: &[u8] = b"actual-trash-v1 message";
+const CONTEXT: &[u8] = b"actual-trash-v1 signcryption";
 const NONCE: &[u8; 12] = &[0; 12];
 const METADATA: usize = 8 + 8 + 2;
 const MANIFEST: usize = METADATA + SIGNATURE_SIZE + AesGcm::TAG_SIZE;
@@ -70,7 +70,7 @@ fn digest(
     root: &[u8; 64],
 ) -> [u8; 64] {
     let mut h = Sha512::default();
-    h.update(b"actual-trash-v2 manifest");
+    h.update(b"actual-trash-v1 manifest");
     h.update(cm);
     h.update(region);
     h.update(metadata);

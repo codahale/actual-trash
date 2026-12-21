@@ -1,4 +1,4 @@
-//! V2 message operations (§6).
+//! Message operations (§6).
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 
 use zeroize::Zeroizing;

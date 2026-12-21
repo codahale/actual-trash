@@ -195,7 +195,7 @@ mod tests {
         let sig = key.sign(file).unwrap();
         assert!(verify(&[mixed], file, &sig).is_err());
         let d = digest(file, io::sink()).unwrap();
-        let sig = key.sk().sign(&d, b"actual-trash-v2 signcryption").unwrap();
+        let sig = key.sk().sign(&d, b"actual-trash-v1 signcryption").unwrap();
         assert!(verify(&[pk], file, &sig).is_err());
     }
 }
