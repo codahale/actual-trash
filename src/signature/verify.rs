@@ -115,8 +115,49 @@ impl<R: Read> Index<'_, R> {
 #[derive(Default)]
 struct SaltState {
     leaves: Vec<Hash>,
+    indexes: usize,
     // Only flat signatures need a bottom-up computation of the root.
     tree: Option<Tree>,
+}
+
+// Only signatures for the same file length can count together.
+fn qualifying_length<'a>(
+    mut indexes: impl Iterator<Item = (u64, &'a PublicKey)>,
+    threshold: usize,
+) -> Option<u64> {
+    if threshold == 1 {
+        return indexes.next().map(|(length, _)| length);
+    }
+    let mut lengths = HashMap::<u64, Vec<_>>::new();
+    indexes.find_map(|(length, key)| {
+        let keys = lengths.entry(length).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        (keys.len() == threshold).then_some(length)
+    })
+}
+
+fn check_possible<R>(candidates: &[Candidate<'_, R>], threshold: usize) -> Result<(), Error> {
+    if candidates.len() < threshold {
+        return Err(Error::InvalidSignature);
+    }
+    if threshold == 1 {
+        return Ok(());
+    }
+    // Each flat signature could still match a different key at EOF.
+    let flat = candidates
+        .iter()
+        .filter(|c| matches!(c, Candidate::Flat(_)))
+        .count();
+    if flat < threshold {
+        let indexes = candidates.iter().filter_map(|c| match c {
+            Candidate::Indexed(index) => Some((index.length, index.key)),
+            _ => None,
+        });
+        qualifying_length(indexes, threshold - flat).ok_or(Error::InvalidSignature)?;
+    }
+    Ok(())
 }
 
 fn validate(signers: &[PublicKey], count: usize, threshold: usize) -> Result<(), Error> {
@@ -162,6 +203,7 @@ fn matches<'a>(
 /// As in [`super::verify_many_with_staging`], keep `staging` private until
 /// verification succeeds. Pass [`io::sink`] to discard the copy. Each input
 /// ends at EOF. A malformed signature or index disqualifies only that input.
+/// Verification can stop reading early if the threshold becomes impossible.
 ///
 /// # Errors
 /// As for [`super::verify_many_with_staging`]. An I/O error on any reader
@@ -190,15 +232,13 @@ pub fn verify_readers<'a>(
                     .get_or_insert_default();
             }
             Candidate::Indexed(index) => {
-                salts.entry(index.salt).or_default();
+                salts.entry(index.salt).or_default().indexes += 1;
             }
             Candidate::Rejected => unreachable!(),
         }
         candidates.push(candidate);
     }
-    if candidates.len() < threshold {
-        return Err(Error::InvalidSignature);
-    }
+    check_possible(&candidates, threshold)?;
 
     let mut first = 0;
     let length = batch::batches(digest::batch_size(), file, u64::MAX, |bytes| {
@@ -208,19 +248,28 @@ pub fn verify_readers<'a>(
                 tree.update(salt, &state.leaves, &mut io::sink())?;
             }
         }
+        let mut rejected = false;
         for candidate in &mut candidates {
             if let Candidate::Indexed(index) = candidate {
-                for &hash in &salts[&index.salt].leaves {
+                let state = salts.get_mut(&index.salt).unwrap();
+                for &hash in &state.leaves {
                     match index.check_leaf(hash) {
                         Ok(()) => (),
                         Err(Error::InvalidSignature) => {
+                            state.indexes -= 1;
                             *candidate = Candidate::Rejected;
+                            rejected = true;
                             break;
                         }
                         Err(e) => return Err(e),
                     }
                 }
             }
+        }
+        if rejected {
+            candidates.retain(|c| !matches!(c, Candidate::Rejected));
+            check_possible(&candidates, threshold)?;
+            salts.retain(|_, state| state.indexes > 0 || state.tree.is_some());
         }
         first += bytes.len().div_ceil(SEGMENT_SIZE) as u64;
         staging.write_all(bytes)?;

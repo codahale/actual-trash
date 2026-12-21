@@ -50,6 +50,40 @@ fn mixed_signatures_share_one_pass_and_preserve_matching_order() {
 }
 
 #[test]
+fn rejection_stops_at_an_impossible_threshold_and_preserves_shared_salts() {
+    let [a, b] = [1, 2].map(|x| SecretKey::from_seed(&[x; 32]).unwrap());
+    let keys = [a.public_key(), b.public_key()];
+    let data = vec![7; 2 * S + 1];
+    let first = indexed(&a, &data);
+    let second = indexed(&b, &data);
+    let short = indexed(&b, b"short");
+    let mut bad = second.clone();
+    bad[4731] ^= 1;
+
+    // One worker makes the first batch exactly one leaf.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            let file = |limit| FailReadAfter(Cursor::new(data.as_slice()), limit);
+            assert!(matches!(
+                verify_many(&keys, file(0), &[&first, &short], 2),
+                Err(Error::InvalidSignature)
+            ));
+            assert!(matches!(
+                verify_many(&keys, file(S), &[&first, &first, &bad], 2),
+                Err(Error::InvalidSignature)
+            ));
+            for surviving in [second.as_slice(), &second[..4659]] {
+                let signatures = [bad.as_slice(), &first, surviving];
+                let matched = verify_many(&keys, data.as_slice(), &signatures, 2).unwrap();
+                assert_eq!(matched, [&keys[0], &keys[1]]);
+            }
+        });
+}
+
+#[test]
 fn an_invalid_index_never_counts_as_its_prefix() {
     let key = SecretKey::from_seed(&[1; 32]).unwrap();
     let signers = [key.public_key()];

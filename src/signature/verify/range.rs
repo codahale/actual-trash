@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use super::{Candidate, Index, matches, next_byte, validate};
+use super::{Candidate, Index, matches, next_byte, qualifying_length, validate};
 use crate::signature::index::{NODE_SIZE, left_count, read_field};
 use crate::{
     Error, PublicKey, SEGMENT_SIZE,
@@ -198,19 +198,8 @@ pub fn verify_stream<'a>(
     mut output: impl Write,
 ) -> Result<Vec<&'a PublicKey>, Error> {
     let mut group = Group::open(signers, signatures.iter_mut(), threshold)?;
-    let mut lengths = HashMap::<u64, Vec<_>>::new();
-    let size = group
-        .indexes
-        .iter()
-        .find(|index| {
-            let keys = lengths.entry(index.length).or_default();
-            if !keys.contains(&index.key) {
-                keys.push(index.key);
-            }
-            keys.len() == threshold
-        })
-        .ok_or(Error::InvalidSignature)?
-        .length;
+    let lengths = group.indexes.iter().map(|index| (index.length, index.key));
+    let size = qualifying_length(lengths, threshold).ok_or(Error::InvalidSignature)?;
     group.indexes.retain(|index| index.length == size);
     group.copy(&mut file, size, 0..size, &mut output, |index, _, hash| {
         index.check_leaf(hash)
