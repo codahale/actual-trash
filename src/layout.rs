@@ -107,16 +107,14 @@ mod tests {
     #[test]
     fn reference_layouts() {
         for v in ENCRYPTION {
-            let padded_recipient_count =
-                usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
-            let total = u64::from_be_bytes(v.bytes_at("metadata", 0));
-            let body = Body::new(u64::from_be_bytes(v.bytes("length"))).unwrap();
+            let padded_recipient_count = v.padded_recipient_count();
+            let body = Body::new(v.u64("length")).unwrap();
             let header = header_len(padded_recipient_count).unwrap();
-            assert_eq!(header, u64::from_be_bytes(v.bytes("body_offset")));
+            assert_eq!(header, v.u64("body_offset"));
             let minimum = body.minimum_message_len(padded_recipient_count).unwrap();
             assert_eq!(
-                padding_len(minimum, total).unwrap(),
-                u64::from_be_bytes(v.bytes("padding_length"))
+                padding_len(minimum, v.message_len()).unwrap(),
+                v.u64("padding_length")
             );
             let mut j = 0;
             for i in 0..body.leaves() {
@@ -124,18 +122,12 @@ mod tests {
                 for height in (1..=count).rev() {
                     let node = Node::ancestor(i, height);
                     assert_eq!(node.index(), j);
-                    assert_eq!(
-                        header + node.offset(),
-                        u64::from_be_bytes(v.bytes(&format!("node_offset_{j}")))
-                    );
+                    assert_eq!(header + node.offset(), v.u64(&format!("node_offset_{j}")));
                     j += 1;
                 }
-                assert_eq!(
-                    header + leaf_offset(i),
-                    u64::from_be_bytes(v.bytes(&format!("leaf_offset_{i}")))
-                );
+                assert_eq!(header + leaf_offset(i), v.u64(&format!("leaf_offset_{i}")));
             }
-            assert_eq!(j, u64::from_be_bytes(v.bytes("nodes")));
+            assert_eq!(j, v.u64("nodes"));
         }
     }
 

@@ -8,8 +8,7 @@ use crate::{
 
 fn reference_header(v: &Vector) -> Vec<u8> {
     let mut bytes = v.bytes_at::<PREFIX>("header", 0).to_vec();
-    let padded_recipient_count = u16::from_be_bytes(v.bytes_at("metadata", 16));
-    for _ in 0..padded_recipient_count {
+    for _ in 0..v.padded_recipient_count() {
         bytes.extend_from_slice(&v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", bytes.len()));
     }
     bytes
@@ -32,11 +31,10 @@ fn reference_messages() {
         let file = v.file();
         let tree = tree::write(file.as_slice(), &mut frame, Dem::new(&keys.stream)).unwrap();
         let length = tree.body.plaintext_len();
-        let padding = u64::from_be_bytes(v.bytes("padding_length"));
+        let padding = v.u64("padding_length");
         tree::write_padding(&mut frame, &tree.dem, padding).unwrap();
         let total = frame.position();
-        let padded_recipient_count = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
-        let fields = metadata(total, length, padded_recipient_count);
+        let fields = metadata(total, length, v.padded_recipient_count());
         assert_eq!(fields, v.bytes("metadata"));
         assert_eq!(digest(&keys.cm, &region, &fields, &tree.root), v.bytes("d"));
         assert_eq!(
@@ -385,8 +383,8 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     let tree = tree::write(v.file().as_slice(), &mut frame, Dem::new(&keys.stream)).unwrap();
     let length = tree.body.plaintext_len();
     let mut frame = frame.into_inner();
-    let total = u64::from_be_bytes(v.bytes_at("metadata", 0));
-    let padded_recipient_count = usize::from(u16::from_be_bytes(v.bytes_at("metadata", 16)));
+    let total = v.message_len();
+    let padded_recipient_count = v.padded_recipient_count();
     let region = v.bytes::<64>("recipient_digest");
     let original_signature = v.bytes("signature");
     let senders = [sender.public_key()];

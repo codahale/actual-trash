@@ -26,6 +26,11 @@ pub const ENCRYPTION: [Vector; 10] = [
 
 pub struct Vector(&'static str);
 
+fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
+    assert_eq!(hex.len(), 2 * N);
+    std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+}
+
 impl Vector {
     pub fn field(&self, name: &str) -> &'static str {
         self.0
@@ -37,19 +42,27 @@ impl Vector {
     }
 
     pub fn bytes<const N: usize>(&self, name: &str) -> [u8; N] {
-        let hex = self.field(name);
-        assert_eq!(hex.len(), 2 * N);
-        self.bytes_at(name, 0)
+        decode_hex(self.field(name))
     }
 
     pub fn bytes_at<const N: usize>(&self, name: &str, start: usize) -> [u8; N] {
-        let hex = &self.field(name)[start * 2..];
-        std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        decode_hex(&self.field(name)[start * 2..(start + N) * 2])
     }
 
-    pub fn recipient_indices(&self) -> impl Iterator<Item = u16> {
-        let padded_recipient_count = u16::from_be_bytes(self.bytes_at("metadata", 16));
-        (0..padded_recipient_count).filter(|i| self.0.contains(&format!("recipient_{i} = ")))
+    pub fn u64(&self, name: &str) -> u64 {
+        u64::from_be_bytes(self.bytes(name))
+    }
+
+    pub fn message_len(&self) -> u64 {
+        u64::from_be_bytes(self.bytes_at("metadata", 0))
+    }
+
+    pub fn padded_recipient_count(&self) -> usize {
+        usize::from(u16::from_be_bytes(self.bytes_at("metadata", 16)))
+    }
+
+    pub fn recipient_indices(&self) -> impl Iterator<Item = usize> {
+        (0..self.padded_recipient_count()).filter(|i| self.0.contains(&format!("recipient_{i} = ")))
     }
 
     // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
@@ -68,7 +81,7 @@ impl Vector {
     }
 
     pub fn file(&self) -> Vec<u8> {
-        contents(usize::from_str_radix(self.field("length"), 16).unwrap())
+        contents(self.u64("length").try_into().unwrap())
     }
 }
 

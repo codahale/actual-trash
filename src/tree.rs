@@ -405,7 +405,7 @@ mod tests {
         for v in ENCRYPTION {
             let dem = Dem::new(&v.bytes("k"));
             let plain = v.file();
-            let base = u64::from_be_bytes(v.bytes("body_offset"));
+            let base = v.u64("body_offset");
             let mut message = Cursor::new(vec![0; base as usize]);
             message.set_position(base);
             let (first, rest) = plain.split_at(plain.len().min(13));
@@ -414,12 +414,9 @@ mod tests {
             assert_eq!(tree.root, v.bytes("root"));
             let end = base + tree.body.len();
             assert_eq!(message.position(), end);
-            let padding = u64::from_be_bytes(v.bytes("padding_length"));
+            let padding = v.u64("padding_length");
             write_padding(&mut message, &tree.dem, padding).unwrap();
-            assert_eq!(
-                message.position(),
-                u64::from_be_bytes(v.bytes_at("metadata", 0))
-            );
+            assert_eq!(message.position(), v.message_len());
             let data = &message.get_ref()[base as usize..];
             let (ciphertext, suffix) = data.split_at(tree.body.len() as usize);
             assert_eq!(Sha512::digest(ciphertext), v.bytes("ciphertext_sha512"));

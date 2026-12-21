@@ -147,7 +147,7 @@ mod tests {
                 let keys = derive(&v.bytes(&format!("ss_{i}")), pk.as_ref());
                 assert_eq!(keys[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(keys[64..], v.bytes::<32>(&format!("w_{i}")));
-                let offset = PREFIX + usize::from(i) * RECIPIENT_ENTRY_SIZE;
+                let offset = PREFIX + i * RECIPIENT_ENTRY_SIZE;
                 let encoded = v.bytes_at("header", offset);
                 let recipient_entry = wrap(&encoded, &keys, &v.bytes("cm"), &v.bytes("z"));
                 assert_eq!(recipient_entry, v.bytes_at("header", offset));
