@@ -9,7 +9,7 @@ use crate::{
     Error, Identities, MAX_RECIPIENTS, PublicKey, SIGNATURE_SIZE, SecretKey,
     dem::Dem,
     keys::hkdf_expand,
-    layout::{Body, NODE_SIZE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len},
+    layout::{Body, NODE_SIZE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
     signcryption::read_at_least,
     tree,
 };
@@ -202,9 +202,9 @@ impl Pending<'_> {
         tree: &tree::Tree,
         padded_len: impl FnOnce(u64) -> u64,
     ) -> Result<(), Error> {
-        let minimum = header_len(self.padded_recipient_count)? + tree.body.len();
+        let minimum = tree.body.minimum_message_len(self.padded_recipient_count)?;
         let total = padded_len(minimum);
-        let padding = tree.body.padding_len(self.padded_recipient_count, total)?;
+        let padding = padding_len(minimum, total)?;
         let end = self.base.checked_add(total).ok_or(Error::InvalidLength)?;
         if output.stream_position()? != end - padding {
             return Err(Error::InvalidLength);
@@ -325,7 +325,8 @@ fn read_inner(
     }
     let body = Body::new(length).map_err(|_| Error::InvalidMessage)?;
     let padding = body
-        .padding_len(padded_recipient_count, total)
+        .minimum_message_len(padded_recipient_count)
+        .and_then(|minimum| padding_len(minimum, total))
         .map_err(|_| Error::InvalidMessage)?;
     // If the batch crossed into the body, replay just the signed prefix.
     // Otherwise only a trailing partial entry still needs hashing.

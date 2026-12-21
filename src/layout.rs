@@ -45,17 +45,16 @@ impl Body {
         self.0 + NODE_SIZE as u64 * node_count(self.leaves())
     }
 
-    pub(crate) fn padding_len(
-        self,
-        padded_recipient_count: usize,
-        total: u64,
-    ) -> Result<u64, Error> {
-        let minimum = header_len(padded_recipient_count)? + self.len();
-        if !(minimum..=MAX_MESSAGE).contains(&total) {
-            return Err(Error::InvalidLength);
-        }
-        Ok(total - minimum)
+    pub(crate) fn minimum_message_len(self, padded_recipient_count: usize) -> Result<u64, Error> {
+        Ok(header_len(padded_recipient_count)? + self.len())
     }
+}
+
+pub(crate) fn padding_len(minimum: u64, total: u64) -> Result<u64, Error> {
+    if !(minimum..=MAX_MESSAGE).contains(&total) {
+        return Err(Error::InvalidLength);
+    }
+    Ok(total - minimum)
 }
 
 fn node_count(n: u64) -> u64 {
@@ -114,8 +113,9 @@ mod tests {
             let body = Body::new(u64::from_be_bytes(v.bytes("length"))).unwrap();
             let header = header_len(padded_recipient_count).unwrap();
             assert_eq!(header, u64::from_be_bytes(v.bytes("body_offset")));
+            let minimum = body.minimum_message_len(padded_recipient_count).unwrap();
             assert_eq!(
-                body.padding_len(padded_recipient_count, total).unwrap(),
+                padding_len(minimum, total).unwrap(),
                 u64::from_be_bytes(v.bytes("padding_length"))
             );
             let mut j = 0;
@@ -147,13 +147,14 @@ mod tests {
         assert_eq!(node_count(body.leaves()), 268_435_455);
         assert_eq!(body.len(), 281_509_336_448_896);
         assert_eq!(leaf_offset(body.leaves() - 1) + S, body.len());
+        let minimum = body.minimum_message_len(1024).unwrap();
         assert_eq!(
-            body.padding_len(1024, MAX_MESSAGE).unwrap(),
+            padding_len(minimum, MAX_MESSAGE).unwrap(),
             281_440_614_886_923
         );
         assert!(body.leaf_len(u64::MAX).is_err());
-        assert!(body.padding_len(1024, MAX_MESSAGE + 1).is_err());
-        assert!(body.padding_len(1, body.len() + 6756).is_err());
+        assert!(padding_len(minimum, MAX_MESSAGE + 1).is_err());
+        assert!(padding_len(body.minimum_message_len(1).unwrap(), body.len() + 6756).is_err());
         assert!(Body::new(MAX_PAYLOAD_LEN + 1).is_err());
         assert!(header_len(0).is_err());
         assert!(header_len(1025).is_err());
