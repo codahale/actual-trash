@@ -495,6 +495,78 @@ fn signed_root_with_an_absent_child_hash_rejects_before_plaintext_release() {
 }
 
 #[test]
+fn signed_internal_node_with_an_absent_child_hash_rejects_after_two_leaves() {
+    use crate::{
+        SEGMENT_SIZE,
+        layout::{DEPTH, Node},
+        vectors::contents,
+    };
+
+    let sender = SecretKey::generate().unwrap();
+    let receiver = SecretKey::generate().unwrap();
+    let mut frame = Cursor::new(Vec::new());
+    let pending = write(&mut frame, &sender, &[receiver.public_key()], 1).unwrap();
+    let base = frame.position() as usize;
+    let dem = pending.dem();
+    let prefix = 2 * SEGMENT_SIZE;
+    let plain = contents(prefix + 1);
+    let (length, original_root) = tree::write(plain.as_slice(), &mut frame, &dem).unwrap();
+
+    // Replace the missing fourth leaf's hash and propagate the change to
+    // the root. Check the original chain as we go.
+    let missing = 3;
+    let mut original = [0; 64];
+    let mut replacement = [1; 64];
+    for height in 1..=DEPTH {
+        let node = Node::ancestor(missing, height);
+        let start = base + node.offset() as usize;
+        let bytes = frame.get_mut()[start..]
+            .first_chunk_mut::<NODE_SIZE>()
+            .unwrap();
+        let old_hash = tree::node_hash(bytes);
+        dem.node(node.index(), bytes);
+        let child = if missing >= node.right() {
+            &mut bytes[64..]
+        } else {
+            &mut bytes[..64]
+        };
+        assert_eq!(child, original);
+        child.copy_from_slice(&replacement);
+        dem.node(node.index(), bytes);
+        original = old_hash;
+        replacement = tree::node_hash(bytes);
+    }
+    assert_eq!(original, original_root);
+    pending
+        .finish(&mut frame, length, &replacement, |n| n)
+        .unwrap();
+
+    let receivers = &[receiver];
+    let senders = &[sender.public_key()];
+    let input = frame.get_ref().as_slice();
+    assert!(matches!(
+        crate::authenticate(receivers, senders, input),
+        Err(Error::InvalidMessage)
+    ));
+    let mut output = Vec::new();
+    assert!(matches!(
+        crate::decrypt(receivers, senders, input, &mut output),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(output == plain[..prefix]);
+
+    let (_, mut reader) = crate::decrypt_reader(receivers, senders, Cursor::new(input)).unwrap();
+    let mut byte = [0];
+    reader.seek(SeekFrom::Start(prefix as u64 - 1)).unwrap();
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte[0], plain[prefix - 1]);
+    assert_eq!(
+        reader.read_exact(&mut byte).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn invalid_recipients_do_not_write_a_header() {
     let sender = SecretKey::generate().unwrap();
     let keys = [sender.public_key(), sender.public_key()];
