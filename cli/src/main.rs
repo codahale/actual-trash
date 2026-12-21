@@ -766,7 +766,7 @@ fn run(command: Command) -> Result<()> {
             let body = open_input(&input)?;
             let key = signer.unlock()?;
             if indexed {
-                let scratch = tempfile::tempfile()?;
+                let scratch = tempfile::spooled_tempfile(128 * 1024);
                 output.write(|out| key.sign_indexed(body, scratch, out))
             } else {
                 let sig = key.sign(body)?;

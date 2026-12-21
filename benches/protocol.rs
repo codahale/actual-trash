@@ -160,14 +160,10 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             measure(|| SecretKey::decrypt(&stored, &pw).unwrap());
         }
         "sign" => measure(|| keys[0].sign(body(n)).unwrap()),
-        "sign-indexed" => {
-            let mut scratch = tempfile::tempfile().unwrap();
-            measure(|| {
-                keys[0]
-                    .sign_indexed(body(n), &mut scratch, io::sink())
-                    .unwrap()
-            });
-        }
+        "sign-indexed" => measure(|| {
+            let scratch = tempfile::spooled_tempfile(128 * 1024);
+            keys[0].sign_indexed(body(n), scratch, io::sink()).unwrap()
+        }),
         "verify" | "verify-indexed" => {
             let mut sig = fs::read(dir.join("signature")).unwrap();
             if op == "verify" {

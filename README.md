@@ -454,9 +454,10 @@ Decryption and authentication process the complete chunks available on
 each read without waiting for a full batch.
 
 Detached signing and whole-file verification also buffer up to 8 MiB of
-file data. The CLI stages 128 bytes in a temporary file for each chunk
-after the first when building an index. Incremental and range verification
-buffer one chunk at a time.
+file data. When building an index, the CLI stages 128 bytes per chunk
+after the first. It keeps up to 128 KiB of these records in memory and
+moves them to a temporary file if the index needs more. Incremental and
+range verification buffer one chunk at a time.
 
 ## License and contributions
 
