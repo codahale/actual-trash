@@ -166,7 +166,7 @@ fn validate(signers: &[PublicKey], count: usize, threshold: usize) -> Result<(),
     }
     if threshold == 0
         || threshold > count
-        || threshold > signers.iter().collect::<HashSet<_>>().len()
+        || (threshold > 1 && threshold > signers.iter().collect::<HashSet<_>>().len())
     {
         return Err(Error::InvalidSignature);
     }

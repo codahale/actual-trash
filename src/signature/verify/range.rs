@@ -14,6 +14,7 @@ const S: u64 = SEGMENT_SIZE as u64;
 struct Group<'a, R> {
     indexes: Vec<Index<'a, R>>,
     threshold: usize,
+    keys: Vec<&'a PublicKey>,
 }
 
 impl<'a, R: Read> Group<'a, R> {
@@ -31,15 +32,11 @@ impl<'a, R: Read> Group<'a, R> {
                 Err(e) => return Err(e),
             }
         }
-        Ok(Self { indexes, threshold })
-    }
-
-    fn keys(&self) -> Result<Vec<&'a PublicKey>, Error> {
-        matches(
-            self.indexes.iter().map(|index| Some(index.key)),
-            self.threshold,
-            self.indexes.len(),
-        )
+        Ok(Self {
+            indexes,
+            threshold,
+            keys: Vec::new(),
+        })
     }
 
     // Eliminate individual signatures permanently. Combining successful
@@ -49,6 +46,7 @@ impl<'a, R: Read> Group<'a, R> {
         &mut self,
         mut check: impl FnMut(&mut Index<'a, R>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let before = self.indexes.len();
         let mut result = Ok(());
         self.indexes.retain_mut(|index| {
             if result.is_err() {
@@ -64,7 +62,16 @@ impl<'a, R: Read> Group<'a, R> {
             }
         });
         result?;
-        self.keys().map(|_| ())
+        // The first successful check establishes a nonempty key list.
+        // Removing an index can change key order even if every key survives.
+        if self.keys.is_empty() || self.indexes.len() != before {
+            self.keys = matches(
+                self.indexes.iter().map(|index| Some(index.key)),
+                self.threshold,
+                self.indexes.len(),
+            )?;
+        }
+        Ok(())
     }
 
     fn copy(
@@ -173,7 +180,7 @@ pub fn verify_range<'a>(
         )?;
     }
     output.flush()?;
-    group.keys()
+    Ok(group.keys)
 }
 
 /// Verify indexed signatures and copy authenticated leaves as they arrive.
@@ -209,5 +216,5 @@ pub fn verify_stream<'a>(
     }
     group.check(|index| index.finish(size))?;
     output.flush()?;
-    group.keys()
+    Ok(group.keys)
 }

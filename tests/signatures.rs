@@ -169,6 +169,43 @@ fn one_signature_per_key_must_cover_every_released_byte() {
 }
 
 #[test]
+fn surviving_signatures_determine_key_order_after_late_rejection() {
+    let [a, b] = [1, 2].map(|x| SecretKey::from_seed(&[x; 32]).unwrap());
+    let keys = [a.public_key(), b.public_key()];
+    let mut data = vec![7; S + 1];
+    let first = indexed(&a, &data);
+    let second = indexed(&b, &data);
+    let mut trailing = first.clone();
+    trailing.push(0);
+    data[S] ^= 1;
+    let wrong_last = indexed(&a, &data);
+    data[S] ^= 1;
+
+    for bad in [&wrong_last, &trailing] {
+        let mut inputs = [bad.as_slice(), &second, &first];
+        let mut seekable = inputs.map(Cursor::new);
+        let expected = [&keys[1], &keys[0]];
+        assert_eq!(
+            verify_stream(&keys, data.as_slice(), &mut inputs, 2, io::sink()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            verify_range(
+                &keys,
+                Cursor::new(&data),
+                &mut seekable,
+                2,
+                0,
+                None,
+                io::sink()
+            )
+            .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn release_precedes_later_read_and_end_checks() {
     let key = SecretKey::from_seed(&[1; 32]).unwrap();
     let keys = [key.public_key()];
