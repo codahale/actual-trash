@@ -71,10 +71,10 @@ fn signature_threshold_counts_distinct_keys_in_signature_order() {
 
 #[test]
 fn verification_stops_only_when_the_result_is_decided() {
-    struct Signature<'a>(Option<&'a [u8; actual_trash::SIGNATURE_SIZE]>);
+    struct Signature<'a>(Option<&'a [u8; actual_trash::FLAT_SIGNATURE_SIZE]>);
 
-    impl std::borrow::Borrow<[u8; actual_trash::SIGNATURE_SIZE]> for Signature<'_> {
-        fn borrow(&self) -> &[u8; actual_trash::SIGNATURE_SIZE] {
+    impl std::borrow::Borrow<[u8; actual_trash::FLAT_SIGNATURE_SIZE]> for Signature<'_> {
+        fn borrow(&self) -> &[u8; actual_trash::FLAT_SIGNATURE_SIZE] {
             self.0.expect("unnecessary signature check")
         }
     }

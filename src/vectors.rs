@@ -66,7 +66,11 @@ impl Vector {
     }
 
     // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
-    pub fn sign(&self, key: &crate::SecretKey, ctx: &[u8]) -> [u8; crate::SIGNATURE_SIZE] {
+    pub fn sign(
+        &self,
+        key: &crate::SecretKey,
+        ctx: &[u8],
+    ) -> [u8; crate::signature::ML_DSA_SIGNATURE_SIZE] {
         use verified_garbage::hashes::sha3::Shake256;
         let mut tr = [0; 64];
         Shake256::digest(key.sk().verifying_key().as_bytes(), &mut tr);

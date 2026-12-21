@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 
 use actual_trash::{
-    Error, PublicKey, SIGNATURE_SIZE, SecretKey, authenticate, authenticate_frame, decrypt,
+    Error, FLAT_SIGNATURE_SIZE, PublicKey, SecretKey, authenticate, authenticate_frame, decrypt,
     decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many,
     verify_many_with_staging,
 };
@@ -447,9 +447,9 @@ proptest! {
         prop_assert!(rejected(&body, &sig));
         sig[i] ^= 1 << bit;
         prop_assert!(rejected(&body, &sig[..i]));
-        prop_assert!(rejected(&body, &sig[..SIGNATURE_SIZE - 1]));
+        prop_assert!(rejected(&body, &sig[..FLAT_SIGNATURE_SIZE - 1]));
         let extended = [sig.as_slice(), &suffix].concat();
-        prop_assert!(rejected(&body, &extended[..SIGNATURE_SIZE + 1]));
+        prop_assert!(rejected(&body, &extended[..FLAT_SIGNATURE_SIZE + 1]));
         prop_assert!(rejected(&body, &extended));
 
         let i = index.index(body.len());

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use actual_trash::{Error, SIGNATURE_SIZE, SecretKey, verify, verify_many_with_staging};
+use actual_trash::{Error, FLAT_SIGNATURE_SIZE, SecretKey, verify, verify_many_with_staging};
 use actual_trash_fuzz::run;
 
 const VALID: &[u8] = include_bytes!("../../corpus/signature_bytes/valid_empty");
@@ -23,7 +23,7 @@ fn target() -> impl Fn(&[u8]) {
         let result = verify(&signers, file, signature);
         match &result {
             Ok(key) => {
-                assert_eq!(signature.len(), SIGNATURE_SIZE);
+                assert_eq!(signature.len(), FLAT_SIGNATURE_SIZE);
                 if signature == &VALID[2..] {
                     assert!(file.is_empty());
                 }
@@ -38,7 +38,7 @@ fn target() -> impl Fn(&[u8]) {
             }
             Err(error) => panic!("unexpected signature error: {error}"),
         }
-        if let Ok(signature) = <&[u8; SIGNATURE_SIZE]>::try_from(signature) {
+        if let Ok(signature) = <&[u8; FLAT_SIGNATURE_SIZE]>::try_from(signature) {
             let mut staged = Vec::new();
             let many = verify_many_with_staging(&signers, file, &[signature], 1, &mut staged);
             assert_eq!(many.is_ok(), result.is_ok());
@@ -58,7 +58,7 @@ fn accepts_fresh_signatures() {
     let key = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
     let check = target();
     for file in [b"".as_slice(), b"contents"] {
-        let mut input = (SIGNATURE_SIZE as u16).to_le_bytes().to_vec();
+        let mut input = (FLAT_SIGNATURE_SIZE as u16).to_le_bytes().to_vec();
         input.extend_from_slice(&key.sign(file).unwrap());
         input.extend_from_slice(file);
         check(&input);

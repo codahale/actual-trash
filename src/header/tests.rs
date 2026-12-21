@@ -272,7 +272,7 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let fields = metadata(total as u64, 0, MAX_RECIPIENTS);
     let region = Sha512::digest(&frame[PREFIX..]);
     let d = digest(&keys.cm, &region, &fields, &tree::empty());
-    let sig = sender.sign_digest(&d, CONTEXT).unwrap();
+    let sig = sender.sign_bytes(&d, CONTEXT).unwrap();
     frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
     let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
     assert_eq!(opened.identities.recipient, receivers[0].public_key());
@@ -342,7 +342,7 @@ fn rejected_openings_consume_the_supplied_frame() {
     ] {
         let fields = metadata(total, length, padded_recipient_count);
         let d = digest(&keys.cm, &region, &fields, &tree::empty());
-        let sig = sender.sign_digest(&d, CONTEXT).unwrap();
+        let sig = sender.sign_bytes(&d, CONTEXT).unwrap();
         frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
         reject(&frame);
     }
@@ -360,7 +360,7 @@ fn signed_padded_recipient_count_must_include_the_selected_recipient() {
     let fields = metadata(total as u64, 0, padded_recipient_count);
     let region = Sha512::digest(&frame[PREFIX..total]);
     let d = digest(&keys.cm, &region, &fields, &tree::empty());
-    let sig = sender.sign_digest(&d, CONTEXT).unwrap();
+    let sig = sender.sign_bytes(&d, CONTEXT).unwrap();
     frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &sig));
 
     let mut input = frame.as_slice();
@@ -410,7 +410,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
         // Re-signing the same fields makes the opening valid; the prior failure
         // therefore comes from the sender signature, not the metadata bounds.
         let d = digest(&keys.cm, &region, &fields, &tree.root);
-        let signature = sender.sign_digest(&d, CONTEXT).unwrap();
+        let signature = sender.sign_bytes(&d, CONTEXT).unwrap();
         frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &signature));
         let opened = read(
             &mut frame.as_slice(),
@@ -455,7 +455,7 @@ fn signed_root_with_an_absent_child_hash_rejects_before_plaintext_release() {
     assert_eq!(fields, v.bytes("metadata"));
     let region = Sha512::digest(&frame[PREFIX..start]);
     let d = digest(&keys.cm, &region, &fields, &root);
-    let signature = sender.sign_digest(&d, CONTEXT).unwrap();
+    let signature = sender.sign_bytes(&d, CONTEXT).unwrap();
     frame[64..PREFIX].copy_from_slice(&manifest(&keys, &fields, &signature));
 
     let receivers = std::slice::from_ref(&receiver);

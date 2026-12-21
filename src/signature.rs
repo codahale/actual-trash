@@ -8,8 +8,10 @@ use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
 use crate::{Error, PublicKey, SecretKey, digest::digest};
 
-/// The exact length of a detached signature in bytes.
-pub const SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
+pub(crate) const ML_DSA_SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
+
+/// The length of a flat detached signature in bytes.
+pub const FLAT_SIGNATURE_SIZE: usize = ML_DSA_SIGNATURE_SIZE;
 
 const LABEL: &[u8] = b"actual-trash-v1 detached-sig";
 const CONTEXT_SIZE: usize = LABEL.len() + 64;
@@ -34,18 +36,18 @@ impl SecretKey {
     /// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
     /// files larger than `u64::MAX` bytes. Signing can fail with
     /// [`Error::Randomness`] or [`Error::Cryptography`].
-    pub fn sign(&self, file: impl Read) -> Result<[u8; SIGNATURE_SIZE], Error> {
+    pub fn sign(&self, file: impl Read) -> Result<[u8; FLAT_SIGNATURE_SIZE], Error> {
         let d = digest(file, io::sink())?;
-        self.sign_digest(&d, &context(self.as_ref()))
+        self.sign_bytes(&d, &context(self.as_ref()))
     }
 
-    pub(crate) fn sign_digest(
+    pub(crate) fn sign_bytes(
         &self,
-        digest: &[u8; 64],
+        message: &[u8],
         context: &[u8],
-    ) -> Result<[u8; SIGNATURE_SIZE], Error> {
+    ) -> Result<[u8; ML_DSA_SIGNATURE_SIZE], Error> {
         debug_assert!(context.len() <= u8::MAX as usize);
-        self.sk().sign(digest, context).map_err(|err| match err {
+        self.sk().sign(message, context).map_err(|err| match err {
             MlDsaError::Randomness => Error::Randomness,
             _ => Error::Cryptography,
         })
@@ -79,7 +81,7 @@ pub fn verify<'a>(
 fn matching_key<'a>(
     signers: &'a [PublicKey],
     digest: &[u8; 64],
-    signature: &[u8; SIGNATURE_SIZE],
+    signature: &[u8; FLAT_SIGNATURE_SIZE],
 ) -> Option<&'a PublicKey> {
     signers
         .iter()
@@ -105,7 +107,7 @@ fn matching_key<'a>(
 pub fn verify_many<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
-    signatures: &[impl Borrow<[u8; SIGNATURE_SIZE]>],
+    signatures: &[impl Borrow<[u8; FLAT_SIGNATURE_SIZE]>],
     threshold: usize,
 ) -> Result<Vec<&'a PublicKey>, Error> {
     verify_many_with_staging(signers, file, signatures, threshold, io::sink())
@@ -124,7 +126,7 @@ pub fn verify_many<'a>(
 pub fn verify_many_with_staging<'a>(
     signers: &'a [PublicKey],
     file: impl Read,
-    signatures: &[impl Borrow<[u8; SIGNATURE_SIZE]>],
+    signatures: &[impl Borrow<[u8; FLAT_SIGNATURE_SIZE]>],
     threshold: usize,
     mut staging: impl Write,
 ) -> Result<Vec<&'a PublicKey>, Error> {
@@ -178,7 +180,7 @@ mod tests {
                 Err(Error::InvalidSignature)
             ));
         }
-        let wrong_context = REJECT.bytes::<SIGNATURE_SIZE>("signature");
+        let wrong_context = REJECT.bytes::<FLAT_SIGNATURE_SIZE>("signature");
         assert!(matches!(
             verify(&signers, std::io::empty(), &wrong_context),
             Err(Error::InvalidSignature)

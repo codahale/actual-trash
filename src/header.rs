@@ -6,10 +6,11 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf:
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Identities, MAX_RECIPIENTS, PublicKey, SIGNATURE_SIZE, SecretKey,
+    Error, Identities, MAX_RECIPIENTS, PublicKey, SecretKey,
     dem::Dem,
     keys::hkdf_expand,
     layout::{Body, NODE_SIZE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
+    signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::read_at_least,
     tree,
 };
@@ -20,7 +21,7 @@ const MESSAGE: &[u8] = b"actual-trash-v1 message";
 const CONTEXT: &[u8] = b"actual-trash-v1 signcryption";
 const NONCE: &[u8; 12] = &[0; 12];
 const METADATA: usize = 8 + 8 + 2;
-const MANIFEST: usize = METADATA + SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+const MANIFEST: usize = METADATA + ML_DSA_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
 const BATCH: usize = 128;
 const _: () = assert!(64 + MANIFEST == PREFIX);
 
@@ -89,11 +90,11 @@ fn metadata(total: u64, length: u64, padded_recipient_count: usize) -> [u8; META
 fn manifest(
     keys: &MessageKeys,
     metadata: &[u8; METADATA],
-    signature: &[u8; SIGNATURE_SIZE],
+    signature: &[u8; ML_DSA_SIGNATURE_SIZE],
 ) -> [u8; MANIFEST] {
     let mut bytes = [0; MANIFEST];
     bytes[..METADATA].copy_from_slice(metadata);
-    bytes[METADATA..METADATA + SIGNATURE_SIZE].copy_from_slice(signature);
+    bytes[METADATA..METADATA + ML_DSA_SIGNATURE_SIZE].copy_from_slice(signature);
     seal(&keys.manifest, &keys.cm, &mut bytes);
     bytes
 }
@@ -216,7 +217,7 @@ impl Pending<'_> {
             self.padded_recipient_count,
         );
         let d = digest(&self.keys.cm, &self.region, &metadata, &tree.root);
-        let signature = Zeroizing::new(self.sender.sign_digest(&d, CONTEXT)?);
+        let signature = Zeroizing::new(self.sender.sign_bytes(&d, CONTEXT)?);
         let sealed = manifest(&self.keys, &metadata, &signature);
         output.seek(SeekFrom::Start(self.base + 64))?;
         output.write_all(&sealed)?;

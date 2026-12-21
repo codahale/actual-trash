@@ -12,7 +12,7 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, MAX_RECIPIENTS, Passphrase, PublicKey, SIGNATURE_SIZE, SecretKey,
+    Argon2Params, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey,
 };
 use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
@@ -406,10 +406,10 @@ fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_signature(path: &Path) -> Result<[u8; SIGNATURE_SIZE]> {
-    read_bytes(path, SIGNATURE_SIZE)?
+fn read_signature(path: &Path) -> Result<[u8; FLAT_SIGNATURE_SIZE]> {
+    read_bytes(path, FLAT_SIGNATURE_SIZE)?
         .try_into()
-        .map_err(|_| format!("{path:?}: expected a {SIGNATURE_SIZE}-byte signature").into())
+        .map_err(|_| format!("{path:?}: expected a {FLAT_SIGNATURE_SIZE}-byte signature").into())
 }
 
 fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
