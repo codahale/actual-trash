@@ -206,17 +206,18 @@ signature without saving a copy.
 
 ### Use pipes and save output
 
-Use `-` for stdin. Only one input can use it. Commands that produce a
-file write to stdout by default (`-o -`). The exception is `verify`, which
-requires a filename to save a copy. With `-o FILE`, the CLI creates the
-named file only on success and never overwrites an existing file.
+Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI creates
+the named file only on success and never overwrites an existing file.
 
-- When encrypting to stdout, the CLI needs temporary disk space for the
-  whole encrypted file. It finishes the signature and tree before copying
-  the result to stdout.
-- When decrypting to stdout, the CLI writes each chunk after verifying it.
-  A later check can still fail, even after the last byte of the original
-  file reaches stdout. Discard the output if the command fails.
+- `encrypt` accepts piped input and requires `-o FILE` because it needs
+  seekable output to finish the signature and tree.
+- `verify` requires a filename to save a copy. Omit `-o` to check without
+  saving.
+- Other commands write to stdout by default (`-o -`).
+
+When decrypting to stdout, the CLI writes each chunk after verifying it.
+A later check can still fail, even after the last byte of the original
+file reaches stdout. Discard the output if the command fails.
 
 `decrypt` and `verify` report matching key paths on stderr. Use `--quiet`
 to suppress success messages, including the `--check` size report.

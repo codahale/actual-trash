@@ -25,7 +25,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nThe verify command requires a filename for -o.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nFor encrypt and verify, -o requires a filename.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -72,8 +72,9 @@ enum Command {
         /// Include yourself so you can decrypt the file later. Can be used without -r.
         #[arg(long)]
         to_self: bool,
-        #[command(flatten)]
-        output: Output,
+        /// Write to a new file. Cannot write to stdout because encryption requires seekable output.
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
         /// File to encrypt or - for stdin.
         #[arg(default_value = "-")]
         input: PathBuf,
@@ -272,18 +273,6 @@ impl Output {
         tmp.persist_noclobber(path)
             .map_err(|e| file_error(path, e.error))?;
         Ok(result)
-    }
-
-    fn encrypt(&self, sender: &SecretKey, recipients: &[PublicKey], body: impl Read) -> Result<()> {
-        if self.output != Path::new("-") {
-            return self.write_file(|out| actual_trash::encrypt(sender, recipients, body, out));
-        }
-        // stdout may be a pipe. Stage only the ciphertext until the manifest is complete.
-        let mut file = tempfile::tempfile()?;
-        actual_trash::encrypt(sender, recipients, body, &mut file)?;
-        file.rewind()?;
-        self.write(|out| io::copy(&mut file, out))?;
-        Ok(())
     }
 }
 
@@ -673,6 +662,10 @@ fn run(command: Command) -> Result<()> {
             input,
         } => {
             check_stdin(signer.inputs().chain(&recipient).chain([&input]))?;
+            if output == Path::new("-") {
+                return Err("encrypt requires a filename for -o".into());
+            }
+            let output = Output { output };
             output.check()?;
             let mut recipients = read_recipients(&recipient, to_self)?;
             let body = open_input(&input)?;
@@ -687,7 +680,7 @@ fn run(command: Command) -> Result<()> {
                 }
                 recipients.push(sk.public_key());
             }
-            output.encrypt(&sk, &recipients, body)
+            output.write_file(|out| actual_trash::encrypt(&sk, &recipients, body, out))
         }
         Command::Decrypt(args) => args.run(),
         Command::Sign {
