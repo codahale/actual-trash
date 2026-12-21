@@ -160,12 +160,13 @@ struct VerifyArgs {
     input: PathBuf,
 }
 
+fn is_stdio(path: &Path) -> bool {
+    // Path equality also treats "-/" and "-/." as "-".
+    path.as_os_str() == "-"
+}
+
 fn check_stdin<'a>(inputs: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
-    if inputs
-        .filter(|path| *path == Path::new("-"))
-        .nth(1)
-        .is_some()
-    {
+    if inputs.filter(|path| is_stdio(path)).nth(1).is_some() {
         return Err("only one input can use stdin".into());
     }
     Ok(())
@@ -240,7 +241,7 @@ impl Output {
     // still uses persist_noclobber in case the path appears after this check.
     fn check(&self) -> io::Result<()> {
         let path = &self.output;
-        if path == Path::new("-") {
+        if is_stdio(path) {
             return Ok(());
         }
         match path.symlink_metadata() {
@@ -254,7 +255,7 @@ impl Output {
         &self,
         f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
     ) -> Result<T> {
-        if self.output == Path::new("-") {
+        if is_stdio(&self.output) {
             let mut out = open_stdout()?;
             let result = f(&mut out)?;
             out.flush()?;
@@ -361,18 +362,18 @@ impl Signer {
 
 fn open_input(path: &Path) -> Result<Box<dyn Read + '_>> {
     #[cfg(windows)]
-    if path == Path::new("-") && winapi_util::console::mode(io::stdin()).is_ok() {
+    if is_stdio(path) && winapi_util::console::mode(io::stdin()).is_ok() {
         return Ok(Box::new(io::stdin().lock()));
     }
     #[cfg(not(any(unix, windows)))]
-    if path == Path::new("-") {
+    if is_stdio(path) {
         return Ok(Box::new(io::stdin().lock()));
     }
     Ok(Box::new(open_input_file(path, false)?))
 }
 
 fn open_input_file(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
-    let mut file = if path == Path::new("-") {
+    let mut file = if is_stdio(path) {
         duplicate(io::stdin()).map_err(|e| file_error(path, e))?
     } else {
         open_file(path)?
@@ -528,7 +529,7 @@ impl VerifyArgs {
         )?;
         let output = self.output.map(|output| Output { output });
         if let Some(out) = &output {
-            if out.output == Path::new("-") {
+            if is_stdio(&out.output) {
                 return Err(
                     "use verify -o FILE to save a copy or omit -o to check without saving".into(),
                 );
@@ -697,7 +698,7 @@ fn run(command: Command) -> Result<()> {
             input,
         } => {
             check_stdin(signer.inputs().chain(&recipient).chain([&input]))?;
-            if output == Path::new("-") {
+            if is_stdio(&output) {
                 return Err("encrypt requires a filename for -o".into());
             }
             let output = Output { output };

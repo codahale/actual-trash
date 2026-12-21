@@ -946,6 +946,35 @@ fn redirected_file_preserves_the_starting_offset() {
 }
 
 #[test]
+fn only_a_literal_dash_selects_standard_streams() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("-")).unwrap();
+    let output = run(
+        dir,
+        &[
+            "public-key",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "--output=-/",
+        ],
+        b"",
+        false,
+    );
+    assert!(output.stdout.is_empty());
+
+    let input = run(
+        dir,
+        &["sign", "-i", "key", "--passphrase-file=-/."],
+        b"body",
+        false,
+    );
+    assert!(String::from_utf8_lossy(&input.stderr).contains("-/."));
+}
+
+#[test]
 fn rejects_stdin_conflicts_before_reading() {
     let tmp = tempfile::tempdir().unwrap();
     // No named file exists and stdin is empty, so reading any input first
