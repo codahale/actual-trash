@@ -53,9 +53,8 @@ fn target() -> impl Fn(&[u8]) {
             capacity,
             Scheduled::new(FailReadAfter(Cursor::new(body), read_after), &steps),
             limit as u64,
-            |base, data| {
+            |data| {
                 let (i, chunk) = expected.next().unwrap();
-                assert_eq!(base, (i * segments) as u64);
                 assert!(data == chunk);
                 if i + 1 == fail_at {
                     return Err(io::Error::other("callback failed"));

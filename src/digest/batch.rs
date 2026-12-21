@@ -29,7 +29,7 @@ pub(super) fn batches(
     capacity: usize,
     mut input: impl Read,
     limit: u64,
-    mut process: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    mut process: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<u64, Error> {
     let mut buffer = Zeroizing::new(Vec::new());
     let mut total = 0u64;
@@ -39,12 +39,11 @@ pub(super) fn batches(
         if n == 0 {
             break;
         }
-        let base = total / SEGMENT_SIZE as u64;
         total = total
             .checked_add(n as u64)
             .filter(|&end| end <= limit)
             .ok_or(Error::InvalidLength)?;
-        process(base, &mut buffer)?;
+        process(&buffer)?;
         // Zeroizing wipes spare capacity in bulk, including the final partial batch.
         buffer.clear();
         if n != capacity {

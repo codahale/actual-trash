@@ -1,5 +1,5 @@
 //! Detached signature digest (§3.1).
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
@@ -21,15 +21,7 @@ fn leaf(segment: &[u8]) -> [u8; 64] {
     h.finalize()
 }
 
-pub(crate) fn batches(
-    input: impl Read,
-    limit: u64,
-    process: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-) -> Result<u64, Error> {
-    batch::batches(batch_size(), input, limit, process)
-}
-
-pub(crate) fn hash_batch(root: &mut Sha512, bytes: &[u8]) {
+fn hash_batch(root: &mut Sha512, bytes: &[u8]) {
     let hashes: Vec<_> = bytes.par_chunks(SEGMENT_SIZE).map(leaf).collect();
     for hash in hashes {
         root.update(&hash);
@@ -39,7 +31,7 @@ pub(crate) fn hash_batch(root: &mut Sha512, bytes: &[u8]) {
 pub(crate) fn digest(input: impl Read, mut staging: impl Write) -> Result<[u8; 64], Error> {
     let mut root = Sha512::default();
     root.update(&[1]);
-    batches(input, u64::MAX, |_, bytes| {
+    batch::batches(batch_size(), input, u64::MAX, |bytes| {
         hash_batch(&mut root, bytes);
         staging.write_all(bytes)
     })?;
@@ -50,13 +42,15 @@ pub(crate) fn digest(input: impl Read, mut staging: impl Write) -> Result<[u8; 6
 mod tests {
     use super::*;
     use crate::vectors::SIGNATURES;
+    use std::io;
 
     #[test]
     fn length_limit_is_checked_before_processing_a_batch() {
-        let limit = batch_size() as u64;
+        let capacity = batch_size();
+        let limit = capacity as u64;
         for n in [limit, limit + 1] {
             let mut processed = 0;
-            let result = batches(io::repeat(0).take(n), limit, |_, bytes| {
+            let result = batch::batches(capacity, io::repeat(0).take(n), limit, |bytes| {
                 processed += bytes.len() as u64;
                 Ok(())
             });
