@@ -424,8 +424,8 @@ python3 .github/weekly-bolero.py "$trial" --seconds 3
 ```
 
 The [weekly matrix](.github/workflows/weekly-bolero.yml) lists each target's
-package, test name and budget in seconds, including corpus replay. Update
-it whenever a target changes. Regular CI runs `--check` on pushes and pull
+package, test name and generation budget in seconds. Update it whenever
+a target changes. Regular CI runs `--check` on pushes and pull
 requests to compare the matrix with `cargo bolero list` across the workspace.
 
 GitHub Actions schedules one job per target with a 30-minute timeout.
@@ -433,10 +433,15 @@ A local trial runs every entry in sequence. Use `--seconds` to override
 the budgets and add `--target actual-trash public_key_encoding_is_canonical`
 to the trial command to run a single target.
 
-The report separates saved input replay from new generation.
-Each target must spend at least half its budget generating inputs and run
-at least one new input per budgeted second, with a minimum of two. Use a
-longer trial when replaying a large corpus.
+The generation timer starts when libFuzzer finishes replaying the saved
+inputs (`INITED`). Each worker has its own corpus, so periodic reloads are
+disabled. When the budget expires, libFuzzer finishes the current mutation
+batch and reports final statistics. The 10-minute process timeout covers
+build, replay and generation. Each input has a 10-second timeout.
+
+The runner checks that every saved input was replayed, generation lasted
+at least half the budget and the target ran at least one new input per
+budgeted second, with a minimum of two.
 
 Each target job writes JSON metrics, logs and failure inputs to `report/`.
 The final job matches each result to its matrix entry, checks the number

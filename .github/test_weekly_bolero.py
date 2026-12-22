@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 weekly = importlib.import_module("weekly-bolero")
 
@@ -63,11 +63,14 @@ class WeeklyBolero(unittest.TestCase):
     def test_matrix_merges_only_complete_passing_targets(self):
         targets = {"tests::long": ("actual-trash", 180), "short": ("actual-trash-cli", 60)}
 
-        def run(command, log, progress):
+        def run(command, log, progress, timer):
             name = command[-1]
             package, seconds = targets[name]
             self.assertEqual(command[command.index("-p") + 1], package)
-            self.assertEqual(command[command.index("-T") + 1], f"{seconds}s")
+            self.assertNotIn("-T", command)
+            self.assertIn("--engine-args=-reload=0", command)
+            self.assertEqual(command[command.index("--timeout") + 1], "10s")
+            self.assertEqual(timer.interval, seconds)
             log.write_text(name)
             if scenario == "failed" and name == "short":
                 (log.parent / "failures" / "crash").write_bytes(b"failure")
@@ -147,8 +150,10 @@ class WeeklyBolero(unittest.TestCase):
             (b"stat::number_of_executed_units: 122\n", "passed"),
         ]:
             progress = weekly.Progress()
+            timer = Mock()
             with patch.object(weekly.time, "monotonic", side_effect=[20, 140]):
-                progress.capture(io.BytesIO(startup + stats), io.BytesIO())
+                progress.capture(io.BytesIO(startup + stats), io.BytesIO(), timer)
+            timer.start.assert_called_once_with()
             self.assertEqual(progress.replayed, 0)
             self.assertEqual(progress.result(120, 0), expected)
 
@@ -170,7 +175,7 @@ class WeeklyBolero(unittest.TestCase):
     def test_failed_run_saves_only_passing_targets(self):
         targets = {name: ("actual-trash", 2) for name in ("crash", "slow", "tests::ok")}
 
-        def run(command, log, progress):
+        def run(command, log, progress, timer):
             corpus = command[command.index("--corpus-dir") + 1]
             (corpus / "new").write_bytes(b"new input")
             if command[-1] == "crash":
@@ -214,21 +219,63 @@ class WeeklyBolero(unittest.TestCase):
             (120, 1, "insufficient generation"),
         ]:
             with self.subTest(seconds=seconds, new=new):
-                data = (
-                    "INFO: seed corpus: files: 392\n"
-                    "#393\tINITED cov: 100\n"
-                    f"#{393 + new}\tDONE cov: 200\n"
-                    f"stat::number_of_executed_units: {393 + new}\n"
-                ).encode()
                 progress = weekly.Progress()
+                timer = Mock()
+
+                def stream():
+                    yield b"INFO: seed corpus: files: 392\n"
+                    timer.start.assert_not_called()
+                    yield b"#393\tINITED cov: 100\n"
+                    timer.start.assert_called_once_with()
+                    yield f"#{393 + new}\tDONE cov: 200\n".encode()
+                    yield f"stat::number_of_executed_units: {393 + new}\n".encode()
+
                 with patch.object(weekly.time, "monotonic", side_effect=[10, 30, 30 + seconds]):
-                    progress.capture(io.BytesIO(data), io.BytesIO())
+                    progress.capture(stream(), io.BytesIO(), timer)
                 self.assertEqual(progress.replayed, 392)
                 self.assertEqual(progress.replay_seconds, 20)
                 self.assertEqual(progress.generated, new)
                 self.assertEqual(progress.generation_seconds, seconds)
                 self.assertEqual(progress.result(120, 392), expected)
                 self.assertEqual(progress.result(120, 393), "incomplete corpus replay")
+
+    def test_stop_file_and_timer_cleanup(self):
+        def run(command, log, progress, timer):
+            nonlocal stop_file
+            prefix = "--engine-args=-stop_file="
+            flag = next(arg for arg in command if str(arg).startswith(prefix))
+            stop_file = Path(flag.removeprefix(prefix))
+            self.assertFalse(stop_file.exists())
+            if crash:
+                timer.start()
+                return "exit 1"
+            timer.interval = 0
+            data = (b"INFO: seed corpus: files: 1\n#2 INITED\n#230 DONE\n"
+                    b"stat::number_of_executed_units: 230\n")
+            with patch.object(weekly.time, "monotonic", side_effect=[0, 107, 287]):
+                progress.capture(io.BytesIO(data), io.BytesIO(), timer)
+            timer.join()
+            self.assertEqual(stop_file.read_bytes(), b"1")
+            self.assertEqual(progress.replay_seconds, 107)
+            self.assertEqual(progress.generation_seconds, 180)
+            return "passed"
+
+        stop_file = None
+        for crash in (False, True):
+            with (
+                self.subTest(crash=crash),
+                tempfile.TemporaryDirectory() as tmp,
+                patch("sys.argv", ["weekly-bolero.py", tmp]),
+                patch("sys.stdout", new_callable=io.StringIO),
+                patch.object(weekly, "matrix", return_value={"sample": ("actual-trash", 180)}),
+                patch.object(weekly, "run", side_effect=run) as runner,
+            ):
+                corpus = Path(tmp) / "corpus/sample"
+                corpus.mkdir(parents=True)
+                (corpus / "seed").write_bytes(b"seed")
+                self.assertEqual(weekly.main(), int(crash))
+                self.assertFalse(runner.call_args.kwargs["timer"].is_alive())
+                self.assertFalse(stop_file.exists())
 
 
 if __name__ == "__main__":

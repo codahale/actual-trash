@@ -10,6 +10,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Timer
 
 BOLERO = ["cargo", "+stable", "bolero"]
 PACKAGES = ("actual-trash", "actual-trash-cli")
@@ -24,7 +26,7 @@ class Progress:
     generated: int = 0
     generation_seconds: float = 0
 
-    def capture(self, stream, log):
+    def capture(self, stream, log, timer):
         # Time the engine phases directly. Cargo and fixture setup happen
         # before the seed message, sometimes taking longer than replay.
         start = ready = initial = None
@@ -34,6 +36,7 @@ class Progress:
                 start = time.monotonic()
             elif match := re.match(rb"^#(\d+)\s+INITED\b", line):
                 ready = time.monotonic()
+                timer.start()
                 initial = int(match[1])
                 if start is not None:
                     self.replay_seconds = ready - start
@@ -57,7 +60,7 @@ class Progress:
         return "passed"
 
 
-def run(command, log, stdout=None, progress=None):
+def run(command, log, stdout=None, progress=None, timer=None):
     with log.open("wb") as output, subprocess.Popen(
         command,
         stdout=subprocess.PIPE if progress else stdout or output,
@@ -66,7 +69,7 @@ def run(command, log, stdout=None, progress=None):
     ) as process, ThreadPoolExecutor(1) as pool:
         # Drain output while the timeout covers Cargo, setup, replay and generation.
         if progress:
-            capture = pool.submit(progress.capture, process.stdout, output)
+            capture = pool.submit(progress.capture, process.stdout, output, timer)
         try:
             code = process.wait(timeout=600)
         except subprocess.TimeoutExpired:
@@ -219,7 +222,7 @@ def main():
     parser.add_argument(
         "directory", type=Path, help="fresh run directory, optionally containing corpus/"
     )
-    parser.add_argument("--seconds", type=int, help="override the engine budget for every target")
+    parser.add_argument("--seconds", type=int, help="override the generation budget for every target")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="compare the matrix with cargo bolero list")
     mode.add_argument("--merge", action="store_true", help="combine weekly target artifacts")
@@ -255,14 +258,25 @@ def main():
         failures.mkdir(parents=True)
         before = sum(p.is_file() for p in corpus.iterdir())
         start = time.monotonic()
-        command = [
-            *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
-            "-T", f"{seconds}s", "--timeout", "10s",
-            "--max-input-length", str(MAX_BYTES), "--engine-args=-print_final_stats=1",
-            "--corpus-dir", corpus, "--crashes-dir", failures, name,
-        ]
         progress = Progress()
-        status = run(command, log, progress=progress)
+        with TemporaryDirectory(dir=root) as tmp:
+            stop_file = Path(tmp) / "stop"
+            command = [
+                *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
+                "--timeout", "10s", "--max-input-length", str(MAX_BYTES),
+                # No other worker writes this corpus. Reload would replay seeds after INITED.
+                "--engine-args=-reload=0", "--engine-args=-print_final_stats=1",
+                f"--engine-args=-stop_file={stop_file}",
+                "--corpus-dir", corpus, "--crashes-dir", failures, name,
+            ]
+            # libFuzzer checks for a nonempty file between mutation batches.
+            timer = Timer(seconds, stop_file.write_bytes, args=(b"1",))
+            try:
+                status = run(command, log, progress=progress, timer=timer)
+            finally:
+                timer.cancel()
+                if timer.is_alive():
+                    timer.join()
         elapsed = time.monotonic() - start
         if status == "passed":
             status = progress.result(seconds, before)
