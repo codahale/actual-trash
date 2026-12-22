@@ -13,7 +13,9 @@ use scheduled::Scheduled;
 mod fail_read_after;
 use fail_read_after::FailReadAfter;
 
-const S: usize = 1 << 20;
+#[path = "support/layout.rs"]
+pub mod layout;
+use layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S};
 
 fn indexed(key: &SecretKey, file: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -31,7 +33,7 @@ fn mixed_signatures_share_one_pass_and_preserve_matching_order() {
     let second = a.sign(file.as_slice()).unwrap();
     let mut bad = indexed(&c, &file);
     *bad.last_mut().unwrap() ^= 1;
-    let signatures = [bad.as_slice(), &first, &second, &first[..4659]];
+    let signatures = [bad.as_slice(), &first, &second, &first[..FLAT]];
     let steps = [0, 311, 19];
     let mut readers = signatures.map(|s| Scheduled::new(s, &steps));
     let mut staged = Vec::new();
@@ -60,7 +62,7 @@ fn rejection_stops_at_an_impossible_threshold_and_preserves_shared_salts() {
     let second = indexed(&b, &data);
     let short = indexed(&b, b"short");
     let mut bad = second.clone();
-    bad[4731] ^= 1;
+    bad[OUTBOARD] ^= 1;
 
     // One worker makes the first batch exactly one leaf.
     rayon::ThreadPoolBuilder::new()
@@ -68,7 +70,7 @@ fn rejection_stops_at_an_impossible_threshold_and_preserves_shared_salts() {
         .build()
         .unwrap()
         .install(|| {
-            let file = |limit| FailReadAfter(Cursor::new(data.as_slice()), limit);
+            let file = |limit| FailReadAfter::new(&data, limit);
             assert!(matches!(
                 verify_many(&keys, file(0), &[&first, &short], 2),
                 Err(Error::InvalidSignature)
@@ -77,7 +79,7 @@ fn rejection_stops_at_an_impossible_threshold_and_preserves_shared_salts() {
                 verify_many(&keys, file(S), &[&first, &first, &bad], 2),
                 Err(Error::InvalidSignature)
             ));
-            for surviving in [second.as_slice(), &second[..4659]] {
+            for surviving in [second.as_slice(), &second[..FLAT]] {
                 let signatures = [bad.as_slice(), &first, surviving];
                 let matched = verify_many(&keys, data.as_slice(), &signatures, 2).unwrap();
                 assert_eq!(matched, [&keys[0], &keys[1]]);
@@ -93,10 +95,10 @@ fn an_invalid_index_never_counts_as_its_prefix() {
         let file = vec![42; length];
         let mut sig = indexed(&key, &file);
         let check = |s: &[u8]| verify(&signers, file.as_slice(), s).is_ok();
-        for at in [0, 4658, 4659, 4660, 4730, sig.len() - 1] {
-            assert_eq!(check(&sig[..at]), at == 4659);
+        for at in [0, FLAT - 1, FLAT, FLAT + 1, OUTBOARD - 1, sig.len() - 1] {
+            assert_eq!(check(&sig[..at]), at == FLAT);
         }
-        for at in [0, 32, 4659, 4667, sig.len() - 1] {
+        for at in [0, SALT, FLAT, INDEX_ROOT, sig.len() - 1] {
             sig[at] ^= 1;
             assert!(!check(&sig));
             sig[at] ^= 1;
@@ -104,7 +106,7 @@ fn an_invalid_index_never_counts_as_its_prefix() {
         sig.push(0);
         assert!(!check(&sig));
         assert_eq!(
-            verify_many(&signers, file.as_slice(), &[&sig[..], &sig[..4659]], 1).unwrap(),
+            verify_many(&signers, file.as_slice(), &[&sig[..], &sig[..FLAT]], 1).unwrap(),
             [&signers[0]]
         );
     }
@@ -115,9 +117,8 @@ fn a_signature_read_error_fails_the_whole_operation() {
     let key = SecretKey::from_seed(&[1; 32]).unwrap();
     let file = vec![0; S + 1];
     let sig = indexed(&key, &file);
-    for at in [0, 4659, 4731, sig.len()] {
-        let mut readers =
-            [sig.len() + 1, at].map(|cut| FailReadAfter(Cursor::new(sig.as_slice()), cut));
+    for at in [0, FLAT, OUTBOARD, sig.len()] {
+        let mut readers = [sig.len() + 1, at].map(|cut| FailReadAfter::new(&sig, cut));
         assert!(matches!(
             verify_readers(
                 &[key.public_key()],
@@ -214,7 +215,7 @@ fn release_precedes_later_read_and_end_checks() {
     let data = vec![7; S + 3];
     let sig = indexed(&key, &data);
     let mut out = Vec::new();
-    let file = FailReadAfter(Cursor::new(data.as_slice()), S);
+    let file = FailReadAfter::new(&data, S);
     assert!(matches!(
         verify_stream(&keys, file, &mut [sig.as_slice()], 1, &mut out),
         Err(Error::Io(_))
@@ -251,7 +252,7 @@ fn empty_reads_check_signatures_lengths_and_threshold() {
         for (sig, ok) in [
             (second.as_slice(), true),
             (&first, false),
-            (&second[..4659], false),
+            (&second[..FLAT], false),
             (&other, false),
             (&extra, false),
         ] {
@@ -319,13 +320,13 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
         assert_eq!(out, &file[x..x + n]);
     }
     // The last leaf needs only the root and its right child on this path.
-    sig[4731 + 128] ^= 1;
+    sig[OUTBOARD + NODE] ^= 1;
     file[0] ^= 1;
     let mut out = Vec::new();
     verify_range(
         &keys,
-        FailReadAfter(Cursor::new(&file), 38),
-        &mut [FailReadAfter(Cursor::new(&sig), 4731 + 2 * 128 + 1)],
+        FailReadAfter::new(&file, 38),
+        &mut [FailReadAfter::new(&sig, OUTBOARD + 2 * NODE + 1)],
         1,
         (6 * S) as u64,
         Some(1),
@@ -401,8 +402,8 @@ fn range_paths_seek_only_to_roots_and_right_subtrees() {
         io::sink(),
     )
     .unwrap();
-    let root = 4731;
-    let right = root + 2 * 128;
+    let root = OUTBOARD as u64;
+    let right = root + 2 * NODE as u64;
     assert_eq!(index.1, [root, root, root, right, root, right]);
 }
 
@@ -418,8 +419,8 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
             let start = self.0.position();
             let n = self.0.read(bytes)?;
-            if start == 4731 && n > 0 {
-                self.0.get_mut()[4731] ^= 1;
+            if start == OUTBOARD as u64 && n > 0 {
+                self.0.get_mut()[OUTBOARD] ^= 1;
             }
             Ok(n)
         }

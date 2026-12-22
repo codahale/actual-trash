@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, FLAT_SIGNATURE_SIZE, PublicKey, SecretKey, authenticate, authenticate_frame, decrypt,
-    decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many,
-    verify_many_with_staging,
+    Error, PublicKey, SecretKey, authenticate, authenticate_frame, decrypt, decrypt_frame,
+    decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many, verify_many_with_staging,
 };
 use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
 use verified_garbage::hashes::sha3::Shake256;
@@ -13,14 +12,18 @@ use verified_garbage::hashes::sha3::Shake256;
 #[path = "support/fail_read_after.rs"]
 mod fail_read_after;
 use fail_read_after::FailReadAfter;
+#[path = "support/fault.rs"]
+mod fault;
+use fault::{Fail, Fault};
+#[path = "support/layout.rs"]
+mod layout;
+use layout::*;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
 #[path = "support/signers.rs"]
 mod signers;
 use signers::expected_signers;
-
-const SEGMENT: usize = 1 << 20;
 
 fn lengths() -> impl ValueGenerator<Output = usize> {
     let boundary = one_value_of([1, 1, 2, 4, 8]).and_then_gen(|n| {
@@ -43,18 +46,6 @@ fn index(position: usize, len: usize) -> usize {
 // suffix can select positions throughout the buffer.
 fn positions() -> impl ValueGenerator<Output = usize> {
     produce::<u32>().map_gen(|n| (n as usize).swap_bytes())
-}
-
-fn tree_nodes(leaves: usize) -> usize {
-    (0..leaves)
-        .map(|i| {
-            if i == 0 {
-                28
-            } else {
-                i.trailing_zeros() as usize
-            }
-        })
-        .sum()
 }
 
 // Keep the generated input small enough to shrink and print even for large bodies.
@@ -92,32 +83,14 @@ fn schedule() -> impl ValueGenerator<Output = Vec<usize>> {
     })
 }
 
-struct FailAfter(usize, Cursor<Vec<u8>>);
-
-impl Seek for FailAfter {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.1.seek(pos)
-    }
-}
-
-impl Write for FailAfter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.0 == 0 {
-            return Err(io::Error::other("write failed"));
-        }
-        let n = self.0.min(buf.len());
-        self.0 -= n;
-        self.1.write(&buf[..n])
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+#[track_caller]
+fn assert_io_kind<T>(result: Result<T, Error>, kind: io::ErrorKind) {
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == kind));
 }
 
 #[track_caller]
 fn assert_io_error<T>(result: Result<T, Error>) {
-    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+    assert_io_kind(result, io::ErrorKind::Other);
 }
 
 fn keys() -> ([SecretKey; 1], [PublicKey; 1]) {
@@ -174,20 +147,6 @@ fn check_encryption(
     assert!(matched.recipient == public[0]);
 }
 
-// A single unpadded recipient precedes the tree. A failure at the first
-// byte after a leaf still permits that entire leaf to be written.
-fn verified_prefix(body: &[u8], at: usize) -> &[u8] {
-    let mut end = 0;
-    for n in 1..=body.len().div_ceil(SEGMENT) {
-        let bytes = (n * SEGMENT).min(body.len());
-        if 4725 + 2032 + tree_nodes(n) * 128 + bytes > at {
-            break;
-        }
-        end = bytes;
-    }
-    &body[..end]
-}
-
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let (keys, public) = keys();
     let mut msg = Cursor::new(vec![0; offset]);
@@ -203,7 +162,7 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let mut out = Vec::new();
     let result = decrypt(&keys, &public, input, &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
-    assert!(out == verified_prefix(body, i), "changed byte {i}");
+    assert!(out == verified_prefix(body, 1, i), "changed byte {i}");
 }
 
 #[test]
@@ -214,12 +173,12 @@ fn reader_recovers_after_a_partial_segment_read() {
     encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
 
     for rewind in [false, true] {
-        // Signed opening, two paths, one full leaf and seven bytes of the next.
-        let input = FailReadAfter(Cursor::new(&msg), 6757 + 128 + 2 * 28 * 128 + SEGMENT + 7);
+        let (input, arm) = FailReadAfter::controlled(&msg);
         let input = Scheduled::new(input, &[0, 307, 4096]);
         let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
         assert!(reader.fill_buf().unwrap() == &body[..SEGMENT]);
         reader.consume(SEGMENT);
+        arm(PATH_BYTES + 7);
         assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(reader.stream_position().unwrap(), SEGMENT as u64);
 
@@ -245,77 +204,30 @@ fn verification_propagates_staging_failures() {
         body,
         &signatures,
         1,
-        FailAfter(3, Cursor::new(Vec::new())),
+        Fail::new(Cursor::new(Vec::new()), Fault::Write(3)),
     ));
 }
 
 #[test]
 fn encryption_propagates_every_output_seek_failure() {
-    #[derive(Default)]
-    struct FailSeek {
-        output: Cursor<Vec<u8>>,
-        calls: usize,
-        fail_at: usize,
-    }
-
-    impl Seek for FailSeek {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            self.calls += 1;
-            if self.calls == self.fail_at {
-                return Err(io::Error::other("seek failed"));
-            }
-            self.output.seek(pos)
-        }
-    }
-
-    impl Write for FailSeek {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.output.write(buf)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     // Count seeks through tree backfilling, manifest placement and final restoration.
     let (keys, public) = keys();
     let body = b"payload".as_slice();
-    let mut baseline = FailSeek::default();
+    let mut baseline = Fail::<Cursor<Vec<u8>>>::default();
     encrypt(&keys[0], &public, body, &mut baseline).unwrap();
-    assert!(baseline.calls > 0);
-    for fail_at in 1..=baseline.calls {
-        let output = FailSeek {
-            fail_at,
-            ..Default::default()
-        };
+    assert!(baseline.seeks > 0);
+    for call in 0..baseline.seeks {
+        let output = Fail::new(Cursor::new(Vec::new()), Fault::Seek(call));
         assert_io_error(encrypt(&keys[0], &public, body, output));
     }
 }
 
 #[test]
 fn output_operations_propagate_flush_failures() {
-    struct FailFlush(Cursor<Vec<u8>>);
-    impl Seek for FailFlush {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            self.0.seek(pos)
-        }
-    }
-
-    impl Write for FailFlush {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.write(buf)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::other("flush failed"))
-        }
-    }
-
     let (keys, public) = keys();
     let body = b"payload".as_slice();
     let signatures = [keys[0].sign(body).unwrap()];
-    let fail = || FailFlush(Cursor::new(Vec::new()));
+    let fail = || Fail::new(Cursor::new(Vec::new()), Fault::Flush);
     assert_io_error(verify_many_with_staging(
         &public,
         body,
@@ -385,7 +297,7 @@ fn encryption_preserves_probe_bytes_and_read_errors() {
         for boundary in [SEGMENT, 2 * SEGMENT, 4 * SEGMENT] {
             for n in [boundary, boundary + 1] {
                 let bytes = &body[..n];
-                let input = FailReadAfter(Cursor::new(bytes), n);
+                let input = FailReadAfter::new(bytes, n);
                 assert_io_error(encrypt(&keys[0], &public, input, Cursor::new(Vec::new())));
 
                 // Interrupt the probe or the following read, then resume.
@@ -539,9 +451,9 @@ fn rejects_changed_signatures_and_files() {
         assert!(rejected(&body, &sig));
         sig[i] ^= 1 << bit;
         assert!(rejected(&body, &sig[..i]));
-        assert!(rejected(&body, &sig[..FLAT_SIGNATURE_SIZE - 1]));
+        assert!(rejected(&body, &sig[..FLAT - 1]));
         let extended = [sig.as_slice(), &suffix].concat();
-        assert!(rejected(&body, &extended[..FLAT_SIGNATURE_SIZE + 1]));
+        assert!(rejected(&body, &extended[..FLAT + 1]));
         assert!(rejected(&body, &extended));
 
         let i = index(position, body.len());
@@ -560,7 +472,7 @@ fn io_errors_never_sign_or_verify_a_prefix() {
         let (keys, public) = keys();
         let prefix = vec![23; offset];
         let sig = keys[0].sign(&prefix[..]).unwrap();
-        let input = || FailReadAfter(Cursor::new(&prefix[..]), offset);
+        let input = || FailReadAfter::new(&prefix, offset);
         assert_io_error(keys[0].sign(input()));
         assert_io_error(verify(&public, input(), &sig));
     });
@@ -579,25 +491,25 @@ fn signcryption_propagates_io_failures() {
         } else {
             index(wire, msg.len())
         };
-        let input = FailReadAfter(Cursor::new(&body[..]), offset);
+        let input = FailReadAfter::new(&body, offset);
         assert_io_error(encrypt(&keys[0], &public, input, Cursor::new(Vec::new())));
         assert_io_error(encrypt(
             &keys[0],
             &public,
             &body[..],
-            FailAfter(cut, Cursor::new(Vec::new())),
+            Fail::new(Cursor::new(Vec::new()), Fault::Write(cut)),
         ));
-        let mut output = FailAfter(offset, Cursor::new(Vec::new()));
+        let mut output = Fail::new(Cursor::new(Vec::new()), Fault::Write(offset));
         assert_io_error(decrypt(&keys, &public, Cursor::new(&msg), &mut output));
-        assert!(output.1.get_ref() == &body[..offset]);
+        assert!(output.inner.get_ref() == &body[..offset]);
 
         // The final EOF probe can fail after the last partial leaf was written.
         for at in [cut, msg.len()] {
             let mut out = Vec::new();
-            let input = FailReadAfter(Cursor::new(&msg), at);
+            let input = FailReadAfter::new(&msg, at);
             assert_io_error(decrypt(&keys, &public, input, &mut out));
             assert!(
-                out == verified_prefix(&body, at),
+                out == verified_prefix(&body, 1, at),
                 "read failed at byte {at}"
             );
         }
@@ -668,8 +580,7 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         ];
         let padded_recipient_count = recipients + dummy_recipients;
         let body = payload(seed, len);
-        let leaves = len.div_ceil(SEGMENT);
-        let minimum = 4725 + padded_recipient_count * 2032 + len + tree_nodes(leaves) * 128;
+        let minimum = message_len(padded_recipient_count, len);
         let suffix = b"next";
         let mut frame = Vec::with_capacity(minimum + padding + suffix.len());
         encrypt_with_padding(

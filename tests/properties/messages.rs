@@ -19,17 +19,11 @@ fn damaged_messages_release_only_complete_verified_segments() {
     ]
     .map(|(len, padding)| {
         let body = &bytes[..len];
-        // Two recipient slots. Each leaf is preceded by any new internal
-        // nodes on its path. Record the end of each original ciphertext leaf.
-        let tree = 4725 + 2 * 2032;
-        let mut boundaries = vec![0, 4725, 4725 + 2032, tree];
-        let mut ends = Vec::new();
-        for (i, leaf) in body.chunks(SEGMENT).enumerate() {
-            let start = tree + 128 * tree_nodes(i + 1) + i * SEGMENT;
-            boundaries.extend([start, start + leaf.len()]);
-            ends.push(start + leaf.len());
+        let mut boundaries = vec![0, PREFIX, header_len(1), header_len(2)];
+        for leaf in ciphertext_leaves(2, len) {
+            boundaries.extend([leaf.start, leaf.end]);
         }
-        let padding_start = ends.last().copied().unwrap_or(tree);
+        let padding_start = *boundaries.last().unwrap();
         let end = padding_start + padding;
         boundaries.extend((padding_start..end).step_by(SEGMENT));
         boundaries.push(end);
@@ -55,12 +49,12 @@ fn damaged_messages_release_only_complete_verified_segments() {
         let mut plain = Vec::new();
         decrypt_frame(&keys, &public, frame.as_slice(), end as u64, &mut plain).unwrap();
         assert!(plain == body);
-        (body, frame, boundaries, ends)
+        (body, frame, boundaries)
     });
 
     // A zero mask cuts the input at this byte. At EOF a nonzero mask appends a byte.
     let check = |case: usize, at: usize, mask: u8| {
-        let (body, frame, _, ends) = &fixtures[case];
+        let (body, frame, _) = &fixtures[case];
         let end = frame.len();
         let mut changed;
         let input = if mask == 0 {
@@ -74,8 +68,7 @@ fn damaged_messages_release_only_complete_verified_segments() {
             }
             changed.as_slice()
         };
-        let complete = ends.partition_point(|&pos| pos <= at);
-        let verified = (complete * SEGMENT).min(body.len());
+        let verified = verified_prefix(body, 2, at);
         let mut out = Vec::new();
         assert!(matches!(
             authenticate(&keys, &public, input),
@@ -85,10 +78,7 @@ fn damaged_messages_release_only_complete_verified_segments() {
             decrypt(&keys, &public, input, &mut out),
             Err(Error::InvalidMessage)
         ));
-        assert!(
-            out == body[..verified],
-            "case {case}, byte {at}, mask {mask}"
-        );
+        assert!(out == verified, "case {case}, byte {at}, mask {mask}");
 
         // A transport truncation keeps the signed length. An overlong frame
         // has a mismatched declaration, rejected before any plaintext.
@@ -102,14 +92,11 @@ fn damaged_messages_release_only_complete_verified_segments() {
             decrypt_frame(&keys, &public, input, declared, &mut out),
             Err(Error::InvalidMessage)
         ));
-        let expected = if at == end { 0 } else { verified };
-        assert!(
-            out == body[..expected],
-            "case {case}, byte {at}, mask {mask}"
-        );
+        let expected = if at == end { &[] } else { verified };
+        assert!(out == expected, "case {case}, byte {at}, mask {mask}");
     };
 
-    for (case, (_, frame, boundaries, _)) in fixtures.iter().enumerate() {
+    for (case, (_, frame, boundaries)) in fixtures.iter().enumerate() {
         for region in boundaries.windows(2) {
             for mask in [0, 1] {
                 check(case, region[0], mask);

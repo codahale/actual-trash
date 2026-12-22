@@ -7,6 +7,9 @@ use actual_trash::{
 // cargo bolero instruments all integration binaries, even those without properties.
 use bolero as _;
 
+#[path = "support/layout.rs"]
+pub mod layout;
+use layout::{COMMITMENT, ENTRY, FLAT, NODE, PATH_BYTES, PREFIX, SEGMENT, header_len, message_len};
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
@@ -34,7 +37,7 @@ fn generated_key_round_trip() {
     assert_eq!(restored.public_key().encode(), encoded);
     let file = b"some contents".as_slice();
     let sig = restored.sign(file).unwrap();
-    assert_eq!(sig.len(), 4659);
+    assert_eq!(sig.len(), FLAT);
     assert_ne!(sig, key.sign(file).unwrap());
     verify(&[pk], file, &sig).unwrap();
 }
@@ -80,7 +83,7 @@ fn multiple_recipients_and_batches() {
     ];
     let recipients = [receivers[0].public_key(), receivers[1].public_key()];
     let senders = [recipients[1].clone(), sender.public_key()];
-    let body: Vec<_> = (0..=250u8).cycle().take((9 << 20) + 17).collect();
+    let body: Vec<_> = (0..=250u8).cycle().take(9 * SEGMENT + 17).collect();
     let mut msg = Vec::new();
     encrypt(
         &sender,
@@ -89,7 +92,7 @@ fn multiple_recipients_and_batches() {
         Cursor::new(&mut msg),
     )
     .unwrap();
-    assert_eq!(msg.len(), 4725 + 2032 * 2 + 35 * 128 + body.len());
+    assert_eq!(msg.len(), header_len(2) + 35 * NODE + body.len());
     for (i, receiver) in receivers.iter().enumerate() {
         let mut output = Vec::new();
         let matched = decrypt(
@@ -123,7 +126,7 @@ fn every_recipient_can_decrypt() {
     for n in [15, 16, 17, 33] {
         let mut msg = Vec::new();
         encrypt(&sender, &recipients[..n], &body[..], Cursor::new(&mut msg)).unwrap();
-        assert_eq!(msg.len(), 4725 + 2032 * n + 28 * 128 + body.len());
+        assert_eq!(msg.len(), message_len(n, body.len()));
         for (i, receiver) in receivers[..n].iter().enumerate() {
             let mut out = Vec::new();
             let matched = decrypt(
@@ -197,7 +200,7 @@ fn into_inner_preserves_the_ciphertext_position() {
     encrypt(
         &keys[0],
         &public,
-        io::repeat(0).take((1 << 20) + 1),
+        io::repeat(0).take(SEGMENT as u64 + 1),
         Cursor::new(&mut msg),
     )
     .unwrap();
@@ -208,14 +211,17 @@ fn into_inner_preserves_the_ciphertext_position() {
     let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
     reader.read_exact(&mut [0]).unwrap();
     reader.seek(SeekFrom::End(0)).unwrap();
-    assert_eq!(reader.into_inner().position(), 6757 + 28 * 128 + (1 << 20));
+    assert_eq!(
+        reader.into_inner().position(),
+        message_len(1, SEGMENT) as u64
+    );
 }
 
 #[test]
 fn buffered_plaintext_reads_share_the_seek_position() {
     let keys = [SecretKey::generate().unwrap()];
     let public = [keys[0].public_key()];
-    let mut body = vec![b'x'; (1 << 20) - 3];
+    let mut body = vec![b'x'; SEGMENT - 3];
     let start = body.len() as u64;
     body.extend_from_slice(b"first\nlast");
     let mut msg = Vec::new();
@@ -240,8 +246,7 @@ fn buffered_plaintext_reads_share_the_seek_position() {
 fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     let keys = [SecretKey::generate().unwrap()];
     let public = [keys[0].public_key()];
-    let segment = 1 << 20;
-    let body: Vec<_> = (0..=250u8).cycle().take(2 * segment + 23).collect();
+    let body: Vec<_> = (0..=250u8).cycle().take(2 * SEGMENT + 23).collect();
     let mut msg = Cursor::new(b"prefix".to_vec());
     msg.set_position(6);
     encrypt(&keys[0], &public, body.as_slice(), &mut msg).unwrap();
@@ -254,7 +259,7 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     assert_eq!(reader.stream_position().unwrap(), 0);
     assert!(reader.seek(SeekFrom::Current(-1)).is_err());
     assert_eq!(reader.read(&mut []).unwrap(), 0);
-    let start = 2 * segment - 3;
+    let start = 2 * SEGMENT - 3;
     reader.seek(SeekFrom::Start(start as u64)).unwrap();
     let mut buf = [0; 9];
     reader.read_exact(&mut buf).unwrap();
@@ -269,7 +274,10 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_segments() {
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
     // Signed opening plus exactly two authenticated paths, including the cached tail.
-    assert_eq!(input.1, 6757 + 128 + 2 * 28 * 128 + segment + 23);
+    assert_eq!(
+        input.1,
+        header_len(1) + NODE + 2 * PATH_BYTES + SEGMENT + 23
+    );
 
     let mut msg = Vec::new();
     encrypt(&keys[0], &public, io::empty(), Cursor::new(&mut msg)).unwrap();
@@ -312,38 +320,38 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     reject(&receivers, &[], &msg);
     reject(&receivers, &recipients[..1], &msg);
     reject(&[SecretKey::generate().unwrap()], &senders, &msg);
-    let body = 4725 + 2 * 2032;
+    let body = header_len(2);
     for n in [
         0,
         1,
-        63,
-        64,
-        4724,
+        COMMITMENT - 1,
+        COMMITMENT,
+        PREFIX - 1,
         body - 1,
         body,
-        body + 128,
+        body + NODE,
         msg.len() - 1,
     ] {
         reject(&receivers, &senders, &msg[..n]);
     }
     for i in [
         0,
-        64,
-        4709,
-        4725,
-        4725 + 1920,
-        4725 + 1984,
-        4725 + 2016,
-        4725 + 2032,
+        COMMITMENT,
+        PREFIX - 16,
+        PREFIX,
+        PREFIX + 1920,
+        PREFIX + 1984,
+        PREFIX + 2016,
+        header_len(1),
         body - 1,
         body,
-        body + 127,
+        body + NODE - 1,
     ] {
         msg[i] ^= 1;
         reject(&receivers, &senders, &msg);
         msg[i] ^= 1;
     }
-    msg[4725..body].rotate_left(2032);
+    msg[PREFIX..body].rotate_left(ENTRY);
     reject(&receivers, &senders, &msg);
 }
 
@@ -351,7 +359,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
 fn verified_prefix_and_independent_range_reads() {
     let keys = [SecretKey::generate().unwrap()];
     let public = [keys[0].public_key()];
-    let first = vec![7; 1 << 20];
+    let first = vec![7; SEGMENT];
     let mut msg = Vec::new();
     encrypt(
         &keys[0],
@@ -388,8 +396,8 @@ fn arbitrary_padding_and_exact_frame_boundaries() {
     let public = [keys[0].public_key()];
     for plain in [b"".as_slice(), b"data"] {
         let mut msg = Vec::new();
-        let padding = (1 << 20) + 3;
-        let minimum = 4725 + 4 * 2032 + if plain.is_empty() { 0 } else { 28 * 128 + 4 };
+        let padding = SEGMENT as u64 + 3;
+        let minimum = message_len(4, plain.len()) as u64;
         encrypt_with_padding(
             &keys[0],
             &public,
@@ -436,7 +444,7 @@ fn arbitrary_padding_and_exact_frame_boundaries() {
         authenticate_frame(&keys, &public, &mut bounded, minimum + padding).unwrap();
         assert_eq!(bounded, &[0]);
     }
-    for total in [6756, actual_trash::MAX_MESSAGE_LEN + 1] {
+    for total in [header_len(1) as u64 - 1, actual_trash::MAX_MESSAGE_LEN + 1] {
         assert!(matches!(
             encrypt_with_padding(
                 &keys[0],

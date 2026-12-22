@@ -19,23 +19,6 @@ const EDGES: [usize; 12] = [
 
 #[test]
 fn reader_operations_match_plaintext_cursor() {
-    use std::cell::RefCell;
-
-    // Arm a single read failure after opening the message and warming the cache.
-    struct Source<'a>(&'a RefCell<FailReadAfter<'a>>);
-
-    impl io::Read for Source<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0.borrow_mut().read(buf)
-        }
-    }
-
-    impl Seek for Source<'_> {
-        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-            self.0.borrow_mut().seek(from)
-        }
-    }
-
     #[derive(Clone, Copy, Debug, bolero::TypeGenerator)]
     enum Op {
         Start,
@@ -53,8 +36,8 @@ fn reader_operations_match_plaintext_cursor() {
     let mut frame = Vec::new();
     encrypt(&keys[0], &public, body.as_slice(), Cursor::new(&mut frame)).unwrap();
     let check = |ops: &[(Op, usize)]| {
-        let source = RefCell::new(FailReadAfter(Cursor::new(frame.as_slice()), usize::MAX));
-        let (_, mut reader) = decrypt_reader(&keys, &public, Source(&source)).unwrap();
+        let (source, arm) = FailReadAfter::controlled(&frame);
+        let (_, mut reader) = decrypt_reader(&keys, &public, source).unwrap();
         let mut plain = Cursor::new(body.as_slice());
         for &(op, n) in ops {
             let remaining = SEGMENT - plain.position() as usize % SEGMENT;
@@ -104,8 +87,8 @@ fn reader_operations_match_plaintext_cursor() {
                     let len = (END - start).min(SEGMENT);
                     reader.fill_buf().unwrap();
                     reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                    // A cache miss reads the 28 nodes on the path, then the leaf.
-                    source.borrow_mut().1 = 28 * 128 + n % len;
+                    // A cache miss reads the path before the leaf.
+                    arm(PATH_BYTES + n % len);
                     let mut byte = [0x55];
                     assert_eq!(
                         reader.read(&mut byte).unwrap_err().kind(),
@@ -182,9 +165,9 @@ fn encrypted_and_signed_ranges_match_the_requested_slice() {
             // Change the last byte of the last requested leaf, even when
             // that byte falls outside the requested slice.
             let leaf = (stop - 1) / SEGMENT;
-            let at = ((leaf + 1) * SEGMENT).min(END) - 1;
-            file[at] ^= 1;
-            message[6757 + tree_nodes(leaf + 1) * 128 + at] ^= 1;
+            let leaf_end = ((leaf + 1) * SEGMENT).min(END);
+            file[leaf_end - 1] ^= 1;
+            message[message_len(1, leaf_end) - 1] ^= 1;
             stop = (leaf * SEGMENT).max(start as usize);
         }
         let mut out = Vec::new();
