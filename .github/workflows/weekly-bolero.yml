@@ -2,9 +2,8 @@ name: Weekly Bolero
 
 on:
   workflow_dispatch:
-  # Enable after validating the manual run on main.
-  # schedule:
-  #   - cron: '17 3 * * 1'
+  schedule:
+    - cron: '17 3 * * 1'
 
 permissions:
   contents: read
