@@ -415,32 +415,32 @@ Weekly Bolero workflow. The local install leaves your global CLI unchanged.
 ```sh
 cargo +stable install cargo-bolero --version '=0.13.5' --locked \
   --no-default-features --features libfuzzer --root target/weekly-cli
+python3 -m venv target/bolero-venv
+target/bolero-venv/bin/pip install PyYAML==6.0.3
+export PATH="$PWD/target/weekly-cli/bin:$PWD/target/bolero-venv/bin:$PATH"
 trial=$(mktemp -d "$PWD/target/bolero.XXXXXX")
-PATH="$PWD/target/weekly-cli/bin:$PATH" \
-  python3 .github/weekly-bolero.py "$trial" --seconds 3
+python3 .github/weekly-bolero.py "$trial" --check
+python3 .github/weekly-bolero.py "$trial" --seconds 3
 ```
 
-The weekly run budgets 120 seconds per target by default, including corpus
-replay. In [the target list](.github/bolero-targets.txt), an optional number
-after a target name sets its budget in seconds. The `--seconds` option
-overrides all budgets for a local trial.
+The [weekly matrix](.github/workflows/weekly-bolero.yml) lists each target's
+package, test name and budget in seconds, including corpus replay. Update
+it whenever a target changes. Regular CI runs `--check` on pushes and pull
+requests to compare the matrix with `cargo bolero list` across the workspace.
 
-GitHub Actions runs 12 jobs in parallel. Each job discovers the full
-target list. The runner assigns the longest budgets first, placing each
-target in the job with the least time assigned so far. Ties use target
-name and job number. To run just the first job locally, add `--shard 1 12`
-to the trial command. The local default runs every target.
+GitHub Actions schedules one job per target. A local trial runs every
+entry in sequence. Use `--seconds` to override the budgets and add
+`--target actual-trash public_key_encoding_is_canonical` to the trial
+command to run a single target.
 
-The runner discovers library and CLI properties across the workspace and
-checks them against the list. Update it when adding, renaming or removing
-properties. The report separates saved input replay from new generation.
+The report separates saved input replay from new generation.
 Each target must spend at least half its budget generating inputs and run
 at least one new input per budgeted second, with a minimum of two. Use a
 longer trial when replaying a large corpus.
 
 The `report/` directory contains the target list, results, logs and failure
-inputs. A final job combines the reports and checks that all 12 jobs agreed
-on the target list and returned their assigned results. Only a complete,
+inputs. A final job combines the reports, matches each result to its
+matrix entry and checks the number of saved inputs. Only a complete,
 successful run publishes `bolero-corpus-v1` for automatic replay.
 GitHub Actions merges the two most recent successful default branch
 snapshots by target and content hash. It saves every generator input up to

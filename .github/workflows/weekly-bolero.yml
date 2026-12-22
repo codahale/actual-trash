@@ -14,41 +14,58 @@ env:
 
 jobs:
   properties:
+    name: ${{ matrix.test }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - {package: actual-trash, test: "corruption_releases_only_authenticated_leaves", seconds: 180}
+          - {package: actual-trash, test: "encryption_survives_short_and_interrupted_io", seconds: 180}
+          - {package: actual-trash, test: "messages::damaged_messages_release_only_complete_verified_segments", seconds: 180}
+          - {package: actual-trash, test: "padded_multirecipient_frames_match_an_independent_layout", seconds: 180}
+          - {package: actual-trash, test: "signatures::mixed_signatures_count_only_surviving_signers", seconds: 180}
+          - {package: actual-trash, test: "signatures_survive_short_and_interrupted_io", seconds: 180}
+          - {package: actual-trash, test: "header::tests::properties::discovery_preserves_wire_order_and_the_entire_tree", seconds: 120}
+          - {package: actual-trash, test: "kemeleon::properties::ciphertext_decoding_matches_scalar_reference", seconds: 120}
+          - {package: actual-trash, test: "index_io::conversion_and_staging_preserve_io_errors_and_exact_prefixes", seconds: 120}
+          - {package: actual-trash, test: "index_io::indexed_io_failures_preserve_the_error_and_written_prefix", seconds: 120}
+          - {package: actual-trash, test: "io_errors_never_sign_or_verify_a_prefix", seconds: 120}
+          - {package: actual-trash, test: "ranges::encrypted_and_signed_ranges_match_the_requested_slice", seconds: 120}
+          - {package: actual-trash, test: "ranges::reader_operations_match_plaintext_cursor", seconds: 120}
+          - {package: actual-trash, test: "rejects_changed_signatures_and_files", seconds: 120}
+          - {package: actual-trash, test: "signature_thresholds_match_distinct_signer_ids", seconds: 120}
+          - {package: actual-trash, test: "signatures::incompatible_files_require_the_same_signers_across_the_requested_bytes", seconds: 120}
+          - {package: actual-trash, test: "signcryption_propagates_io_failures", seconds: 120}
+          - {package: actual-trash, test: "header::tests::properties::signed_field_combinations", seconds: 60}
+          - {package: actual-trash, test: "first_acceptable_signer", seconds: 60}
+          - {package: actual-trash, test: "key_text::key_text_accepts_only_canonical_encoding_and_optional_lf", seconds: 60}
+          - {package: actual-trash, test: "key_text::stored_parameters_are_checked_before_derivation", seconds: 60}
+          - {package: actual-trash, test: "public_key_encoding_is_canonical", seconds: 60}
+          - {package: actual-trash-cli, test: "properties::range_options_and_publication", seconds: 60}
     defaults:
       run:
         shell: bash
     env:
-      BOLERO_VERSION: 0.13.5
+      PACKAGE: ${{ matrix.package }}
+      TARGET: ${{ matrix.test }}
+      BUDGET: ${{ matrix.seconds }}
     steps:
       - name: Reserve ten minutes for reporting
         run: |
           echo "BOLERO_DEADLINE=$(( $(date +%s) + 80 * 60 ))" >> "$GITHUB_ENV"
           echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
+          echo "SLUG=${TARGET//::/__}" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/weekly-bolero/report"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Test sharding, corpus retention and progress checks
-        if: matrix.shard == 1
-        run: python3 -B .github/test_weekly_bolero.py
-
       - name: Install and verify cargo-bolero
         timeout-minutes: 10
-        run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable install cargo-bolero --locked --version "=$BOLERO_VERSION" \
-            --no-default-features --features libfuzzer
-          rustc +stable --version | tee "$WORK/report/versions.log"
-          cargo +stable bolero --version | tee -a "$WORK/report/versions.log"
-          grep -Fx "cargo-bolero $BOLERO_VERSION" "$WORK/report/versions.log"
+        run: bash .github/install-bolero.sh | tee "$WORK/report/versions.log"
 
       - name: Restore the two latest successful corpora from the default branch
         timeout-minutes: 5
@@ -63,30 +80,31 @@ jobs:
             echo "No previous successful run"
             exit 0
           fi
-          mkdir -p "$WORK/corpus"
+          mkdir -p "$WORK/corpus/$SLUG"
           while read -r run; do
             names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
               --jq '.artifacts[] | select(.expired == false) | .name')
             if grep -Fxq "$CORPUS" <<< "$names"; then
               gh run download "$run" --name "$CORPUS" --dir "$WORK/$run"
               # libFuzzer names inputs by content hash within each target.
-              cp -R "$WORK/$run/." "$WORK/corpus/"
+              if [[ -d "$WORK/$run/$SLUG" ]]; then
+                cp -R "$WORK/$run/$SLUG/." "$WORK/corpus/$SLUG/"
+              fi
             else
               echo "::warning::No current $CORPUS artifact in run $run"
             fi
           done <<< "$previous"
 
-      - name: Check assigned Bolero targets
+      - name: Check the selected Bolero target
         run: |
-          python3 .github/weekly-bolero.py "$WORK" --shard ${{ matrix.shard }} ${{ strategy.job-total }} \
+          python3 .github/weekly-bolero.py "$WORK" --target "$PACKAGE" "$TARGET" --seconds "$BUDGET" \
             2>&1 | tee "$WORK/report/runner.log"
 
-      - name: Upload shard report and passing inputs
+      - name: Upload target report and passing inputs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # Stable names let a retry replace just the failed shards.
-          name: bolero-shard-${{ matrix.shard }}
+          name: bolero-target-${{ env.SLUG }}
           path: |
             ${{ runner.temp }}/weekly-bolero/report
             ${{ runner.temp }}/weekly-bolero/snapshot
@@ -104,17 +122,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download shard reports and inputs
+      - name: Download target reports and inputs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
-          gh run download "$GITHUB_RUN_ID" --pattern 'bolero-shard-*' \
-            --dir "$RUNNER_TEMP/weekly-bolero/shards"
+          gh run download "$GITHUB_RUN_ID" --pattern 'bolero-target-*' \
+            --dir "$RUNNER_TEMP/weekly-bolero/targets"
 
-      - name: Combine all 12 shards and check completeness
+      - name: Combine reports and check every matrix entry
         if: ${{ !cancelled() }}
-        run: python3 .github/weekly-bolero.py "$WORK" --merge 12
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install PyYAML==6.0.3
+          "$RUNNER_TEMP/venv/bin/python" .github/weekly-bolero.py "$WORK" --merge
 
       - name: Summarize results
         if: ${{ !cancelled() }}

@@ -10,22 +10,52 @@ weekly = importlib.import_module("weekly-bolero")
 
 
 class WeeklyBolero(unittest.TestCase):
-    def test_partition_balances_budgets_independently_of_discovery_order(self):
-        budgets = [60] * 6 + [120] * 11 + [180] * 6
-        targets = {str(i): ("actual-trash", budget) for i, budget in enumerate(budgets)}
-        shards = weekly.partition(targets, 12)
-        self.assertEqual(shards, weekly.partition(dict(reversed(targets.items())), 12))
-        self.assertCountEqual([name for shard in shards for name in shard], targets.keys())
-        loads = [sum(budget for _, budget in shard.values()) for shard in shards]
-        self.assertEqual(sorted(loads), [180] * 2 + [240] * 10)
+    def test_matrix_rejects_invalid_entries(self):
+        target = {"package": "actual-trash", "test": "tests::sample", "seconds": 120}
+        for entries in (
+            [], [target, target], [target, dict(target, test="tests__sample")],
+            [dict(target, seconds=0)], [dict(target, seconds=True)],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(SystemExit):
+                weekly.targets_by_name(entries)
+
+    def test_discovery_requires_exact_packages_and_names(self):
+        targets = {"lib": ("actual-trash", 120), "cli": ("actual-trash-cli", 60)}
+        lib = {"package": "actual-trash", "test": "lib"}
+        cli = {"package": "actual-trash-cli", "test": "cli"}
+
+        def run(command, log, deadline, stdout):
+            self.assertIn("list", command)
+            self.assertIn("--workspace", command)
+            for entry in entries:
+                print(json.dumps(entry), file=stdout)
+            return "passed"
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(weekly, "run", run),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            entries = [cli, lib]
+            weekly.check_discovery(Path(tmp), 0, targets)
+            for entries, message in [
+                ([], "Not discovered.*lib"),
+                ([lib], "Not discovered.*cli"),
+                ([lib, cli, dict(lib, test="new")], "Missing from matrix.*new"),
+                ([lib, dict(cli, package="actual-trash")], "Not discovered.*actual-trash-cli"),
+                ([lib, cli, cli], "Duplicate discovered target"),
+            ]:
+                with self.subTest(entries=entries), self.assertRaisesRegex(SystemExit, message):
+                    weekly.check_discovery(Path(tmp), 0, targets)
 
     def test_matrix_merges_only_complete_passing_targets(self):
-        def run(command, log, deadline, stdout=None, progress=None):
-            if stdout:
-                for name in ["short", "tests::long", "medium"]:
-                    print(json.dumps({"package": "actual-trash", "test": name}), file=stdout)
-                return "passed"
+        targets = {"tests::long": ("actual-trash", 180), "short": ("actual-trash-cli", 60)}
+
+        def run(command, log, deadline, progress):
             name = command[-1]
+            package, seconds = targets[name]
+            self.assertEqual(command[command.index("-p") + 1], package)
+            self.assertEqual(command[command.index("-T") + 1], f"{seconds}s")
             log.write_text(name)
             if scenario == "failed" and name == "short":
                 (log.parent / "failures" / "crash").write_bytes(b"failure")
@@ -41,45 +71,41 @@ class WeeklyBolero(unittest.TestCase):
             with patch("sys.argv", ["weekly-bolero.py", str(directory), *args]):
                 return weekly.main()
 
-        for scenario in ("passed", "failed", "missing", "truncated", "inconsistent", "duplicate"):
+        for scenario in ("passed", "failed", "missing", "truncated", "mismatched"):
             with (
                 self.subTest(scenario=scenario),
                 tempfile.TemporaryDirectory() as tmp,
-                patch.object(weekly, "__file__", str(Path(tmp) / "weekly-bolero.py")),
                 patch.object(weekly, "run", run),
                 patch("sys.stdout", new_callable=io.StringIO),
             ):
                 root = Path(tmp)
-                (root / "bolero-targets.txt").write_text("tests::long 180\nmedium\nshort 60\n")
-                first = root / "shards/bolero-shard-1"
-                second = root / "shards/bolero-shard-2"
-                self.assertEqual(invoke(first, "--shard", "1", "2"), 0)
+                first = root / "targets/bolero-target-tests__long"
+                second = root / "targets/bolero-target-short"
+                code = invoke(first, "--target", "actual-trash", "tests::long", "--seconds", "180")
+                self.assertEqual(code, 0)
                 if scenario != "missing":
-                    self.assertEqual(invoke(second, "--shard", "2", "2"), int(scenario == "failed"))
+                    code = invoke(second, "--target", "actual-trash-cli", "short", "--seconds", "60")
+                    self.assertEqual(code, int(scenario == "failed"))
                 if scenario == "truncated":
                     (second / "snapshot/short/input").unlink()
-                if scenario == "duplicate":
-                    (second / "report/tests__long").mkdir()
-                if scenario == "inconsistent":
-                    with (second / "report/targets.jsonl").open("a") as output:
-                        print(json.dumps({"package": "actual-trash", "test": "extra"}), file=output)
+                if scenario == "mismatched":
+                    wrong = (first / "report/result.json").read_bytes()
+                    (second / "report/result.json").write_bytes(wrong)
 
-                self.assertEqual(invoke(root, "--merge", "2"), int(scenario != "passed"))
+                with patch.object(weekly, "matrix", return_value=targets):
+                    self.assertEqual(invoke(root, "--merge"), int(scenario != "passed"))
                 snapshot = root / "snapshot"
                 self.assertEqual((snapshot / "tests__long/input").read_text(), "tests::long")
-                self.assertEqual((snapshot / "short").exists(), scenario in ("passed", "duplicate"))
+                self.assertEqual((snapshot / "short").exists(), scenario == "passed")
                 report = root / "report"
                 self.assertEqual((report / "tests__long/run.log").read_text(), "tests::long")
                 summary = (report / "summary.md").read_text()
-                self.assertIn("Bolero results for 3 targets", summary)
+                self.assertIn("Bolero results for 2 targets", summary)
                 if scenario == "passed":
-                    self.assertIn("3 passed, 0 failed", summary)
-                    self.assertEqual(summary.count("| `"), 3)
-                if scenario == "duplicate":
-                    self.assertIn("unassigned targets", summary)
+                    self.assertIn("2 passed, 0 failed", summary)
+                    self.assertEqual(summary.count("| `"), 2)
                 if scenario == "failed":
-                    self.assertIn("2 passed, 1 failed", summary)
-                    self.assertEqual((snapshot / "medium/input").read_text(), "medium")
+                    self.assertIn("1 passed, 1 failed", summary)
                     self.assertEqual((report / "short/failures/crash").read_bytes(), b"failure")
 
     def test_empty_corpus_requires_final_statistics(self):
@@ -133,7 +159,7 @@ class WeeklyBolero(unittest.TestCase):
             with (
                 patch("sys.argv", ["weekly-bolero.py", tmp]),
                 patch("sys.stdout", new_callable=io.StringIO),
-                patch.object(weekly, "discover", return_value=targets),
+                patch.object(weekly, "matrix", return_value=targets),
                 patch.object(weekly, "run", run),
             ):
                 self.assertEqual(weekly.main(), 1)
