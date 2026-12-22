@@ -318,15 +318,10 @@ fn message_size_limits_do_not_require_large_outputs() {
             assert!(matches!(result, Err(Error::InvalidLength)));
         }
     };
-    for total in [
-        MAX_MESSAGE_LEN - 1,
-        MAX_MESSAGE_LEN,
-        MAX_MESSAGE_LEN + 1,
-        u64::MAX,
-    ] {
-        check(total);
-    }
-    property!(MAX_MESSAGE_LEN - 32..=MAX_MESSAGE_LEN + 32).for_each(check);
+    let totals = MAX_MESSAGE_LEN - 32..=MAX_MESSAGE_LEN + 32;
+    totals.clone().for_each(check);
+    check(u64::MAX);
+    property!(totals).for_each(check);
     let mut output = Cursor::new([0u8; 1]);
     output.set_position(u64::MAX - 6756);
     assert!(matches!(

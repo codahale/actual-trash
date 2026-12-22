@@ -125,7 +125,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
         ),
     };
     for field in 0..8 {
-        for delta in -1..=1 {
+        for delta in -4..=4 {
             cases(field, delta);
         }
     }

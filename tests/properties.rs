@@ -7,7 +7,7 @@ use actual_trash::{
     decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many,
     verify_many_with_staging,
 };
-use bolero::{ValueGenerator, one_value_of, produce, produce_with};
+use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
 use verified_garbage::hashes::sha3::Shake256;
 
 #[path = "support/fail_read_after.rs"]
@@ -23,19 +23,26 @@ use signers::expected_signers;
 const SEGMENT: usize = 1 << 20;
 
 fn lengths() -> impl ValueGenerator<Output = usize> {
-    let block = one_value_of([0, 1, 15, 16, 17, 31, 32, 33]);
-    let batch = one_value_of([2, 4, 8]);
-    (0..12, block, batch).and_then_gen(|(case, size, segments)| match case {
-        0..=4 => 0..=65536,
-        5..=8 => size..=size,
-        9..=10 => SEGMENT - 1..=SEGMENT + 1,
-        _ => segments * SEGMENT - 1..=segments * SEGMENT + 1,
-    })
+    let boundary = one_value_of([1, 1, 2, 4, 8]).and_then_gen(|n| {
+        let len = n * SEGMENT;
+        len - 1..=len + 1
+    });
+    one_of((
+        0..65536,
+        one_value_of([0, 1, 15, 16, 17, 31, 32, 33, 65536]),
+        boundary,
+    ))
 }
 
 // Map the same relative position into buffers of different lengths.
 fn index(position: usize, len: usize) -> usize {
     ((position as u128 * len as u128) >> usize::BITS) as usize
+}
+
+// index uses the high bits. Put the first byte there so even a one-byte
+// suffix can select positions throughout the buffer.
+fn positions() -> impl ValueGenerator<Output = usize> {
+    produce::<u32>().map_gen(|n| (n as usize).swap_bytes())
 }
 
 fn tree_nodes(leaves: usize) -> usize {
@@ -55,6 +62,22 @@ fn payload(seed: u64, len: usize) -> Vec<u8> {
     let mut body = vec![0; len];
     Shake256::digest(&seed.to_le_bytes(), &mut body);
     body
+}
+
+// Choose compact schedules together so an early stream cannot consume
+// the bytes needed by the others. Each preset takes one byte per stream.
+fn schedules<const N: usize>() -> impl ValueGenerator<Output = [Vec<usize>; N]> {
+    let short = std::array::from_fn(|_| {
+        one_value_of([
+            vec![0, 307],
+            vec![1, 4096],
+            vec![16, 0, 17],
+            vec![4096],
+            vec![0, 0, 1, 257],
+            vec![4096, 0, 1],
+        ])
+    });
+    one_of((short, std::array::from_fn(|_| schedule())))
 }
 
 // Zero means Interrupted. Each cycle must allow at least one transfer.
@@ -151,6 +174,20 @@ fn check_encryption(
     assert!(matched.recipient == public[0]);
 }
 
+// A single unpadded recipient precedes the tree. A failure at the first
+// byte after a leaf still permits that entire leaf to be written.
+fn verified_prefix(body: &[u8], at: usize) -> &[u8] {
+    let mut end = 0;
+    for n in 1..=body.len().div_ceil(SEGMENT) {
+        let bytes = (n * SEGMENT).min(body.len());
+        if 4725 + 2032 + tree_nodes(n) * 128 + bytes > at {
+            break;
+        }
+        end = bytes;
+    }
+    &body[..end]
+}
+
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let (keys, public) = keys();
     let mut msg = Cursor::new(vec![0; offset]);
@@ -166,9 +203,7 @@ fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let mut out = Vec::new();
     let result = decrypt(&keys, &public, input, &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
-    assert!(body.starts_with(&out));
-    assert_eq!(out.len() % SEGMENT, 0);
-    assert!(out.is_empty() || out.len() < body.len());
+    assert!(out == verified_prefix(body, i), "changed byte {i}");
 }
 
 #[test]
@@ -482,13 +517,13 @@ fn signature_thresholds_match_distinct_signer_ids() {
 #[test]
 fn rejects_changed_signatures_and_files() {
     let inputs = (
-        produce::<u64>(),
         lengths(),
-        produce::<usize>(),
         0u8..8,
+        positions(),
         produce_with::<Vec<u8>>().len(1..=16),
+        produce::<u64>(),
     );
-    property!(inputs).for_each(|(seed, len, position, bit, suffix)| {
+    property!(inputs).for_each(|(len, bit, position, suffix, seed)| {
         let (keys, public) = keys();
         let mut body = payload(seed, len.max(1));
         let mut sig = keys[0].sign(&body[..]).unwrap();
@@ -533,10 +568,10 @@ fn io_errors_never_sign_or_verify_a_prefix() {
 
 #[test]
 fn signcryption_propagates_io_failures() {
-    let inputs = (lengths(), produce::<usize>());
+    let inputs = (lengths(), positions());
     property!(inputs).for_each(|(offset, wire)| {
         let (keys, public) = keys();
-        let body = vec![23; offset + 1];
+        let body = payload(23, offset + 1);
         let mut msg = Vec::new();
         encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
         let cut = if offset == 0 {
@@ -552,42 +587,38 @@ fn signcryption_propagates_io_failures() {
             &body[..],
             FailAfter(cut, Cursor::new(Vec::new())),
         ));
-        assert_io_error(decrypt(
-            &keys,
-            &public,
-            Cursor::new(&msg),
-            FailAfter(offset, Cursor::new(Vec::new())),
-        ));
+        let mut output = FailAfter(offset, Cursor::new(Vec::new()));
+        assert_io_error(decrypt(&keys, &public, Cursor::new(&msg), &mut output));
+        assert!(output.1.get_ref() == &body[..offset]);
 
-        let mut out = Vec::new();
-        let input = FailReadAfter(Cursor::new(&msg), cut);
-        assert_io_error(decrypt(&keys, &public, input, &mut out));
-        assert_eq!(out.len() % SEGMENT, 0);
-        assert!(body.starts_with(&out));
+        // The final EOF probe can fail after the last partial leaf was written.
+        for at in [cut, msg.len()] {
+            let mut out = Vec::new();
+            let input = FailReadAfter(Cursor::new(&msg), at);
+            assert_io_error(decrypt(&keys, &public, input, &mut out));
+            assert!(
+                out == verified_prefix(&body, at),
+                "read failed at byte {at}"
+            );
+        }
     });
 }
 
+// The byte driver zero-fills exhausted inputs. Select the behavior before
+// spending eight bytes on a seed that only changes the payload contents.
 #[test]
 fn signatures_survive_short_and_interrupted_io() {
-    let inputs = (produce::<u64>(), lengths(), schedule(), schedule());
-    property!(inputs).for_each(|(seed, len, sign, check)| {
+    let inputs = (lengths(), schedules::<2>(), produce::<u64>());
+    property!(inputs).for_each(|(len, [sign, check], seed)| {
         check_signature(&payload(seed, len), &sign, &check);
     });
 }
 
 #[test]
 fn encryption_survives_short_and_interrupted_io() {
-    let inputs = (
-        produce::<u64>(),
-        lengths(),
-        0usize..256,
-        schedule(),
-        schedule(),
-        schedule(),
-        schedule(),
-    );
+    let inputs = (0usize..256, lengths(), schedules::<4>(), produce::<u64>());
     property!(inputs).for_each(
-        |(seed, len, offset, read, write, ciphertext_read, output)| {
+        |(offset, len, [read, write, ciphertext_read, output], seed)| {
             check_encryption(
                 &payload(seed, len),
                 offset,
@@ -602,8 +633,13 @@ fn encryption_survives_short_and_interrupted_io() {
 
 #[test]
 fn corruption_releases_only_authenticated_leaves() {
-    let inputs = (produce::<u64>(), lengths(), 0usize..256, produce::<usize>());
-    property!(inputs).for_each(|(seed, len, offset, bit)| {
+    let inputs = (
+        lengths(),
+        produce::<u32>().map_gen(|n| n as usize),
+        0usize..256,
+        produce::<u64>(),
+    );
+    property!(inputs).for_each(|(len, bit, offset, seed)| {
         check_corruption(&payload(seed, len), offset, bit);
     });
 }
@@ -619,8 +655,8 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         0..=3 => 0..=128,
         _ => SEGMENT - 1..=SEGMENT + 1,
     });
-    let inputs = (produce::<u64>(), 1usize..=3, 0usize..=3, len, padding);
-    property!(inputs).for_each(|(seed, recipients, dummy_recipients, len, padding)| {
+    let inputs = (1usize..=3, 0usize..=3, len, padding, produce::<u64>());
+    property!(inputs).for_each(|(recipients, dummy_recipients, len, padding, seed)| {
         let sender = SecretKey::from_seed(&[0; 32]).unwrap();
         let mut keys: Vec<_> = (1..=recipients)
             .map(|i| SecretKey::from_seed(&[i as u8; 32]).unwrap())

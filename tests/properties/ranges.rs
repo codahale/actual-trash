@@ -19,6 +19,23 @@ const EDGES: [usize; 12] = [
 
 #[test]
 fn reader_operations_match_plaintext_cursor() {
+    use std::cell::RefCell;
+
+    // Arm a single read failure after opening the message and warming the cache.
+    struct Source<'a>(&'a RefCell<FailReadAfter<'a>>);
+
+    impl io::Read for Source<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.borrow_mut().read(buf)
+        }
+    }
+
+    impl Seek for Source<'_> {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            self.0.borrow_mut().seek(from)
+        }
+    }
+
     #[derive(Clone, Copy, Debug, bolero::TypeGenerator)]
     enum Op {
         Start,
@@ -26,6 +43,8 @@ fn reader_operations_match_plaintext_cursor() {
         Current,
         Read,
         Buffered,
+        FaultRetry,
+        FaultRevisit,
     }
     use Op::*;
 
@@ -34,7 +53,8 @@ fn reader_operations_match_plaintext_cursor() {
     let mut frame = Vec::new();
     encrypt(&keys[0], &public, body.as_slice(), Cursor::new(&mut frame)).unwrap();
     let check = |ops: &[(Op, usize)]| {
-        let (_, mut reader) = decrypt_reader(&keys, &public, Cursor::new(&frame)).unwrap();
+        let source = RefCell::new(FailReadAfter(Cursor::new(frame.as_slice()), usize::MAX));
+        let (_, mut reader) = decrypt_reader(&keys, &public, Source(&source)).unwrap();
         let mut plain = Cursor::new(body.as_slice());
         for &(op, n) in ops {
             let remaining = SEGMENT - plain.position() as usize % SEGMENT;
@@ -74,6 +94,38 @@ fn reader_operations_match_plaintext_cursor() {
                     plain.consume(n.min(len));
                     reader.consume(n.min(len));
                 }
+                FaultRetry | FaultRevisit => {
+                    if plain.position() == END as u64 {
+                        plain.rewind().unwrap();
+                        reader.rewind().unwrap();
+                    }
+                    let cached = plain.position() as usize / SEGMENT;
+                    let start = (cached + 1) % END.div_ceil(SEGMENT) * SEGMENT;
+                    let len = (END - start).min(SEGMENT);
+                    reader.fill_buf().unwrap();
+                    reader.seek(SeekFrom::Start(start as u64)).unwrap();
+                    // A cache miss reads the 28 nodes on the path, then the leaf.
+                    source.borrow_mut().1 = 28 * 128 + n % len;
+                    let mut byte = [0x55];
+                    assert_eq!(
+                        reader.read(&mut byte).unwrap_err().kind(),
+                        io::ErrorKind::Other
+                    );
+                    assert_eq!(byte, [0x55]);
+                    assert_eq!(reader.stream_position().unwrap(), start as u64);
+                    // A partial load may have overwritten the old buffer. Check
+                    // from its first byte even if the original seek was mid-leaf.
+                    let resume = if matches!(op, FaultRevisit) {
+                        let old = (cached * SEGMENT) as u64;
+                        reader.seek(SeekFrom::Start(old)).unwrap();
+                        old
+                    } else {
+                        start as u64
+                    };
+                    plain.set_position(resume);
+                    let buf = plain.fill_buf().unwrap();
+                    assert!(reader.fill_buf().unwrap() == &buf[..buf.len().min(SEGMENT)]);
+                }
             }
             assert_eq!(reader.stream_position().unwrap(), plain.position());
         }
@@ -96,6 +148,15 @@ fn reader_operations_match_plaintext_cursor() {
         (Buffered, 1),
         (Read, 1),
     ]);
+    for at in [0, SEGMENT, 2 * SEGMENT, END] {
+        check(&[
+            (Start, at),
+            (FaultRevisit, 7),
+            (Read, 1),
+            (FaultRetry, SEGMENT - 1),
+            (Buffered, 1),
+        ]);
+    }
     let ops = produce_with::<Vec<(Op, usize)>>().len(1..=16).values((
         produce::<Op>(),
         bolero::one_of((one_value_of(EDGES), 0..=4096)),

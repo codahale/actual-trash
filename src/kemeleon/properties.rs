@@ -56,8 +56,19 @@ fn ciphertext_decoding_matches_scalar_reference() {
         }
         check(&input);
     }
+    // Fifteen bytes suffice to choose an independent position and nonzero
+    // value in every vector, including the final five-bit vector.
+    let edits = [const { (0..VECTOR_SIZE, 1u8..=255) }; WIDTHS.len()];
     bolero::check!()
         .with_iterations(64)
-        .with_type::<[u8; ENCODED_SIZE]>()
-        .for_each(check);
+        .with_generator((edits, bolero::produce::<[u8; ENCODED_SIZE]>()))
+        .for_each(|(edits, encoded)| {
+            let mut sparse = [0; ENCODED_SIZE];
+            let (vectors, _) = sparse.as_chunks_mut::<VECTOR_SIZE>();
+            for (vector, &(at, byte)) in vectors.iter_mut().zip(edits) {
+                vector[at] = byte;
+            }
+            check(&sparse);
+            check(encoded);
+        });
 }
