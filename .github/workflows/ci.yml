@@ -35,12 +35,16 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/install-bolero.sh
+      - run: cargo +stable metadata --locked --format-version 1 > /dev/null
       - name: Test the runner and compare the matrix with workspace discovery
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary=:all: -r .github/requirements-ci.txt
           "$RUNNER_TEMP/venv/bin/python" -B .github/test_weekly_bolero.py
           "$RUNNER_TEMP/venv/bin/python" .github/weekly-bolero.py "$RUNNER_TEMP/bolero" --check
+      - name: Check for Cargo.lock changes
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code -- Cargo.lock
 
   msrv:
     runs-on: ubuntu-24.04

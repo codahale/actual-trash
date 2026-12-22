@@ -66,6 +66,8 @@ jobs:
         timeout-minutes: 10
         run: bash .github/install-bolero.sh | tee "$WORK/report/versions.log"
 
+      - run: cargo +stable metadata --locked --format-version 1 > /dev/null
+
       - name: Restore the two latest successful corpora from the default branch
         timeout-minutes: 5
         env:
@@ -96,6 +98,10 @@ jobs:
 
       - name: Check the selected Bolero target
         run: python3 .github/weekly-bolero.py "$WORK" --target "$PACKAGE" "$TARGET" --seconds "$BUDGET"
+
+      - name: Check for Cargo.lock changes
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code -- Cargo.lock
 
       - name: Upload target report and passing inputs
         if: ${{ !cancelled() }}
