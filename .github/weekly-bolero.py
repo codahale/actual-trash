@@ -11,6 +11,7 @@ from pathlib import Path
 
 BOLERO = ["cargo", "+stable", "bolero"]
 PROJECT = ["-p", "actual-trash", "--sanitizer", "NONE"]
+DEFAULT_SECONDS = 120
 MAX_BYTES = 4096
 MAX_FILES = 256
 
@@ -52,11 +53,18 @@ def discover(report, deadline):
 
     # The CLI can return a partial list when a test fails during discovery.
     # Require all reviewed library and integration tests, and run new ones too.
-    baseline = Path(__file__).with_name("bolero-targets.txt").read_text().split()
+    baseline = {}
+    for line in Path(__file__).with_name("bolero-targets.txt").read_text().splitlines():
+        if not line.strip():
+            continue
+        entry = re.fullmatch(r"(\S+)(?:\s+([1-9]\d*))?", line.strip())
+        if not entry or entry[1] in baseline:
+            raise SystemExit(f"Invalid or duplicate Bolero target entry: {line}")
+        baseline[entry[1]] = int(entry[2] or DEFAULT_SECONDS)
     missing = sorted(set(baseline) - names)
     if not names or missing:
         raise SystemExit(f"Incomplete Bolero discovery. Missing: {missing}")
-    return sorted(names)
+    return {name: baseline.get(name, DEFAULT_SECONDS) for name in sorted(names)}
 
 
 def snapshot(corpus, destination):
@@ -74,10 +82,10 @@ def main():
     parser.add_argument(
         "directory", type=Path, help="fresh run directory, optionally containing corpus/"
     )
-    parser.add_argument("--seconds", type=int, default=120, help="engine time per target")
+    parser.add_argument("--seconds", type=int, help="override the engine budget for every target")
     args = parser.parse_args()
     root = args.directory.resolve()
-    if args.seconds <= 0 or " " in str(root):
+    if (args.seconds is not None and args.seconds <= 0) or " " in str(root):
         parser.error("use a positive duration and a path without spaces")
     deadline = int(os.environ.get("BOLERO_DEADLINE", time.time() + 80 * 60))
     report = root / "report"
@@ -90,11 +98,12 @@ def main():
         with summary.open("a") as output:
             print(line, file=output)
 
-    record(f"### Bolero results for {len(targets)} targets ({args.seconds}s each)")
-    record("| Target | Result | Seconds | Executions | After replay | Corpus before | After | Saved |")
-    record("|---|---|---:|---:|---:|---:|---:|---:|")
+    record(f"### Bolero results for {len(targets)} targets")
+    record("| Target | Result | Budget (s) | Elapsed (s) | Executions | After replay | Corpus before | After | Saved |")
+    record("|---|---|---:|---:|---:|---:|---:|---:|---:|")
     failed = 0
-    for name in targets:
+    for name, budget in targets.items():
+        seconds = args.seconds or budget
         slug = name.replace("::", "__")
         corpus = root / "corpus" / slug
         failures = report / slug / "failures"
@@ -105,7 +114,7 @@ def main():
         start = time.monotonic()
         command = [
             *BOLERO, "test", *PROJECT, "--engine", "libfuzzer",
-            "-T", f"{args.seconds}s", "--timeout", "10s",
+            "-T", f"{seconds}s", "--timeout", "10s",
             "--max-input-length", str(MAX_BYTES), "--engine-args=-print_final_stats=1",
             "--corpus-dir", corpus, "--crashes-dir", failures, name,
         ]
@@ -124,7 +133,7 @@ def main():
             failed += 1
         after, saved = snapshot(corpus, root / "snapshot" / slug)
         record(
-            f"| `{name}` | {result} | {elapsed:.1f} | {runs} | {generated} | "
+            f"| `{name}` | {result} | {seconds} | {elapsed:.1f} | {runs} | {generated} | "
             f"{before} | {after} | {saved} |"
         )
     record(f"\n{len(targets) - failed} passed, {failed} failed or skipped.")

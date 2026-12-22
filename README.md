@@ -417,11 +417,14 @@ PATH="$PWD/target/weekly-cli/bin:$PATH" \
   python3 .github/weekly-bolero.py "$trial" --seconds 3
 ```
 
-The default budget is 120 seconds per target, including corpus replay.
-The runner checks that discovery includes every name in
-`.github/bolero-targets.txt` and runs all discovered targets. Update the list
-when adding, renaming or removing properties. Each target must execute at
-least one input after replay.
+The weekly run budgets 120 seconds per target by default, including corpus
+replay. In [the target list](.github/bolero-targets.txt), an optional number
+after a target name sets its budget in seconds. The `--seconds` option
+overrides all budgets for a local trial.
+
+The runner checks that discovery includes every listed target and runs all
+discovered targets. Update the list when adding, renaming or removing
+properties. Each target must execute at least one input after replay.
 
 The `report/` directory contains the target list, results, logs and failure
 inputs. GitHub Actions restores up to 256 inputs per target from the last
