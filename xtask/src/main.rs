@@ -117,7 +117,14 @@ fn execute(task: Task) -> io::Result<()> {
                 "--lib",
                 "properties::",
             ]))?;
-            run(&mut cargo(&["test", "--locked", "--test", "properties"]))
+            run(&mut cargo(&["test", "--locked", "--test", "properties"]))?;
+            run(&mut cargo(&[
+                "test",
+                "--locked",
+                "--test",
+                "cli",
+                "properties::",
+            ]))
         }
         Task::Bench => run(&mut cargo(&["bench", "--locked", "--bench", "protocol"])),
         Task::Vectors { output } => vectors(output),

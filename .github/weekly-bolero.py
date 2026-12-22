@@ -7,49 +7,102 @@ import re
 import signal
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 BOLERO = ["cargo", "+stable", "bolero"]
-PROJECT = ["-p", "actual-trash", "--sanitizer", "NONE"]
+PACKAGES = ("actual-trash", "actual-trash-cli")
 DEFAULT_SECONDS = 120
 MAX_BYTES = 4096
-MAX_FILES = 256
 
 
-def run(command, log, deadline, stdout=None):
+@dataclass
+class Progress:
+    replayed: int = 0
+    replay_seconds: float = 0
+    runs: int = 0
+    generated: int = 0
+    generation_seconds: float = 0
+
+    def capture(self, stream, log):
+        # Time the engine phases directly. Cargo and fixture setup happen
+        # before the seed message, sometimes taking longer than replay.
+        start = ready = initial = None
+        for line in stream:
+            log.write(line)
+            if line.startswith(b"INFO: seed corpus:"):
+                start = time.monotonic()
+            elif match := re.match(rb"^#(\d+)\s+INITED\b", line):
+                ready = time.monotonic()
+                initial = int(match[1])
+                if start is not None:
+                    self.replay_seconds = ready - start
+                    # Exclude the empty callback. With no seed corpus the
+                    # synthetic startup input also stays out of both rates.
+                    self.replayed = initial - 1
+            elif ready is not None and re.match(rb"^#\d+\s+DONE\b", line):
+                self.generation_seconds = time.monotonic() - ready
+            elif match := re.match(rb"stat::number_of_executed_units:\s*(\d+)", line):
+                self.runs = int(match[1])
+                if initial is not None:
+                    self.generated = max(0, self.runs - initial)
+
+    def result(self, seconds, before):
+        if self.generation_seconds <= 0 or not self.runs:
+            return "missing engine statistics"
+        if self.replayed != before:
+            return "incomplete corpus replay"
+        if self.generation_seconds < seconds / 2 or self.generated < max(2, seconds):
+            return "insufficient generation"
+        return "passed"
+
+
+def run(command, log, deadline, stdout=None, progress=None):
     # Cover Cargo, test setup and corpus replay as well as the engine itself.
     remaining = deadline - time.time()
     if remaining <= 0:
         return "skipped (deadline)"
-    with log.open("w") as output, subprocess.Popen(
-        command, stdout=stdout or output, stderr=output, start_new_session=True
-    ) as process:
+    with log.open("wb") as output, subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE if progress else stdout or output,
+        stderr=subprocess.STDOUT if progress else output,
+        start_new_session=True,
+    ) as process, ThreadPoolExecutor(1) as pool:
+        # Drain output while the original process group deadline stays in force.
+        if progress:
+            capture = pool.submit(progress.capture, process.stdout, output)
         try:
             code = process.wait(timeout=min(600, remaining))
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             return "timed out"
+        if progress:
+            capture.result()
     return f"exit {code}" if code else "passed"
 
 
 def discover(report, deadline):
     raw = report / "targets.jsonl"
     with raw.open("w") as output:
-        result = run(BOLERO + ["list"] + PROJECT, report / "list.log", deadline, output)
+        result = run(
+            BOLERO + ["list", "--workspace", "--sanitizer", "NONE"],
+            report / "list.log", deadline, stdout=output,
+        )
     if result != "passed":
         raise SystemExit(f"Bolero discovery failed ({result})")
 
-    names = set()
+    names = {}
     for line in raw.read_text().splitlines():
         if not line.strip():
             continue
         target = json.loads(line)
         name = target["test"]
-        if target["package"] != "actual-trash" or not re.fullmatch(r"\w+(::\w+)*", name):
+        if target["package"] not in PACKAGES or not re.fullmatch(r"\w+(::\w+)*", name):
             raise SystemExit(f"Unexpected target: {target}")
         if name in names:
             raise SystemExit(f"Duplicate target: {name}")
-        names.add(name)
+        names[name] = target["package"]
 
     # The CLI can return a partial list when a test fails during discovery.
     # Require all reviewed library and integration tests, and run new ones too.
@@ -61,20 +114,26 @@ def discover(report, deadline):
         if not entry or entry[1] in baseline:
             raise SystemExit(f"Invalid or duplicate Bolero target entry: {line}")
         baseline[entry[1]] = int(entry[2] or DEFAULT_SECONDS)
-    missing = sorted(set(baseline) - names)
+    missing = sorted(baseline.keys() - names.keys())
     if not names or missing:
         raise SystemExit(f"Incomplete Bolero discovery. Missing: {missing}")
-    return {name: baseline.get(name, DEFAULT_SECONDS) for name in sorted(names)}
+    return {name: (names[name], baseline.get(name, DEFAULT_SECONDS)) for name in sorted(names)}
 
 
 def snapshot(corpus, destination):
-    # libFuzzer filenames are content hashes. Keep a deterministic subset
-    # without modifying the full local corpus or truncating any test input.
-    files = sorted(p for p in corpus.iterdir() if p.is_file() and p.stat().st_size <= MAX_BYTES)
+    # Hash order says nothing about coverage. Keep every bounded input.
     destination.mkdir(parents=True)
-    for path in files[:MAX_FILES]:
-        (destination / path.name).write_bytes(path.read_bytes())
-    return len(files), min(len(files), MAX_FILES)
+    files = [p for p in corpus.iterdir() if p.is_file()]
+    saved = 0
+    for path in files:
+        if path.stat().st_size <= MAX_BYTES:
+            (destination / path.name).write_bytes(path.read_bytes())
+            saved += 1
+    return len(files), saved
+
+
+def rate(count, seconds):
+    return f"{count / seconds:.1f}" if seconds and count else "—"
 
 
 def main():
@@ -99,10 +158,13 @@ def main():
             print(line, file=output)
 
     record(f"### Bolero results for {len(targets)} targets")
-    record("| Target | Result | Budget (s) | Elapsed (s) | Executions | After replay | Corpus before | After | Saved |")
-    record("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    record(
+        "| Target | Result | Budget (s) | Elapsed (s) | Executions | Replayed | Replay (s) | "
+        "Replay/s | After replay | Generation (s) | New/s | Corpus before | After | Saved |"
+    )
+    record("|---|---|" + "---:|" * 12)
     failed = 0
-    for name, budget in targets.items():
+    for name, (package, budget) in targets.items():
         seconds = args.seconds or budget
         slug = name.replace("::", "__")
         corpus = root / "corpus" / slug
@@ -110,30 +172,28 @@ def main():
         log = failures.parent / "run.log"
         corpus.mkdir(parents=True, exist_ok=True)
         failures.mkdir(parents=True)
-        before = len(list(corpus.iterdir()))
+        before = sum(p.is_file() for p in corpus.iterdir())
         start = time.monotonic()
         command = [
-            *BOLERO, "test", *PROJECT, "--engine", "libfuzzer",
+            *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
             "-T", f"{seconds}s", "--timeout", "10s",
             "--max-input-length", str(MAX_BYTES), "--engine-args=-print_final_stats=1",
             "--corpus-dir", corpus, "--crashes-dir", failures, name,
         ]
-        result = run(command, log, deadline)
+        progress = Progress()
+        result = run(command, log, deadline, progress=progress)
         elapsed = time.monotonic() - start
-        data = log.read_bytes() if log.exists() else b""
-        # libFuzzer can report success after spending its entire budget
-        # replaying the initial corpus. Require progress beyond INITED.
-        initial = re.search(rb"^#(\d+)\s+INITED\b", data, re.MULTILINE)
-        stats = re.search(rb"stat::number_of_executed_units:\s*(\d+)", data)
-        runs = int(stats[1]) if stats else 0
-        generated = max(0, runs - int(initial[1])) if initial else 0
-        if result == "passed" and not generated:
-            result = "no executions after replay"
+        if result == "passed":
+            result = progress.result(seconds, before)
         if result != "passed":
             failed += 1
         after, saved = snapshot(corpus, root / "snapshot" / slug)
         record(
-            f"| `{name}` | {result} | {seconds} | {elapsed:.1f} | {runs} | {generated} | "
+            f"| `{name}` | {result} | {seconds} | {elapsed:.1f} | {progress.runs} | "
+            f"{progress.replayed} | {progress.replay_seconds:.3f} | "
+            f"{rate(progress.replayed, progress.replay_seconds)} | "
+            f"{progress.generated} | {progress.generation_seconds:.2f} | "
+            f"{rate(progress.generated, progress.generation_seconds)} | "
             f"{before} | {after} | {saved} |"
         )
     record(f"\n{len(targets) - failed} passed, {failed} failed or skipped.")

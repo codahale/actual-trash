@@ -8,6 +8,9 @@ use std::{
     thread,
 };
 
+#[path = "cli/properties.rs"]
+mod properties;
+
 fn run(dir: &Path, args: &[&str], stdin: &[u8], success: bool) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
         .current_dir(dir)

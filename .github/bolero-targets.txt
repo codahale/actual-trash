@@ -1,4 +1,5 @@
 header::tests::properties::discovery_preserves_wire_order_and_the_entire_tree
+header::tests::properties::signed_field_combinations 60
 kemeleon::properties::ciphertext_decoding_matches_scalar_reference
 
 corruption_releases_only_authenticated_leaves 180
@@ -20,3 +21,5 @@ signatures::incompatible_files_require_the_same_signers_across_the_requested_byt
 signatures::mixed_signatures_count_only_surviving_signers 180
 signatures_survive_short_and_interrupted_io 180
 signcryption_propagates_io_failures
+
+properties::range_options_and_publication 60

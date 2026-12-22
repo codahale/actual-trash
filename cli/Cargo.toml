@@ -21,3 +21,12 @@ zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+
+[dev-dependencies]
+bolero = "0.13"
+
+[target.'cfg(fuzzing)'.dependencies]
+bolero = "0.13"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

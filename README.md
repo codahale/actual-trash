@@ -422,13 +422,18 @@ replay. In [the target list](.github/bolero-targets.txt), an optional number
 after a target name sets its budget in seconds. The `--seconds` option
 overrides all budgets for a local trial.
 
-The runner checks that discovery includes every listed target and runs all
-discovered targets. Update the list when adding, renaming or removing
-properties. Each target must execute at least one input after replay.
+The runner discovers library and CLI properties across the workspace and
+checks them against the list. Update it when adding, renaming or removing
+properties. The report separates saved input replay from new generation.
+Each target must spend at least half its budget generating inputs and run
+at least one new input per budgeted second, with a minimum of two. Use a
+longer trial when replaying a large corpus.
 
 The `report/` directory contains the target list, results, logs and failure
-inputs. GitHub Actions restores up to 256 inputs per target from the last
-successful default branch run. To keep a regression after review, copy its
+inputs. GitHub Actions merges the two most recent successful default branch
+snapshots by target and content hash. It saves every generator input up to
+4,096 bytes per file. A compact input can select a message many segments
+long. To keep a regression after review, copy its
 input into `__fuzz__/<target>/corpus/` next to the Rust source containing the
 property, replacing `::` with `__`. Verify replay with `cargo xtask properties`.
 

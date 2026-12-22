@@ -1,6 +1,6 @@
 use super::*;
 use crate::{MAX_PAYLOAD_LEN, SEGMENT_SIZE};
-use bolero::{one_value_of, produce};
+use bolero::{one_of, one_value_of, produce};
 
 // Sign the supplied fields verbatim. The actual region and tree can be
 // small even when a field describes a message at the protocol limit.
@@ -35,8 +35,18 @@ impl Read for Bounded<'_> {
     }
 }
 
-#[test]
-fn signed_fields_are_checked_before_reading_the_body() {
+// Count occupied nodes level by level, independently of the layout code.
+fn minimum_size(length: u64, count: usize) -> u64 {
+    let mut nodes = length.div_ceil(SEGMENT_SIZE as u64);
+    let mut minimum = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64 + length;
+    for _ in 0..28 {
+        nodes = nodes.div_ceil(2);
+        minimum += nodes * NODE_SIZE as u64;
+    }
+    minimum
+}
+
+fn signed_field_check() -> impl Fn(u64, u64, usize) {
     let v = &ENCRYPTION[0];
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
     let keys = MessageKeys::derive(&Hkdf::new(None, &v.bytes::<32>("z")), sender.as_ref());
@@ -47,7 +57,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
     // one leaf. Stop before its first child instead of constructing the tree.
     let mut root = [0; NODE_SIZE];
     Dem::new(&keys.stream).node(0, &mut root);
-    let check = |total: u64, length: u64, count: usize| {
+    move |total, length, count: usize| {
         let mut region = vec![0; count.max(1) * RECIPIENT_ENTRY_SIZE];
         region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
         let body = if length == 0 { &[][..] } else { &root[..] };
@@ -64,18 +74,14 @@ fn signed_fields_are_checked_before_reading_the_body() {
             &receivers,
             &senders,
         );
-        // Count occupied nodes level by level from the fixture's leaf count.
-        let mut nodes = length.div_ceil(SEGMENT_SIZE as u64);
-        let mut minimum = (PREFIX + region.len()) as u64 + length;
-        for _ in 0..28 {
-            nodes = nodes.div_ceil(2);
-            minimum += nodes * NODE_SIZE as u64;
-        }
+        let minimum = minimum_size(length, count);
         let valid = (1..=MAX_RECIPIENTS).contains(&count)
             && length <= MAX_PAYLOAD_LEN
             && (minimum..=MAX_MESSAGE).contains(&total);
         if valid {
             let opened = result.unwrap();
+            assert_eq!(opened.identities.sender, senders[0]);
+            assert_eq!(opened.identities.recipient, receivers[0].public_key());
             assert_eq!(opened.total, total);
             assert_eq!(opened.tree.body.plaintext_len(), length);
             assert_eq!(opened.padded_recipient_count, count);
@@ -99,12 +105,19 @@ fn signed_fields_are_checked_before_reading_the_body() {
         let mut out = Vec::new();
         let result = crate::decrypt(&receivers, &senders, input, &mut out);
         if valid && length == 0 && total == minimum {
-            result.unwrap();
+            let matched = result.unwrap();
+            assert_eq!(matched.sender, senders[0]);
+            assert_eq!(matched.recipient, receivers[0].public_key());
         } else {
             assert!(matches!(result, Err(Error::InvalidMessage)));
         }
         assert!(out.is_empty());
-    };
+    }
+}
+
+#[test]
+fn signed_fields_are_checked_before_reading_the_body() {
+    let check = signed_field_check();
     let header = (PREFIX + RECIPIENT_ENTRY_SIZE) as u64;
     for delta in -4..=4 {
         check(header.saturating_add_signed(delta), 0, 1);
@@ -122,6 +135,44 @@ fn signed_fields_are_checked_before_reading_the_body() {
             2usize.saturating_add_signed(delta),
         );
     }
+}
+
+#[test]
+fn signed_field_combinations() {
+    let check = signed_field_check();
+    let segment = SEGMENT_SIZE as u64;
+    let lengths = one_of((
+        one_value_of([0, 1, segment - 1, segment, segment + 1, MAX_PAYLOAD_LEN]),
+        MAX_PAYLOAD_LEN - 4..=MAX_PAYLOAD_LEN + 4,
+        0..=MAX_PAYLOAD_LEN,
+    ));
+    let counts = one_of((
+        one_value_of([
+            1,
+            0,
+            2,
+            MAX_RECIPIENTS - 1,
+            MAX_RECIPIENTS,
+            MAX_RECIPIENTS + 1,
+        ]),
+        1..=MAX_RECIPIENTS,
+    ));
+    // Generate totals relative to the other fields so a small change can
+    // switch between a valid opening, a short frame and surplus padding.
+    let inputs = (lengths, counts, 0..=4, one_value_of([0i64, -1, 1, -4, 4]));
+    bolero::check!()
+        .with_iterations(64)
+        .with_generator(inputs)
+        .cloned()
+        .for_each(|(length, count, base, delta)| {
+            let total = match base {
+                0 | 1 => minimum_size(length, count),
+                2 => MAX_MESSAGE,
+                3 => minimum_size(0, count),
+                _ => u64::MAX,
+            };
+            check(total.saturating_add_signed(delta), length, count);
+        });
 }
 
 #[test]

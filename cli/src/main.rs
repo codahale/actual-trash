@@ -12,6 +12,9 @@ use std::{
 };
 
 use actual_trash::{Argon2Params, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey};
+// cargo bolero instruments the CLI executable as well as its test harness.
+#[cfg(fuzzing)]
+use bolero as _;
 use clap::{Args, Parser, Subcommand};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;

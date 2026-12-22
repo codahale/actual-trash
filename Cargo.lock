@@ -23,6 +23,7 @@ name = "actual-trash-cli"
 version = "0.1.0"
 dependencies = [
  "actual-trash",
+ "bolero",
  "clap",
  "rpassword",
  "tempfile",

@@ -30,6 +30,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test corpus retention and progress checks
+        run: python3 -B .github/test_weekly_bolero.py
+
       - name: Install and verify cargo-bolero
         timeout-minutes: 10
         run: |
@@ -40,25 +43,31 @@ jobs:
           cargo +stable bolero --version | tee -a "$WORK/report/versions.log"
           grep -Fx "cargo-bolero $BOLERO_VERSION" "$WORK/report/versions.log"
 
-      - name: Restore the last successful corpus from the default branch
+      - name: Restore the two latest successful corpora from the default branch
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          # The old size cap could evict inputs restored from the preceding run.
           previous=$(gh run list --workflow weekly-bolero.yml --branch "$DEFAULT_BRANCH" \
-            --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            --status success --limit 2 --json databaseId --jq '.[].databaseId')
           if [[ -z "$previous" ]]; then
             echo "No previous successful run"
             exit 0
           fi
-          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" \
-            --jq '.artifacts[] | select(.expired == false) | .name')
-          if grep -Fxq "$CORPUS" <<< "$names"; then
-            gh run download "$previous" --name "$CORPUS" --dir "$WORK/corpus"
-          else
-            echo "::warning::No current $CORPUS artifact in run $previous"
-          fi
+          mkdir -p "$WORK/corpus"
+          while read -r run; do
+            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+              --jq '.artifacts[] | select(.expired == false) | .name')
+            if grep -Fxq "$CORPUS" <<< "$names"; then
+              gh run download "$run" --name "$CORPUS" --dir "$WORK/$run"
+              # libFuzzer names inputs by content hash within each target.
+              cp -R "$WORK/$run/." "$WORK/corpus/"
+            else
+              echo "::warning::No current $CORPUS artifact in run $run"
+            fi
+          done <<< "$previous"
 
       - name: Check all Bolero targets
         run: python3 .github/weekly-bolero.py "$WORK" 2>&1 | tee "$WORK/report/runner.log"
