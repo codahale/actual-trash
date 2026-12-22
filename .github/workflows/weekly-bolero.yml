@@ -9,16 +9,22 @@ permissions:
   contents: read
   actions: read
 
+env:
+  CORPUS: bolero-corpus-v1
+
 jobs:
   properties:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     defaults:
       run:
         shell: bash
     env:
       BOLERO_VERSION: 0.13.5
-      CORPUS: bolero-corpus-v1
     steps:
       - name: Reserve ten minutes for reporting
         run: |
@@ -30,7 +36,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test corpus retention and progress checks
+      - name: Test sharding, corpus retention and progress checks
+        if: matrix.shard == 1
         run: python3 -B .github/test_weekly_bolero.py
 
       - name: Install and verify cargo-bolero
@@ -69,8 +76,45 @@ jobs:
             fi
           done <<< "$previous"
 
-      - name: Check all Bolero targets
-        run: python3 .github/weekly-bolero.py "$WORK" 2>&1 | tee "$WORK/report/runner.log"
+      - name: Check assigned Bolero targets
+        run: |
+          python3 .github/weekly-bolero.py "$WORK" --shard ${{ matrix.shard }} ${{ strategy.job-total }} \
+            2>&1 | tee "$WORK/report/runner.log"
+
+      - name: Upload shard report and passing inputs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Stable names let a retry replace just the failed shards.
+          name: bolero-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/weekly-bolero/report
+            ${{ runner.temp }}/weekly-bolero/snapshot
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 21
+
+  aggregate:
+    needs: properties
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download shard reports and inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
+          gh run download "$GITHUB_RUN_ID" --pattern 'bolero-shard-*' \
+            --dir "$RUNNER_TEMP/weekly-bolero/shards"
+
+      - name: Combine all 12 shards and check completeness
+        if: ${{ !cancelled() }}
+        run: python3 .github/weekly-bolero.py "$WORK" --merge 12
 
       - name: Summarize results
         if: ${{ !cancelled() }}
@@ -89,10 +133,20 @@ jobs:
           retention-days: 21
 
       - name: Save successful corpus for the next run
+        if: ${{ success() && needs.properties.result == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.CORPUS }}
           path: ${{ runner.temp }}/weekly-bolero/snapshot
           if-no-files-found: error
           overwrite: true
+          retention-days: 21
+
+      - name: Save passing targets for manual recovery
+        if: ${{ !cancelled() && (failure() || needs.properties.result != 'success') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bolero-recovery-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-bolero/snapshot
+          if-no-files-found: ignore
           retention-days: 21

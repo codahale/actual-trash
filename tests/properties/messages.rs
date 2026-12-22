@@ -1,25 +1,74 @@
 use super::*;
 
+const FIXTURES: [(usize, usize); 11] = [
+    (0, 0),
+    (0, SEGMENT + 1),
+    (1, 0),
+    (17, 65),
+    (SEGMENT - 1, 1),
+    (SEGMENT, 0),
+    (SEGMENT, 64),
+    (SEGMENT + 1, 17),
+    (2 * SEGMENT, 0),
+    (2 * SEGMENT + 17, 65),
+    (8 * SEGMENT + 17, 1),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+enum Change {
+    Intact,
+    Flip,
+    Truncate,
+    Pair,
+    FlipThenTruncate,
+    Append,
+}
+
+type MessageInput = (usize, Change, isize, u8, u8, u8, usize, usize);
+
+fn message_inputs() -> impl ValueGenerator<Output = MessageInput> {
+    // Select behavior before byte positions so short inputs reach every mode.
+    (
+        0..FIXTURES.len(),
+        produce::<Change>(),
+        one_value_of([0isize, 0, 0, -1, 1]),
+        produce::<u8>(),
+        produce::<u8>(),
+        1u8..=255,
+        positions(),
+        positions(),
+    )
+}
+
+#[test]
+fn short_inputs_cover_message_changes_and_frame_lengths() {
+    let cases = short_cases::<3, _>(message_inputs());
+    for case in 0..FIXTURES.len() {
+        assert!(
+            cases.iter().any(|&(index, ..)| index == case),
+            "missing fixture {case}"
+        );
+    }
+    use Change::*;
+    for change in [Intact, Flip, Truncate, Pair, FlipThenTruncate, Append] {
+        for delta in [-1, 0, 1] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|&(_, mode, frame, ..)| mode == change && frame == delta),
+                "short inputs missed {change:?} with frame delta {delta}"
+            );
+        }
+    }
+}
+
 #[test]
 fn damaged_messages_release_only_complete_verified_segments() {
     let (keys, recipients) = keys();
     let sender = SecretKey::from_seed(&[2; 32]).unwrap();
     let senders = [sender.public_key()];
     let bytes = payload(17, 8 * SEGMENT + 17);
-    let fixtures = [
-        (0, 0),
-        (0, SEGMENT + 1),
-        (1, 0),
-        (17, 65),
-        (SEGMENT - 1, 1),
-        (SEGMENT, 0),
-        (SEGMENT, 64),
-        (SEGMENT + 1, 17),
-        (2 * SEGMENT, 0),
-        (2 * SEGMENT + 17, 65),
-        (8 * SEGMENT + 17, 1),
-    ]
-    .map(|(len, padding)| {
+    let fixtures = FIXTURES.map(|(len, padding)| {
         let body = &bytes[..len];
         let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(2)];
         for leaf in ciphertext_leaves(2, len) {
@@ -148,27 +197,7 @@ fn damaged_messages_release_only_complete_verified_segments() {
     check(case, &[end - 1, message_len(2, SEGMENT)], 1, end, end);
     check(case, &[message_len(2, 2 * SEGMENT)], 1, end - 1, end);
 
-    #[derive(Clone, Copy, Debug, bolero::TypeGenerator)]
-    enum Change {
-        Intact,
-        Flip,
-        Truncate,
-        Pair,
-        FlipThenTruncate,
-        Append,
-    }
-    // Select behavior before byte positions so short inputs reach every mode.
-    let inputs = (
-        0..fixtures.len(),
-        produce::<Change>(),
-        one_value_of([0isize, 0, 0, -1, 1]),
-        produce::<u8>(),
-        produce::<u8>(),
-        1u8..=255,
-        positions(),
-        positions(),
-    );
-    property!(inputs).for_each(
+    property!(message_inputs()).for_each(
         |(case, change, delta, region, other, mask, first_pos, second_pos)| {
             let (_, frame, boundaries) = &fixtures[case];
             let end = frame.len();

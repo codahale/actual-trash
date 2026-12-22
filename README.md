@@ -385,9 +385,12 @@ cargo xtask properties
 ```
 
 `test` runs the workspace tests. Use `properties` to run just the property
-suite. Bolero generates 64 cases per property by default. To replay a
-failure without generating additional cases, substitute the reported
-seed and test name below.
+suite. Bolero generates 64 cases per property by default. Run
+`cargo test short_inputs` to check which signed header fields, message
+changes and CLI options the generators can reach with a few bytes.
+
+To replay a failure without generating additional cases, substitute the
+reported seed and test name below.
 
 ```sh
 BOLERO_RANDOM_SEED=123 BOLERO_RANDOM_ITERATIONS=0 \
@@ -422,6 +425,12 @@ replay. In [the target list](.github/bolero-targets.txt), an optional number
 after a target name sets its budget in seconds. The `--seconds` option
 overrides all budgets for a local trial.
 
+GitHub Actions runs 12 jobs in parallel. Each job discovers the full
+target list. The runner assigns the longest budgets first, placing each
+target in the job with the least time assigned so far. Ties use target
+name and job number. To run just the first job locally, add `--shard 1 12`
+to the trial command. The local default runs every target.
+
 The runner discovers library and CLI properties across the workspace and
 checks them against the list. Update it when adding, renaming or removing
 properties. The report separates saved input replay from new generation.
@@ -430,10 +439,20 @@ at least one new input per budgeted second, with a minimum of two. Use a
 longer trial when replaying a large corpus.
 
 The `report/` directory contains the target list, results, logs and failure
-inputs. GitHub Actions merges the two most recent successful default branch
+inputs. A final job combines the reports and checks that all 12 jobs agreed
+on the target list and returned their assigned results. Only a complete,
+successful run publishes `bolero-corpus-v1` for automatic replay.
+GitHub Actions merges the two most recent successful default branch
 snapshots by target and content hash. It saves every generator input up to
 4,096 bytes per file. A compact input can select a message many segments
-long. To keep a regression after review, copy its
+long.
+
+If a run fails, GitHub keeps inputs from passing targets in
+`bolero-recovery-<attempt>` for 21 days. To replay them locally, extract
+the artifact into `$trial/corpus/` before starting a fresh trial.
+Weekly runs only restore snapshots from successful runs.
+
+To keep a regression after review, copy its
 input into `__fuzz__/<target>/corpus/` next to the Rust source containing the
 property, replacing `::` with `__`. Verify replay with `cargo xtask properties`.
 

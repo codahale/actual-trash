@@ -1,6 +1,10 @@
 use super::*;
 use crate::{MAX_PAYLOAD_LEN, SEGMENT_SIZE};
-use bolero::{one_of, one_value_of, produce};
+use bolero::{ValueGenerator, one_of, one_value_of, produce};
+
+#[path = "../../../tests/support/short_cases.rs"]
+mod short_cases;
+use short_cases::short_cases;
 
 // Sign the supplied fields verbatim. The actual region and tree can be
 // small even when a field describes a message at the protocol limit.
@@ -137,9 +141,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
     }
 }
 
-#[test]
-fn signed_field_combinations() {
-    let check = signed_field_check();
+fn field_inputs() -> impl ValueGenerator<Output = (u64, u64, usize)> {
     let segment = SEGMENT_SIZE as u64;
     let lengths = one_of((
         one_value_of([0, 1, segment - 1, segment, segment + 1, MAX_PAYLOAD_LEN]),
@@ -159,20 +161,55 @@ fn signed_field_combinations() {
     ));
     // Generate totals relative to the other fields so a small change can
     // switch between a valid opening, a short frame and surplus padding.
-    let inputs = (lengths, counts, 0..=4, one_value_of([0i64, -1, 1, -4, 4]));
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(inputs)
-        .cloned()
-        .for_each(|(length, count, base, delta)| {
+    (lengths, counts, 0..=4, one_value_of([0i64, -1, 1, -4, 4])).map_gen(
+        |(length, count, base, delta)| {
             let total = match base {
                 0 | 1 => minimum_size(length, count),
                 2 => MAX_MESSAGE,
                 3 => minimum_size(0, count),
                 _ => u64::MAX,
             };
-            check(total.saturating_add_signed(delta), length, count);
-        });
+            (total.saturating_add_signed(delta), length, count)
+        },
+    )
+}
+
+#[test]
+fn short_inputs_cover_signed_field_boundaries() {
+    let cases = short_cases::<6, _>(field_inputs());
+    assert!(cases.contains(&(minimum_size(0, 1), 0, 1)));
+    for length in [SEGMENT_SIZE as u64, MAX_PAYLOAD_LEN, MAX_PAYLOAD_LEN + 1] {
+        assert!(
+            cases.iter().any(|&(_, len, _)| len == length),
+            "missing length {length}"
+        );
+    }
+    for count in [0, 1, MAX_RECIPIENTS, MAX_RECIPIENTS + 1] {
+        assert!(
+            cases.iter().any(|&(_, _, n)| n == count),
+            "missing count {count}"
+        );
+    }
+    for delta in [-1, 0, 1] {
+        assert!(
+            cases.iter().any(|&(total, length, count)| {
+                length <= MAX_PAYLOAD_LEN
+                    && (1..=MAX_RECIPIENTS).contains(&count)
+                    && total == minimum_size(length, count).saturating_add_signed(delta)
+            }),
+            "missing minimum size delta {delta}"
+        );
+    }
+}
+
+#[test]
+fn signed_field_combinations() {
+    let check = signed_field_check();
+    bolero::check!()
+        .with_iterations(64)
+        .with_generator(field_inputs())
+        .cloned()
+        .for_each(|(total, length, count)| check(total, length, count));
 }
 
 #[test]

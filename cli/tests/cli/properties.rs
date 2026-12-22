@@ -1,5 +1,87 @@
 use super::{DECRYPT, encrypt, fs, keypair_dir, run};
-use bolero::{one_value_of, produce};
+use bolero::{ValueGenerator, one_value_of, produce};
+
+#[path = "../../../tests/support/short_cases.rs"]
+mod short_cases;
+use short_cases::short_cases;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Input {
+    File,
+    Pipe,
+    Conflict,
+}
+use Input::*;
+
+type CliInput = (
+    bool,
+    Input,
+    bool,
+    Option<&'static str>,
+    Option<u64>,
+    Option<u64>,
+);
+
+fn cli_inputs() -> impl ValueGenerator<Output = CliInput> {
+    let bound = || {
+        one_value_of([
+            None,
+            None,
+            Some(0),
+            Some(2),
+            Some(9),
+            Some(10),
+            Some(11),
+            Some(u64::MAX),
+        ])
+    };
+    (
+        produce::<bool>(),
+        one_value_of([File, File, File, Pipe, Conflict]),
+        produce::<bool>(),
+        one_value_of([Some("1"), Some("1"), None, Some("2"), Some("0"), Some("3")]),
+        bound(),
+        bound(),
+    )
+}
+
+#[test]
+fn short_inputs_cover_commands_ranges_and_thresholds() {
+    let cases = short_cases::<6, _>(cli_inputs());
+    for verify in [false, true] {
+        for input in [File, Pipe, Conflict] {
+            for named in [false, true] {
+                assert!(
+                    cases.contains(&(verify, input, named, Some("1"), None, None)),
+                    "missing verify={verify}, input={input:?}, named={named}"
+                );
+            }
+        }
+    }
+    for threshold in [None, Some("0"), Some("1"), Some("2"), Some("3")] {
+        assert!(
+            cases.iter().any(|&(verify, input, _, n, offset, _)| verify
+                && input == File
+                && n == threshold
+                && offset.is_some()),
+            "missing range verification with threshold {threshold:?}"
+        );
+    }
+    for bound in [Some(0), Some(10), Some(11), Some(u64::MAX)] {
+        assert!(
+            cases
+                .iter()
+                .any(|&(_, input, _, _, offset, _)| input == File && offset == bound),
+            "missing offset {bound:?}"
+        );
+        assert!(
+            cases
+                .iter()
+                .any(|&(_, input, _, _, _, len)| input == File && len == bound),
+            "missing length {bound:?}"
+        );
+    }
+}
 
 #[test]
 fn range_options_and_publication() {
@@ -25,13 +107,6 @@ fn range_options_and_publication() {
     fs::write(dir.join("other"), other.public_key().encode()).unwrap();
     fs::write(dir.join("flat"), other.sign(body).unwrap()).unwrap();
 
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    enum Input {
-        File,
-        Pipe,
-        Conflict,
-    }
-    use Input::*;
     let check = |verify: bool,
                  input: Input,
                  named: bool,
@@ -135,29 +210,9 @@ fn range_options_and_publication() {
         check(verify, Pipe, true, Some("1"), None, Some(1));
     }
     check(true, File, true, Some("2"), Some(0), None);
-    let bound = || {
-        one_value_of([
-            None,
-            None,
-            Some(0),
-            Some(2),
-            Some(9),
-            Some(10),
-            Some(11),
-            Some(u64::MAX),
-        ])
-    };
-    let inputs = (
-        produce::<bool>(),
-        one_value_of([File, File, File, Pipe, Conflict]),
-        produce::<bool>(),
-        one_value_of([Some("1"), Some("1"), None, Some("2"), Some("0"), Some("3")]),
-        bound(),
-        bound(),
-    );
     bolero::check!()
         .with_iterations(64)
-        .with_generator(inputs)
+        .with_generator(cli_inputs())
         .cloned()
         .for_each(|(verify, input, named, threshold, offset, length)| {
             check(verify, input, named, threshold, offset, length);

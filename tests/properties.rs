@@ -21,6 +21,9 @@ use layout::*;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
+#[path = "support/short_cases.rs"]
+mod short_cases;
+use short_cases::short_cases;
 #[path = "support/signers.rs"]
 mod signers;
 use signers::expected_signers;
