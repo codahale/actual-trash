@@ -308,7 +308,7 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
 #[test]
 fn message_size_limits_do_not_require_large_outputs() {
     let (keys, public) = keys();
-    let check = |total| {
+    for total in (MAX_MESSAGE_LEN - 32..=MAX_MESSAGE_LEN + 32).chain([u64::MAX]) {
         // Allow the commitment and one slot, then fail the first padding write.
         let output = FailAfter(64 + 2032, Cursor::new(Vec::new()));
         let result = encrypt_with_padding(&keys[0], &public, 1, |_| total, io::empty(), output);
@@ -317,11 +317,8 @@ fn message_size_limits_do_not_require_large_outputs() {
         } else {
             assert!(matches!(result, Err(Error::InvalidLength)));
         }
-    };
-    let totals = MAX_MESSAGE_LEN - 32..=MAX_MESSAGE_LEN + 32;
-    totals.clone().for_each(check);
-    check(u64::MAX);
-    property!(totals).for_each(check);
+    }
+
     let mut output = Cursor::new([0u8; 1]);
     output.set_position(u64::MAX - 6756);
     assert!(matches!(

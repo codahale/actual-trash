@@ -106,34 +106,22 @@ fn signed_fields_are_checked_before_reading_the_body() {
         assert!(out.is_empty());
     };
     let header = (PREFIX + RECIPIENT_ENTRY_SIZE) as u64;
-    let cases = |field, delta: i64| match field {
-        0 => check(header.saturating_add_signed(delta), 0, 1),
-        1 => check((header + 28 * 128 + 1).saturating_add_signed(delta), 1, 1),
-        2 => check(MAX_MESSAGE.saturating_add_signed(delta), 0, 1),
-        3 => check(MAX_MESSAGE, MAX_PAYLOAD_LEN.saturating_add_signed(delta), 1),
-        4 => check(MAX_MESSAGE, 0, 1usize.saturating_add_signed(delta as isize)),
-        5 => check(
-            MAX_MESSAGE,
-            0,
-            MAX_RECIPIENTS.saturating_add_signed(delta as isize),
-        ),
-        6 => check(header + 28 * 128 + 7, 7u64.saturating_add_signed(delta), 1),
-        _ => check(
+    for delta in -4..=4 {
+        check(header.saturating_add_signed(delta), 0, 1);
+        check((header + 28 * 128 + 1).saturating_add_signed(delta), 1, 1);
+        check(MAX_MESSAGE.saturating_add_signed(delta), 0, 1);
+        check(MAX_MESSAGE, MAX_PAYLOAD_LEN.saturating_add_signed(delta), 1);
+        check(header + 28 * 128 + 7, 7u64.saturating_add_signed(delta), 1);
+
+        let delta = delta as isize;
+        check(MAX_MESSAGE, 0, 1usize.saturating_add_signed(delta));
+        check(MAX_MESSAGE, 0, MAX_RECIPIENTS.saturating_add_signed(delta));
+        check(
             header + RECIPIENT_ENTRY_SIZE as u64,
             0,
-            2usize.saturating_add_signed(delta as isize),
-        ),
-    };
-    for field in 0..8 {
-        for delta in -4..=4 {
-            cases(field, delta);
-        }
+            2usize.saturating_add_signed(delta),
+        );
     }
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator((0..8, -4..=4))
-        .cloned()
-        .for_each(|(field, delta)| cases(field, delta));
 }
 
 #[test]
