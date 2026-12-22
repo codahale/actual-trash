@@ -10,6 +10,18 @@ weekly = importlib.import_module("weekly-bolero")
 
 
 class WeeklyBolero(unittest.TestCase):
+    def test_timeout_stops_the_process_group(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(weekly.subprocess, "Popen") as popen,
+            patch.object(weekly.os, "killpg") as killpg,
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.wait.side_effect = weekly.subprocess.TimeoutExpired(["cargo"], 600)
+            self.assertEqual(weekly.run(["cargo"], Path(tmp) / "run.log"), "timed out")
+            process.wait.assert_called_once_with(timeout=600)
+            killpg.assert_called_once_with(process.pid, weekly.signal.SIGKILL)
+
     def test_matrix_rejects_invalid_entries(self):
         target = {"package": "actual-trash", "test": "tests::sample", "seconds": 120}
         for entries in (
@@ -24,7 +36,7 @@ class WeeklyBolero(unittest.TestCase):
         lib = {"package": "actual-trash", "test": "lib"}
         cli = {"package": "actual-trash-cli", "test": "cli"}
 
-        def run(command, log, deadline, stdout):
+        def run(command, log, stdout):
             self.assertIn("list", command)
             self.assertIn("--workspace", command)
             for entry in entries:
@@ -37,7 +49,7 @@ class WeeklyBolero(unittest.TestCase):
             patch("sys.stdout", new_callable=io.StringIO),
         ):
             entries = [cli, lib]
-            weekly.check_discovery(Path(tmp), 0, targets)
+            weekly.check_discovery(Path(tmp), targets)
             for entries, message in [
                 ([], "Not discovered.*lib"),
                 ([lib], "Not discovered.*cli"),
@@ -46,12 +58,12 @@ class WeeklyBolero(unittest.TestCase):
                 ([lib, cli, cli], "Duplicate discovered target"),
             ]:
                 with self.subTest(entries=entries), self.assertRaisesRegex(SystemExit, message):
-                    weekly.check_discovery(Path(tmp), 0, targets)
+                    weekly.check_discovery(Path(tmp), targets)
 
     def test_matrix_merges_only_complete_passing_targets(self):
         targets = {"tests::long": ("actual-trash", 180), "short": ("actual-trash-cli", 60)}
 
-        def run(command, log, deadline, progress):
+        def run(command, log, progress):
             name = command[-1]
             package, seconds = targets[name]
             self.assertEqual(command[command.index("-p") + 1], package)
@@ -62,16 +74,16 @@ class WeeklyBolero(unittest.TestCase):
                 return "exit 1"
             corpus = command[command.index("--corpus-dir") + 1]
             (corpus / "input").write_text(name)
-            progress.runs = 202
-            progress.generated = 200
-            progress.generation_seconds = 180
+            progress.runs = 2 + seconds * 2
+            progress.generated = seconds * 2
+            progress.generation_seconds = seconds
             return "passed"
 
         def invoke(directory, *args):
             with patch("sys.argv", ["weekly-bolero.py", str(directory), *args]):
                 return weekly.main()
 
-        for scenario in ("passed", "failed", "missing", "truncated", "mismatched"):
+        for scenario in ("passed", "failed", "missing", "truncated", "mismatched", "incomplete"):
             with (
                 self.subTest(scenario=scenario),
                 tempfile.TemporaryDirectory() as tmp,
@@ -83,6 +95,13 @@ class WeeklyBolero(unittest.TestCase):
                 second = root / "targets/bolero-target-short"
                 code = invoke(first, "--target", "actual-trash", "tests::long", "--seconds", "180")
                 self.assertEqual(code, 0)
+                metrics = json.loads((first / "report/result.json").read_text())
+                self.assertEqual(metrics["status"], "passed")
+                self.assertEqual(metrics["generated"], 360)
+                self.assertEqual(metrics["generation_seconds"], 180)
+                self.assertNotIn("row", metrics)
+                self.assertFalse((first / "report/summary.md").exists())
+                self.assertFalse((first / "report/targets.jsonl").exists())
                 if scenario != "missing":
                     code = invoke(second, "--target", "actual-trash-cli", "short", "--seconds", "60")
                     self.assertEqual(code, int(scenario == "failed"))
@@ -91,6 +110,11 @@ class WeeklyBolero(unittest.TestCase):
                 if scenario == "mismatched":
                     wrong = (first / "report/result.json").read_bytes()
                     (second / "report/result.json").write_bytes(wrong)
+                if scenario == "incomplete":
+                    path = second / "report/result.json"
+                    metrics = json.loads(path.read_text())
+                    del metrics["generated"]
+                    path.write_text(json.dumps(metrics))
 
                 with patch.object(weekly, "matrix", return_value=targets):
                     self.assertEqual(invoke(root, "--merge"), int(scenario != "passed"))
@@ -99,14 +123,22 @@ class WeeklyBolero(unittest.TestCase):
                 self.assertEqual((snapshot / "short").exists(), scenario == "passed")
                 report = root / "report"
                 self.assertEqual((report / "tests__long/run.log").read_text(), "tests::long")
+                self.assertEqual(
+                    [json.loads(line) for line in (report / "targets.jsonl").read_text().splitlines()],
+                    [{"package": package, "test": name} for name, (package, _) in targets.items()],
+                )
                 summary = (report / "summary.md").read_text()
                 self.assertIn("Bolero results for 2 targets", summary)
+                self.assertIn("| 362 | 0 | 0.000 | — | 360 | 180.00 | 2.0 | 0 | 1 | 1 |", summary)
                 if scenario == "passed":
                     self.assertIn("2 passed, 0 failed", summary)
                     self.assertEqual(summary.count("| `"), 2)
                 if scenario == "failed":
                     self.assertIn("1 passed, 1 failed", summary)
+                    self.assertIn("| `short` | exit 1 |", summary)
                     self.assertEqual((report / "short/failures/crash").read_bytes(), b"failure")
+                if scenario == "incomplete":
+                    self.assertIn("short: 'generated'", summary)
 
     def test_empty_corpus_requires_final_statistics(self):
         startup = b"INFO: A corpus is not provided\n#2 INITED\n#122 DONE\n"
@@ -138,7 +170,7 @@ class WeeklyBolero(unittest.TestCase):
     def test_failed_run_saves_only_passing_targets(self):
         targets = {name: ("actual-trash", 2) for name in ("crash", "slow", "tests::ok")}
 
-        def run(command, log, deadline, progress):
+        def run(command, log, progress):
             corpus = command[command.index("--corpus-dir") + 1]
             (corpus / "new").write_bytes(b"new input")
             if command[-1] == "crash":

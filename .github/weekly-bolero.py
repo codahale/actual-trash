@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 BOLERO = ["cargo", "+stable", "bolero"]
@@ -57,22 +57,18 @@ class Progress:
         return "passed"
 
 
-def run(command, log, deadline, stdout=None, progress=None):
-    # Cover Cargo, test setup and corpus replay as well as the engine itself.
-    remaining = deadline - time.time()
-    if remaining <= 0:
-        return "skipped (deadline)"
+def run(command, log, stdout=None, progress=None):
     with log.open("wb") as output, subprocess.Popen(
         command,
         stdout=subprocess.PIPE if progress else stdout or output,
         stderr=subprocess.STDOUT if progress else output,
         start_new_session=True,
     ) as process, ThreadPoolExecutor(1) as pool:
-        # Drain output while the original process group deadline stays in force.
+        # Drain output while the timeout covers Cargo, setup, replay and generation.
         if progress:
             capture = pool.submit(progress.capture, process.stdout, output)
         try:
-            code = process.wait(timeout=min(600, remaining))
+            code = process.wait(timeout=600)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             return "timed out"
@@ -107,13 +103,13 @@ def targets_by_name(entries):
     return targets
 
 
-def check_discovery(report, deadline, targets):
+def check_discovery(report, targets):
     raw = report / "targets.jsonl"
     log = report / "list.log"
     with raw.open("w") as output:
         result = run(
             BOLERO + ["list", "--workspace", "--sanitizer", "NONE"],
-            log, deadline, stdout=output,
+            log, stdout=output,
         )
     if result != "passed":
         if log.exists():
@@ -155,14 +151,29 @@ def rate(count, seconds):
     return f"{count / seconds:.1f}" if seconds and count else "—"
 
 
-def summarize(report, count, results, errors=()):
-    passed = sum(row["passed"] for row in results.values())
+def summary_row(result):
+    replay_rate = rate(result["replayed"], result["replay_seconds"])
+    generation_rate = rate(result["generated"], result["generation_seconds"])
+    return (
+        f"| `{result['test']}` | {result['status']} | {result['seconds']} | "
+        f"{result['elapsed_seconds']:.1f} | {result['runs']} | "
+        f"{result['replayed']} | {result['replay_seconds']:.3f} | {replay_rate} | "
+        f"{result['generated']} | {result['generation_seconds']:.2f} | {generation_rate} | "
+        f"{result['before']} | {result['after']} | {result['saved']} |"
+    )
+
+
+def summarize(report, targets, rows, passed, errors=()):
+    with (report / "targets.jsonl").open("w") as output:
+        for name, (package, _) in targets.items():
+            print(json.dumps({"package": package, "test": name}), file=output)
+    count = len(targets)
     lines = [
         f"### Bolero results for {count} targets",
         "| Target | Result | Budget (s) | Elapsed (s) | Executions | Replayed | Replay (s) | "
         "Replay/s | After replay | Generation (s) | New/s | Corpus before | After | Saved |",
         "|---|---|" + "---:|" * 12,
-        *(results[name]["row"] for name in sorted(results)),
+        *(rows[name] for name in sorted(rows)),
         f"\n{passed} passed, {count - passed} failed or skipped.",
     ]
     print(lines[-1])
@@ -177,7 +188,8 @@ def merge(root, targets):
     report = root / "report"
     snapshot_dir = root / "snapshot"
     snapshot_dir.mkdir()
-    results = {}
+    rows = {}
+    passed = 0
     errors = []
     for name, (package, seconds) in targets.items():
         slug = name.replace("::", "__")
@@ -188,16 +200,18 @@ def merge(root, targets):
             result = json.loads((logs / "result.json").read_text())
             if (result["package"], result["test"], result["seconds"]) != (package, name, seconds):
                 raise ValueError("result does not match the weekly matrix")
-            if result["passed"]:
+            row = summary_row(result)
+            if result["status"] == "passed":
                 source = artifact / "snapshot" / slug
                 if sum(p.is_file() for p in source.glob("*")) != result["saved"]:
                     raise ValueError("incomplete corpus")
                 if result["saved"]:
                     source.rename(snapshot_dir / slug)
-            results[name] = result
-        except (OSError, ValueError, KeyError) as error:
+                passed += 1
+            rows[name] = row
+        except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append(f"{name}: {error}")
-    return summarize(report, len(targets), results, errors)
+    return summarize(report, targets, rows, passed, errors)
 
 
 def main():
@@ -216,7 +230,6 @@ def main():
         parser.error("use a positive duration and a path without spaces")
     if args.seconds is not None and (args.check or args.merge):
         parser.error("--seconds is only for test runs")
-    deadline = int(os.environ.get("BOLERO_DEADLINE", time.time() + 80 * 60))
     report = root / "report"
     report.mkdir(parents=True, exist_ok=True)
     if args.target:
@@ -227,14 +240,11 @@ def main():
     else:
         targets = matrix()
     if args.check:
-        return check_discovery(report, deadline, targets)
-    with (report / "targets.jsonl").open("w") as output:
-        for name, (package, _) in targets.items():
-            print(json.dumps({"package": package, "test": name}), file=output)
+        return check_discovery(report, targets)
     if args.merge:
         return merge(root, targets)
-    print(f"### Bolero results for {len(targets)} targets", flush=True)
-    results = {}
+    rows = {}
+    passed = 0
     for name, (package, budget) in targets.items():
         seconds = args.seconds or budget
         slug = name.replace("::", "__")
@@ -252,29 +262,28 @@ def main():
             "--corpus-dir", corpus, "--crashes-dir", failures, name,
         ]
         progress = Progress()
-        result = run(command, log, deadline, progress=progress)
+        status = run(command, log, progress=progress)
         elapsed = time.monotonic() - start
-        if result == "passed":
-            result = progress.result(seconds, before)
-        if result == "passed":
+        if status == "passed":
+            status = progress.result(seconds, before)
+        if status == "passed":
             after, saved = snapshot(corpus, root / "snapshot" / slug)
+            passed += 1
         else:
             after = sum(p.is_file() for p in corpus.iterdir())
             saved = 0
-        row = (
-            f"| `{name}` | {result} | {seconds} | {elapsed:.1f} | {progress.runs} | "
-            f"{progress.replayed} | {progress.replay_seconds:.3f} | "
-            f"{rate(progress.replayed, progress.replay_seconds)} | "
-            f"{progress.generated} | {progress.generation_seconds:.2f} | "
-            f"{rate(progress.generated, progress.generation_seconds)} | "
-            f"{before} | {after} | {saved} |"
-        )
-        print(row, flush=True)
-        results[name] = {"passed": result == "passed", "saved": saved, "row": row}
+        result = {
+            "package": package, "test": name, "seconds": seconds, "status": status,
+            "elapsed_seconds": elapsed, **asdict(progress),
+            "before": before, "after": after, "saved": saved,
+        }
+        metrics = json.dumps(result)
+        print(metrics, flush=True)
         if args.target:
-            result = dict(results[name], package=package, test=name, seconds=seconds)
-            (report / "result.json").write_text(json.dumps(result))
-    return summarize(report, len(targets), results)
+            (report / "result.json").write_text(metrics + "\n")
+            return int(status != "passed")
+        rows[name] = summary_row(result)
+    return summarize(report, targets, rows, passed)
 
 
 if __name__ == "__main__":

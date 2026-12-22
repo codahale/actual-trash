@@ -16,7 +16,7 @@ jobs:
   properties:
     name: ${{ matrix.test }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -52,9 +52,8 @@ jobs:
       TARGET: ${{ matrix.test }}
       BUDGET: ${{ matrix.seconds }}
     steps:
-      - name: Reserve ten minutes for reporting
+      - name: Prepare target directories
         run: |
-          echo "BOLERO_DEADLINE=$(( $(date +%s) + 80 * 60 ))" >> "$GITHUB_ENV"
           echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
           echo "SLUG=${TARGET//::/__}" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/weekly-bolero/report"
@@ -82,9 +81,9 @@ jobs:
           fi
           mkdir -p "$WORK/corpus/$SLUG"
           while read -r run; do
-            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
-              --jq '.artifacts[] | select(.expired == false) | .name')
-            if grep -Fxq "$CORPUS" <<< "$names"; then
+            available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=$CORPUS" \
+              --jq 'any(.artifacts[]; .expired == false)')
+            if [[ "$available" == true ]]; then
               gh run download "$run" --name "$CORPUS" --dir "$WORK/$run"
               # libFuzzer names inputs by content hash within each target.
               if [[ -d "$WORK/$run/$SLUG" ]]; then
@@ -96,9 +95,7 @@ jobs:
           done <<< "$previous"
 
       - name: Check the selected Bolero target
-        run: |
-          python3 .github/weekly-bolero.py "$WORK" --target "$PACKAGE" "$TARGET" --seconds "$BUDGET" \
-            2>&1 | tee "$WORK/report/runner.log"
+        run: python3 .github/weekly-bolero.py "$WORK" --target "$PACKAGE" "$TARGET" --seconds "$BUDGET"
 
       - name: Upload target report and passing inputs
         if: ${{ !cancelled() }}

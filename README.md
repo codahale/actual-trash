@@ -428,20 +428,20 @@ package, test name and budget in seconds, including corpus replay. Update
 it whenever a target changes. Regular CI runs `--check` on pushes and pull
 requests to compare the matrix with `cargo bolero list` across the workspace.
 
-GitHub Actions schedules one job per target. A local trial runs every
-entry in sequence. Use `--seconds` to override the budgets and add
-`--target actual-trash public_key_encoding_is_canonical` to the trial
-command to run a single target.
+GitHub Actions schedules one job per target with a 30-minute timeout.
+A local trial runs every entry in sequence. Use `--seconds` to override
+the budgets and add `--target actual-trash public_key_encoding_is_canonical`
+to the trial command to run a single target.
 
 The report separates saved input replay from new generation.
 Each target must spend at least half its budget generating inputs and run
 at least one new input per budgeted second, with a minimum of two. Use a
 longer trial when replaying a large corpus.
 
-The `report/` directory contains the target list, results, logs and failure
-inputs. A final job combines the reports, matches each result to its
-matrix entry and checks the number of saved inputs. Only a complete,
-successful run publishes `bolero-corpus-v1` for automatic replay.
+Each target job writes JSON metrics, logs and failure inputs to `report/`.
+The final job matches each result to its matrix entry, checks the number
+of saved inputs and writes the target list and Markdown summary. Only a
+complete, successful run publishes `bolero-corpus-v1` for automatic replay.
 GitHub Actions merges the two most recent successful default branch
 snapshots by target and content hash. It saves every generator input up to
 4,096 bytes per file. A compact input can select a message many segments
