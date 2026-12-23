@@ -12,11 +12,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 SEGMENT = 1 << 20
+C_SIZE = 1 << 24
+PREFIX = 4850
+ENTRY_SIZE = 2104
+CHUNK_HEADER_SIZE = 4656
+TRAILER_SIZE = 4659
 SPKI_PREFIX_LEN = 22
-SEED = bytes(range(32))
+SEED = bytes(range(64))
 LENGTHS = (0, SEGMENT - 1, SEGMENT, SEGMENT + 1, 2 * SEGMENT, 2 * SEGMENT + 1, 4 * SEGMENT + 1)
 OPENSSL = os.environ.get("OPENSSL", "openssl")
 LABEL = b"actual-trash-v1 "
+KEY_PREFIX = b"actual-trash "
 Q = 3329
 MODULUS = Q**256
 WIDTHS = (11, 11, 11, 11, 5)
@@ -38,6 +44,22 @@ def h(data):
     return sha512(data).digest()
 
 
+def pkh(pk):
+    return h(KEY_PREFIX + b"hash:public-key" + pk)
+
+
+def u16(n):
+    return n.to_bytes(2, "big")
+
+
+def u32(n):
+    return n.to_bytes(4, "big")
+
+
+def u64(n):
+    return n.to_bytes(8, "big")
+
+
 def hkdf(secret, info, length):
     prk = digest(bytes(64), secret, "sha512")
     first = digest(prk, info + b"\x01", "sha512")
@@ -47,7 +69,7 @@ def hkdf(secret, info, length):
 
 
 def derive_keypair(seed, name, seed_size, public_size):
-    expanded = hkdf(seed, b"actual-trash " + name.lower().encode(), seed_size)
+    expanded = hkdf(seed, KEY_PREFIX + b"kdf:" + name.lower().encode(), seed_size)
     private = ssl("genpkey", "-algorithm", name, "-pkeyopt", "hexseed:" + expanded.hex())
     der = ssl("pkey", "-pubout", "-outform", "DER", data=private)
     if len(der) != SPKI_PREFIX_LEN + public_size:
@@ -116,13 +138,18 @@ def seal(key, aad, plain):
 
 
 def stored_key(password, salt, memory_kib, iterations, lanes):
-    header = b"".join(n.to_bytes(4, "big") for n in (memory_kib, iterations, lanes)) + salt
-    key = ssl(
+    header = b"\x01" + b"".join(u32(n) for n in (memory_kib, iterations, lanes)) + salt
+    ikm = ssl(
         "kdf", "-binary", "-keylen", "32", "-kdfopt", "pass:" + password,
         "-kdfopt", "hexsalt:" + salt.hex(), "-kdfopt", f"lanes:{lanes}",
         "-kdfopt", f"iter:{iterations}", "-kdfopt", f"memcost:{memory_kib}", "ARGON2ID",
     )
-    return b64(header + seal(key, header, SEED))
+    derived = hkdf(ikm, KEY_PREFIX + b"kdf:stored-key" + header, 96)
+    kcm, kw = derived[:64], derived[64:]
+    raw = header + kcm + seal(kw, header + kcm, SEED)
+    if len(raw) != 173:
+        raise ValueError("unexpected stored key length")
+    return b64(raw)
 
 
 def keys(public):
@@ -138,7 +165,8 @@ def file_tree(data, fields):
     salt = fields["salt"]
     leaves = []
     for i, start in enumerate(range(0, len(data), SEGMENT)):
-        leaf = h(b"\x00" + salt + u64(i) + data[start:start + SEGMENT])
+        chunk = data[start:start + SEGMENT]
+        leaf = h(LABEL + b"hash:detached:leaf" + salt + u64(i) + u64(len(chunk)) + chunk)
         fields[f"leaf_{i}"] = leaf
         leaves.append(leaf)
 
@@ -148,13 +176,9 @@ def file_tree(data, fields):
         split = 1 << ((len(nodes) - 1).bit_length() - 1)
         left, a = subtree(nodes[:split])
         right, b = subtree(nodes[split:])
-        return h(b"\x01" + salt + left + right), left + right + a + b
+        return h(LABEL + b"hash:detached:node" + salt + left + right), left + right + a + b
 
-    return subtree(leaves) if leaves else (h(b"\x02" + salt), b"")
-
-
-def u64(n):
-    return n.to_bytes(8, "big")
+    return subtree(leaves) if leaves else (h(LABEL + b"hash:detached:empty" + salt), b"")
 
 
 def compress(a, width):
@@ -197,17 +221,19 @@ def encode_ct(ct, seed):
             index = below(len(choices))
             draws.append(index)
             x += choices[index] * Q**j
-        m = below(1 + ((1 << 3072) - 1 - x) // MODULUS)
-        draws.extend(m.to_bytes(10, "little"))
-        encoded += (x + m * MODULUS).to_bytes(384, "little")
+        m = below(1 + ((1 << 3136) - 1 - x) // MODULUS)
+        draws.extend(m.to_bytes(18, "little"))
+        encoded += (x + m * MODULUS).to_bytes(392, "little")
     return encoded, bytes(draws)
 
 
 def decode_ct(encoded):
+    if len(encoded) != 1960:
+        raise ValueError("unexpected Kemeleon encoding length")
     ct = b""
     for width in WIDTHS:
-        x = int.from_bytes(encoded[:384], "little") % MODULUS
-        encoded = encoded[384:]
+        x = int.from_bytes(encoded[:392], "little") % MODULUS
+        encoded = encoded[392:]
         packed = 0
         for j in range(256):
             x, a = divmod(x, Q)
@@ -216,77 +242,60 @@ def decode_ct(encoded):
     return ct
 
 
-def segment_key(k, stream, index):
-    return hkdf(k, LABEL + stream + b"-segment" + u64(index), 32)
+def chunk_keys(k, index):
+    derived = hkdf(k, LABEL + b"kdf:chunk" + u64(index), 64)
+    return derived[:32], derived[32:]
+
+
+def padding_key(k, index):
+    return hkdf(k, LABEL + b"kdf:padding" + u64(index), 32)
+
+
+def trailer_key(k):
+    return hkdf(k, LABEL + b"kdf:trailer", 32)
 
 
 def ctr(key, data, counter=0):
+    if not data:
+        return b""
     return ssl("enc", "-aes-256-ctr", "-K", key.hex(),
                "-iv", counter.to_bytes(16, "big").hex(), "-nosalt", data=data)
 
 
 def stream_vectors():
-    fields = dict(k=SEED)
-    for stream, indices in [(b"leaf", (0, 1, 2**28 - 1)),
-                            (b"node", (0, 1)), (b"padding", (0, 1))]:
-        for i in indices:
-            name = f"{stream.decode()}_{i}"
-            key = fields[name + "_key"] = segment_key(SEED, stream, i)
-            fields[name + "_first"] = ctr(key, bytes(33))
-            fields[name + "_last"] = ctr(key, bytes(128), (SEGMENT - 128) // 16)
+    k = SEED[:32]
+    fields = dict(k=k)
+    last_counter = (C_SIZE - 128) // 16
+    for i in (0, 1, 2**24 - 1):
+        hdr_key, body_key = chunk_keys(k, i)
+        fields[f"chunk_{i}_hdr_key"] = hdr_key
+        fields[f"chunk_{i}_body_key"] = body_key
+        fields[f"chunk_{i}_first"] = ctr(body_key, bytes(33))
+        fields[f"chunk_{i}_last"] = ctr(body_key, bytes(128), last_counter)
+    for b in (0, 1, 2**25 - 1):
+        key = padding_key(k, b)
+        fields[f"padding_{b}_key"] = key
+        fields[f"padding_{b}_first"] = ctr(key, bytes(33))
+        fields[f"padding_{b}_last"] = ctr(key, bytes(128), last_counter)
+    fields["trailer_key"] = trailer_key(k)
     return fields
-
-
-def tree(body, k, offset, fields):
-    # Reserve each parent in preorder. Recursion determines the shape and
-    # offsets without using the closed-form node counts from the specification.
-    ciphertext = bytearray()
-    nodes = 0
-
-    def visit(i, height):
-        nonlocal nodes
-        pos = len(ciphertext)
-        if height == 0:
-            plain = body[i * SEGMENT:(i + 1) * SEGMENT]
-            key = fields[f"leaf_key_{i}"] = segment_key(k, b"leaf", i)
-            data = ctr(key, plain)
-            ciphertext.extend(data)
-            fields[f"leaf_offset_{i}"] = u64(offset + pos)
-            value = h(LABEL + b"leaf" + u64(i) + u64(len(data)) + data)
-            fields[f"leaf_hash_{i}"] = value
-            return value
-
-        j = nodes
-        nodes += 1
-        fields[f"node_offset_{j}"] = u64(offset + pos)
-        ciphertext.extend(bytes(128))
-        left = visit(i, height - 1)
-        sibling = i + (1 << (height - 1))
-        right = visit(sibling, height - 1) if sibling * SEGMENT < len(body) else bytes(64)
-        segment, within = divmod(j * 128, SEGMENT)
-        key = fields[f"node_key_{segment}"] = segment_key(k, b"node", segment)
-        data = ctr(key, left + right, within // 16)
-        ciphertext[pos:pos + 128] = data
-        value = fields[f"node_hash_{j}"] = h(LABEL + b"node" + data)
-        return value
-
-    root = visit(0, 28) if body else h(LABEL + b"empty")
-    fields.update(nodes=u64(nodes), root=root)
-    return bytes(ciphertext)
 
 
 def encrypt(name, body, public, private, slots, pad):
     case = name.encode("ascii")
-    z = h(b"z" + case)[:32]
+    pkh_s = pkh(public)
+    z = h(b"z" + case)
     rnd = h(b"rnd" + case)[:32]
-    keys = hkdf(z, LABEL + b"message" + h(public), 128)
-    cm, k, a = keys[:64], keys[64:96], keys[96:]
+    cm = hkdf(z, LABEL + b"kdf:commitment" + pkh_s, 64)
+    ka = hkdf(z, LABEL + b"kdf:message", 64)
+    k, a = ka[:32], ka[32:]
     fields = dict(length=u64(len(body)), sender=SEED, z=z, rnd=rnd, cm=cm, k=k, a=a)
+
     region = b""
     for i, recipient in enumerate(slots):
         slot = u64(i) + case
         if recipient is None:
-            region += shake_256(b"filler" + slot).digest(2032)
+            region += shake_256(b"filler" + slot).digest(ENTRY_SIZE)
             continue
         seed, pk, kem = recipient
         m = h(b"m" + slot)[:32]
@@ -295,34 +304,112 @@ def encrypt(name, body, public, private, slots, pad):
         ec, draws = encode_ct(ct, coins)
         if decode_ct(ec) != ct:
             raise ValueError("Kemeleon round trip failed")
-        keys = hkdf(ss, LABEL + b"recipient" + h(pk), 96)
-        rcm, w = keys[:64], keys[64:]
+        rk = hkdf(ss, LABEL + b"kdf:recipient" + cm + pkh(pk), 96)
+        rcm, w = rk[:64], rk[64:]
         wrapped = seal(w, cm + rcm, z)
         block = dict(recipient=seed, m=m, ct=ct, ss=ss, coins=coins, draws=draws,
                      rcm=rcm, w=w, wrapped=wrapped)
         fields.update({f"{key}_{i}": value for key, value in block.items()})
         region += ec + rcm + wrapped
 
-    offset = 4725 + len(region)
-    ciphertext = tree(body, k, offset, fields)
-    padding = b""
-    for i, start in enumerate(range(0, pad, SEGMENT)):
-        key = fields[f"padding_key_{i}"] = segment_key(k, b"padding", i)
-        padding += ctr(key, bytes(min(SEGMENT, pad - start)))
-    total = offset + len(ciphertext) + pad
-    metadata = u64(total) + u64(len(body)) + len(slots).to_bytes(2, "big")
-    d = h(LABEL + b"manifest" + cm + h(region) + metadata + fields["root"])
-    signature = sign(private, LABEL + b"signcryption", d, rnd)
-    manifest = seal(a, cm, metadata + signature)
+    if len(region) != ENTRY_SIZE * len(slots):
+        raise ValueError("incorrect recipient region size")
+
+    body_offset = PREFIX + len(region)
+    multi = len(body) > C_SIZE
+    chunks = (len(body) + C_SIZE - 1) // C_SIZE
+
+    _, body_key_0 = chunk_keys(k, 0)
+    ct_0 = ctr(body_key_0, body[:C_SIZE])
+    h_0 = h(LABEL + b"hash:chunks:first" + ct_0)
+    fields.update(chunk_body_key_0=body_key_0, chunk_offset_0=u64(body_offset), h_0=h_0)
+
+    is_final_0 = 0 if multi else 1
+    p_if_final_0 = 0 if multi else pad
+    metadata_0 = pkh_s + u16(len(slots)) + u32(len(ct_0)) + bytes([is_final_0]) + u64(p_if_final_0) + h_0
+    if len(metadata_0) != 143:
+        raise ValueError("incorrect manifest metadata length")
+    recipient_digest = h(LABEL + b"hash:recipients" + region)
+    d_0 = h(LABEL + b"hash:header" + cm + recipient_digest + metadata_0)
+    signature_0 = sign(private, LABEL + b"sig:header", d_0, rnd)
+    manifest = seal(a, cm, metadata_0 + signature_0)
+    if len(manifest) != PREFIX - 64:
+        raise ValueError("incorrect manifest length")
     header = cm + manifest + region
-    message = header + ciphertext + padding
-    if len(message) != total or len(region) != 2032 * len(slots):
+
+    body_bytes = bytearray(ct_0)
+    if multi:
+        for i in range(1, chunks):
+            expected_offset = body_offset + C_SIZE + (i - 1) * (CHUNK_HEADER_SIZE + C_SIZE)
+            if body_offset + len(body_bytes) != expected_offset:
+                raise ValueError("incorrect chunk offset")
+            hdr_key_i, body_key_i = chunk_keys(k, i)
+            ct_i = ctr(body_key_i, body[i * C_SIZE:(i + 1) * C_SIZE])
+            is_final_i = 1 if i == chunks - 1 else 0
+            p_if_final_i = pad if is_final_i else 0
+            chunk_meta_i = u32(len(ct_i)) + bytes([is_final_i]) + u64(p_if_final_i)
+            chunk_d_i = h(LABEL + b"hash:chunks:next" + cm + u64(i) + chunk_meta_i + ct_i)
+            chunk_rnd_i = h(b"chunk rnd" + u64(i) + case)[:32]
+            chunk_sig_i = sign(private, LABEL + b"sig:chunk", chunk_d_i, chunk_rnd_i)
+            chunk_hdr_i = seal(hdr_key_i, cm + u64(i), chunk_meta_i + chunk_sig_i)
+            if len(chunk_hdr_i) != CHUNK_HEADER_SIZE:
+                raise ValueError("incorrect chunk header length")
+            fields.update({
+                f"chunk_hdr_key_{i}": hdr_key_i,
+                f"chunk_body_key_{i}": body_key_i,
+                f"chunk_offset_{i}": u64(expected_offset),
+                f"chunk_meta_{i}": chunk_meta_i,
+                f"chunk_d_{i}": chunk_d_i,
+                f"chunk_rnd_{i}": chunk_rnd_i,
+                f"chunk_sig_{i}": chunk_sig_i,
+                f"chunk_hdr_{i}": chunk_hdr_i,
+            })
+            body_bytes.extend(chunk_hdr_i)
+            body_bytes.extend(ct_i)
+
+    padding = b""
+    for b, start in enumerate(range(0, pad, C_SIZE)):
+        key = fields[f"padding_key_{b}"] = padding_key(k, b)
+        padding += ctr(key, bytes(min(C_SIZE, pad - start)))
+
+    trailer = b""
+    total = len(header) + len(body_bytes) + pad + (TRAILER_SIZE if multi else 0)
+    if multi:
+        tkey = trailer_key(k)
+        trailer_d = h(LABEL + b"hash:trailer" + cm + u64(total) + u64(len(body)))
+        trailer_rnd = h(b"trailer rnd" + case)[:32]
+        trailer_sig = sign(private, LABEL + b"sig:trailer", trailer_d, trailer_rnd)
+        trailer = seal(tkey, cm, u64(total) + u64(len(body)) + trailer_sig)
+        if len(trailer) != TRAILER_SIZE:
+            raise ValueError("incorrect trailer length")
+        fields.update(
+            trailer_key=tkey,
+            trailer_d=trailer_d,
+            trailer_rnd=trailer_rnd,
+            trailer_sig=trailer_sig,
+            trailer=trailer,
+        )
+
+    message = header + bytes(body_bytes) + padding + trailer
+    expected_body = len(body) + (chunks - 1) * CHUNK_HEADER_SIZE if multi else len(body)
+    if len(body_bytes) != expected_body or len(message) != total:
         raise ValueError("incorrect frame size")
-    fields.update(body_offset=u64(offset), padding_length=u64(pad), metadata=metadata,
-                  recipient_digest=h(region), d=d, signature=signature, header=header,
-                  ciphertext_sha512=h(ciphertext), padding_sha512=h(padding),
-                  message_sha512=h(message))
-    return fields, ciphertext, message
+    fields.update(
+        body_offset=u64(body_offset),
+        body_length=u64(len(body_bytes)),
+        padding_length=u64(pad),
+        total_length=u64(total),
+        chunks=u64(chunks),
+        metadata_0=metadata_0,
+        recipient_digest=recipient_digest,
+        d_0=d_0,
+        signature_0=signature_0,
+        header=header,
+        body_sha512=h(body_bytes),
+        padding_sha512=h(padding),
+        message_sha512=h(message),
+    )
+    return fields, bytes(body_bytes), message
 
 
 def generate(output):
@@ -339,21 +426,24 @@ def generate(output):
     public, _, private = keypair(SEED)
     save("keys.txt", keys(public))
     save("dem.txt", stream_vectors())
-    ctx = b"actual-trash-v1 detached-sig" + h(public)
+    pkh_s = pkh(public)
+    ctx = LABEL + b"sig:detached" + pkh_s
     rnd = bytes(range(32, 64))
     for n in LENGTHS:
         salt = h(b"signature salt" + u64(n))[:32]
         detached = dict(length=u64(n), salt=salt, rnd=rnd)
         root, outboard = file_tree(contents(n), detached)
         message = salt + u64(n) + root
-        flat = salt + sign(private, ctx, message, rnd)
+        flat = pkh_s + salt + sign(private, ctx, message, rnd)
+        if len(flat) != 4723:
+            raise ValueError("unexpected flat signature length")
         detached.update(root=root, flat=flat, indexed=flat + u64(n) + root + outboard)
         if n == 0:
-            wrong_flat = salt + sign(private, LABEL + b"signcryption", message, rnd)
+            wrong_flat = pkh_s + salt + sign(private, LABEL + b"sig:header", message, rnd)
         save(f"sign-{n}.txt", detached)
 
     def recipient(i):
-        seed = bytes([i]) * 32
+        seed = bytes([i]) * 64
         pk, kem, _ = keypair(seed)
         return seed, pk, kem
 
@@ -364,39 +454,54 @@ def generate(output):
         slots = [None] * 1024
         slots[i] = a
         _, _, frame = encrypt(f"slot-{i}", b"", public, private, slots, 0)
-        start = 4725 + i * 2032
-        discovery.extend(frame[:4725] + frame[start:start + 2032])
+        start = PREFIX + i * ENTRY_SIZE
+        discovery.extend(frame[:PREFIX] + frame[start:start + ENTRY_SIZE])
     if output:
         (output / "discovery.bin").write_bytes(discovery)
     elif (Path(__file__).parent / "discovery.bin").read_bytes() != discovery:
         raise SystemExit("discovery.bin differs from the reference")
 
-    # Fixed assignments exercise filler before, between and after real slots.
+    reject = dict(flat=wrong_flat)
+    # Fixed assignments exercise filler before, between and after real slots,
+    # Padmé padding, multi-segment padding, and single-chunk vs multi-chunk boundaries.
     for n, slots, pad in [
         (0, [a], 0),
-        (0, [a], 155),
+        (0, [a], 214),
         (1, [a], 0),
         (17, [a], 0),
-        (SEGMENT - 1, [b, None, a], SEGMENT + 15),
-        (SEGMENT, [a], 0),
-        (SEGMENT + 1, [a], 0),
-        (2 * SEGMENT, [a, b], 0),
-        (4 * SEGMENT, [None, a, b, None], 1),
-        (4 * SEGMENT + 1, [b, None, None, a], 0),
+        (C_SIZE - 1, [b, None, a], C_SIZE + 15),
+        (C_SIZE, [a], 0),
+        (C_SIZE + 1, [a], 0),
+        (2 * C_SIZE, [None, a, b, None], 1),
+        (2 * C_SIZE + 1, [b, None, None, a], 0),
     ]:
         name = "0-padded" if n == 0 and pad else str(n)
-        fields, ciphertext, message = encrypt(name, contents(n), public, private, slots, pad)
+        fields, body_bytes, message = encrypt(name, contents(n), public, private, slots, pad)
         save(f"encrypt-{name}.txt", fields)
         if name == "0":
-            # Correct messages, exchanged signature contexts, valid manifest tag.
-            wrong = sign(private, ctx, fields["d"], fields["rnd"])
-            save("reject.txt", dict(
-                flat=wrong_flat,
-                manifest=seal(fields["a"], fields["cm"], fields["metadata"] + wrong),
-            ))
+            # Correct messages, exchanged signature contexts, valid GCM tags.
+            wrong_detached = sign(private, ctx, fields["d_0"], fields["rnd"])
+            wrong_chunk = sign(private, LABEL + b"sig:chunk", fields["d_0"], fields["rnd"])
+            reject["manifest"] = seal(fields["a"], fields["cm"], fields["metadata_0"] + wrong_detached)
+            reject["manifest_chunk"] = seal(fields["a"], fields["cm"], fields["metadata_0"] + wrong_chunk)
+        if name == str(C_SIZE + 1):
+            wrong_hdr = sign(private, LABEL + b"sig:header", fields["chunk_d_1"], fields["chunk_rnd_1"])
+            reject["chunk_hdr"] = seal(
+                fields["chunk_hdr_key_1"],
+                fields["cm"] + u64(1),
+                fields["chunk_meta_1"] + wrong_hdr,
+            )
+            wrong_trl = sign(private, LABEL + b"sig:chunk", fields["trailer_d"], fields["trailer_rnd"])
+            reject["trailer"] = seal(
+                fields["trailer_key"],
+                fields["cm"],
+                fields["total_length"] + fields["length"] + wrong_trl,
+            )
         if output:
-            (output / f"ciphertext-{name}.bin").write_bytes(ciphertext)
+            (output / f"body-{name}.bin").write_bytes(body_bytes)
             (output / f"message-{name}.bin").write_bytes(message)
+
+    save("reject.txt", reject)
 
 
 if __name__ == "__main__":
