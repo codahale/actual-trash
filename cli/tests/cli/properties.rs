@@ -161,7 +161,7 @@ fn range_options_and_publication() {
         } else if verify && range && !indexed {
             Some("signature verification failed".to_owned())
         } else if verify && (start > size || len > remaining) {
-            Some("file size, encrypted message size or output position out of bounds".to_owned())
+            Some("file size, encrypted message size or byte range out of bounds".to_owned())
         } else if start > size {
             Some(format!(
                 "--offset {start} is past the end of the original file (maximum {size})"

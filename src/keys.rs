@@ -1,6 +1,7 @@
+//! Key generation, public-key text encoding, and passphrase-protected key storage (§§4.1–4.3).
 use std::{
     fmt,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     str::FromStr,
     sync::{Arc, OnceLock},
 };
@@ -40,6 +41,10 @@ const _: () = assert!(STORED_KEY_SIZE == 173);
 
 const STORED_KEY_LABEL: &[u8] = b"actual-trash kdf:stored-key";
 
+pub(crate) const ARGON2_MEMORY_KIB: RangeInclusive<u32> = 32_768..=524_288;
+pub(crate) const ARGON2_ITERATIONS: RangeInclusive<u32> = 2..=8;
+pub(crate) const ARGON2_LANES: RangeInclusive<u32> = 1..=16;
+
 pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Zeroizing<[u8; N]> {
     const { assert!(N <= 255 * Sha512::OUTPUT_SIZE) };
     let mut material = Zeroizing::new([0; N]);
@@ -49,6 +54,9 @@ pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Z
 
 fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
     let encoded = encoded.strip_suffix(b"\n").unwrap_or(encoded);
+    if encoded.len() != base64::encoded_len(N, false).unwrap() {
+        return Err(Error::InvalidKey);
+    }
     let mut bytes = [0; N];
     if URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes) != Ok(N) {
         return Err(Error::InvalidKey);
@@ -59,7 +67,7 @@ fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
 /// A public key for encrypting files to someone and verifying their signatures.
 ///
 /// Confirm the entire encoded key with its owner over a trusted channel.
-/// It contains both an ML-KEM encryption key and an ML-DSA verification
+/// It contains both an ML-KEM encapsulation key and an ML-DSA verification
 /// key. Decoding a key tells you nothing about who owns it.
 ///
 /// Clones share the key data and cached hash. [`Display`](fmt::Display)
@@ -188,9 +196,9 @@ impl Argon2Params {
     /// `32_768..=524_288`, `iterations` is outside `2..=8`, or `lanes` is
     /// outside `1..=16`.
     pub fn new(memory_kib: u32, iterations: u32, lanes: u32) -> Result<Self, Error> {
-        if !(32_768..=524_288).contains(&memory_kib)
-            || !(2..=8).contains(&iterations)
-            || !(1..=16).contains(&lanes)
+        if !ARGON2_MEMORY_KIB.contains(&memory_kib)
+            || !ARGON2_ITERATIONS.contains(&iterations)
+            || !ARGON2_LANES.contains(&lanes)
         {
             return Err(Error::InvalidArgon2Params);
         }
@@ -255,6 +263,12 @@ struct SecretKeyInner {
     dk: DecapsulationKey1024,
     sk: SigningKey87,
     public: PublicKey,
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey { .. }")
+    }
 }
 
 impl AsRef<PublicKey> for SecretKey {
@@ -400,8 +414,21 @@ impl SecretKey {
 }
 
 /// A passphrase for protecting and unlocking a stored [`SecretKey`].
-#[derive(PartialEq, Eq)]
 pub struct Passphrase(Zeroizing<String>);
+
+impl PartialEq for Passphrase {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
+    }
+}
+
+impl Eq for Passphrase {}
+
+impl fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Passphrase { .. }")
+    }
+}
 
 impl Passphrase {
     /// Validate a passphrase using its raw UTF-8 bytes without Unicode

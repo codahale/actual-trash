@@ -9,10 +9,10 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf:
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, Identities, MAX_RECIPIENTS, PublicKey, SecretKey, chunks,
+    CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, PublicKey, SecretKey, chunks,
     dem::Dem,
     keys::hkdf_expand,
-    layout::{MAX_MESSAGE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
+    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
     signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::{FrameReader, read_at_least},
 };
@@ -344,7 +344,7 @@ pub(crate) fn read<R: Read>(
             return Err(Error::InvalidMessage);
         }
         let m = h + u64::from(len_0);
-        if p_0 > MAX_MESSAGE - m {
+        if p_0 > MAX_MESSAGE_LEN - m {
             return Err(Error::InvalidMessage);
         }
         if len_0 == 0 && h_0 != chunks::empty_chunk_hash() {

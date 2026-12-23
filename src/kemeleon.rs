@@ -57,15 +57,15 @@ const fn weights<const M: usize, const N: usize>(source: u64, target: u64) -> [[
     rows
 }
 
-static ENCODE_WEIGHTS: [Limbs; 129] = weights(RADIX, 1 << 32);
-static DECODE_WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = weights(1 << 32, RADIX);
-
-// q^256 < 2^2996 fits in 94 u32 limbs, so limbs 94..98 are zero and
-// multiplying by a 5-limb (141-bit) multiplier never produces limb index >= 98.
-const _: () = {
-    let q256 = weights::<129, { VECTOR_SIZE / 4 }>(RADIX, 1 << 32)[128];
+static ENCODE_WEIGHTS: [Limbs; 129] = {
+    let table = weights(RADIX, 1 << 32);
+    // q^256 < 2^2996 fits in 94 u32 limbs, so limbs 94..98 are zero and
+    // multiplying by a 5-limb (141-bit) multiplier never produces limb index >= 98.
+    let q256 = table[128];
     assert!(q256[94] == 0 && q256[95] == 0 && q256[96] == 0 && q256[97] == 0);
+    table
 };
+static DECODE_WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = weights(1 << 32, RADIX);
 
 // Accumulate 16 adjacent digits at a time. In either direction each sum
 // is below 128 * 2^32 * q², which fits in u64. Skip known zero weights.
@@ -191,7 +191,8 @@ fn encode_with(
 }
 
 pub(crate) fn encode(ct: &[u8; CT_SIZE]) -> Result<[u8; ENCODED_SIZE], Error> {
-    let mut random = Zeroizing::new([0u8; 512]);
+    // Each call draws at least 5 * (256 + 18) = 1370 bytes (~1460 avg).
+    let mut random = Zeroizing::new([0u8; 2048]);
     let mut pos = random.len();
     encode_with(ct, || {
         if pos == random.len() {

@@ -48,37 +48,14 @@ impl Dem {
             .apply_keystream_final(bytes);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn apply_chunk_at(&self, i: u64, start_in_chunk: usize, bytes: &mut [u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        debug_assert!(start_in_chunk + bytes.len() <= CHUNK_SIZE);
-        let (_, body_key) = self.chunk_keys(i);
-        let block = (start_in_chunk / 16) as u128;
-        let skip = start_in_chunk % 16;
-        if skip == 0 {
-            AesCtr::new(&*body_key, &block.to_be_bytes())
-                .unwrap()
-                .apply_keystream_final(bytes);
-            return;
-        }
-        let head = (16 - skip).min(bytes.len());
-        let mut scratch = Zeroizing::new([0u8; 16]);
-        scratch[skip..skip + head].copy_from_slice(&bytes[..head]);
-        AesCtr::new(&*body_key, &block.to_be_bytes())
-            .unwrap()
-            .apply_keystream_final(&mut *scratch);
-        bytes[..head].copy_from_slice(&scratch[skip..skip + head]);
-        if head < bytes.len() {
-            AesCtr::new(&*body_key, &(block + 1).to_be_bytes())
-                .unwrap()
-                .apply_keystream_final(&mut bytes[head..]);
-        }
-    }
-
     pub(crate) fn padding_block(&self, b: u64, counter: u128, bytes: &mut [u8]) {
-        debug_assert!(!bytes.is_empty() && bytes.len() <= CHUNK_SIZE);
+        debug_assert!(
+            !bytes.is_empty()
+                && counter
+                    .checked_mul(16)
+                    .and_then(|start| start.checked_add(bytes.len() as u128))
+                    .is_some_and(|end| end <= CHUNK_SIZE as u128)
+        );
         let key = self.padding_key(b);
         AesCtr::new(&*key, &counter.to_be_bytes())
             .unwrap()
@@ -94,8 +71,7 @@ mod tests {
     #[test]
     fn independent_streams() {
         let dem = Dem::new(&DEM.bytes("k"));
-        let last_offset = CHUNK_SIZE - 128;
-        let last_counter = (last_offset / 16) as u128;
+        let last_counter = ((CHUNK_SIZE - 128) / 16) as u128;
 
         for i in [0u64, 1, (1 << 24) - 1] {
             let (hdr_key, body_key) = dem.chunk_keys(i);
@@ -107,13 +83,10 @@ mod tests {
             assert_eq!(first, DEM.bytes::<33>(&format!("chunk_{i}_first")));
 
             let mut last = [0u8; 128];
-            dem.apply_chunk_at(i, last_offset, &mut last);
+            AesCtr::new(&*body_key, &last_counter.to_be_bytes())
+                .unwrap()
+                .apply_keystream_final(&mut last);
             assert_eq!(last, DEM.bytes::<128>(&format!("chunk_{i}_last")));
-
-            // Verify unaligned sub-block offset agrees with full keystream.
-            let mut slice = [0u8; 20];
-            dem.apply_chunk_at(i, 13, &mut slice);
-            assert_eq!(slice, first[13..33]);
         }
 
         for b in [0u64, 1, (1 << 25) - 1] {

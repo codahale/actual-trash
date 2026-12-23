@@ -10,13 +10,13 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, MAX_PAYLOAD_LEN, PublicKey, SecretKey,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PublicKey, SecretKey,
     dem::Dem,
     digest::batch::next_byte,
     header::{MANIFEST_SIZE, Opened, open_gcm, seal_gcm},
     layout::{
-        CHUNK_HEADER_SIZE, MAX_MESSAGE, TRAILER_SIZE, body_len, chunk_count, chunk_offset,
-        chunk_size, min_multi_chunk_frame_len, padding_len,
+        CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, chunk_count, chunk_offset, chunk_size,
+        min_multi_chunk_frame_len, padding_len,
     },
     signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::{FrameReader, read_exact},
@@ -610,7 +610,7 @@ fn read_subsequent_chunk<R: Read>(
             .ok_or(Error::InvalidMessage)?;
         let m =
             opened.header_len + next_l + n_seen * CHUNK_HEADER_SIZE as u64 + TRAILER_SIZE as u64;
-        if p_i > MAX_MESSAGE - m {
+        if p_i > MAX_MESSAGE_LEN - m {
             return Err(Error::InvalidMessage);
         }
     }
@@ -858,7 +858,7 @@ impl SeekableState {
         frame_len: u64,
         input: &mut R,
     ) -> Result<Self, Error> {
-        if frame_len > MAX_MESSAGE {
+        if frame_len > MAX_MESSAGE_LEN {
             return Err(Error::InvalidMessage);
         }
         let (payload_len, pad) = if opened.is_final_0 {
@@ -889,7 +889,7 @@ impl SeekableState {
             }
             let b = body_len(l_trailer).map_err(|_| Error::InvalidMessage)?;
             let m = opened.header_len + b + TRAILER_SIZE as u64;
-            if p_trailer != frame_len || !(m..=MAX_MESSAGE).contains(&p_trailer) {
+            if p_trailer != frame_len || !(m..=MAX_MESSAGE_LEN).contains(&p_trailer) {
                 return Err(Error::InvalidMessage);
             }
             (l_trailer, p_trailer - m)

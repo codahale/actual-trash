@@ -4,10 +4,10 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, PublicKey, SecretKey,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, PublicKey, SecretKey,
     chunks::{self, SeekableState},
     header,
-    layout::{MAX_MESSAGE, PREFIX, RECIPIENT_ENTRY_SIZE},
+    layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
 };
 
 /// The public keys that matched the sender and recipient of a message.
@@ -292,7 +292,7 @@ fn verify_message(
     if identities.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
-    let mut reader = FrameReader::new(input, MAX_MESSAGE);
+    let mut reader = FrameReader::new(input, MAX_MESSAGE_LEN);
     let opened = match header::read(&mut reader, identities, senders) {
         Ok(opened) => opened,
         Err(Error::InvalidMessage) => {
@@ -445,7 +445,7 @@ pub fn decrypt_reader<R: Read + Seek>(
     let base = input.stream_position()?;
     let end = input.seek(SeekFrom::End(0))?;
     let frame_len = end.checked_sub(base).ok_or(Error::InvalidMessage)?;
-    if frame_len < (PREFIX + RECIPIENT_ENTRY_SIZE) as u64 || frame_len > MAX_MESSAGE {
+    if frame_len < (PREFIX + RECIPIENT_ENTRY_SIZE) as u64 || frame_len > MAX_MESSAGE_LEN {
         return Err(Error::InvalidMessage);
     }
     input.seek(SeekFrom::Start(base))?;

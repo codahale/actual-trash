@@ -23,10 +23,10 @@ zeroize.workspace = true
 winapi-util = "0.1.11"
 
 [dev-dependencies]
-bolero = "0.13"
+bolero.workspace = true
 
 [target.'cfg(fuzzing)'.dependencies]
-bolero = "0.13"
+bolero.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

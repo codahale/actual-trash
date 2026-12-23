@@ -5,7 +5,7 @@ mod properties;
 use super::*;
 use crate::{
     chunks,
-    layout::{CHUNK_HEADER_SIZE, MAX_MESSAGE, TRAILER_SIZE, chunk_count},
+    layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, chunk_count},
     vectors::{ENCRYPTION, REJECT, Vector},
 };
 
@@ -228,7 +228,7 @@ fn random_assignment_and_streaming_round_trip() {
     for receiver in &receivers {
         // Split a recipient entry across reads, as with a pipe.
         let (first, rest) = message.split_at(PREFIX + 17);
-        let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE);
+        let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
         let opened = read(
             &mut reader,
             std::slice::from_ref(receiver),
@@ -314,7 +314,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     )
     .unwrap();
 
-    let mut r1 = FrameReader::new(frame.as_slice(), MAX_MESSAGE);
+    let mut r1 = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
     let first = read(&mut r1, &keys, &senders).unwrap();
     let second = if first.identities.recipient == public[0] {
         &keys[1..]
@@ -322,7 +322,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
         &keys[..1]
     };
     let mut input = frame.as_slice();
-    let mut r2 = FrameReader::new(&mut input, MAX_MESSAGE);
+    let mut r2 = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
     let opened = read(&mut r2, second, &senders).unwrap();
     let body = &frame[PREFIX + 2 * RECIPIENT_ENTRY_SIZE..];
     assert_eq!(opened.retained, &body[..7 * RECIPIENT_ENTRY_SIZE]);
@@ -350,7 +350,7 @@ fn wire_order_precedes_identity_order() {
         header.len(),
     ] {
         let (first, rest) = header.split_at(split);
-        let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE);
+        let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
         let opened = read(&mut reader, &receivers, &senders).unwrap();
         assert_eq!(opened.identities.recipient, receivers[1].public_key());
         assert!(opened.retained.is_empty());
@@ -358,7 +358,7 @@ fn wire_order_precedes_identity_order() {
 
     // Without B's key, A's partial entry must carry over across fragmented reads.
     let (first, rest) = header.split_at(PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7);
-    let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE);
+    let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
     let opened = read(&mut reader, &receivers[..1], &senders).unwrap();
     assert_eq!(opened.identities.recipient, receivers[0].public_key());
 
@@ -369,7 +369,7 @@ fn wire_order_precedes_identity_order() {
             panic!("read past the opening")
         }
     }
-    let mut reader = FrameReader::new(header.as_slice().chain(Paused), MAX_MESSAGE);
+    let mut reader = FrameReader::new(header.as_slice().chain(Paused), MAX_MESSAGE_LEN);
     read(&mut reader, &receivers, &senders).unwrap();
 
     // Mutating the dummy entry in R must fail signature verification.
@@ -411,7 +411,7 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     frame.extend_from_within(total - RECIPIENT_ENTRY_SIZE..);
     frame[total - RECIPIENT_ENTRY_SIZE..total].fill(0);
     let mut input = frame.as_slice();
-    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE);
+    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
     assert!(matches!(
         read(&mut reader, &receivers, &senders),
         Err(Error::InvalidMessage)
@@ -456,7 +456,7 @@ fn rejected_openings_consume_the_supplied_frame() {
         (0, 0, true, 0, h_0),
         (MAX_RECIPIENTS + 1, 0, true, 0, h_0),
         (1, CHUNK_SIZE as u32 + 1, true, 0, h_0),
-        (1, 0, true, MAX_MESSAGE - h1 + 1, h_0),
+        (1, 0, true, MAX_MESSAGE_LEN - h1 + 1, h_0),
         (1, 0, true, 0, bad_h_0),
         (1, 0, false, 0, h_0),
         (1, CHUNK_SIZE as u32, false, 1, h_0),
@@ -527,7 +527,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
         let d_0 = header_digest(&keys.cm, &region, &fields);
         let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
         frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
-        let mut reader = FrameReader::new(frame.as_slice(), MAX_MESSAGE);
+        let mut reader = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
         let opened = read(&mut reader, std::slice::from_ref(&receiver), &senders).unwrap();
         assert_eq!(
             opened.len_0,

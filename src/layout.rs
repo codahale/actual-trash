@@ -1,11 +1,10 @@
 //! Message lengths and flat signed-chunk offsets (§§5.1, 5.3).
-use crate::{CHUNK_SIZE, Error, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, kemeleon};
+use crate::{CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, kemeleon};
 
 pub(crate) const PREFIX: usize = 4850;
 pub(crate) const RECIPIENT_ENTRY_SIZE: usize = kemeleon::ENCODED_SIZE + 64 + 64 + 16;
 pub(crate) const CHUNK_HEADER_SIZE: usize = 4656;
 pub(crate) const TRAILER_SIZE: usize = 4659;
-pub(crate) const MAX_MESSAGE: u64 = 1 << 49;
 const C: u64 = CHUNK_SIZE as u64;
 
 const _: () = assert!(RECIPIENT_ENTRY_SIZE == 2104);
@@ -21,7 +20,7 @@ pub(crate) fn chunk_count(plaintext_len: u64) -> u64 {
     plaintext_len.div_ceil(C)
 }
 
-pub(crate) fn is_multi_chunk(plaintext_len: u64) -> bool {
+fn is_multi_chunk(plaintext_len: u64) -> bool {
     plaintext_len > C
 }
 
@@ -51,29 +50,12 @@ pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
     Ok(plaintext_len + headers)
 }
 
-#[cfg(test)]
-pub(crate) fn trailer_len(plaintext_len: u64) -> u64 {
-    if is_multi_chunk(plaintext_len) {
-        TRAILER_SIZE as u64
-    } else {
-        0
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn minimum_message_len(
-    padded_recipient_count: usize,
-    plaintext_len: u64,
-) -> Result<u64, Error> {
-    Ok(header_len(padded_recipient_count)? + body_len(plaintext_len)? + trailer_len(plaintext_len))
-}
-
 pub(crate) fn min_multi_chunk_frame_len(header: u64) -> u64 {
     header + C + CHUNK_HEADER_SIZE as u64 + 1 + TRAILER_SIZE as u64
 }
 
 pub(crate) fn padding_len(minimum: u64, total: u64) -> Result<u64, Error> {
-    if !(minimum..=MAX_MESSAGE).contains(&total) {
+    if !(minimum..=MAX_MESSAGE_LEN).contains(&total) {
         return Err(Error::InvalidLength);
     }
     Ok(total - minimum)
@@ -83,6 +65,23 @@ pub(crate) fn padding_len(minimum: u64, total: u64) -> Result<u64, Error> {
 mod tests {
     use super::*;
     use crate::vectors::ENCRYPTION;
+
+    fn trailer_len(plaintext_len: u64) -> u64 {
+        if is_multi_chunk(plaintext_len) {
+            TRAILER_SIZE as u64
+        } else {
+            0
+        }
+    }
+
+    fn minimum_message_len(
+        padded_recipient_count: usize,
+        plaintext_len: u64,
+    ) -> Result<u64, Error> {
+        Ok(header_len(padded_recipient_count)?
+            + body_len(plaintext_len)?
+            + trailer_len(plaintext_len))
+    }
 
     #[test]
     fn reference_layouts() {
@@ -125,7 +124,7 @@ mod tests {
                 16_777_216,
                 281_553_091_423_696,
                 4659,
-                MAX_MESSAGE,
+                MAX_MESSAGE_LEN,
                 281_396_859_833_611,
             ),
         ];
@@ -144,7 +143,7 @@ mod tests {
         assert!(header_len(0).is_err());
         assert!(header_len(1025).is_err());
         let min_max = minimum_message_len(1024, MAX_PAYLOAD_LEN).unwrap();
-        assert!(padding_len(min_max, MAX_MESSAGE + 1).is_err());
+        assert!(padding_len(min_max, MAX_MESSAGE_LEN + 1).is_err());
         assert!(padding_len(min_max, min_max - 1).is_err());
     }
 }

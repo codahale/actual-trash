@@ -63,7 +63,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
             max_request: MANIFEST_SIZE,
             chunk: usize::MAX,
         };
-        let mut reader = FrameReader::new(&mut input, MAX_MESSAGE);
+        let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
         let result = read(&mut reader, &receivers, &senders);
 
         let valid_count = (1..=MAX_RECIPIENTS).contains(&count);
@@ -72,7 +72,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
             && match is_final_byte {
                 1 => {
                     len_0 as usize <= CHUNK_SIZE
-                        && p_0 <= MAX_MESSAGE - (h + u64::from(len_0))
+                        && p_0 <= MAX_MESSAGE_LEN - (h + u64::from(len_0))
                         && (len_0 != 0 || good_h0)
                 }
                 0 => len_0 as usize == CHUNK_SIZE && p_0 == 0,
@@ -124,7 +124,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
         check(
             0,
             1,
-            (MAX_MESSAGE - h1).saturating_add_signed(delta),
+            (MAX_MESSAGE_LEN - h1).saturating_add_signed(delta),
             1,
             true,
         );
@@ -169,7 +169,7 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, bool)> {
     )
         .map_gen(|(len_0, flag, count, pad_mode, delta, good_h0)| {
             let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
-            let max_pad = MAX_MESSAGE.saturating_sub(h + u64::from(len_0));
+            let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
             let p_0 = match pad_mode {
                 0 => 0,
                 1 => max_pad,
@@ -260,7 +260,7 @@ fn discovery_preserves_wire_order_and_body() {
             .num_threads(if parallel { 4 } else { 1 })
             .build()
             .unwrap();
-        let mut reader = FrameReader::new(&mut input, MAX_MESSAGE);
+        let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
         let result = pool.install(|| read(&mut reader, &receivers[usize::from(reverse)], &senders));
         if position > MAX_RECIPIENTS {
             assert!(matches!(result, Err(Error::InvalidMessage)));

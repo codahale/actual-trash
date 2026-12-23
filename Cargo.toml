@@ -10,6 +10,7 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+bolero = "0.13"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 zeroize = "1"
@@ -32,7 +33,7 @@ verified-garbage = "=0.1.1"
 zeroize.workspace = true
 
 [dev-dependencies]
-bolero = "0.13"
+bolero.workspace = true
 tempfile.workspace = true
 
 [[bench]]

@@ -5,7 +5,8 @@ use std::{fmt, io};
 pub enum Error {
     /// A key is malformed, a stored key could not be unlocked, or no signer was supplied.
     InvalidKey,
-    /// The encrypted message failed verification or the supplied keys didn't match.
+    /// The encrypted message failed verification, the supplied keys didn't match,
+    /// or an identity or sender list was empty.
     InvalidMessage,
     /// The recipient list is empty, contains duplicate keys or exceeds the
     /// limit. The padded count must include every real recipient and stay
@@ -16,7 +17,7 @@ pub enum Error {
     InvalidPassphrase,
     /// A setting is outside the range accepted by [`crate::Argon2Params::new`].
     InvalidArgon2Params,
-    /// The file size, encrypted message size or output position is out of bounds.
+    /// The file size, encrypted message size or byte range is out of bounds.
     InvalidLength,
     /// A detached signature or index is invalid, or no acceptable signer key matched.
     InvalidSignature,
@@ -43,11 +44,18 @@ impl fmt::Display for Error {
                 "passphrase is empty, exceeds {} bytes or starts with a byte-order mark",
                 crate::MAX_PASSPHRASE_LEN
             ),
-            Self::InvalidArgon2Params => f.write_str(
-                "Argon2id requires 32768 to 524288 KiB, 2 to 8 iterations and 1 to 16 lanes",
+            Self::InvalidArgon2Params => write!(
+                f,
+                "Argon2id requires {} to {} KiB, {} to {} iterations and {} to {} lanes",
+                crate::keys::ARGON2_MEMORY_KIB.start(),
+                crate::keys::ARGON2_MEMORY_KIB.end(),
+                crate::keys::ARGON2_ITERATIONS.start(),
+                crate::keys::ARGON2_ITERATIONS.end(),
+                crate::keys::ARGON2_LANES.start(),
+                crate::keys::ARGON2_LANES.end(),
             ),
             Self::InvalidLength => {
-                f.write_str("file size, encrypted message size or output position out of bounds")
+                f.write_str("file size, encrypted message size or byte range out of bounds")
             }
             Self::InvalidSignature => f.write_str("signature verification failed"),
             Self::Randomness => f.write_str("operating system randomness unavailable"),

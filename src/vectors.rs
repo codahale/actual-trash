@@ -63,7 +63,13 @@ impl Vector {
     }
 
     pub fn recipient_indices(&self) -> impl Iterator<Item = usize> {
-        (0..self.padded_recipient_count()).filter(|i| self.0.contains(&format!("recipient_{i} = ")))
+        (0..self.padded_recipient_count()).filter(|i| {
+            let target = format!("recipient_{i}");
+            self.0
+                .lines()
+                .filter_map(|line| line.split_once(" = "))
+                .any(|(key, _)| key == target)
+        })
     }
 
     // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
@@ -88,7 +94,8 @@ impl Vector {
         Shake256::digest(key.sk().verifying_key().as_bytes(), &mut tr);
         let mut h = Shake256::new();
         h.update(&tr);
-        h.update(&[0, ctx.len() as u8]);
+        let ctx_len = u8::try_from(ctx.len()).unwrap();
+        h.update(&[0, ctx_len]);
         h.update(ctx);
         h.update(message);
         let mut mu = [0; 64];

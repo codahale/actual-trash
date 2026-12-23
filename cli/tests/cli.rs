@@ -1064,7 +1064,7 @@ fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
     ];
     run(dir, &sign, b"", true);
     let verify = ["verify", "-s", "pub", "-S", "sig"];
-    let invalid = "file size, encrypted message size or output position out of bounds";
+    let invalid = "file size, encrypted message size or byte range out of bounds";
     let past_end_msg = format!(
         "--offset {} is past the end of the original file (maximum {})",
         chunk + 8,

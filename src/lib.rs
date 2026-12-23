@@ -138,7 +138,7 @@ pub const MAX_RECIPIENTS: usize = 1024;
 pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 
 /// Maximum encrypted message size in bytes, including all padding (512 TiB).
-pub const MAX_MESSAGE_LEN: u64 = layout::MAX_MESSAGE;
+pub const MAX_MESSAGE_LEN: u64 = 1 << 49;
 
 /// Maximum passphrase length in UTF-8 bytes (4 KiB).
 pub const MAX_PASSPHRASE_LEN: usize = 4096;
