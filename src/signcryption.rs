@@ -4,9 +4,10 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, PublicKey, SEGMENT_SIZE, SecretKey, header,
-    layout::header_len,
-    tree::{self, Tree},
+    CHUNK_SIZE, Error, PublicKey, SecretKey,
+    chunks::{self, SeekableState},
+    header,
+    layout::{MAX_MESSAGE, PREFIX, RECIPIENT_ENTRY_SIZE},
 };
 
 /// The public keys that matched the sender and recipient of a message.
@@ -27,10 +28,8 @@ pub struct Identities {
 /// how many keys you included. Use [`encrypt_with_padding`] to disguise
 /// that count or pad the encrypted file.
 ///
-/// This function reads `body` once, even from a pipe of unknown length.
-/// It seeks back in `output` to finish the signature and Merkle tree.
-/// Use a new file or truncate it at the final cursor position on success.
-/// Discard the output on error.
+/// This function reads `body` once and writes the ciphertext once without
+/// seeking, so both input and output can be pipes. Discard the output on error.
 ///
 /// # Errors
 /// Returns [`Error::InvalidRecipients`] for an empty list, duplicate keys
@@ -40,7 +39,7 @@ pub fn encrypt(
     sender: &SecretKey,
     recipients: &[PublicKey],
     body: impl Read,
-    output: impl Write + Seek,
+    output: impl Write,
 ) -> Result<(), Error> {
     encrypt_with_padding(sender, recipients, recipients.len(), |n| n, body, output)
 }
@@ -51,11 +50,10 @@ pub fn encrypt(
 /// to the total number of real and dummy recipients. The library adds dummy
 /// recipients to reach that total. Pass `recipients.len()` to omit them.
 ///
-/// After reading all of `body`, the library calls `padded_len` with the
-/// encrypted size in bytes, including any dummy recipients. Return the
-/// desired total size, including padding. Use `|bytes| bytes` to leave the
-/// size unchanged. The input and output requirements are the same as for
-/// [`encrypt`].
+/// At the end of `body`, the library calls `padded_len` with the unpadded
+/// message size in bytes (including header, chunk headers and any trailer).
+/// Return the desired total size, including padding. Use `|bytes| bytes` to
+/// leave the size unchanged. Both input and output can be pipes.
 ///
 /// # Examples
 ///
@@ -65,11 +63,10 @@ pub fn encrypt(
 ///
 /// ```
 /// use actual_trash::{SecretKey, encrypt_with_padding};
-/// use std::io::Cursor;
 ///
 /// let alice = SecretKey::generate()?;
 /// let bob = SecretKey::generate()?;
-/// let mut message = Cursor::new(Vec::new());
+/// let mut message = Vec::new();
 /// encrypt_with_padding(
 ///     &alice,
 ///     &[bob.public_key()],
@@ -78,7 +75,7 @@ pub fn encrypt(
 ///     b"Hello, Bob.".as_slice(),
 ///     &mut message,
 /// )?;
-/// assert!(message.get_ref().len().is_power_of_two());
+/// assert!(message.len().is_power_of_two());
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
@@ -88,29 +85,162 @@ pub fn encrypt(
 /// [`crate::MAX_RECIPIENTS`].
 ///
 /// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`],
-/// `padded_len` returns less than its input or more than [`crate::MAX_MESSAGE_LEN`],
-/// or the output position overflows. Other failures return [`Error::Io`],
-/// [`Error::Randomness`] or [`Error::Cryptography`].
+/// or `padded_len` returns less than its input or more than [`crate::MAX_MESSAGE_LEN`].
+/// Other failures return [`Error::Io`], [`Error::Randomness`] or [`Error::Cryptography`].
 pub fn encrypt_with_padding(
     sender: &SecretKey,
     recipients: &[PublicKey],
     padded_recipient_count: usize,
     padded_len: impl FnOnce(u64) -> u64,
     body: impl Read,
-    mut output: impl Write + Seek,
+    output: impl Write,
 ) -> Result<(), Error> {
-    let pending = header::write(&mut output, sender, recipients, padded_recipient_count)?;
-    let tree = tree::write(body, &mut output, pending.dem())?;
-    pending.finish(&mut output, &tree, padded_len)
+    header::encrypt_stream(
+        sender,
+        recipients,
+        padded_recipient_count,
+        padded_len,
+        body,
+        output,
+    )
 }
 
-/// The result of checking a whole message with [`authenticate`] or [`authenticate_frame`].
+/// The result of checking a whole message with [`authenticate`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Authentication {
     /// The matching sender and recipient public keys.
     pub identities: Identities,
     /// Size of the original file in bytes, excluding all padding.
     pub payload_len: u64,
+}
+
+/// Wraps an unframed or bounded stream, enforcing a uniform `max_frame + 1`
+/// ceiling across both normal reads and rejection draining (§6.2).
+pub(crate) struct FrameReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_frame: u64,
+    eof: bool,
+    exceeded: bool,
+}
+
+impl<R: Read> FrameReader<R> {
+    pub(crate) fn new(inner: R, max_frame: u64) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_frame,
+            eof: false,
+            exceeded: false,
+        }
+    }
+
+    pub(crate) fn drain_on_reject(&mut self) -> Result<(), Error> {
+        if self.eof || self.exceeded {
+            return Ok(());
+        }
+        let mut buf = [0u8; 8192];
+        while !self.eof && !self.exceeded {
+            let cap = (self.max_frame + 1 - self.bytes_read).min(buf.len() as u64) as usize;
+            match self.inner.read(&mut buf[..cap]) {
+                Ok(0) => self.eof = true,
+                Ok(n) => {
+                    self.bytes_read += n as u64;
+                    if self.bytes_read > self.max_frame {
+                        self.exceeded = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_trailing_byte(&mut self) -> Result<bool, Error> {
+        if self.exceeded {
+            return Ok(true);
+        }
+        if self.eof {
+            return Ok(false);
+        }
+        let mut byte = [0u8; 1];
+        loop {
+            match self.inner.read(&mut byte) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                Ok(_) => {
+                    self.bytes_read += 1;
+                    if self.bytes_read > self.max_frame {
+                        self.exceeded = true;
+                    }
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Prepend `retained` lookahead bytes ahead of the unread tail while
+    /// preserving total `bytes_read` accounting and `max_frame` enforcement.
+    pub(crate) fn with_retained(
+        self,
+        retained: Vec<u8>,
+    ) -> FrameReader<io::Chain<io::Cursor<Vec<u8>>, R>> {
+        let len = retained.len() as u64;
+        FrameReader {
+            inner: io::Cursor::new(retained).chain(self.inner),
+            bytes_read: self.bytes_read - len,
+            max_frame: self.max_frame,
+            eof: false,
+            exceeded: self.exceeded,
+        }
+    }
+}
+
+impl<R: Read> Read for FrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.exceeded {
+            return Ok(0);
+        }
+        let allowed = (self.max_frame + 1 - self.bytes_read).min(buf.len() as u64) as usize;
+        if allowed == 0 {
+            self.exceeded = true;
+            return Ok(0);
+        }
+        loop {
+            match self.inner.read(&mut buf[..allowed]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(n) => {
+                    self.bytes_read += n as u64;
+                    if self.bytes_read > self.max_frame {
+                        self.exceeded = true;
+                        // Return the bytes up to max_frame only if any fell within it;
+                        // the next read or trailing check will observe exceeded.
+                        let valid = n.saturating_sub((self.bytes_read - self.max_frame) as usize);
+                        return Ok(valid);
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 // Read::read_exact conflates a short message with UnexpectedEof returned by
@@ -138,28 +268,62 @@ pub(crate) fn read_at_least(
     Ok(filled)
 }
 
+struct CountingWriter<'a>(&'a mut dyn Write, bool);
+
+impl Write for CountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.is_empty() {
+            self.1 = true;
+        }
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 fn verify_message(
     identities: &[SecretKey],
     senders: &[PublicKey],
-    mut input: impl Read,
-    frame_len: Option<u64>,
+    input: impl Read,
     output: Option<&mut dyn Write>,
 ) -> Result<Authentication, Error> {
-    let message = header::read(&mut input, identities, senders)?;
-    // A bounded reader alone cannot distinguish transport EOF from the
-    // declared boundary. Check the signed length before releasing any leaf.
-    if frame_len.is_some_and(|len| len != message.total) {
+    if identities.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
-    let mut stream = message.retained.as_slice().chain(input);
-    message.tree.verify(&mut stream, output)?;
-    tree::verify_padding(&mut stream, &message.tree.dem, message.padding)?;
-    if io::copy(&mut stream.take(1), &mut io::sink())? != 0 {
-        return Err(Error::InvalidMessage);
-    }
+    let mut reader = FrameReader::new(input, MAX_MESSAGE);
+    let opened = match header::read(&mut reader, identities, senders) {
+        Ok(opened) => opened,
+        Err(Error::InvalidMessage) => {
+            reader.drain_on_reject()?;
+            return Err(Error::InvalidMessage);
+        }
+        Err(err) => return Err(err),
+    };
+    let retained = opened.retained.clone();
+    let mut stream = reader.with_retained(retained);
+    let result = match output {
+        Some(out) => {
+            let mut counted = CountingWriter(out, false);
+            let res = chunks::verify_body(&opened, &mut stream, Some(&mut counted));
+            if matches!(res, Err(Error::InvalidMessage)) && !counted.1 {
+                stream.drain_on_reject()?;
+            }
+            res
+        }
+        None => {
+            let res = chunks::verify_body(&opened, &mut stream, None);
+            if matches!(res, Err(Error::InvalidMessage)) {
+                stream.drain_on_reject()?;
+            }
+            res
+        }
+    };
+    let payload_len = result?;
     Ok(Authentication {
-        identities: message.identities,
-        payload_len: message.tree.body.plaintext_len(),
+        identities: opened.identities,
+        payload_len,
     })
 }
 
@@ -169,9 +333,9 @@ fn verify_message(
 /// you trust in `senders`. On success you get the matching public keys
 /// and the original file size.
 ///
-/// The input must end immediately after the message. As with [`decrypt`],
-/// the function drains the input before reporting a failed sender check.
-/// If more messages follow on the same stream, use [`authenticate_frame`].
+/// The input must end immediately after the message. On any authentication
+/// failure, the function drains the remaining input (up to `MAX_MESSAGE_LEN + 1`
+/// bytes) before returning [`Error::InvalidMessage`].
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] if verification fails or the keys
@@ -181,31 +345,7 @@ pub fn authenticate(
     senders: &[PublicKey],
     input: impl Read,
 ) -> Result<Authentication, Error> {
-    verify_message(identities, senders, input, None, None)
-}
-
-/// Check the next encrypted message in a stream without decrypting the file contents.
-///
-/// Use the same keys as for [`authenticate`]. Pass the encrypted message
-/// size in bytes, including padding, as `frame_len`. The function reads
-/// exactly that many bytes on success. On error, it may read fewer.
-///
-/// # Errors
-/// In addition to the errors from [`authenticate`], returns [`Error::InvalidMessage`]
-/// if `frame_len` differs from the length the sender signed.
-pub fn authenticate_frame(
-    identities: &[SecretKey],
-    senders: &[PublicKey],
-    input: impl Read,
-    frame_len: u64,
-) -> Result<Authentication, Error> {
-    verify_message(
-        identities,
-        senders,
-        input.take(frame_len),
-        Some(frame_len),
-        None,
-    )
+    verify_message(identities, senders, input, None)
 }
 
 /// Verify and decrypt one complete message in a single pass.
@@ -213,20 +353,16 @@ pub fn authenticate_frame(
 /// Supply your secret keys in `identities` and the public keys of senders
 /// you trust in `senders`. On success this returns the matching public keys.
 ///
-/// Each chunk is verified before the function writes it to `output`.
+/// Each 16 MiB chunk is verified before the function writes it to `output`.
 /// Verification can still fail after the last byte of the original file
-/// has been written, for example if the padding is corrupt or extra bytes
-/// follow the message. If readers must see only complete files, write to
-/// a temporary file and rename it on success.
+/// has been written, for example if the padding or trailer is corrupt or
+/// extra bytes follow the message. If readers must see only complete files,
+/// write to a temporary file and rename it on success.
 ///
 /// The input must end immediately after the message. If verification fails
-/// before or during the sender's signature check, the function reads and
-/// discards the remaining input before returning the error. On a pipe,
-/// this may mean waiting for the writer to close it.
-///
-/// If you know the encrypted message size, use [`decrypt_frame`] to check
-/// it. [`Read::take`] limits how much you read but allows an earlier end
-/// of input.
+/// before any plaintext is released, the function reads and discards the
+/// remaining input (up to `MAX_MESSAGE_LEN + 1` bytes) before returning
+/// [`Error::InvalidMessage`].
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for malformed or truncated messages,
@@ -238,36 +374,7 @@ pub fn decrypt(
     input: impl Read,
     mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let message = verify_message(identities, senders, input, None, Some(&mut output))?;
-    output.flush()?;
-    Ok(message.identities)
-}
-
-/// Verify and decrypt the next message in a stream.
-///
-/// Use the same keys as for [`decrypt`]. Pass the encrypted message size
-/// in bytes, including padding, as `frame_len`. The function reads at most
-/// that many bytes and checks the size against the length the sender signed
-/// before writing to `output`. On error, some input may remain unread and
-/// `output` may contain some or all of the original file.
-///
-/// # Errors
-/// In addition to the errors from [`decrypt`], returns [`Error::InvalidMessage`]
-/// if `frame_len` differs from the length the sender signed.
-pub fn decrypt_frame(
-    identities: &[SecretKey],
-    senders: &[PublicKey],
-    input: impl Read,
-    frame_len: u64,
-    mut output: impl Write,
-) -> Result<Identities, Error> {
-    let message = verify_message(
-        identities,
-        senders,
-        input.take(frame_len),
-        Some(frame_len),
-        Some(&mut output),
-    )?;
+    let message = verify_message(identities, senders, input, Some(&mut output))?;
     output.flush()?;
     Ok(message.identities)
 }
@@ -278,25 +385,26 @@ pub fn decrypt_frame(
 /// offset from zero through [`Self::payload_len`], inclusive. Seeking
 /// outside that range returns [`io::ErrorKind::InvalidInput`].
 ///
-/// The reader caches one decrypted chunk of up to 1 MiB. Each time it
-/// loads a chunk, it verifies the whole chunk against the Merkle root
-/// signed by the sender before decrypting it. [`BufRead::fill_buf`] borrows
-/// the bytes from the current position to the end of the cached chunk.
+/// The reader caches one decrypted chunk of up to 16 MiB. Each time it
+/// loads a chunk, it verifies the whole chunk against `H_0` (chunk 0) or
+/// its chunk signature `σ_i` (chunk `i ≥ 1`) before decrypting it.
+/// [`BufRead::fill_buf`] borrows the bytes from the current position to the
+/// end of the cached chunk.
 pub struct DecryptReader<R> {
     input: R,
-    tree: Tree,
-    start: u64,
+    state: SeekableState,
     position: u64,
     cached: Option<u64>,
     buffer: Zeroizing<Vec<u8>>,
 }
 
-/// Open an encrypted message so you can read part of the original file.
+/// Open an encrypted message so you can read part of the original file in `O(1)` seeks.
 ///
 /// Use the same keys as for [`decrypt`]. The message must occupy the rest
 /// of `input` from its current position. This function checks the sender's
-/// signature and the encrypted message size, then returns the matching
-/// public keys and a reader at the start of the original file.
+/// header signature, trailer signature (for multi-chunk messages) and
+/// encrypted message size, then returns the matching public keys and a
+/// reader at the start of the original file.
 ///
 /// The reader verifies only the chunks you read. It skips padding even
 /// if you read to the end. Use [`authenticate`] or [`decrypt`] to verify
@@ -312,11 +420,10 @@ pub struct DecryptReader<R> {
 ///
 /// let alice = SecretKey::generate()?;
 /// let bob = SecretKey::generate()?;
-/// let mut message = Cursor::new(Vec::new());
+/// let mut message = Vec::new();
 /// encrypt(&alice, &[bob.public_key()], b"Hello, Bob.".as_slice(), &mut message)?;
-/// message.rewind()?;
 ///
-/// let (_, mut file) = decrypt_reader(&[bob], &[alice.public_key()], message)?;
+/// let (_, mut file) = decrypt_reader(&[bob], &[alice.public_key()], Cursor::new(message))?;
 /// file.seek(SeekFrom::Start(7))?;
 /// let mut name = [0; 3];
 /// file.read_exact(&mut name)?;
@@ -332,28 +439,39 @@ pub fn decrypt_reader<R: Read + Seek>(
     senders: &[PublicKey],
     mut input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
-    let base = input.stream_position()?;
-    let message = header::read(&mut input, identities, senders)?;
-    let end = input.seek(SeekFrom::End(0))?;
-    if end.checked_sub(base) != Some(message.total) {
+    if identities.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
-    let capacity = message.tree.body.plaintext_len().min(SEGMENT_SIZE as u64) as usize;
+    let base = input.stream_position()?;
+    let end = input.seek(SeekFrom::End(0))?;
+    let frame_len = end.checked_sub(base).ok_or(Error::InvalidMessage)?;
+    if frame_len < (PREFIX + RECIPIENT_ENTRY_SIZE) as u64 || frame_len > MAX_MESSAGE {
+        return Err(Error::InvalidMessage);
+    }
+    input.seek(SeekFrom::Start(base))?;
+    let mut reader = FrameReader::new((&mut input).take(frame_len), frame_len);
+    let opened = header::read(&mut reader, identities, senders)?;
+    let matched = Identities {
+        sender: opened.identities.sender.clone(),
+        recipient: opened.identities.recipient.clone(),
+    };
+    let state = SeekableState::open(opened, base, frame_len, &mut input)?;
+    input.seek(SeekFrom::Start(end))?;
+    let capacity = state.payload_len.min(CHUNK_SIZE as u64) as usize;
     let reader = DecryptReader {
         input,
-        tree: message.tree,
-        start: base + header_len(message.padded_recipient_count)?,
+        state,
         position: 0,
         cached: None,
         buffer: Zeroizing::new(vec![0; capacity]),
     };
-    Ok((message.identities, reader))
+    Ok((matched, reader))
 }
 
 impl<R> DecryptReader<R> {
     /// Size of the original file in bytes, as signed by the sender.
     pub fn payload_len(&self) -> u64 {
-        self.tree.body.plaintext_len()
+        self.state.payload_len
     }
 
     /// Return the underlying encrypted input without changing its position.
@@ -383,20 +501,20 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
         if self.position >= self.payload_len() {
             return Ok(&[]);
         }
-        let index = self.position / SEGMENT_SIZE as u64;
-        let len = self.tree.body.leaf_len(index).unwrap();
+        let index = self.position / CHUNK_SIZE as u64;
+        let len = self.state.chunk_len(index).unwrap();
         if self.cached != Some(index) {
-            // A failed read may have overwritten the previously cached leaf.
+            // A failed read may have overwritten the previously cached chunk.
             self.cached = None;
-            self.tree
-                .read_path(&mut self.input, self.start, index, &mut self.buffer[..len])
+            self.state
+                .read_chunk(&mut self.input, index, &mut self.buffer[..len])
                 .map_err(|err| match err {
                     Error::Io(e) => e,
                     _ => io::Error::new(io::ErrorKind::InvalidData, Error::InvalidMessage),
                 })?;
             self.cached = Some(index);
         }
-        let offset = (self.position % SEGMENT_SIZE as u64) as usize;
+        let offset = (self.position % CHUNK_SIZE as u64) as usize;
         Ok(&self.buffer[offset..len])
     }
 
@@ -424,25 +542,28 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn reloaded_leaves_are_checked_against_the_original_root() {
+    fn reloaded_chunks_are_reverified() {
         let keys = [SecretKey::generate().unwrap()];
         let recipients = [keys[0].public_key()];
-        let mut frame = Cursor::new(Vec::new());
+        let mut frame = Vec::new();
         encrypt(
             &keys[0],
             &recipients,
-            io::repeat(7).take(SEGMENT_SIZE as u64 + 1),
+            io::repeat(7).take(CHUNK_SIZE as u64 + 1),
             &mut frame,
         )
         .unwrap();
-        frame.rewind().unwrap();
-        let (_, mut reader) = decrypt_reader(&keys, &recipients, frame).unwrap();
+        let (_, mut reader) = decrypt_reader(&keys, &recipients, Cursor::new(frame)).unwrap();
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
-        *reader.input.get_mut().last_mut().unwrap() ^= 1;
+        // Flip the single ciphertext byte of chunk 1 (just before the 4659-byte trailer).
+        let ct1_pos = reader.input.get_ref().len() - crate::layout::TRAILER_SIZE - 1;
+        reader.input.get_mut()[ct1_pos] ^= 1;
+        // Cached chunk 1 still returns ok.
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
+        // Switching to chunk 0 evicts cache; reloading chunk 1 must fail.
         reader.rewind().unwrap();
-        assert_eq!(reader.fill_buf().unwrap().len(), SEGMENT_SIZE);
+        assert_eq!(reader.fill_buf().unwrap().len(), CHUNK_SIZE);
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(
             reader.fill_buf().unwrap_err().kind(),

@@ -69,7 +69,7 @@ pub fn index_signature(
     output: impl Write,
 ) -> Result<(), Error> {
     scratch.rewind()?;
-    let (length, root) = digest::build(split(flat).0, file, &mut scratch)?;
+    let (length, root) = digest::build(split(flat).1, file, &mut scratch)?;
     write(flat, length, &root, scratch, output)
 }
 

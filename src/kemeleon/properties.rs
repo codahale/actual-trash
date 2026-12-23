@@ -8,7 +8,7 @@ fn ciphertext_decoding_matches_scalar_reference() {
         let mut ct = [0; CT_SIZE];
         let mut bit = 0;
         for (mut bytes, width) in encoded
-            .as_chunks::<384>()
+            .as_chunks::<VECTOR_SIZE>()
             .0
             .iter()
             .copied()
@@ -35,23 +35,23 @@ fn ciphertext_decoding_matches_scalar_reference() {
     let check = |encoded: &[u8; ENCODED_SIZE]| assert_eq!(decode(encoded), scalar(encoded));
     for v in crate::vectors::ENCRYPTION {
         for i in v.recipient_indices() {
-            let encoded = v.bytes_at("header", 4725 + i * 2032);
+            let encoded = v.bytes_at("header", 4850 + i * 2104);
             assert_eq!(scalar(&encoded), v.bytes(&format!("ct_{i}")));
         }
     }
     for byte in [0, 0xff, 0x55, 0xaa] {
         check(&[byte; ENCODED_SIZE]);
     }
-    for at in [0, 3, 4, 63, 64, 383] {
+    for at in [0, 3, 4, 63, 64, VECTOR_SIZE - 1] {
         let mut input = [0; ENCODED_SIZE];
-        for vector in input.as_chunks_mut::<384>().0 {
+        for vector in input.as_chunks_mut::<VECTOR_SIZE>().0 {
             vector[at] = 0xff;
         }
         check(&input);
     }
     for value in [52u32, 53, 3328, 3329, 3330, 3329 * 3329 - 1, 3329 * 3329] {
         let mut input = [0; ENCODED_SIZE];
-        for vector in input.as_chunks_mut::<384>().0 {
+        for vector in input.as_chunks_mut::<VECTOR_SIZE>().0 {
             vector[..4].copy_from_slice(&value.to_le_bytes());
         }
         check(&input);

@@ -52,7 +52,7 @@ fn subcommand_help_includes_examples_and_stream_defaults() {
             help.contains(&format!("Example\n  actual-trash {command} ")),
             "{help}"
         );
-        if matches!(command, "encrypt" | "verify") {
+        if command == "verify" {
             assert!(help.contains("Cannot write to stdout"), "{help}");
         } else {
             assert!(help.contains("stdout"), "{help}");
@@ -63,24 +63,49 @@ fn subcommand_help_includes_examples_and_stream_defaults() {
     }
 }
 
+fn decode_base64url_prefix(text: &[u8]) -> [u8; 13] {
+    let val = |b: u8| match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'-' => 62,
+        b'_' => 63,
+        _ => panic!("invalid base64url byte {b}"),
+    };
+    let mut out = Vec::with_capacity(15);
+    for chunk in text[..20].as_chunks::<4>().0 {
+        let n = (u32::from(val(chunk[0])) << 18)
+            | (u32::from(val(chunk[1])) << 12)
+            | (u32::from(val(chunk[2])) << 6)
+            | u32::from(val(chunk[3]));
+        out.extend_from_slice(&n.to_be_bytes()[1..]);
+    }
+    out[..13].try_into().unwrap()
+}
+
 #[test]
 fn keygen_stores_the_selected_argon2_costs() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("pw"), "password").unwrap();
-    // The first 16 base64url characters encode m, t and p as big-endian u32s.
-    for (flags, prefix) in [
-        (&[][..], "AAEAAAAAAAMAAAAE"),
-        (&["--memory-kib", "8192"], "AAAgAAAAAAMAAAAE"),
+    // The first 13 decoded bytes encode version (1) and big-endian m, t, p.
+    for (flags, expected) in [
+        (&[][..], (65_536u32, 3u32, 4u32)),
+        (&["--memory-kib", "32768"], (32_768, 3, 4)),
         (
-            &["--memory-kib", "8192", "--iterations", "1", "--lanes", "2"],
-            "AAAgAAAAAAEAAAAC",
+            &["--memory-kib", "32768", "--iterations", "2", "--lanes", "2"],
+            (32_768, 2, 2),
         ),
     ] {
         let args = [&["keygen", "--passphrase-file", "pw"][..], flags].concat();
         let stored = run(dir, &args, b"", true).stdout;
-        assert!(stored.starts_with(prefix.as_bytes()));
         assert_eq!(stored.len(), actual_trash::SecretKey::ENCRYPTED_LEN + 1);
+        let header = decode_base64url_prefix(&stored);
+        assert_eq!(header[0], 1);
+        let m = u32::from_be_bytes(header[1..5].try_into().unwrap());
+        let t = u32::from_be_bytes(header[5..9].try_into().unwrap());
+        let p = u32::from_be_bytes(header[9..13].try_into().unwrap());
+        assert_eq!((m, t, p), expected);
         let public = run(
             dir,
             &["public-key", "-i", "-", "--passphrase-file", "pw"],
@@ -95,10 +120,10 @@ fn keygen_stores_the_selected_argon2_costs() {
 fn keygen_rejects_invalid_costs_before_reading_the_passphrase() {
     let tmp = tempfile::tempdir().unwrap();
     for (flag, value) in [
-        ("--memory-kib", "8191"),
-        ("--memory-kib", "2097153"),
-        ("--iterations", "0"),
-        ("--iterations", "17"),
+        ("--memory-kib", "32767"),
+        ("--memory-kib", "524289"),
+        ("--iterations", "1"),
+        ("--iterations", "9"),
         ("--lanes", "0"),
         ("--lanes", "17"),
     ] {
@@ -125,28 +150,33 @@ fn keygen_rejects_invalid_costs_before_reading_the_passphrase() {
 }
 
 #[test]
-fn encrypt_requires_a_filename_before_opening_inputs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let missing = run(tmp.path(), &ENCRYPT, b"", false);
+fn encrypt_requires_output_flag_and_streams_to_stdout() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let missing = run(dir, &ENCRYPT, b"", false);
     assert!(String::from_utf8_lossy(&missing.stderr).contains("--output <FILE>"));
-    let stdout = run(
-        tmp.path(),
+    let body = b"pipe-to-pipe";
+    let enc = run(
+        dir,
         &[ENCRYPT.as_slice(), &["-o", "-"]].concat(),
-        b"",
-        false,
+        body,
+        true,
     );
-    assert_eq!(
-        stdout.stderr,
-        b"actual-trash: encrypt requires a filename for -o\n"
+    assert!(enc.stderr.is_empty());
+    let dec = run(
+        dir,
+        &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
+        &enc.stdout,
+        true,
     );
-    assert!(stdout.stdout.is_empty());
+    assert_eq!(dec.stdout, body);
 }
 
 #[test]
 fn generated_keys_and_multiple_recipients_round_trip_through_files() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    fs::write(dir.join("pw"), "cafe\u{301}\r\nignored\n").unwrap();
+    fs::write(dir.join("pw"), "café\r\n").unwrap();
     for id in ["alice", "bob"] {
         run(
             dir,
@@ -169,6 +199,14 @@ fn generated_keys_and_multiple_recipients_round_trip_through_files() {
             true,
         );
     }
+    // Raw UTF-8: NFD does not unlock an NFC passphrase.
+    let nfd = run(
+        dir,
+        &["public-key", "-i", "alice", "--passphrase-file", "-"],
+        "cafe\u{301}".as_bytes(),
+        false,
+    );
+    assert!(nfd.stdout.is_empty());
     let body = b"contents\0\xff\n";
     let enc = run(
         dir,
@@ -283,16 +321,18 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
 fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     let tmp = keypair_dir();
     let dir = tmp.path();
-    let segment = 1 << 20;
-    let body: Vec<_> = (0..=250u8).cycle().take(segment + 17).collect();
+    let chunk = actual_trash::CHUNK_SIZE;
+    let body: Vec<_> = (0..=250u8).cycle().take(chunk + 17).collect();
     encrypt(dir, &body);
     let mut message = fs::read(dir.join("message")).unwrap();
-    *message.last_mut().unwrap() ^= 1;
-    fs::write(dir.join("message"), message).unwrap();
+    // Corrupt the last byte of chunk 1 (immediately before the 4659-byte trailer).
+    let chunk1_end = message.len() - 4659 - 1;
+    message[chunk1_end] ^= 1;
+    fs::write(dir.join("message"), &message).unwrap();
     let files = fs::read_dir(dir).unwrap().count();
 
     for (flags, expected) in [
-        (&["-o", "-"][..], &body[..segment]),
+        (&["-o", "-"][..], &body[..chunk]),
         (&["--check"][..], &[][..]),
         (&["-o", "rejected"][..], &[][..]),
     ] {
@@ -303,6 +343,27 @@ fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     }
     assert!(!dir.join("rejected").exists());
     assert_eq!(fs::read_dir(dir).unwrap().count(), files);
+
+    // Corrupting the trailer releases both verified chunks to stdout before failing.
+    message[chunk1_end] ^= 1;
+    *message.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("message"), &message).unwrap();
+    let rejected = run(
+        dir,
+        &[DECRYPT.as_slice(), &["message", "-o", "-"]].concat(),
+        b"",
+        false,
+    );
+    assert!(rejected.stdout == body);
+    assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
+    let rejected = run(
+        dir,
+        &[DECRYPT.as_slice(), &["message", "-o", "rejected"]].concat(),
+        b"",
+        false,
+    );
+    assert!(rejected.stdout.is_empty());
+    assert!(!dir.join("rejected").exists());
 }
 
 #[test]
@@ -334,83 +395,7 @@ fn signing_and_verification_report_the_matching_signer_unless_quiet() {
 }
 
 #[test]
-fn verify_requires_distinct_signers_and_reports_only_successful_matches() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let body = b"release".as_slice();
-    for name in ["alice", "bob"] {
-        let key = actual_trash::SecretKey::generate().unwrap();
-        fs::write(dir.join(name), key.public_key().encode()).unwrap();
-        fs::write(dir.join(format!("{name}.sig")), key.sign(body).unwrap()).unwrap();
-    }
-    let args = [
-        "verify",
-        "-s",
-        "bob",
-        "-s",
-        "alice",
-        "-S",
-        "alice.sig",
-        "-S",
-        "bob.sig",
-    ];
-    let ok = run(dir, &args, body, true);
-    assert_eq!(
-        ok.stderr,
-        b"Verified signature with \"alice\"\nVerified signature with \"bob\"\n"
-    );
-    fs::copy(dir.join("alice.sig"), dir.join("bob.sig")).unwrap();
-    let save = [args.as_slice(), &["-o", "verified"]].concat();
-    let rejected = run(dir, &save, body, false);
-    assert_eq!(
-        rejected.stderr,
-        b"actual-trash: signature verification failed\n"
-    );
-    assert!(!dir.join("verified").exists());
-    run(
-        dir,
-        &[save.as_slice(), &["--threshold", "1"]].concat(),
-        body,
-        true,
-    );
-    assert_eq!(fs::read(dir.join("verified")).unwrap(), body);
-    let one = [args.as_slice(), &["--threshold", "1"]].concat();
-    let ok = run(dir, &one, body, true);
-    assert_eq!(ok.stderr, b"Verified signature with \"alice\"\n");
-    run(dir, &one, b"changed", false);
-}
-
-#[test]
-fn impossible_thresholds_report_the_limiting_count() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let key = actual_trash::SecretKey::generate().unwrap();
-    fs::write(dir.join("pub"), key.public_key().encode()).unwrap();
-    fs::copy(dir.join("pub"), dir.join("copy")).unwrap();
-    let verify = ["verify", "-s", "pub", "-S", "first", "-S", "second"];
-    for (flags, expected) in [
-        (&["--threshold", "0"][..], "--threshold must be at least 1"),
-        (
-            &["--threshold", "3"],
-            "need at least 3 signature files (-S), got 2",
-        ),
-        (&[][..], "need at least 2 signer keys (-s), got 1"),
-        (
-            &["-s", "copy"],
-            "need 2 distinct signer keys, got 1 after removing duplicates",
-        ),
-    ] {
-        let args = [verify.as_slice(), flags].concat();
-        let bad = run(dir, &args, b"", false);
-        assert_eq!(
-            String::from_utf8_lossy(&bad.stderr),
-            format!("actual-trash: {expected}\n")
-        );
-    }
-}
-
-#[test]
-fn verify_disqualifies_malformed_signatures_but_fails_on_io_errors() {
+fn verify_rejects_malformed_signatures_and_reports_io_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let key = actual_trash::SecretKey::generate().unwrap();
@@ -418,22 +403,29 @@ fn verify_disqualifies_malformed_signatures_but_fails_on_io_errors() {
     let body = b"release".as_slice();
     fs::write(dir.join("body"), body).unwrap();
     let sig = key.sign(body).unwrap();
-    fs::write(dir.join("valid.sig"), sig).unwrap();
     let verify = ["verify", "-s", "pub", "-S", "bad.sig"];
-    let either = [verify.as_slice(), &["-S", "valid.sig", "--threshold", "1"]].concat();
     for size in [0, sig.len() - 1, sig.len() + 1] {
         let mut bad = sig.to_vec();
         bad.resize(size, 0);
         fs::write(dir.join("bad.sig"), bad).unwrap();
-        run(dir, &[verify.as_slice(), &["body"]].concat(), b"", false);
-        run(dir, &either, body, true);
+        let res = run(dir, &[verify.as_slice(), &["body"]].concat(), b"", false);
+        assert_eq!(res.stderr, b"actual-trash: signature verification failed\n");
     }
-    let args = [
-        either.as_slice(),
-        &["-S", "missing.sig", "-o", "out", "missing.body"],
-    ]
-    .concat();
-    let result = run(dir, &args, b"", false);
+    let result = run(
+        dir,
+        &[
+            "verify",
+            "-s",
+            "pub",
+            "-S",
+            "missing.sig",
+            "-o",
+            "out",
+            "missing.body",
+        ],
+        b"",
+        false,
+    );
     assert!(String::from_utf8_lossy(&result.stderr).contains("missing.sig"));
     assert!(!dir.join("out").exists());
 }
@@ -446,7 +438,7 @@ fn indexed_signatures_support_pipes_and_seekable_ranges() {
     fs::write(dir.join("body"), &data).unwrap();
     let sign = ["sign", "-i", "key", "--passphrase-file", "pw", "--indexed"];
     let sig = run(dir, &sign, &data, true).stdout;
-    assert_eq!(sig.len(), 4731 + 128);
+    assert_eq!(sig.len(), actual_trash::FLAT_SIGNATURE_SIZE + 8 + 64 + 128);
     run(dir, &["verify", "-s", "pub", "-S", "-", "body"], &sig, true);
     run(
         dir,
@@ -487,7 +479,7 @@ fn indexed_signatures_support_pipes_and_seekable_ranges() {
 fn only_indexed_signatures_count_for_a_range() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let [a, b] = [1, 2].map(|x| actual_trash::SecretKey::from_seed(&[x; 32]).unwrap());
+    let [a, b] = [1, 2].map(|x| actual_trash::SecretKey::from_seed(&[x; 64]).unwrap());
     let body = b"release".as_slice();
     fs::write(dir.join("body"), body).unwrap();
     fs::write(dir.join("a"), a.public_key().encode()).unwrap();
@@ -497,15 +489,25 @@ fn only_indexed_signatures_count_for_a_range() {
     b.sign_indexed(body, std::io::Cursor::new(Vec::new()), &mut sig)
         .unwrap();
     fs::write(dir.join("indexed"), sig).unwrap();
-    let verify = [
-        "verify", "-s", "a", "-s", "b", "-S", "flat", "-S", "indexed", "body",
-    ];
-    run(dir, &verify, b"", true);
-    let range = [verify.as_slice(), &["--length", "1"]].concat();
-    run(dir, &range, b"", false);
+    run(
+        dir,
+        &["verify", "-s", "a", "-s", "b", "-S", "flat", "body"],
+        b"",
+        true,
+    );
+    run(
+        dir,
+        &[
+            "verify", "-s", "a", "-s", "b", "-S", "flat", "--length", "1", "body",
+        ],
+        b"",
+        false,
+    );
     let ok = run(
         dir,
-        &[range.as_slice(), &["--threshold", "1"]].concat(),
+        &[
+            "verify", "-s", "a", "-s", "b", "-S", "indexed", "--length", "1", "body",
+        ],
         b"",
         true,
     );
@@ -752,7 +754,7 @@ fn missing_body_is_reported_before_reading_the_passphrase() {
 }
 
 #[test]
-fn passphrase_file_limits_the_first_line_before_normalization() {
+fn passphrase_file_reads_raw_utf8_up_to_4_kib() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("pw");
     let args = [
@@ -760,25 +762,46 @@ fn passphrase_file_limits_the_first_line_before_normalization() {
         "--passphrase-file",
         "pw",
         "--memory-kib",
-        "8192",
+        "32768",
         "--iterations",
-        "1",
+        "2",
     ];
-    let limit = "é".repeat(32 * 1024);
+    let limit = "é".repeat(actual_trash::MAX_PASSPHRASE_LEN / 2);
     let pw = actual_trash::Passphrase::new(&limit).unwrap();
-    for suffix in ["", "\nignored", "\r\nignored"] {
+    for suffix in ["", "\n", "\r\n"] {
         fs::write(&path, format!("{limit}{suffix}")).unwrap();
         let stored = run(tmp.path(), &args, b"", true).stdout;
         actual_trash::SecretKey::decrypt(&stored, &pw).unwrap();
     }
 
-    // Decomposing the last character adds one byte but leaves NFC unchanged.
-    let oversized = format!("{}e\u{301}", &limit[..limit.len() - 2]);
-    for suffix in ["", "\n", "\r\n"] {
-        fs::write(&path, format!("{oversized}{suffix}")).unwrap();
+    // Embedded newlines and lone trailing CR are preserved.
+    fs::write(&path, "first\nsecond\r\n").unwrap();
+    let stored = run(tmp.path(), &args, b"", true).stdout;
+    actual_trash::SecretKey::decrypt(
+        &stored,
+        &actual_trash::Passphrase::new("first\nsecond").unwrap(),
+    )
+    .unwrap();
+    fs::write(&path, "keep-cr\r").unwrap();
+    let stored = run(tmp.path(), &args, b"", true).stdout;
+    actual_trash::SecretKey::decrypt(
+        &stored,
+        &actual_trash::Passphrase::new("keep-cr\r").unwrap(),
+    )
+    .unwrap();
+
+    // Lone trailing CR does not get stripped, so 4096 + '\r' exceeds 4 KiB.
+    for oversized in [
+        format!("{limit}\r"),
+        format!("{limit}x"),
+        format!("{limit}x\n"),
+        format!("{limit}x\r\n"),
+        format!("{limit}xxx"),
+    ] {
+        fs::write(&path, oversized).unwrap();
         let result = run(tmp.path(), &args, b"", false);
         assert!(result.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("64 KiB"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("4 KiB"));
     }
 }
 
@@ -793,20 +816,20 @@ fn rejects_empty_bom_and_invalid_utf8_passphrases() {
 
 #[test]
 fn key_file_and_passphrase_limits_precede_output_publication() {
-    use actual_trash::{Argon2Params, Passphrase, PublicKey, SecretKey};
+    use actual_trash::{Argon2Params, MAX_PASSPHRASE_LEN, Passphrase, PublicKey, SecretKey};
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let line = "x".repeat(64 * 1024);
+    let line = "x".repeat(MAX_PASSPHRASE_LEN);
     let password = Passphrase::new(&line).unwrap();
-    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let key = SecretKey::from_seed(&[1; 64]).unwrap();
     let stored = key
-        .encrypt_with_params(&password, Argon2Params::new(8192, 1, 1).unwrap())
+        .encrypt_with_params(&password, Argon2Params::new(32768, 2, 1).unwrap())
         .unwrap();
     let public = key.public_key().encode();
     assert_eq!(stored.len(), SecretKey::ENCRYPTED_LEN);
     assert_eq!(public.len(), PublicKey::ENCODED_LEN);
-    fs::write(dir.join("pw"), format!("{line}\r\nignored")).unwrap();
+    fs::write(dir.join("pw"), format!("{line}\r\n")).unwrap();
     let args = [ENCRYPT.as_slice(), &["-o", "message"]].concat();
     for (path, text, error) in [
         ("pub", &public, "invalid public key"),
@@ -837,11 +860,11 @@ fn key_file_and_passphrase_limits_precede_output_publication() {
     assert_eq!(bad.status.code(), Some(1));
     assert_eq!(
         bad.stderr,
-        b"actual-trash: \"pw\": passphrase exceeds 64 KiB\n"
+        b"actual-trash: \"pw\": passphrase exceeds 4 KiB\n"
     );
     assert!(bad.stdout.is_empty());
     assert!(!dir.join("message").exists());
-    fs::write(dir.join("pw"), format!("{line}\r\nignored")).unwrap();
+    fs::write(dir.join("pw"), format!("{line}\r\n")).unwrap();
     let good = run(dir, &args, b"data", true);
     assert_eq!(good.status.code(), Some(0));
     assert!(good.stderr.is_empty() && good.stdout.is_empty());
@@ -857,7 +880,7 @@ fn keypair_dir() -> tempfile::TempDir {
     static PAIR: LazyLock<(String, String)> = LazyLock::new(|| {
         let key = actual_trash::SecretKey::generate().unwrap();
         let pw = actual_trash::Passphrase::new(PASSWORD).unwrap();
-        let params = actual_trash::Argon2Params::new(8192, 1, 1).unwrap();
+        let params = actual_trash::Argon2Params::new(32768, 2, 1).unwrap();
         let encrypted = key.encrypt_with_params(&pw, params).unwrap();
         (format!("{encrypted}\n"), format!("{}\n", key.public_key()))
     });
@@ -976,11 +999,11 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
 fn decrypted_ranges_match_plaintext_slices() {
     let tmp = keypair_dir();
     let dir = tmp.path();
-    let segment = 1 << 20;
-    let body: Vec<_> = (0..=250u8).cycle().take(segment + 17).collect();
+    let chunk = actual_trash::CHUNK_SIZE;
+    let body: Vec<_> = (0..=250u8).cycle().take(chunk + 17).collect();
     encrypt(dir, &body);
 
-    for offset in [0, segment - 1, segment, segment + 1, body.len() - 1] {
+    for offset in [0, chunk - 1, chunk, chunk + 1, body.len() - 1] {
         let remaining = body.len() - offset;
         for length in BTreeSet::from([0, 2, remaining, remaining + 1]) {
             let expected = body.get(offset..offset + length);
@@ -998,14 +1021,14 @@ fn decrypted_ranges_match_plaintext_slices() {
 }
 
 #[test]
-fn range_output_spans_partial_and_full_segments() {
+fn range_output_spans_partial_and_full_chunks() {
     let tmp = keypair_dir();
     let dir = tmp.path();
-    let segment = 1 << 20;
-    let body: Vec<_> = (0..=250u8).cycle().take(2 * segment + 17).collect();
+    let chunk = actual_trash::CHUNK_SIZE;
+    let body: Vec<_> = (0..=250u8).cycle().take(2 * chunk + 17).collect();
     encrypt(dir, &body);
-    let offset = segment - 3;
-    let length = segment + 6;
+    let offset = chunk - 3;
+    let length = chunk + 6;
     let start = offset.to_string();
     let count = length.to_string();
     let args = [
@@ -1021,10 +1044,11 @@ fn range_output_spans_partial_and_full_segments() {
 }
 
 #[test]
-fn range_commands_publish_only_after_the_last_requested_segment_verifies() {
+fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
     let tmp = keypair_dir();
     let dir = tmp.path();
-    let body: Vec<_> = (0..=250u8).cycle().take((1 << 20) + 7).collect();
+    let chunk = actual_trash::CHUNK_SIZE;
+    let body: Vec<_> = (0..=250u8).cycle().take(chunk + 7).collect();
     fs::write(dir.join("body"), &body).unwrap();
     encrypt(dir, &body);
     let sign = [
@@ -1041,12 +1065,22 @@ fn range_commands_publish_only_after_the_last_requested_segment_verifies() {
     run(dir, &sign, b"", true);
     let verify = ["verify", "-s", "pub", "-S", "sig"];
     let invalid = "file size, encrypted message size or output position out of bounds";
+    let past_end_msg = format!(
+        "--offset {} is past the end of the original file (maximum {})",
+        chunk + 8,
+        chunk + 7
+    );
+    let too_long_msg = format!("--length 8 is too large at offset {chunk} (maximum 7)");
+    let past_end_arg = (chunk + 8).to_string();
+    let end_arg = (chunk + 7).to_string();
+    let chunk_arg = chunk.to_string();
+    let cross_arg = (chunk - 3).to_string();
     for (command, path, past_end, too_long, rejected, verified) in [
         (
             DECRYPT.as_slice(),
             "message",
-            "--offset 1048584 is past the end of the original file (maximum 1048583)",
-            "--length 8 is too large at offset 1048576 (maximum 7)",
+            past_end_msg.as_str(),
+            too_long_msg.as_str(),
             "message rejected",
             "Verified requested range from \"pub\" for \"key\"",
         ),
@@ -1068,7 +1102,10 @@ fn range_commands_publish_only_after_the_last_requested_segment_verifies() {
             }
             result
         };
-        for (start, len, reason) in [("1048584", "0", past_end), ("1048576", "8", too_long)] {
+        for (start, len, reason) in [
+            (past_end_arg.as_str(), "0", past_end),
+            (chunk_arg.as_str(), "8", too_long),
+        ] {
             let bad = extract(start, len, "out", false);
             assert_eq!(bad.status.code(), Some(1));
             assert_eq!(bad.stderr, format!("actual-trash: {reason}\n").as_bytes());
@@ -1085,37 +1122,50 @@ fn range_commands_publish_only_after_the_last_requested_segment_verifies() {
                 "{error}"
             );
         }
-        let empty = extract("1048583", "0", "empty", true);
+        let empty = extract(&end_arg, "0", "empty", true);
         assert_eq!(empty.stderr, format!("{verified}\n").as_bytes());
         assert_eq!(fs::read(dir.join("empty")).unwrap(), b"");
         fs::remove_file(dir.join("empty")).unwrap();
 
-        // The first three bytes pass before the next segment fails.
+        // The first three bytes pass before the next chunk/leaf fails.
         let mut bytes = fs::read(dir.join(path)).unwrap();
-        *bytes.last_mut().unwrap() ^= 1;
+        let corrupt = if path == "message" {
+            bytes.len() - 4659 - 1
+        } else {
+            bytes.len() - 1
+        };
+        bytes[corrupt] ^= 1;
         fs::write(dir.join(path), &bytes).unwrap();
         let count = fs::read_dir(dir).unwrap().count();
-        let bad = extract("1048573", "4", "out", false);
+        let bad = extract(&cross_arg, "4", "out", false);
         assert_eq!(bad.status.code(), Some(1));
         assert_eq!(bad.stderr, format!("actual-trash: {rejected}\n").as_bytes());
         assert_eq!(fs::read_dir(dir).unwrap().count(), count);
-        *bytes.last_mut().unwrap() ^= 1;
+        bytes[corrupt] ^= 1;
         fs::write(dir.join(path), &bytes).unwrap();
-        let ok = extract("1048573", "4", "out", true);
+        let ok = extract(&cross_arg, "4", "out", true);
         assert_eq!(ok.status.code(), Some(0));
         assert_eq!(ok.stderr, format!("{verified}\n").as_bytes());
-        assert_eq!(fs::read(dir.join("out")).unwrap(), &body[1048573..1048577]);
+        assert_eq!(
+            fs::read(dir.join("out")).unwrap(),
+            &body[chunk - 3..chunk + 1]
+        );
         fs::remove_file(dir.join("out")).unwrap();
     }
 }
 
 #[test]
-fn streaming_encryption_and_plaintext_output_larger_than_a_batch() {
+fn streaming_encryption_and_plaintext_output_across_multiple_chunks() {
     let tmp = keypair_dir();
     let dir = tmp.path();
-    let body = vec![7; 9 << 20];
-    encrypt(dir, &body);
-    let message = fs::read(dir.join("message")).unwrap();
+    let body = vec![7; actual_trash::CHUNK_SIZE + 17];
+    let enc = run(
+        dir,
+        &[ENCRYPT.as_slice(), &["-o", "-"]].concat(),
+        &body,
+        true,
+    );
+    let message = enc.stdout;
     let dec = run(
         dir,
         &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
@@ -1217,7 +1267,7 @@ fn rejects_stdin_conflicts_before_reading() {
         &["decrypt", "-i", "key", "-s", "-", "-o", "-", "-"],
         &["sign", "-i", "key", "--passphrase-file", "-"],
         &["verify", "-s", "pub", "-S", "-"],
-        &["verify", "-s", "pub", "-S", "-", "-S", "-", "body"],
+        &["verify", "-s", "-", "-S", "-", "body"],
     ] {
         let result = run(tmp.path(), args, b"", false);
         assert_eq!(

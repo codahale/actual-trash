@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, Error, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey,
-    authenticate, decrypt, decrypt_reader, encrypt, verify,
+    Argon2Params, CHUNK_SIZE, Error, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Passphrase, PublicKey,
+    SecretKey, authenticate, decrypt, decrypt_reader, encrypt, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
@@ -24,7 +24,8 @@ use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
 mod kemeleon;
 
 const MIB: u64 = 1 << 20;
-const SEED: [u8; 32] = [42; 32];
+const CHUNK: u64 = CHUNK_SIZE as u64;
+const SEED: [u8; 64] = [42; 64];
 const RANGE: usize = 4096;
 const LARGE: u64 = 64 * MIB;
 
@@ -96,8 +97,8 @@ fn recipient_work(op: &str, count: usize) {
 // Reconstruct the independent empty frames from vectors/generate.py. The
 // measured operation includes the full header read and signature check on hits.
 fn discovery(op: &str) {
-    const PREFIX: usize = 4725;
-    const RECIPIENT_ENTRY_SIZE: usize = 2032;
+    const PREFIX: usize = 4850;
+    const RECIPIENT_ENTRY_SIZE: usize = 2104;
     let (case, index) = match op {
         "first" | "miss" => (0, 0),
         "middle" => (1, 511),
@@ -131,7 +132,7 @@ fn discovery(op: &str) {
     let sender = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
     let senders = [sender.public_key()];
     let miss = op == "miss";
-    let seed = if miss { [2; 32] } else { [1; 32] };
+    let seed = if miss { [2; 64] } else { [1; 64] };
     let receivers = [SecretKey::from_seed(&seed).unwrap()];
     measure(|| {
         let result = authenticate(&receivers, &senders, frame.as_slice());
@@ -175,17 +176,13 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             // Use decoded keys as the CLI does. Keep key setup outside the timing loop.
             let recipients: Vec<_> = (0..recipients)
                 .map(|i| {
-                    let mut seed = [0; 32];
+                    let mut seed = [0; 64];
                     seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
                     let key = SecretKey::from_seed(&seed).unwrap().public_key();
                     PublicKey::decode(key.encode().as_bytes()).unwrap()
                 })
                 .collect();
-            let mut out = tempfile::tempfile().unwrap();
-            measure(|| {
-                out.rewind().unwrap();
-                encrypt(&keys[0], &recipients, body(n), &mut out).unwrap()
-            });
+            measure(|| encrypt(&keys[0], &recipients, body(n), io::sink()).unwrap());
         }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
@@ -209,11 +206,15 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             if op == "cached-4K" {
                 reader.read_exact(&mut buf).unwrap();
             }
-            // An odd stride permutes the aligned ranges. Every uncached
-            // read changes leaves, even when the file is in the OS cache.
-            let span = if op == "cached-4K" { MIB } else { LARGE };
+            // Stride across chunks for random-4K so every read misses the cache;
+            // keep cached-4K inside chunk 0.
+            let (span, stride) = if op == "cached-4K" {
+                (CHUNK, RANGE as u64)
+            } else {
+                (LARGE, CHUNK + RANGE as u64)
+            };
             measure(|| {
-                offset = (offset + 37 * MIB + RANGE as u64) % span;
+                offset = (offset + stride) % span;
                 reader.seek(SeekFrom::Start(offset)).unwrap();
                 reader.read_exact(&mut buf).unwrap();
                 black_box(&buf);
@@ -335,9 +336,9 @@ fn main() {
             report(op, 0, threads, dir, MAX_RECIPIENTS);
         }
     }
-    // Compare exact leaf and batch boundaries with partial final leaves.
-    let mut sizes = vec![1024, 3 * MIB, 5 * MIB, 9 * MIB, 16 * MIB, LARGE];
-    for boundary in [MIB, 2 * MIB, 4 * MIB, 8 * MIB] {
+    // Compare exact chunk and leaf boundaries with partial final chunks.
+    let mut sizes = vec![1024, MIB, LARGE];
+    for boundary in [CHUNK, 2 * CHUNK] {
         sizes.extend([boundary - 1, boundary, boundary + 1]);
     }
     sizes.sort_unstable();

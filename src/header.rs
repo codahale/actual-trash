@@ -1,29 +1,37 @@
-//! Message header and signed manifest (§§5.2, 5.4, 6).
-use std::io::{self, Read, Seek, SeekFrom, Write};
+//! Message header, manifest and ordered recipient search (§§5.2, 5.4, 6).
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+};
 
 use rayon::prelude::*;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Identities, MAX_RECIPIENTS, PublicKey, SecretKey,
+    CHUNK_SIZE, Error, Identities, MAX_RECIPIENTS, PublicKey, SecretKey, chunks,
     dem::Dem,
     keys::hkdf_expand,
-    layout::{Body, NODE_SIZE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
+    layout::{MAX_MESSAGE, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
     signature::ML_DSA_SIGNATURE_SIZE,
-    signcryption::read_at_least,
-    tree,
+    signcryption::{FrameReader, read_at_least},
 };
 
 mod recipients;
 
-const MESSAGE: &[u8] = b"actual-trash-v1 message";
-const CONTEXT: &[u8] = b"actual-trash-v1 signcryption";
+const COMMITMENT_LABEL: &[u8] = b"actual-trash-v1 kdf:commitment";
+const MESSAGE_LABEL: &[u8] = b"actual-trash-v1 kdf:message";
+const REGION_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:recipients";
+const HEADER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:header";
+const HEADER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:header";
 const NONCE: &[u8; 12] = &[0; 12];
-const METADATA: usize = 8 + 8 + 2;
-const MANIFEST: usize = METADATA + ML_DSA_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+pub(crate) const METADATA_SIZE: usize = 64 + 2 + 4 + 1 + 8 + 64;
+pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + ML_DSA_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
 const BATCH: usize = 128;
-const _: () = assert!(64 + MANIFEST == PREFIX);
+
+const _: () = assert!(METADATA_SIZE == 143);
+const _: () = assert!(MANIFEST_SIZE == 4786);
+const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
 
 struct MessageKeys {
     cm: [u8; 64],
@@ -32,21 +40,39 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive(hkdf: &Hkdf<Sha512>, sender: &PublicKey) -> Self {
-        let mut info = [0; MESSAGE.len() + 64];
-        info[..MESSAGE.len()].copy_from_slice(MESSAGE);
-        info[MESSAGE.len()..].copy_from_slice(sender.hash());
-        let material = hkdf_expand::<128>(hkdf, &info);
+    fn derive_cm(z: &[u8; 64], pkh_s: &[u8; 64]) -> [u8; 64] {
+        let hkdf = Hkdf::<Sha512>::new(None, z);
+        let mut info = [0; COMMITMENT_LABEL.len() + 64];
+        info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
+        info[COMMITMENT_LABEL.len()..].copy_from_slice(pkh_s);
+        *hkdf_expand::<64>(&hkdf, &info)
+    }
+
+    fn derive_keys(z: &[u8; 64]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        let hkdf = Hkdf::<Sha512>::new(None, z);
+        let material = hkdf_expand::<64>(&hkdf, MESSAGE_LABEL);
+        (
+            Zeroizing::new(material[..32].try_into().unwrap()),
+            Zeroizing::new(material[32..].try_into().unwrap()),
+        )
+    }
+
+    fn derive(z: &[u8; 64], sender: &PublicKey) -> Self {
+        let hkdf = Hkdf::<Sha512>::new(None, z);
+        let mut info = [0; COMMITMENT_LABEL.len() + 64];
+        info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
+        info[COMMITMENT_LABEL.len()..].copy_from_slice(sender.hash());
+        let cm = *hkdf_expand::<64>(&hkdf, &info);
+        let ka = hkdf_expand::<64>(&hkdf, MESSAGE_LABEL);
         Self {
-            cm: material[..64].try_into().unwrap(),
-            stream: Zeroizing::new(material[64..96].try_into().unwrap()),
-            manifest: Zeroizing::new(material[96..].try_into().unwrap()),
+            cm,
+            stream: Zeroizing::new(ka[..32].try_into().unwrap()),
+            manifest: Zeroizing::new(ka[32..].try_into().unwrap()),
         }
     }
 }
 
-// Both the wrapped secret and the manifest end with a 16-byte tag.
-fn seal(key: &[u8; 32], aad: &[u8], bytes: &mut [u8]) {
+pub(crate) fn seal_gcm(key: &[u8; 32], aad: &[u8], bytes: &mut [u8]) {
     let (data, tag) = bytes.split_at_mut(bytes.len() - AesGcm::TAG_SIZE);
     let value = AesGcm::new(key)
         .unwrap()
@@ -55,7 +81,11 @@ fn seal(key: &[u8; 32], aad: &[u8], bytes: &mut [u8]) {
     tag.copy_from_slice(&value);
 }
 
-fn open<'a>(key: &[u8; 32], aad: &[u8], bytes: &'a mut [u8]) -> Result<&'a [u8], Error> {
+pub(crate) fn open_gcm<'a>(
+    key: &[u8; 32],
+    aad: &[u8],
+    bytes: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
     let (data, tag) = bytes.split_at_mut(bytes.len() - AesGcm::TAG_SIZE);
     AesGcm::new(key)
         .unwrap()
@@ -64,231 +94,209 @@ fn open<'a>(key: &[u8; 32], aad: &[u8], bytes: &'a mut [u8]) -> Result<&'a [u8],
     Ok(data)
 }
 
-fn digest(
+fn region_hasher() -> Sha512 {
+    let mut h = Sha512::default();
+    h.update(REGION_HASH_LABEL);
+    h
+}
+
+fn header_digest(
     cm: &[u8; 64],
-    region: &[u8; 64],
-    metadata: &[u8; METADATA],
-    root: &[u8; 64],
+    region_digest: &[u8; 64],
+    metadata_0: &[u8; METADATA_SIZE],
 ) -> [u8; 64] {
     let mut h = Sha512::default();
-    h.update(b"actual-trash-v1 manifest");
+    h.update(HEADER_HASH_LABEL);
     h.update(cm);
-    h.update(region);
-    h.update(metadata);
-    h.update(root);
+    h.update(region_digest);
+    h.update(metadata_0);
     h.finalize()
 }
 
-fn metadata(total: u64, length: u64, padded_recipient_count: usize) -> [u8; METADATA] {
-    let mut bytes = [0; METADATA];
-    bytes[..8].copy_from_slice(&total.to_be_bytes());
-    bytes[8..16].copy_from_slice(&length.to_be_bytes());
-    bytes[16..].copy_from_slice(&(padded_recipient_count as u16).to_be_bytes());
+fn build_metadata_0(
+    pkh_s: &[u8; 64],
+    s: usize,
+    len_0: u32,
+    is_final: bool,
+    p_if_final: u64,
+    h_0: &[u8; 64],
+) -> [u8; METADATA_SIZE] {
+    let mut bytes = [0; METADATA_SIZE];
+    bytes[..64].copy_from_slice(pkh_s);
+    bytes[64..66].copy_from_slice(&(s as u16).to_be_bytes());
+    bytes[66..70].copy_from_slice(&len_0.to_be_bytes());
+    bytes[70] = u8::from(is_final);
+    bytes[71..79].copy_from_slice(&p_if_final.to_be_bytes());
+    bytes[79..143].copy_from_slice(h_0);
     bytes
 }
 
-fn manifest(
+fn seal_manifest(
     keys: &MessageKeys,
-    metadata: &[u8; METADATA],
-    signature: &[u8; ML_DSA_SIGNATURE_SIZE],
-) -> [u8; MANIFEST] {
-    let mut bytes = [0; MANIFEST];
-    bytes[..METADATA].copy_from_slice(metadata);
-    bytes[METADATA..METADATA + ML_DSA_SIGNATURE_SIZE].copy_from_slice(signature);
-    seal(&keys.manifest, &keys.cm, &mut bytes);
+    metadata_0: &[u8; METADATA_SIZE],
+    signature_0: &[u8; ML_DSA_SIGNATURE_SIZE],
+) -> [u8; MANIFEST_SIZE] {
+    let mut bytes = [0; MANIFEST_SIZE];
+    bytes[..METADATA_SIZE].copy_from_slice(metadata_0);
+    bytes[METADATA_SIZE..METADATA_SIZE + ML_DSA_SIGNATURE_SIZE].copy_from_slice(signature_0);
+    seal_gcm(&keys.manifest, &keys.cm, &mut bytes);
     bytes
 }
 
-/// A single-use reservation for the manifest. The signer and padded recipient
-/// count are fixed before any plaintext is read.
-pub(crate) struct Pending<'a> {
-    base: u64,
-    sender: &'a SecretKey,
-    keys: MessageKeys,
-    padded_recipient_count: usize,
-    region: [u8; 64],
-}
-
-pub(crate) fn write<'a>(
-    output: &mut (impl Write + Seek),
-    sender: &'a SecretKey,
-    recipients: &[PublicKey],
-    padded_recipient_count: usize,
-) -> Result<Pending<'a>, Error> {
-    let header = header_len(padded_recipient_count)?;
-    let assignment = recipients::assign(recipients, padded_recipient_count)?;
-    let base = output.stream_position()?;
-    base.checked_add(header).ok_or(Error::InvalidLength)?;
-    let mut z = Zeroizing::new([0; 32]);
-    getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = MessageKeys::derive(&Hkdf::new(None, &*z), sender.as_ref());
-    output.write_all(&keys.cm)?;
-    output.seek(SeekFrom::Start(base + PREFIX as u64))?;
-    let region = write_region(output, &assignment, &keys.cm, &z)?;
-    Ok(Pending {
-        base,
-        sender,
-        keys,
-        padded_recipient_count,
-        region,
-    })
-}
-
-fn write_region(
-    output: &mut impl Write,
+fn build_region(
     assignment: &[Option<&PublicKey>],
     cm: &[u8; 64],
-    z: &[u8; 32],
-) -> Result<[u8; 64], Error> {
-    let mut region = Sha512::default();
-    let mut emit = |bytes: &[u8]| -> Result<(), Error> {
-        output.write_all(bytes)?;
-        region.update(bytes);
-        Ok(())
-    };
-    if assignment.len() < 4 {
-        for &recipient in assignment {
-            emit(&recipients::generate(recipient, cm, z)?)?;
-        }
-        return Ok(region.finalize());
-    }
-
-    let mut current = vec![[0; RECIPIENT_ENTRY_SIZE]; assignment.len().min(BATCH)];
-    let mut batches = assignment.chunks(BATCH);
-    if rayon::current_num_threads() == 1 {
-        for batch in batches {
-            for (recipient_entry, &recipient) in current.iter_mut().zip(batch) {
-                *recipient_entry = recipients::generate(recipient, cm, z)?;
-            }
-            emit(current[..batch.len()].as_flattened())?;
-        }
-    } else {
-        let generate = |out: &mut [[u8; RECIPIENT_ENTRY_SIZE]], batch: &[Option<&PublicKey>]| {
-            out.par_iter_mut()
-                .zip(batch)
-                .try_for_each(|(recipient_entry, &recipient)| {
-                    *recipient_entry = recipients::generate(recipient, cm, z)?;
-                    Ok::<_, Error>(())
-                })
-        };
-        generate(&mut current, batches.next().unwrap())?;
-        // Keep ordered writes and hashing on the caller while Rayon fills
-        // the next buffer. Only the final batch can be shorter.
-        let mut next =
-            vec![[0; RECIPIENT_ENTRY_SIZE]; (assignment.len() - current.len()).min(BATCH)];
-        for batch in batches {
-            next.truncate(batch.len());
-            let mut generated = Ok(());
-            rayon::in_place_scope(|scope| {
-                scope.spawn(|_| generated = generate(&mut next, batch));
-                emit(current.as_flattened())
+    z: &[u8; 64],
+) -> Result<(Vec<[u8; RECIPIENT_ENTRY_SIZE]>, [u8; 64]), Error> {
+    let mut entries = vec![[0; RECIPIENT_ENTRY_SIZE]; assignment.len()];
+    if assignment.len() >= 4 && rayon::current_num_threads() > 1 {
+        entries
+            .par_iter_mut()
+            .zip(assignment)
+            .try_for_each(|(entry, &recipient)| {
+                *entry = recipients::generate(recipient, cm, z)?;
+                Ok::<_, Error>(())
             })?;
-            generated?;
-            std::mem::swap(&mut current, &mut next);
+    } else {
+        for (entry, &recipient) in entries.iter_mut().zip(assignment) {
+            *entry = recipients::generate(recipient, cm, z)?;
         }
-        emit(current.as_flattened())?;
     }
-    Ok(region.finalize())
+    let mut hasher = region_hasher();
+    hasher.update(entries.as_flattened());
+    Ok((entries, hasher.finalize()))
 }
 
-impl Pending<'_> {
-    pub(crate) fn dem(&self) -> Dem {
-        Dem::new(&self.keys.stream)
-    }
+/// Sign and encrypt an entire message in a single pipe-to-pipe pass (§6.1).
+pub(crate) fn encrypt_stream(
+    sender: &SecretKey,
+    recipients: &[PublicKey],
+    padded_recipient_count: usize,
+    padded_len: impl FnOnce(u64) -> u64,
+    mut body: impl Read,
+    mut output: impl Write,
+) -> Result<(), Error> {
+    let h = header_len(padded_recipient_count)?;
+    let assignment = recipients::assign(recipients, padded_recipient_count)?;
+    let mut z = Zeroizing::new([0; 64]);
+    getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
+    let keys = MessageKeys::derive(&z, sender.as_ref());
+    let (region, region_digest) = build_region(&assignment, &keys.cm, &z)?;
+    let dem = Dem::new(&keys.stream);
 
-    /// Append the selected padding and complete the header after the tree.
-    pub(crate) fn finish(
-        self,
-        output: &mut (impl Write + Seek),
-        tree: &tree::Tree,
-        padded_len: impl FnOnce(u64) -> u64,
-    ) -> Result<(), Error> {
-        let minimum = tree.body.minimum_message_len(self.padded_recipient_count)?;
+    let mut chunk_buf = Zeroizing::new(Vec::new());
+    let lookahead = chunks::read_chunk_with_lookahead(&mut body, None, &mut chunk_buf)?;
+
+    let Some(carry) = lookahead else {
+        dem.apply_chunk(0, &mut chunk_buf);
+        let h_0 = chunks::first_chunk_hash(&chunk_buf);
+        let minimum = h + chunk_buf.len() as u64;
         let total = padded_len(minimum);
-        let padding = padding_len(minimum, total)?;
-        let end = self.base.checked_add(total).ok_or(Error::InvalidLength)?;
-        if output.stream_position()? != end - padding {
-            return Err(Error::InvalidLength);
-        }
-        tree::write_padding(output, &tree.dem, padding)?;
-        let metadata = metadata(
-            total,
-            tree.body.plaintext_len(),
-            self.padded_recipient_count,
+        let pad = padding_len(minimum, total)?;
+        let metadata_0 = build_metadata_0(
+            sender.as_ref().hash(),
+            padded_recipient_count,
+            chunk_buf.len() as u32,
+            true,
+            pad,
+            &h_0,
         );
-        let d = digest(&self.keys.cm, &self.region, &metadata, &tree.root);
-        let signature = Zeroizing::new(self.sender.sign_bytes(&d, CONTEXT)?);
-        let sealed = manifest(&self.keys, &metadata, &signature);
-        output.seek(SeekFrom::Start(self.base + 64))?;
-        output.write_all(&sealed)?;
-        output.seek(SeekFrom::Start(end))?;
+        let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
+        let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
+        let manifest = seal_manifest(&keys, &metadata_0, &sig_0);
+
+        output.write_all(&keys.cm)?;
+        output.write_all(&manifest)?;
+        output.write_all(region.as_flattened())?;
+        output.write_all(&chunk_buf)?;
+        chunk_buf.clear();
+        chunks::write_padding(&mut output, &dem, pad)?;
         output.flush()?;
-        Ok(())
+        return Ok(());
+    };
+
+    let finish_chunk_0 = |data: &mut [u8]| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
+        dem.apply_chunk(0, data);
+        let h_0 = chunks::first_chunk_hash(data);
+        let metadata_0 = build_metadata_0(
+            sender.as_ref().hash(),
+            padded_recipient_count,
+            CHUNK_SIZE as u32,
+            false,
+            0,
+            &h_0,
+        );
+        let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
+        let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
+        Ok(Box::new(seal_manifest(&keys, &metadata_0, &sig_0)))
+    };
+
+    chunks::ChunkWriter {
+        sender,
+        cm: &keys.cm,
+        dem: &dem,
+        header_len: h,
+        region: region.as_flattened(),
     }
+    .write_multi_chunk(
+        finish_chunk_0,
+        padded_len,
+        body,
+        carry,
+        chunk_buf,
+        &mut output,
+    )
 }
 
-/// Only returned after sender verification. Prefix the remaining input with
-/// retained.as_slice() for sequential traversal.
+/// Verified header state returned only after `σ_0` passes (§6.2).
+/// Prefix the remaining stream with `retained.as_slice()` for sequential reads.
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
-    pub(crate) total: u64,
-    pub(crate) tree: tree::Tree,
-    pub(crate) padding: u64,
+    pub(crate) cm: [u8; 64],
+    pub(crate) dem: Dem,
+    #[cfg(test)]
     pub(crate) padded_recipient_count: usize,
+    pub(crate) header_len: u64,
+    pub(crate) len_0: u32,
+    pub(crate) is_final_0: bool,
+    pub(crate) p_0: u64,
+    pub(crate) h_0: [u8; 64],
     pub(crate) retained: Vec<u8>,
 }
 
-pub(crate) fn read(
-    input: &mut impl Read,
-    receivers: &[SecretKey],
-    senders: &[PublicKey],
-) -> Result<Opened, Error> {
-    let mut reached_eof = false;
-    let result = read_inner(
-        |bytes, minimum| {
-            let result = read_at_least(input, bytes, minimum);
-            reached_eof = matches!(result, Err(Error::InvalidMessage));
-            result
-        },
-        receivers,
-        senders,
-    );
-    // Only the supplied frame boundary is trusted before verification.
-    if !reached_eof && matches!(result, Err(Error::InvalidMessage)) {
-        io::copy(input, &mut io::sink())?;
-    }
-    result
-}
-
-fn read_inner(
-    mut read: impl FnMut(&mut [u8], usize) -> Result<usize, Error>,
+pub(crate) fn read<R: Read>(
+    input: &mut FrameReader<R>,
     receivers: &[SecretKey],
     senders: &[PublicKey],
 ) -> Result<Opened, Error> {
     if receivers.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
+    let mut sender_map = HashMap::with_capacity(senders.len());
+    for pk in senders {
+        sender_map.entry(*pk.hash()).or_insert(pk);
+    }
+
     let mut cm = [0; 64];
-    let mut sealed = Zeroizing::new([0; MANIFEST]);
-    read(&mut cm, 64)?;
-    read(&mut *sealed, MANIFEST)?;
+    let mut sealed = Zeroizing::new([0; MANIFEST_SIZE]);
+    read_at_least(input, &mut cm, 64)?;
+    read_at_least(input, &mut *sealed, MANIFEST_SIZE)?;
 
     // Grow read-ahead from 1 to 8, 32 and 128 entries after misses. A pipe
     // only needs to supply enough bytes to complete one more entry.
     let mut batch = vec![0; RECIPIENT_ENTRY_SIZE];
     let mut partial = 0;
-    let mut region = Sha512::default();
+    let mut region = region_hasher();
     let mut count = 0;
-    let (index, (identities, keys), updated) = loop {
-        let n = partial + read(&mut batch[partial..], RECIPIENT_ENTRY_SIZE - partial)?;
+    let (index, matched, updated) = loop {
+        let n =
+            partial + read_at_least(input, &mut batch[partial..], RECIPIENT_ENTRY_SIZE - partial)?;
         let (candidates, tail) = batch[..n].as_chunks::<RECIPIENT_ENTRY_SIZE>();
-        // A later speculative error cannot supersede an earlier match.
-        let check = |(i, recipient_entry): (usize, &[u8; RECIPIENT_ENTRY_SIZE])| {
-            recipients::find(recipient_entry, &cm, receivers, senders)
+        let check = |(i, entry): (usize, &[u8; RECIPIENT_ENTRY_SIZE])| {
+            recipients::find(entry, &cm, &sealed, receivers, &sender_map)
                 .transpose()
                 .map(|result| (i, result))
         };
-        // Keep the prior hash state until we know the padded recipient count.
         let mut updated = region.clone();
         let found = if candidates.len() > 1 && rayon::current_num_threads() > 1 {
             let mut found = None;
@@ -315,23 +323,39 @@ fn read_inner(
         let next = (batch.len() / RECIPIENT_ENTRY_SIZE * 4).clamp(8, BATCH);
         batch.resize(next.min(MAX_RECIPIENTS - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
-    let plain = open(&keys.manifest, &cm, &mut *sealed)?;
-    let (metadata, signature) = plain.split_first_chunk::<METADATA>().unwrap();
-    let total = u64::from_be_bytes(metadata[..8].try_into().unwrap());
-    let length = u64::from_be_bytes(metadata[8..16].try_into().unwrap());
-    let padded_recipient_count =
-        usize::from(u16::from_be_bytes(metadata[16..].try_into().unwrap()));
-    if index >= padded_recipient_count {
+
+    let metadata_0 = &matched.metadata_0;
+    let s = usize::from(u16::from_be_bytes(metadata_0[64..66].try_into().unwrap()));
+    let len_0 = u32::from_be_bytes(metadata_0[66..70].try_into().unwrap());
+    let is_final_0 = match metadata_0[70] {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::InvalidMessage),
+    };
+    let p_0 = u64::from_be_bytes(metadata_0[71..79].try_into().unwrap());
+    let h_0: [u8; 64] = metadata_0[79..143].try_into().unwrap();
+
+    let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
+    if index >= s {
         return Err(Error::InvalidMessage);
     }
-    let body = Body::new(length).map_err(|_| Error::InvalidMessage)?;
-    let padding = body
-        .minimum_message_len(padded_recipient_count)
-        .and_then(|minimum| padding_len(minimum, total))
-        .map_err(|_| Error::InvalidMessage)?;
-    // If the batch crossed into the body, replay just the signed prefix.
-    // Otherwise only a trailing partial entry still needs hashing.
-    let remaining = (padded_recipient_count - count) * RECIPIENT_ENTRY_SIZE;
+    if is_final_0 {
+        if len_0 as usize > CHUNK_SIZE {
+            return Err(Error::InvalidMessage);
+        }
+        let m = h + u64::from(len_0);
+        if p_0 > MAX_MESSAGE - m {
+            return Err(Error::InvalidMessage);
+        }
+        if len_0 == 0 && h_0 != chunks::empty_chunk_hash() {
+            return Err(Error::InvalidMessage);
+        }
+    } else if len_0 as usize != CHUNK_SIZE || p_0 != 0 {
+        return Err(Error::InvalidMessage);
+    }
+
+    // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
+    let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;
     let used = remaining.min(batch.len());
     if used < batch.len() {
         region.update(&batch[..used]);
@@ -339,40 +363,34 @@ fn read_inner(
         region = updated;
         region.update(batch.as_chunks::<RECIPIENT_ENTRY_SIZE>().1);
     }
-    let mut retained = batch[used..].to_vec();
+    let retained = batch[used..].to_vec();
     let mut missing = remaining - used;
     while missing != 0 {
         let n = missing.min(batch.len());
-        read(&mut batch[..n], n)?;
+        read_at_least(input, &mut batch[..n], n)?;
         region.update(&batch[..n]);
         missing -= n;
     }
-    let root = if length == 0 {
-        tree::empty()
-    } else {
-        if retained.len() < NODE_SIZE {
-            let n = retained.len();
-            retained.resize(NODE_SIZE, 0);
-            read(&mut retained[n..], NODE_SIZE - n)?;
-        }
-        tree::node_hash(retained.first_chunk().unwrap())
-    };
-    let d = digest(&cm, &region.finalize(), metadata, &root);
-    identities
+
+    let d_0 = header_digest(&cm, &region.finalize(), metadata_0);
+    matched
+        .identities
         .sender
         .vk()
-        .verify(&d, CONTEXT, signature.try_into().unwrap())
+        .verify(&d_0, HEADER_SIG_CTX, &matched.signature_0)
         .map_err(|_| Error::InvalidMessage)?;
+
     Ok(Opened {
-        identities,
-        total,
-        tree: tree::Tree {
-            body,
-            dem: Dem::new(&keys.stream),
-            root,
-        },
-        padding,
-        padded_recipient_count,
+        identities: matched.identities,
+        cm,
+        dem: matched.dem,
+        #[cfg(test)]
+        padded_recipient_count: s,
+        header_len: h,
+        len_0,
+        is_final_0,
+        p_0,
+        h_0,
         retained,
     })
 }

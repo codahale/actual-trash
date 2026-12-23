@@ -28,7 +28,6 @@ fearless_simd = "1.3"
 getrandom = "0.4"
 rayon = "1"
 subtle = "2"
-unicode-normalization = "=0.1.26"
 verified-garbage = "=0.1.1"
 zeroize.workspace = true
 

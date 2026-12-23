@@ -7,7 +7,7 @@ fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
     let (keys, public) = keys();
     let password = Passphrase::new("test").unwrap();
     let stored = keys[0]
-        .encrypt_with_params(&password, Argon2Params::new(8192, 1, 1).unwrap())
+        .encrypt_with_params(&password, Argon2Params::new(32_768, 2, 1).unwrap())
         .unwrap();
     let encoded = public[0].encode();
     assert_eq!(encoded.len(), PublicKey::ENCODED_LEN);
@@ -82,13 +82,24 @@ fn stored_parameters_are_checked_before_derivation() {
     let password = Passphrase::new("test").unwrap();
     let (keys, _) = keys();
     let stored = keys[0]
-        .encrypt_with_params(&password, Argon2Params::new(8192, 1, 1).unwrap())
+        .encrypt_with_params(&password, Argon2Params::new(32_768, 2, 1).unwrap())
         .unwrap();
     let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
+    assert_eq!(raw.len(), 173);
+    assert_eq!(raw[0], 1);
+    for bad_version in [0u8, 2, 255] {
+        let mut bytes = raw.clone();
+        bytes[0] = bad_version;
+        let text = URL_SAFE_NO_PAD.encode(bytes);
+        assert!(matches!(
+            SecretKey::decrypt(text.as_bytes(), &password),
+            Err(Error::InvalidKey)
+        ));
+    }
     let check = |memory: u32, passes: u32, lanes: u32| {
         let params = Argon2Params::new(memory, passes, lanes);
-        if (8192..=2_097_152).contains(&memory)
-            && (1..=16).contains(&passes)
+        if (32_768..=524_288).contains(&memory)
+            && (2..=8).contains(&passes)
             && (1..=16).contains(&lanes)
         {
             // Check large valid settings without deriving a key.
@@ -100,7 +111,7 @@ fn stored_parameters_are_checked_before_derivation() {
         } else {
             assert!(matches!(params, Err(Error::InvalidArgon2Params)));
             let mut bytes = raw.clone();
-            bytes[..12]
+            bytes[1..13]
                 .copy_from_slice([memory, passes, lanes].map(u32::to_be_bytes).as_flattened());
             let text = URL_SAFE_NO_PAD.encode(bytes);
             assert!(matches!(
@@ -111,23 +122,26 @@ fn stored_parameters_are_checked_before_derivation() {
     };
     let memory = [
         0,
-        8191,
-        8192,
-        8193,
-        2_097_151,
-        2_097_152,
-        2_097_153,
+        32_767,
+        32_768,
+        32_769,
+        524_287,
+        524_288,
+        524_289,
         u32::MAX,
     ];
-    let cost = [0, 1, 2, 15, 16, 17, u32::MAX];
+    let passes = [0, 1, 2, 3, 7, 8, 9, u32::MAX];
+    let lanes = [0, 1, 2, 15, 16, 17, u32::MAX];
     for m in memory {
-        check(m, 1, 1);
+        check(m, 2, 1);
     }
-    for n in cost {
-        check(8192, n, 1);
-        check(8192, 1, n);
+    for t in passes {
+        check(32_768, t, 1);
     }
-    // Keep the original low costs for changes to the salt, encrypted seed and tag.
+    for p in lanes {
+        check(32_768, 2, p);
+    }
+    // Keep the original low costs for changes to version, salt, kcm, seed and tag.
     let changed = |at: usize| {
         let mut bytes = raw.clone();
         bytes[at] ^= 1;
@@ -137,14 +151,14 @@ fn stored_parameters_are_checked_before_derivation() {
             Err(Error::InvalidKey)
         ));
     };
-    for at in [12, 27, 28, 59, 60, 75] {
+    for at in [0, 13, 28, 29, 92, 93, 156, 157, 172] {
         changed(at);
     }
     let inputs = (
         one_value_of(memory),
-        one_value_of(cost),
-        one_value_of(cost),
-        12..raw.len(),
+        one_value_of(passes),
+        one_value_of(lanes),
+        13..raw.len(),
     );
     property!(inputs).for_each(|(m, t, p, at)| {
         check(m, t, p);

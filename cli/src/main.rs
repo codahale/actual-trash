@@ -2,16 +2,18 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     error::Error,
     fmt::{self, Display},
     fs::File,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use actual_trash::{Argon2Params, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey};
+use actual_trash::{
+    Argon2Params, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey,
+};
 // cargo bolero instruments the CLI executable as well as its test harness.
 #[cfg(fuzzing)]
 use bolero as _;
@@ -26,7 +28,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nFor encrypt and verify, -o requires a filename.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nFor encrypt, -o is required; use -o - for stdout. For verify, -o requires a filename.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,10 +40,10 @@ enum Command {
     /// Create a secret key protected by a passphrase.
     #[command(after_help = "Example\n  actual-trash keygen -o alice.key")]
     Keygen {
-        /// Total Argon2id memory in KiB (8192 to 2097152).
+        /// Total Argon2id memory in KiB (32768 to 524288).
         #[arg(long, default_value_t = Argon2Params::default().memory_kib())]
         memory_kib: u32,
-        /// Argon2id passes over memory (1 to 16).
+        /// Argon2id passes over memory (2 to 8).
         #[arg(long, default_value_t = Argon2Params::default().iterations())]
         iterations: u32,
         /// Argon2id lanes (1 to 16). Lanes are processed serially.
@@ -73,7 +75,7 @@ enum Command {
         /// Include yourself so you can decrypt the file later. Can be used without -r.
         #[arg(long)]
         to_self: bool,
-        /// Write to a new file. Cannot write to stdout because encryption requires seekable output.
+        /// Write to a new file or use -o - to stream to stdout. Required.
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
         /// File to encrypt or - for stdin.
@@ -99,7 +101,7 @@ enum Command {
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// Check one or more detached signatures on a file.
+    /// Check a detached signature on a file.
     #[command(after_help = "Example\n  actual-trash verify -s alice.pub -S note.sig note.txt")]
     Verify(VerifyArgs),
 }
@@ -147,12 +149,9 @@ struct VerifyArgs {
     /// Public key of a signer you trust. Repeat to accept more signers.
     #[arg(short, long, required = true, value_name = "FILE")]
     signer: Vec<PathBuf>,
-    /// Flat or indexed signature file. Repeat for additional signatures.
-    #[arg(short = 'S', long, required = true, value_name = "FILE")]
-    signature: Vec<PathBuf>,
-    /// Require signatures from N distinct keys. Defaults to the number of signature files.
-    #[arg(long, value_name = "N")]
-    threshold: Option<usize>,
+    /// Flat or indexed signature file.
+    #[arg(short = 'S', long, value_name = "FILE")]
+    signature: PathBuf,
     /// Start verifying at this byte offset (default 0).
     #[arg(long, value_name = "BYTES")]
     offset: Option<u64>,
@@ -167,9 +166,9 @@ struct VerifyArgs {
     output: Option<PathBuf>,
     /// Signed file or - for stdin.
     ///
-    /// Using --offset or --length requires a seekable file and seekable
-    /// signatures. Only indexed signatures count. Only the chunks containing
-    /// the requested bytes are verified.
+    /// Using --offset or --length requires a seekable file, a seekable
+    /// signature, and an indexed signature. Only the chunks containing the
+    /// requested bytes are verified.
     #[arg(default_value = "-")]
     input: PathBuf,
 }
@@ -297,34 +296,40 @@ impl Output {
 
 #[derive(Args)]
 struct Password {
-    /// Use the first line for all secret keys. Otherwise prompt for each key.
+    /// Read the passphrase from a file for all secret keys. Otherwise prompt for each key.
     ///
-    /// The first line may contain up to 64 KiB of UTF-8, excluding the line
-    /// ending, before normalization to Unicode 18.0.0 NFC.
+    /// The file may contain up to 4 KiB of raw UTF-8, excluding one optional
+    /// trailing LF or CRLF. Embedded newlines are preserved; no Unicode
+    /// normalization is performed.
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
 }
 
 impl Password {
     fn read_file(&self) -> Result<Option<Passphrase>> {
-        const LIMIT: usize = 64 * 1024;
         let Some(path) = &self.passphrase_file else {
             return Ok(None);
         };
-        let mut text = Zeroizing::new(String::new());
-        // Allow a full line plus CRLF without reading an unbounded line.
-        let input = open_input(path)?.take((LIMIT + 2) as u64);
-        BufReader::new(input).read_line(&mut text)?;
-        if text.ends_with('\n') {
-            text.pop();
+        let mut bytes = Zeroizing::new(Vec::new());
+        // Read up to MAX_PASSPHRASE_LEN + 2 (for trailing CRLF) plus 1 sentinel byte.
+        open_input(path)?
+            .take((MAX_PASSPHRASE_LEN + 3) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_PASSPHRASE_LEN + 2 {
+            return Err(format!("{path:?}: passphrase exceeds 4 KiB").into());
         }
-        if text.ends_with('\r') {
-            text.pop();
+        if bytes.ends_with(b"\r\n") {
+            let new_len = bytes.len() - 2;
+            bytes.truncate(new_len);
+        } else if bytes.ends_with(b"\n") {
+            bytes.pop();
         }
-        if text.len() > LIMIT {
-            return Err(format!("{path:?}: passphrase exceeds 64 KiB").into());
+        if bytes.len() > MAX_PASSPHRASE_LEN {
+            return Err(format!("{path:?}: passphrase exceeds 4 KiB").into());
         }
-        Ok(Some(Passphrase::new(&text)?))
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| format!("{path:?}: passphrase must be valid UTF-8"))?;
+        Ok(Some(Passphrase::new(text)?))
     }
 
     fn prompt(prompt: &str) -> Result<Passphrase> {
@@ -539,12 +544,7 @@ impl VerifyArgs {
     }
 
     fn run(self) -> Result<()> {
-        check_stdin(
-            self.signer
-                .iter()
-                .chain(&self.signature)
-                .chain([&self.input]),
-        )?;
+        check_stdin(self.signer.iter().chain([&self.signature, &self.input]))?;
         let output = self.output.map(|output| Output { output });
         if let Some(out) = &output {
             if is_stdio(&out.output) {
@@ -554,68 +554,36 @@ impl VerifyArgs {
             }
             out.check()?;
         }
-        let threshold = self.threshold.unwrap_or(self.signature.len());
-        if threshold == 0 {
-            return Err("--threshold must be at least 1".into());
-        }
-        for (kind, count) in [
-            ("signature files (-S)", self.signature.len()),
-            ("signer keys (-s)", self.signer.len()),
-        ] {
-            if threshold > count {
-                return Err(format!("need at least {threshold} {kind}, got {count}").into());
-            }
-        }
         let signers = read_public_keys(&self.signer)?;
-        if threshold > 1 {
-            let distinct = signers.iter().collect::<HashSet<_>>().len();
-            if threshold > distinct {
-                return Err(format!(
-                    "need {threshold} distinct signer keys, got {distinct} after removing duplicates"
-                )
-                .into());
-            }
-        }
         let range = self.offset.is_some() || self.length.is_some();
         let matched = if range {
-            let mut signatures = self
-                .signature
-                .iter()
-                .map(|path| open_input_file(path, true))
-                .collect::<Result<Vec<_>>>()?;
+            let signature = open_input_file(&self.signature, true)?;
             let body = open_input_file(&self.input, true)?;
             Self::verify_to(output, |out| {
                 actual_trash::verify_range(
                     &signers,
                     body,
-                    &mut signatures,
-                    threshold,
+                    signature,
                     self.offset.unwrap_or(0),
                     self.length,
                     out,
                 )
             })?
         } else {
-            let mut signatures = self
-                .signature
-                .iter()
-                .map(|path| open_input(path))
-                .collect::<Result<Vec<_>>>()?;
+            let signature = open_input(&self.signature)?;
             let body = open_input(&self.input)?;
             Self::verify_to(output, |out| {
-                actual_trash::verify_readers(&signers, body, &mut signatures, threshold, out)
+                actual_trash::verify_reader(&signers, body, signature, out)
             })?
         };
         if self.quiet {
             return Ok(());
         }
-        for pk in matched {
-            let path = key_path(&self.signer, &signers, pk);
-            if range {
-                diagnostic(format_args!("Verified requested range with {path:?}"));
-            } else {
-                diagnostic(format_args!("Verified signature with {path:?}"));
-            }
+        let path = key_path(&self.signer, &signers, matched);
+        if range {
+            diagnostic(format_args!("Verified requested range with {path:?}"));
+        } else {
+            diagnostic(format_args!("Verified signature with {path:?}"));
         }
         Ok(())
     }
@@ -737,9 +705,6 @@ fn run(command: Command) -> Result<()> {
             input,
         } => {
             check_stdin(signer.inputs().chain(&recipient).chain([&input]))?;
-            if is_stdio(&output) {
-                return Err("encrypt requires a filename for -o".into());
-            }
             let output = Output { output };
             output.check()?;
             let mut recipients = read_recipients(&recipient, to_self)?;
@@ -755,7 +720,7 @@ fn run(command: Command) -> Result<()> {
                 }
                 recipients.push(sk.public_key());
             }
-            output.write_file(|out| actual_trash::encrypt(&sk, &recipients, body, out))
+            output.write(|out| actual_trash::encrypt(&sk, &recipients, body, out))
         }
         Command::Decrypt(args) => args.run(),
         Command::Sign {

@@ -35,58 +35,57 @@ verifying the file as it arrives, or jump straight to the part he needs.
 ### Hiding the sender and recipients
 
 The header contains no public keys, key IDs or visible signature. Alice
-generates a fresh master secret for the file and uses ML-KEM-1024 to
+generates a fresh 64-byte master secret for the file and uses ML-KEM-1024 to
 establish a separate encryption key for each recipient. Each recipient
-adds 2,032 bytes to the header, enough for an encoded ML-KEM ciphertext,
+adds 2,104 bytes to the header, enough for an encoded ML-KEM ciphertext,
 a commitment and a copy of the master secret encrypted with AES-256-GCM.
 
 Even without key IDs, ML-KEM's compression leaves a statistical pattern
-in the ciphertext. [Kemeleon](DESIGN.md#52-message-keys-and-recipient-slots)
-uses fresh randomness to encode the 1,568-byte ciphertext in 1,920 bytes.
+in the ciphertext. [Kemeleon](DESIGN.md#52-message-keys-and-recipient-entries)
+uses fresh randomness to encode the 1,568-byte ciphertext in 1,960 bytes.
 The goal is for those bytes to be indistinguishable from random noise.
 Alice can also disguise the recipient count by mixing in dummy recipients,
-each represented by 2,032 random bytes.
+each represented by 2,104 random bytes.
 
 Without a key ID to look up, Bob's software may have to try his secret key
 against all 1,024 entries. It can try several in parallel. Once it recovers
-the master secret, it uses a commitment in the header to identify Alice's
-public key among the keys Bob trusts, then verifies her signature.
+the master secret, it decrypts the manifest to read Alice's public key hash,
+looks up Alice among the senders Bob trusts, checks the header commitment,
+and verifies her signature.
 
 ### Verifying a file as it arrives
 
-Alice's ML-DSA-87 signature appears near the beginning of the file, inside
-an encrypted manifest. The signature covers the message commitment, all
-recipient entries, the padded recipient count, the original and encrypted
-file sizes, and the root of a Merkle tree.
-The tree lets one signature authenticate up to 256 TiB of file contents
-in chunks of up to 1 MiB.
+Alice's initial ML-DSA-87 signature appears near the beginning of the file,
+inside an encrypted manifest. The signature covers the message commitment,
+all recipient entries, the padded recipient count, the first chunk's
+metadata, and the hash of the first chunk (up to 16 MiB).
 
-The [encrypted tree](DESIGN.md#53-fixed-depth-tree-and-padding) interleaves
-hashes with file data. Each hash arrives before the data it authenticates,
-so Bob can verify each encrypted chunk before decrypting it. To read a
-few bytes in the middle of a file, he can follow the tree from the signed
-root to the chunks containing those bytes. He can also check the entire
+For files larger than 16 MiB, the [signed chunks](DESIGN.md#53-signed-chunks-padding-and-trailer)
+format splits the rest of the file into chunks of up to 16 MiB, each
+preceded by a 4,656-byte encrypted header carrying its own ML-DSA-87
+signature, and ends with a 4,659-byte encrypted signed trailer that
+authenticates the total encrypted and plaintext lengths. Each chunk is
+encrypted with its own AES-256-CTR key derived from the master secret.
+
+Both Alice and Bob can stream from one pipe to another in a single pass
+without seeking. Bob verifies each 16 MiB chunk before decrypting and
+writing it. To read a few bytes in the middle of a seekable encrypted file,
+he checks the header and trailer once and jumps directly to the chunks
+containing those bytes in `O(1)` seeks. He can also verify the entire
 encrypted file without decrypting its contents.
-
-Alice can read from a pipe once, without knowing the file size in advance.
-The tree has a fixed depth of 28, so she knows where to write each chunk
-as it arrives. Separate AES-256-CTR streams for file data, tree nodes and
-padding let her write them out of order. She needs a seekable destination
-to go back and fill in the hashes and signature. Bob can decrypt from one
-pipe to another.
 
 ### Signing without encryption
 
 Alice can also use the same key to produce a separate signature file.
 These *detached signatures* use a distinct ML-DSA signing context. Anyone
-with the file and the signers' public keys can check several signatures
-in one pass and require a minimum number of distinct keys to match.
+with the file and a set of trusted signers' public keys can verify a
+detached signature in one pass.
 
 Alice signs the file length and Merkle root together with a fresh 32-byte
-public salt. A flat signature contains the salt and the ML-DSA-87 signature.
-Adding an index lets Bob check the file as it arrives or read a range.
-Anyone with the file and flat signature can rebuild the index without
-Alice's secret key.
+public salt. A 4,723-byte flat signature contains Alice's 64-byte public key
+hash, the salt and the ML-DSA-87 signature. Adding an index lets Bob check
+the file as it arrives or read a range. Anyone with the file and flat
+signature can rebuild the index without Alice's secret key.
 
 ## Limits of the design
 
@@ -94,7 +93,7 @@ Alice's secret key.
   a channel you trust that the entire file is his. It contains both his
   encryption key and his signature verification key. Actual Trash has no
   mechanism for distributing, expiring or revoking keys.
-- **Key compromise.** A single 32-byte seed determines both private keys.
+- **Key compromise.** A single 64-byte seed determines both private keys.
   Anyone who gets Alice's seed can sign as Alice and decrypt past messages
   sent to her. There is no forward secrecy.
 - **File size and recipient count.** Observers see the encrypted file size,
@@ -104,8 +103,9 @@ Alice's secret key.
   narrow down the real count. The CLI adds no dummy recipients or extra
   bytes at the end, so its recipients can determine the exact count.
 - **Traffic analysis.** The format can't hide who connects to whom.
-  Timing and responses to replayed messages can reveal which keys a
-  recipient holds or which senders they accept.
+  Recipient discovery stops at the first matching entry, so timing and
+  responses to replayed messages can reveal which keys a recipient holds,
+  their position in the header, or which senders they accept.
 - **Index disclosure.** The index reveals the exact file size and tree
   hashes. Anyone can check a candidate signing key or test guesses for
   individual chunks without the rest of the file. The salt and chunk
@@ -205,18 +205,13 @@ actual-trash verify -s alice.pub -S note.sig note.txt
 actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
 ```
 
-`sign` writes a 4,659-byte flat signature by default. Use `--indexed`
+`sign` writes a 4,723-byte flat signature by default. Use `--indexed`
 to append the file length, root and pairs of child hashes. The indexed
-signature takes 4,731 bytes plus 128 bytes for each chunk after the first.
-Chunks hold up to 1 MiB. For either encoding, `sign` can read from stdin
-and write to stdout.
+signature takes 4,795 bytes plus 128 bytes for each 1 MiB chunk after the
+first. For either encoding, `sign` can read from stdin and write to stdout.
 
-Repeat `-s` for acceptable signers and `-S` for signatures in either form. By
-default, every signature must verify under a distinct key. With
-`--threshold N`, at least N distinct keys must match. Repeated keys and
-multiple signatures from one key count once. A malformed signature or
-invalid index disqualifies only that signature. An I/O error fails the
-command.
+Repeat `-s` to accept a signature from any of several trusted signers.
+`-S` accepts a flat or indexed signature file.
 
 `verify -o FILE` saves a copy of the exact bytes it checked, even when
 reading from a pipe. It requires a new filename and makes the copy
@@ -230,27 +225,28 @@ actual-trash sign --indexed -i alice.key -o indexed.sig note.txt
 actual-trash verify -s alice.pub -S indexed.sig --offset 7 --length 3 -o name.txt note.txt
 ```
 
-Either range option requires a seekable file and seekable signatures.
-Only indexed signatures count toward the threshold. The offset defaults
-to zero and the length defaults to the rest of the file. The command checks
-the file and index sizes, then verifies the complete chunks containing
-the requested bytes and their paths to the signed root. It saves only
-the requested bytes. Omit both options to check the entire file and index.
+Either range option requires a seekable file, a seekable signature and an
+indexed signature. The offset defaults to zero and the length defaults to
+the rest of the file. The command checks the file and index sizes, then
+verifies the complete 1 MiB chunks containing the requested bytes and their
+paths to the signed root. It saves only the requested bytes. Omit both
+options to check the entire file and index.
 
 ### Use pipes and save output
 
 Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI creates
 the named file only on success and never overwrites an existing file.
 
-- `encrypt` accepts piped input and requires `-o FILE` because it needs
-  seekable output to finish the signature and tree.
+- `encrypt` accepts piped input and requires `-o FILE` or `-o -` so binary
+  ciphertext is not accidentally dumped to a terminal. Pipe-to-pipe
+  encryption streams in a single pass without seeking.
 - `decrypt` requires `-o FILE` or `-o -`, including for range reads.
   With `--check`, omit `-o`.
 - `verify` requires a filename to save a copy. Omit `-o` to check without
   saving.
 - `keygen`, `public-key` and `sign` write to stdout by default (`-o -`).
 
-When decrypting to stdout, the CLI writes each chunk after verifying it.
+When decrypting to stdout, the CLI writes each 16 MiB chunk after verifying it.
 A later check can still fail, even after the last byte of the original
 file reaches stdout. Discard the output if the command fails.
 
@@ -261,10 +257,11 @@ Run `actual-trash <command> --help` for the full options.
 ### Protect a secret key with a passphrase
 
 By default the CLI prompts for each key's passphrase. For unattended use,
-`--passphrase-file PATH` reads the first line and uses it for every secret
-key in that command. The first line may contain up to 64 KiB of UTF-8,
-excluding the line ending, before normalization. The CLI preserves case
-and spaces and normalizes passphrases to Unicode 18.0.0 NFC.
+`--passphrase-file PATH` reads the whole file as raw UTF-8 and uses it for
+every secret key in that command. The file may contain up to 4 KiB of
+UTF-8, excluding one optional trailing LF or CRLF. Embedded newlines and a
+lone trailing CR are preserved; leading UTF-8 BOMs are rejected, and no
+Unicode normalization is performed.
 
 `keygen` uses Argon2id to derive an encryption key from the passphrase,
 then encrypts the seed with AES-256-GCM. The settings below control how
@@ -273,14 +270,14 @@ file and reads them automatically when you unlock it.
 
 | Option | Default | Accepted range |
 |---|---:|---:|
-| `--memory-kib` | 65536 | 8192–2097152 |
-| `--iterations` | 3 | 1–16 |
+| `--memory-kib` | 65536 | 32768–524288 |
+| `--iterations` | 3 | 2–8 |
 | `--lanes` | 4 | 1–16 |
 
 `--memory-kib` sets the total memory across all lanes. The implementation
 processes one lane at a time. The CLI has to run Argon2id before it can
 check the key file's authenticity, so even a bogus key file can make it
-allocate up to 2 GiB and run 16 passes.
+allocate up to 512 MiB and run 8 passes.
 
 ## Using the Rust library
 
@@ -309,12 +306,11 @@ up to a power of two. Bob can tell there are at most four real recipients.
 
 ```rust
 use actual_trash::{SecretKey, encrypt_with_padding};
-use std::io::Cursor;
 
 fn main() -> Result<(), actual_trash::Error> {
     let alice = SecretKey::generate()?;
     let bob = SecretKey::generate()?;
-    let mut message = Cursor::new(Vec::new());
+    let mut message = Vec::new();
     encrypt_with_padding(
         &alice,
         &[bob.public_key()],
@@ -323,35 +319,28 @@ fn main() -> Result<(), actual_trash::Error> {
         b"Hello, Bob.".as_slice(),
         &mut message,
     )?;
-    assert!(message.get_ref().len().is_power_of_two());
+    assert!(message.len().is_power_of_two());
     Ok(())
 }
 ```
 
-Both functions read the input once and need a destination that supports
-seeking. Use a new file or a `Cursor<Vec<u8>>` and discard the output on
-error.
+Both functions read the input and write the output in a single pass
+without seeking. Discard any partial output on error.
 
 ### Check or decrypt an encrypted message
 
 Supply your secret keys and the public keys of senders you trust.
 
-- **Save the whole file** with `decrypt`. It verifies each chunk before
-  writing it. Check the result even if you received all the file data.
-  Corrupt padding or extra bytes can still cause an error.
+- **Save the whole file** with `decrypt`. It verifies each 16 MiB chunk
+  before writing it. Check the result even if you received all the file
+  data. Corrupt padding, a corrupt trailer or extra bytes can still cause
+  an error.
 - **Check the whole message** with `authenticate`. It returns the matching
   sender and recipient public keys and the original file size without
   decrypting the file contents.
 - **Read part of a file** with `decrypt_reader`. Seek to offsets in the
-  original file. The reader verifies the chunks you read and skips the
-  padding, even if you read to the end.
-
-`decrypt` and `authenticate` expect the input to end after one message.
-If several messages share a stream and you know the exact size of the next
-encrypted message, pass that byte count to `decrypt_frame` or
-`authenticate_frame`. Both check the size against the length the sender
-signed and never read past it. On error, some of the message may remain
-unread.
+  original file in `O(1)` seeks. The reader verifies the chunks you read
+  and skips the padding, even if you read to the end.
 
 ### Check signatures on an unencrypted file
 
@@ -362,17 +351,15 @@ conversion verifies the signature. Building an index needs dedicated
 seekable scratch storage, such as a temporary file opened for reading and
 writing.
 
-- `verify` returns the first acceptable key that verifies a signature of
-  either form. `verify_many` checks several signatures in one file pass
-  and enforces a threshold of distinct keys.
-- `verify_readers` accepts separate signature readers. Like
-  `verify_many_with_staging`, it copies file bytes while checking them.
-  Keep this copy private until success or pass `std::io::sink()`.
-- `verify_stream` writes each authenticated chunk as it arrives.
+- `verify` returns the first acceptable key that verifies a flat or
+  indexed signature.
+- `verify_reader` reads the signature from a reader and copies the checked
+  file bytes to a staging writer in one pass. Keep this copy private until
+  success or pass `std::io::sink()`.
+- `verify_stream` writes each authenticated 1 MiB chunk as it arrives.
   `verify_range` reads seekable inputs and writes only the requested range.
-  Both count only indexed signatures. Each matching key must have one
-  signature covering every byte returned. A later error can follow
-  authenticated output, so check the result even after the last byte.
+  Both require an indexed signature. A later error can follow authenticated
+  output, so check the result even after the last byte.
 
 ## Tests and benchmarks
 
@@ -470,17 +457,17 @@ about 128 MiB of temporary space.
 
 - **File size.** The suite measures key unlocking, signing and verification
   in both encodings, encryption, decryption and authentication. Files range
-  from 1 KiB to 64 MiB. To show the cost of starting another chunk or
-  batch, it tests encryption, decryption and authentication one byte
-  below, at and one byte above 1, 2, 4 and 8 MiB.
+  from 1 KiB to 64 MiB. To show the cost of starting another chunk, it
+  tests encryption, decryption and authentication one byte below, at and
+  one byte above 16 and 32 MiB, plus 1 MiB for detached signatures.
 - **Recipient count.** Encrypting the same 1 KiB file for up to 1,024
   recipients isolates the cost of adding recipients. To measure the cost
   of finding a match, the suite checks empty messages with one real
   recipient and 1,023 dummies in memory. It tries a key that matches the
   first, 512th or last entry, or none of them.
 - **Random access.** Each test reads 4 KiB at a time from a 64 MiB file.
-  One moves to a different chunk on every read. The other stays in the
-  chunk the reader has already verified and cached. Both use a warm OS
+  One moves to a different 16 MiB chunk on every read. The other stays in
+  the chunk the reader has already verified and cached. Both use a warm OS
   file cache.
 - **Cryptographic operations.** The suite times ML-KEM and Kemeleon
   separately. The `encap+encode` and `decode+decap` rows measure the two
@@ -491,7 +478,7 @@ about 128 MiB of temporary space.
 
 The benchmarks compare one and four Rayon workers. The library uses
 Rayon to hash files for detached signatures, prepare and search recipient
-entries, and process chunks of file data in parallel.
+entries, and process 16 MiB chunks in parallel on multi-chunk messages.
 
 When encrypting for many recipients, the calling thread hashes and writes
 up to 128 entries while Rayon prepares the next batch. When looking for a
@@ -499,17 +486,20 @@ matching key, the reader tries one entry first. If it misses, it reads
 ahead by up to 8, then 32, then 128 entries. It can hash the entries while
 Rayon checks them. A pipe only needs to supply one complete entry at a time.
 
-Encryption, decryption and authentication buffer up to 1 MiB of file data
-per worker, capped at 8 MiB per operation, plus tree metadata. Encryption
-checks for another byte of input before allocating each additional buffer.
-Decryption and authentication process the complete chunks available on
-each read without waiting for a full batch.
+Encryption, decryption and authentication use a bounded ordered pipeline
+with up to four Rayon workers and up to `workers + 1` chunk buffers (at
+most five 16 MiB chunks, or 80 MiB) so I/O overlaps with chunk
+processing, plus a 64 KiB padding buffer. Single-chunk messages (up to
+16 MiB) and single-worker runs allocate only one buffer, growing
+incrementally from 64 KiB for smaller files. Additional buffers are
+allocated only as more chunks arrive. `DecryptReader` caches one verified
+chunk of up to 16 MiB.
 
-Detached signing and whole-file verification also buffer up to 8 MiB of
-file data. When building an index, the CLI stages 128 bytes per chunk
-after the first. It keeps up to 128 KiB of these records in memory and
-moves them to a temporary file if the index needs more. Incremental and
-range verification buffer one chunk at a time.
+Detached signing and whole-file verification buffer up to 8 MiB of file
+data across 1 MiB leaves. When building an index, the CLI stages 128 bytes
+per leaf after the first. It keeps up to 128 KiB of these records in
+memory and moves them to a temporary file if the index needs more.
+Incremental and range verification buffer one 1 MiB leaf at a time.
 
 ## License and contributions
 
@@ -564,21 +554,4 @@ verified copy. `mtree` reports missing, extra and changed files.
 ```sh
 actual-trash verify -s alice.pub -S dist.mtree.sig -o verified.mtree dist.mtree &&
     mtree -p dist -f verified.mtree
-```
-
-### Require two signatures on a release
-
-Alice and Bob each sign the same archive bytes on their own machines.
-Repacking the directory can change those bytes.
-
-```sh
-actual-trash sign -i alice.key -o alice.sig release.tar
-actual-trash sign -i bob.key -o bob.sig release.tar
-```
-
-Publish a local copy only after both signatures verify under distinct keys.
-
-```sh
-actual-trash verify -s alice.pub -s bob.pub -S alice.sig -S bob.sig \
-    --threshold 2 -o verified.tar release.tar
 ```

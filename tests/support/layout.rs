@@ -1,56 +1,65 @@
 // Model the wire format from DESIGN.md independently of the library.
+pub const CHUNK: usize = 1 << 24;
 pub const SEGMENT: usize = 1 << 20;
 pub const NODE: usize = 128;
 
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 4725;
-pub const ENTRY: usize = 2032;
-const DEPTH: usize = 28;
-pub const PATH_BYTES: usize = DEPTH * NODE;
+pub const PREFIX: usize = 4850;
+pub const ENTRY: usize = 2104;
+pub const CHUNK_HEADER: usize = 4656;
+pub const TRAILER: usize = 4659;
 
 pub fn header_len(slots: usize) -> usize {
     PREFIX + slots * ENTRY
 }
 
-// The first leaf needs a full path. Each subsequent leaf adds only the
-// internal nodes first visited on the way to that leaf.
-pub fn ciphertext_leaves(
+pub fn trailer_len(payload: usize) -> usize {
+    if payload > CHUNK { TRAILER } else { 0 }
+}
+
+// Chunk 0 immediately follows the header; chunks i >= 1 are each preceded by a
+// 4656-byte chunk header.
+pub fn ciphertext_chunks(
     slots: usize,
     payload: usize,
 ) -> impl Iterator<Item = std::ops::Range<usize>> {
-    let mut offset = header_len(slots);
+    let header = header_len(slots);
     (0..payload)
-        .step_by(SEGMENT)
+        .step_by(CHUNK)
         .enumerate()
         .map(move |(i, start)| {
-            let nodes = if i == 0 {
-                DEPTH
+            let first = if i == 0 {
+                header
             } else {
-                i.trailing_zeros() as usize
+                header + CHUNK + (i - 1) * (CHUNK_HEADER + CHUNK) + CHUNK_HEADER
             };
-            let first = offset + nodes * NODE;
-            offset = first + SEGMENT.min(payload - start);
-            first..offset
+            let end = first + CHUNK.min(payload - start);
+            first..end
         })
 }
 
-pub fn message_len(slots: usize, payload: usize) -> usize {
-    ciphertext_leaves(slots, payload)
+pub fn body_end(slots: usize, payload: usize) -> usize {
+    ciphertext_chunks(slots, payload)
         .last()
-        .map_or(header_len(slots), |leaf| leaf.end)
+        .map_or(header_len(slots), |chunk| chunk.end)
 }
 
-// A failure immediately after a leaf still permits that entire leaf to be written.
+pub fn message_len(slots: usize, payload: usize) -> usize {
+    body_end(slots, payload) + trailer_len(payload)
+}
+
+// A failure immediately after a chunk still permits that entire chunk to be written.
 pub fn verified_prefix(body: &[u8], slots: usize, at: usize) -> &[u8] {
-    let bytes: usize = ciphertext_leaves(slots, body.len())
-        .take_while(|leaf| leaf.end <= at)
-        .map(|leaf| leaf.len())
+    let bytes: usize = ciphertext_chunks(slots, body.len())
+        .take_while(|chunk| chunk.end <= at)
+        .map(|chunk| chunk.len())
         .sum();
     &body[..bytes]
 }
 
+pub const PKH: usize = 64;
 pub const SALT: usize = 32;
-pub const FLAT: usize = 4659;
+pub const FLAT: usize = 4723;
 pub const INDEX_ROOT: usize = FLAT + 8;
 pub const OUTBOARD: usize = INDEX_ROOT + 64;
 

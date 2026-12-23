@@ -1,6 +1,6 @@
 use super::*;
 use actual_trash::{
-    MAX_MESSAGE_LEN, index_signature, strip_index, verify_range, verify_readers, verify_stream,
+    MAX_MESSAGE_LEN, index_signature, strip_index, verify_range, verify_reader, verify_stream,
 };
 use io::ErrorKind::{Other, UnexpectedEof};
 
@@ -16,7 +16,7 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
         let scratch = || Cursor::new(Vec::new());
         assert_io_error(keys[0].sign_indexed(input(), scratch(), io::sink()));
         let mut out = Vec::new();
-        assert_io_error(verify_stream(&public, input(), &mut [sig], 1, &mut out));
+        assert_io_error(verify_stream(&public, input(), sig, &mut out));
         let released = if at == file.len() {
             at
         } else {
@@ -24,7 +24,7 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
         };
         assert!(out == file[..released]);
         let reader = FailReadAfter::new(sig, field);
-        assert_io_error(verify_stream(&public, file, &mut [reader], 1, io::sink()));
+        assert_io_error(verify_stream(&public, file, reader, io::sink()));
         if field < sig.len() {
             let mut output = Fail::new(scratch(), Fault::Write(field));
             assert_io_error(keys[0].sign_indexed(file, scratch(), &mut output));
@@ -35,8 +35,7 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
             assert_io_error(verify_range(
                 &public,
                 Cursor::new(file),
-                &mut [Cursor::new(sig)],
-                1,
+                Cursor::new(sig),
                 0,
                 None,
                 &mut output,
@@ -46,7 +45,8 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
     };
     for (at, field) in [
         (0, 0),
-        (1, SALT),
+        (1, PKH),
+        (1, PKH + SALT),
         (SEGMENT - 1, FLAT),
         (SEGMENT, INDEX_ROOT),
         (SEGMENT + 1, OUTBOARD),
@@ -76,18 +76,11 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
     }
     let output = || Fail::new(io::sink(), Fault::Flush);
     assert_io_error(keys[0].sign_indexed(file, scratch(), output()));
-    assert_io_error(verify_stream(
-        &public,
-        file,
-        &mut [sig.as_slice()],
-        1,
-        output(),
-    ));
+    assert_io_error(verify_stream(&public, file, sig.as_slice(), output()));
     assert_io_error(verify_range(
         &public,
         Cursor::new(file),
-        &mut [Cursor::new(&sig)],
-        1,
+        Cursor::new(&sig),
         0,
         None,
         output(),
@@ -97,8 +90,7 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
         assert_io_error(verify_range(
             &public,
             Fail::new(Cursor::new(file), Fault::Seek(skip)),
-            &mut [Cursor::new(&sig)],
-            1,
+            Cursor::new(&sig),
             SEGMENT as u64,
             None,
             io::sink(),
@@ -106,8 +98,7 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
         assert_io_error(verify_range(
             &public,
             Cursor::new(file),
-            &mut [Fail::new(Cursor::new(&sig), Fault::Seek(skip))],
-            1,
+            Fail::new(Cursor::new(&sig), Fault::Seek(skip)),
             SEGMENT as u64,
             None,
             io::sink(),
@@ -131,10 +122,7 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
         let mut out = Vec::new();
         assert_io_kind(index_signature(flat, input(), scratch(), &mut out), kind);
         assert!(out.is_empty());
-        assert_io_kind(
-            verify_many_with_staging(&public, input(), &[sig], 1, &mut out),
-            kind,
-        );
+        assert_io_kind(verify_reader(&public, input(), sig, &mut out), kind);
         // With one worker a complete segment is staged before the next read.
         assert!(out == file[..at / SEGMENT * SEGMENT]);
 
@@ -149,10 +137,7 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
             assert_eq!(&strip_index(reader()).unwrap(), flat);
         }
         out.clear();
-        assert_io_kind(
-            verify_readers(&public, file, &mut [reader()], 1, &mut out),
-            kind,
-        );
+        assert_io_kind(verify_reader(&public, file, reader(), &mut out), kind);
         // The first leaf needs the root and left pair. The right pair
         // is needed at leaf three. The EOF probe follows the entire file.
         let staged = if field == sig.len() {
@@ -171,13 +156,7 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
         }
         if at < file.len() {
             let mut output = Fail::new(scratch(), Fault::Write(at));
-            assert_io_error(verify_many_with_staging(
-                &public,
-                file,
-                &[sig],
-                1,
-                &mut output,
-            ));
+            assert_io_error(verify_reader(&public, file, sig, &mut output));
             assert!(output.inner.get_ref() == &file[..at]);
         }
     };
@@ -188,7 +167,8 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
         .install(|| {
             for (at, field) in [
                 (0, 0),
-                (1, SALT),
+                (1, PKH),
+                (1, PKH + SALT),
                 (SEGMENT - 1, FLAT - 1),
                 (SEGMENT, FLAT),
                 (SEGMENT + 1, INDEX_ROOT),
@@ -242,13 +222,7 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
     assert_io_error(index_signature(flat, file, scratch(), &mut output));
     assert_eq!(output.inner, sig);
     output.inner.clear();
-    assert_io_error(verify_many_with_staging(
-        &public,
-        file,
-        &[sig],
-        1,
-        &mut output,
-    ));
+    assert_io_error(verify_reader(&public, file, sig.as_slice(), &mut output));
     assert!(output.inner == file);
 }
 
@@ -256,8 +230,8 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
 fn message_size_limits_do_not_require_large_outputs() {
     let (keys, public) = keys();
     for total in (MAX_MESSAGE_LEN - 32..=MAX_MESSAGE_LEN + 32).chain([u64::MAX]) {
-        // Allow the commitment and one slot, then fail the first padding write.
-        let output = Fail::new(Cursor::new(Vec::new()), Fault::Write(COMMITMENT + ENTRY));
+        // Allow the header to be written, then fail the first padding write.
+        let output = Fail::new(Vec::new(), Fault::Write(header_len(1)));
         let result = encrypt_with_padding(&keys[0], &public, 1, |_| total, io::empty(), output);
         if total <= MAX_MESSAGE_LEN {
             assert_io_error(result);
@@ -265,11 +239,4 @@ fn message_size_limits_do_not_require_large_outputs() {
             assert!(matches!(result, Err(Error::InvalidLength)));
         }
     }
-
-    let mut output = Cursor::new([0u8; 1]);
-    output.set_position(u64::MAX - (header_len(1) - 1) as u64);
-    assert!(matches!(
-        encrypt(&keys[0], &public, io::empty(), output),
-        Err(Error::InvalidLength)
-    ));
 }

@@ -13,17 +13,16 @@ pub const SIGNATURES: [Vector; 7] = [
     Vector(include_str!("../vectors/sign-4194305.txt")),
 ];
 
-pub const ENCRYPTION: [Vector; 10] = [
+pub const ENCRYPTION: [Vector; 9] = [
     Vector(include_str!("../vectors/encrypt-0.txt")),
     Vector(include_str!("../vectors/encrypt-0-padded.txt")),
     Vector(include_str!("../vectors/encrypt-1.txt")),
     Vector(include_str!("../vectors/encrypt-17.txt")),
-    Vector(include_str!("../vectors/encrypt-1048575.txt")),
-    Vector(include_str!("../vectors/encrypt-1048576.txt")),
-    Vector(include_str!("../vectors/encrypt-1048577.txt")),
-    Vector(include_str!("../vectors/encrypt-2097152.txt")),
-    Vector(include_str!("../vectors/encrypt-4194304.txt")),
-    Vector(include_str!("../vectors/encrypt-4194305.txt")),
+    Vector(include_str!("../vectors/encrypt-16777215.txt")),
+    Vector(include_str!("../vectors/encrypt-16777216.txt")),
+    Vector(include_str!("../vectors/encrypt-16777217.txt")),
+    Vector(include_str!("../vectors/encrypt-33554432.txt")),
+    Vector(include_str!("../vectors/encrypt-33554433.txt")),
 ];
 
 pub struct Vector(&'static str);
@@ -56,11 +55,11 @@ impl Vector {
     }
 
     pub fn message_len(&self) -> u64 {
-        u64::from_be_bytes(self.bytes_at("metadata", 0))
+        self.u64("total_length")
     }
 
     pub fn padded_recipient_count(&self) -> usize {
-        usize::from(u16::from_be_bytes(self.bytes_at("metadata", 16)))
+        usize::from(u16::from_be_bytes(self.bytes_at("metadata_0", 64)))
     }
 
     pub fn recipient_indices(&self) -> impl Iterator<Item = usize> {
@@ -74,6 +73,16 @@ impl Vector {
         ctx: &[u8],
         message: &[u8],
     ) -> [u8; crate::signature::ML_DSA_SIGNATURE_SIZE] {
+        self.sign_with_rnd(key, ctx, message, "rnd")
+    }
+
+    pub fn sign_with_rnd(
+        &self,
+        key: &crate::SecretKey,
+        ctx: &[u8],
+        message: &[u8],
+        rnd_field: &str,
+    ) -> [u8; crate::signature::ML_DSA_SIGNATURE_SIZE] {
         use verified_garbage::hashes::sha3::Shake256;
         let mut tr = [0; 64];
         Shake256::digest(key.sk().verifying_key().as_bytes(), &mut tr);
@@ -84,7 +93,7 @@ impl Vector {
         h.update(message);
         let mut mu = [0; 64];
         h.finalize(&mut mu);
-        key.sk().sign_mu(&mu, &self.bytes("rnd")).unwrap()
+        key.sk().sign_mu(&mu, &self.bytes(rnd_field)).unwrap()
     }
 
     pub fn file(&self) -> Vec<u8> {
@@ -102,10 +111,29 @@ fn message_primitive_vectors() {
         let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
         let signature = v.sign(
             &sender,
-            b"actual-trash-v1 signcryption",
-            &v.bytes::<64>("d"),
+            b"actual-trash-v1 sig:header",
+            &v.bytes::<64>("d_0"),
         );
-        assert_eq!(signature, v.bytes("signature"));
+        assert_eq!(signature, v.bytes("signature_0"));
+        let chunks = v.u64("chunks");
+        if chunks > 1 {
+            for i in 1..chunks {
+                let sig = v.sign_with_rnd(
+                    &sender,
+                    b"actual-trash-v1 sig:chunk",
+                    &v.bytes::<64>(&format!("chunk_d_{i}")),
+                    &format!("chunk_rnd_{i}"),
+                );
+                assert_eq!(sig, v.bytes(&format!("chunk_sig_{i}")));
+            }
+            let sig = v.sign_with_rnd(
+                &sender,
+                b"actual-trash-v1 sig:trailer",
+                &v.bytes::<64>("trailer_d"),
+                "trailer_rnd",
+            );
+            assert_eq!(sig, v.bytes("trailer_sig"));
+        }
         for i in v.recipient_indices() {
             let receiver =
                 crate::SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();

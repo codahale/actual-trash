@@ -3,8 +3,8 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, PublicKey, SecretKey, authenticate, authenticate_frame, decrypt, decrypt_frame,
-    decrypt_reader, encrypt, encrypt_with_padding, verify, verify_many, verify_many_with_staging,
+    Error, PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt,
+    encrypt_with_padding, verify, verify_reader,
 };
 use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
 use verified_garbage::hashes::sha3::Shake256;
@@ -24,13 +24,22 @@ use scheduled::Scheduled;
 #[path = "support/short_cases.rs"]
 mod short_cases;
 use short_cases::short_cases;
-#[path = "support/signers.rs"]
-mod signers;
-use signers::expected_signers;
 
 fn lengths() -> impl ValueGenerator<Output = usize> {
     let boundary = one_value_of([1, 1, 2, 4, 8]).and_then_gen(|n| {
         let len = n * SEGMENT;
+        len - 1..=len + 1
+    });
+    one_of((
+        0..65536,
+        one_value_of([0, 1, 15, 16, 17, 31, 32, 33, 65536]),
+        boundary,
+    ))
+}
+
+fn chunk_lengths() -> impl ValueGenerator<Output = usize> {
+    let boundary = one_value_of([1, 1, 2]).and_then_gen(|n| {
+        let len = n * CHUNK;
         len - 1..=len + 1
     });
     one_of((
@@ -97,7 +106,7 @@ fn assert_io_error<T>(result: Result<T, Error>) {
 }
 
 fn keys() -> ([SecretKey; 1], [PublicKey; 1]) {
-    let key = SecretKey::from_seed(&[1; 32]).unwrap();
+    let key = SecretKey::from_seed(&[1; 64]).unwrap();
     let public = key.public_key();
     ([key], [public])
 }
@@ -125,8 +134,7 @@ fn check_encryption(
     output: &[usize],
 ) {
     let (keys, public) = keys();
-    let mut msg = Cursor::new(vec![0; offset]);
-    msg.set_position(offset as u64);
+    let mut msg = vec![0; offset];
     encrypt(
         &keys[0],
         &public,
@@ -134,7 +142,7 @@ fn check_encryption(
         Scheduled::new(&mut msg, write),
     )
     .unwrap();
-    let mut input = msg;
+    let mut input = Cursor::new(msg);
     input.set_position(offset as u64);
     let mut out = Vec::new();
     let matched = decrypt(
@@ -152,46 +160,43 @@ fn check_encryption(
 
 fn check_corruption(body: &[u8], offset: usize, bit: usize) {
     let (keys, public) = keys();
-    let mut msg = Cursor::new(vec![0; offset]);
-    msg.set_position(offset as u64);
+    let mut msg = vec![0; offset];
     encrypt(&keys[0], &public, body, &mut msg).unwrap();
-    let mut input = msg;
-    input.set_position(offset as u64);
 
-    let msg = &mut input.get_mut()[offset..];
-    let i = (bit / 8) % msg.len();
-    msg[i] ^= 1 << (bit % 8);
+    let frame = &mut msg[offset..];
+    let i = (bit / 8) % frame.len();
+    frame[i] ^= 1 << (bit % 8);
 
     let mut out = Vec::new();
-    let result = decrypt(&keys, &public, input, &mut out);
+    let result = decrypt(&keys, &public, &msg[offset..], &mut out);
     assert!(matches!(result, Err(Error::InvalidMessage)));
     assert!(out == verified_prefix(body, 1, i), "changed byte {i}");
 }
 
 #[test]
-fn reader_recovers_after_a_partial_segment_read() {
+fn reader_recovers_after_a_partial_chunk_read() {
     let (keys, public) = keys();
-    let body = payload(42, SEGMENT + 17);
+    let body = payload(42, CHUNK + 17);
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
+    encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
 
     for rewind in [false, true] {
         let (input, arm) = FailReadAfter::controlled(&msg);
         let input = Scheduled::new(input, &[0, 307, 4096]);
         let (_, mut reader) = decrypt_reader(&keys, &public, input).unwrap();
-        assert!(reader.fill_buf().unwrap() == &body[..SEGMENT]);
-        reader.consume(SEGMENT);
-        arm(PATH_BYTES + 7);
+        assert!(reader.fill_buf().unwrap() == &body[..CHUNK]);
+        reader.consume(CHUNK);
+        arm(CHUNK_HEADER + 7);
         assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
-        assert_eq!(reader.stream_position().unwrap(), SEGMENT as u64);
+        assert_eq!(reader.stream_position().unwrap(), CHUNK as u64);
 
-        // Retry in place or revisit the segment whose cache was partially overwritten.
+        // Retry in place or revisit the chunk whose cache was partially overwritten.
         if rewind {
             reader.rewind().unwrap();
         }
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
-        let start = if rewind { 0 } else { SEGMENT };
+        let start = if rewind { 0 } else { CHUNK };
         assert!(out == body[start..]);
         assert_eq!(reader.stream_position().unwrap(), body.len() as u64);
     }
@@ -201,51 +206,30 @@ fn reader_recovers_after_a_partial_segment_read() {
 fn verification_propagates_staging_failures() {
     let (keys, public) = keys();
     let body = b"payload".as_slice();
-    let signatures = [keys[0].sign(body).unwrap()];
-    assert_io_error(verify_many_with_staging(
+    let signature = keys[0].sign(body).unwrap();
+    assert_io_error(verify_reader(
         &public,
         body,
-        &signatures,
-        1,
+        signature.as_slice(),
         Fail::new(Cursor::new(Vec::new()), Fault::Write(3)),
     ));
-}
-
-#[test]
-fn encryption_propagates_every_output_seek_failure() {
-    // Count seeks through tree backfilling, manifest placement and final restoration.
-    let (keys, public) = keys();
-    let body = b"payload".as_slice();
-    let mut baseline = Fail::<Cursor<Vec<u8>>>::default();
-    encrypt(&keys[0], &public, body, &mut baseline).unwrap();
-    assert!(baseline.seeks > 0);
-    for call in 0..baseline.seeks {
-        let output = Fail::new(Cursor::new(Vec::new()), Fault::Seek(call));
-        assert_io_error(encrypt(&keys[0], &public, body, output));
-    }
 }
 
 #[test]
 fn output_operations_propagate_flush_failures() {
     let (keys, public) = keys();
     let body = b"payload".as_slice();
-    let signatures = [keys[0].sign(body).unwrap()];
-    let fail = || Fail::new(Cursor::new(Vec::new()), Fault::Flush);
-    assert_io_error(verify_many_with_staging(
-        &public,
-        body,
-        &signatures,
-        1,
-        fail(),
-    ));
+    let signature = keys[0].sign(body).unwrap();
+    let fail = || Fail::new(Vec::new(), Fault::Flush);
+    assert_io_error(verify_reader(&public, body, signature.as_slice(), fail()));
     assert_io_error(encrypt(&keys[0], &public, body, fail()));
     let mut msg = Vec::new();
-    encrypt(&keys[0], &public, body, Cursor::new(&mut msg)).unwrap();
-    assert_io_error(decrypt(&keys, &public, Cursor::new(msg), fail()));
+    encrypt(&keys[0], &public, body, &mut msg).unwrap();
+    assert_io_error(decrypt(&keys, &public, msg.as_slice(), fail()));
 }
 
 #[test]
-fn multibatch_messages_and_signatures_work_across_worker_counts() {
+fn multichunk_messages_and_signatures_work_across_worker_counts() {
     let pool = |n| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -255,27 +239,28 @@ fn multibatch_messages_and_signatures_work_across_worker_counts() {
     let one = pool(1);
     let four = pool(4);
     let (keys, public) = keys();
-    let body = payload(42, 9 * SEGMENT + 17);
+    let enc_body = payload(42, 2 * CHUNK + 17);
+    let sig_body = &enc_body[..9 * SEGMENT + 17];
     for (writer, reader) in [(&one, &four), (&four, &one)] {
         let mut msg = Vec::new();
         let sig = writer.install(|| {
-            encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
-            keys[0].sign(&body[..]).unwrap()
+            encrypt(&keys[0], &public, &enc_body[..], &mut msg).unwrap();
+            keys[0].sign(sig_body).unwrap()
         });
         reader.install(|| {
-            verify(&public, &body[..], &sig).unwrap();
+            verify(&public, sig_body, &sig).unwrap();
             let mut out = Vec::new();
-            decrypt(&keys, &public, Cursor::new(&msg), &mut out).unwrap();
-            assert!(out == body);
+            decrypt(&keys, &public, msg.as_slice(), &mut out).unwrap();
+            assert!(out == enc_body);
         });
     }
 }
 
 #[test]
-fn streaming_round_trips_survive_different_batch_and_io_boundaries() {
-    let body = payload(17, 6 * SEGMENT + 1);
+fn streaming_round_trips_survive_different_chunk_and_io_boundaries() {
+    let body = payload(17, 2 * CHUNK + 1);
     let small = &[0, 307, 17];
-    let large = &[SEGMENT - 1, 0, SEGMENT + 1];
+    let large = &[CHUNK - 1, 0, CHUNK + 1];
     for workers in [1, 3, 4] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
@@ -289,26 +274,26 @@ fn streaming_round_trips_survive_different_batch_and_io_boundaries() {
 }
 
 #[test]
-fn encryption_preserves_probe_bytes_and_read_errors() {
+fn encryption_preserves_lookahead_bytes_and_read_errors() {
     let (keys, public) = keys();
-    let body = payload(42, 4 * SEGMENT + 1);
+    let body = payload(42, 2 * CHUNK + 1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap();
     pool.install(|| {
-        for boundary in [SEGMENT, 2 * SEGMENT, 4 * SEGMENT] {
+        for boundary in [CHUNK, 2 * CHUNK] {
             for n in [boundary, boundary + 1] {
                 let bytes = &body[..n];
                 let input = FailReadAfter::new(bytes, n);
-                assert_io_error(encrypt(&keys[0], &public, input, Cursor::new(Vec::new())));
+                assert_io_error(encrypt(&keys[0], &public, input, io::sink()));
 
-                // Interrupt the probe or the following read, then resume.
-                let steps = [SEGMENT, 0, 1, 0, SEGMENT - 1];
-                let mut frame = Cursor::new(Vec::new());
+                // Interrupt the lookahead byte or the following read, then resume.
+                let steps = [CHUNK, 0, 1, 0, CHUNK - 1];
+                let mut frame = Vec::new();
                 encrypt(&keys[0], &public, Scheduled::new(bytes, &steps), &mut frame).unwrap();
                 let mut out = Vec::new();
-                decrypt(&keys, &public, frame.get_ref().as_slice(), &mut out).unwrap();
+                decrypt(&keys, &public, frame.as_slice(), &mut out).unwrap();
                 assert!(out == bytes);
             }
         }
@@ -316,11 +301,14 @@ fn encryption_preserves_probe_bytes_and_read_errors() {
 }
 
 #[test]
-fn block_and_segment_boundaries() {
+fn block_and_chunk_boundaries() {
     let steps = &[0, 307];
     for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
         let body = payload(2, len);
         check_signature(&body, steps, steps);
+    }
+    for len in [0, 1, 15, 16, 17, CHUNK - 1, CHUNK, CHUNK + 1] {
+        let body = payload(2, len);
         for offset in [0, 17] {
             check_encryption(&body, offset, steps, steps, steps, steps);
         }
@@ -350,7 +338,7 @@ mod signatures;
 
 #[test]
 fn public_key_encoding_is_canonical() {
-    let inputs = (produce::<[u8; 32]>(), produce::<usize>(), produce::<u8>());
+    let inputs = (produce::<[u8; 64]>(), produce::<usize>(), produce::<u8>());
     property!(inputs).for_each(|(seed, position, replacement)| {
         let key = SecretKey::from_seed(&seed).unwrap().public_key();
         let mut encoded = key.encode().into_bytes();
@@ -376,11 +364,11 @@ fn first_acceptable_signer() {
         produce::<usize>(),
     );
     property!(inputs).for_each(|(others, first, second)| {
-        let key = SecretKey::from_seed(&[0; 32]).unwrap();
+        let key = SecretKey::from_seed(&[0; 64]).unwrap();
         let sig = key.sign(io::empty()).unwrap();
         let mut signers: Vec<_> = others
             .into_iter()
-            .map(|id| SecretKey::from_seed(&[id; 32]).unwrap().public_key())
+            .map(|id| SecretKey::from_seed(&[id; 64]).unwrap().public_key())
             .collect();
         assert!(matches!(
             verify(&[], io::empty(), &sig),
@@ -397,35 +385,6 @@ fn first_acceptable_signer() {
         signers.insert(j, key.public_key());
         let matched = verify(&signers, io::empty(), &sig).unwrap();
         assert!(std::ptr::eq(matched, &signers[i.min(j)]));
-    });
-}
-
-#[test]
-fn signature_thresholds_match_distinct_signer_ids() {
-    let inputs = (
-        produce_with::<Vec<usize>>().len(1..=6).values(0..3),
-        produce_with::<Vec<usize>>().len(0..=8).values(0..3),
-    );
-    property!(inputs).for_each(|(signer_ids, signature_ids)| {
-        let file = b"release".as_slice();
-        let keys = [1, 2, 3].map(|id| SecretKey::from_seed(&[id; 32]).unwrap());
-        let signed = keys.each_ref().map(|key| key.sign(file).unwrap());
-        let signers: Vec<_> = signer_ids.iter().map(|&i| keys[i].public_key()).collect();
-        let signatures: Vec<_> = signature_ids.iter().map(|&i| &signed[i]).collect();
-
-        let expected = expected_signers(&signer_ids, &signature_ids);
-        for threshold in 0..=expected.len() + 1 {
-            let result = verify_many(&signers, file, &signatures, threshold);
-            if threshold == 0 || threshold > expected.len() {
-                assert!(matches!(result, Err(Error::InvalidSignature)));
-            } else {
-                let matched = result.unwrap();
-                assert_eq!(matched.len(), expected.len());
-                for (key, &i) in matched.iter().zip(&expected) {
-                    assert!(std::ptr::eq(*key, &signers[i]));
-                }
-            }
-        }
     });
 }
 
@@ -483,30 +442,30 @@ fn io_errors_never_sign_or_verify_a_prefix() {
 
 #[test]
 fn signcryption_propagates_io_failures() {
-    let inputs = (lengths(), positions());
+    let inputs = (chunk_lengths(), positions());
     property!(inputs).for_each(|(offset, wire)| {
         let (keys, public) = keys();
         let body = payload(23, offset + 1);
         let mut msg = Vec::new();
-        encrypt(&keys[0], &public, &body[..], Cursor::new(&mut msg)).unwrap();
+        encrypt(&keys[0], &public, &body[..], &mut msg).unwrap();
         let cut = if offset == 0 {
             0
         } else {
             index(wire, msg.len())
         };
         let input = FailReadAfter::new(&body, offset);
-        assert_io_error(encrypt(&keys[0], &public, input, Cursor::new(Vec::new())));
+        assert_io_error(encrypt(&keys[0], &public, input, io::sink()));
         assert_io_error(encrypt(
             &keys[0],
             &public,
             &body[..],
-            Fail::new(Cursor::new(Vec::new()), Fault::Write(cut)),
+            Fail::new(Vec::new(), Fault::Write(cut)),
         ));
-        let mut output = Fail::new(Cursor::new(Vec::new()), Fault::Write(offset));
-        assert_io_error(decrypt(&keys, &public, Cursor::new(&msg), &mut output));
-        assert!(output.inner.get_ref() == &body[..offset]);
+        let mut output = Fail::new(Vec::new(), Fault::Write(offset));
+        assert_io_error(decrypt(&keys, &public, msg.as_slice(), &mut output));
+        assert!(output.inner == body[..offset]);
 
-        // The final EOF probe can fail after the last partial leaf was written.
+        // The final EOF probe can fail after the last chunk was written.
         for at in [cut, msg.len()] {
             let mut out = Vec::new();
             let input = FailReadAfter::new(&msg, at);
@@ -531,7 +490,12 @@ fn signatures_survive_short_and_interrupted_io() {
 
 #[test]
 fn encryption_survives_short_and_interrupted_io() {
-    let inputs = (0usize..256, lengths(), schedules::<4>(), produce::<u64>());
+    let inputs = (
+        0usize..256,
+        chunk_lengths(),
+        schedules::<4>(),
+        produce::<u64>(),
+    );
     property!(inputs).for_each(
         |(offset, len, [read, write, ciphertext_read, output], seed)| {
             check_encryption(
@@ -547,9 +511,9 @@ fn encryption_survives_short_and_interrupted_io() {
 }
 
 #[test]
-fn corruption_releases_only_authenticated_leaves() {
+fn corruption_releases_only_authenticated_chunks() {
     let inputs = (
-        lengths(),
+        chunk_lengths(),
         produce::<u32>().map_gen(|n| n as usize),
         0usize..256,
         produce::<u64>(),
@@ -561,24 +525,24 @@ fn corruption_releases_only_authenticated_leaves() {
 
 #[test]
 fn padded_multirecipient_frames_match_an_independent_layout() {
-    let len = (0..7).and_then_gen(|case| match case {
-        0..=3 => 0..=64,
-        4..=5 => SEGMENT - 1..=SEGMENT + 1,
-        _ => 2 * SEGMENT - 1..=2 * SEGMENT + 1,
+    let len = (0..8).and_then_gen(|case| match case {
+        0..=5 => 0..=64,
+        6 => CHUNK - 1..=CHUNK + 1,
+        _ => 2 * CHUNK - 1..=2 * CHUNK + 1,
     });
-    let padding = (0..5).and_then_gen(|case| match case {
-        0..=3 => 0..=128,
-        _ => SEGMENT - 1..=SEGMENT + 1,
+    let padding = (0..8).and_then_gen(|case| match case {
+        0..=6 => 0..=128,
+        _ => CHUNK - 1..=CHUNK + 1,
     });
     let inputs = (1usize..=3, 0usize..=3, len, padding, produce::<u64>());
     property!(inputs).for_each(|(recipients, dummy_recipients, len, padding, seed)| {
-        let sender = SecretKey::from_seed(&[0; 32]).unwrap();
+        let sender = SecretKey::from_seed(&[0; 64]).unwrap();
         let mut keys: Vec<_> = (1..=recipients)
-            .map(|i| SecretKey::from_seed(&[i as u8; 32]).unwrap())
+            .map(|i| SecretKey::from_seed(&[i as u8; 64]).unwrap())
             .collect();
         let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
         let senders = [
-            SecretKey::from_seed(&[9; 32]).unwrap().public_key(),
+            SecretKey::from_seed(&[9; 64]).unwrap().public_key(),
             sender.public_key(),
         ];
         let padded_recipient_count = recipients + dummy_recipients;
@@ -595,7 +559,7 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 n + padding as u64
             },
             body.as_slice(),
-            Cursor::new(&mut frame),
+            &mut frame,
         )
         .unwrap();
         assert_eq!(frame.len(), minimum + padding);
@@ -623,7 +587,7 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         let reordered = authenticate(&keys, &senders, frame.as_slice()).unwrap();
         keys.reverse();
         assert_eq!(first, reordered);
-        let outsider = SecretKey::from_seed(&[8; 32]).unwrap();
+        let outsider = SecretKey::from_seed(&[8; 64]).unwrap();
         assert!(matches!(
             authenticate(&[outsider], &senders, frame.as_slice()),
             Err(Error::InvalidMessage)
@@ -635,32 +599,17 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         ));
         assert!(out.is_empty());
 
-        let frame_len = frame.len() as u64;
+        // Trailing bytes after the padded frame must be rejected.
         frame.extend_from_slice(suffix);
-        let framed = frame.as_slice();
-        let mut input = framed;
+        assert!(matches!(
+            authenticate(&keys[..1], &senders, frame.as_slice()),
+            Err(Error::InvalidMessage)
+        ));
         let mut out = Vec::new();
-        let identities =
-            decrypt_frame(&keys[..1], &senders, &mut input, frame_len, &mut out).unwrap();
-        assert_eq!(identities.recipient, public[0].clone());
-        assert_eq!(out.as_slice(), body.as_slice());
-        assert_eq!(input, suffix);
-        let mut input = framed;
-        let authenticated =
-            authenticate_frame(&keys[..1], &senders, &mut input, frame_len).unwrap();
-        assert_eq!(authenticated.payload_len, len as u64);
-        assert_eq!(input, suffix);
-        for declared in [frame_len - 1, frame_len + 1] {
-            let mut out = Vec::new();
-            assert!(matches!(
-                decrypt_frame(&keys[..1], &senders, framed, declared, &mut out),
-                Err(Error::InvalidMessage)
-            ));
-            assert!(out.is_empty());
-            assert!(matches!(
-                authenticate_frame(&keys[..1], &senders, framed, declared),
-                Err(Error::InvalidMessage)
-            ));
-        }
+        assert!(matches!(
+            decrypt(&keys[..1], &senders, frame.as_slice(), &mut out),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(out == body);
     });
 }

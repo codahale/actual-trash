@@ -21,13 +21,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {package: actual-trash, test: "corruption_releases_only_authenticated_leaves", seconds: 180}
+          - {package: actual-trash, test: "corruption_releases_only_authenticated_chunks", seconds: 180}
           - {package: actual-trash, test: "encryption_survives_short_and_interrupted_io", seconds: 180}
-          - {package: actual-trash, test: "messages::damaged_messages_release_only_complete_verified_segments", seconds: 180}
+          - {package: actual-trash, test: "messages::damaged_messages_release_only_complete_verified_chunks", seconds: 180}
           - {package: actual-trash, test: "padded_multirecipient_frames_match_an_independent_layout", seconds: 180}
-          - {package: actual-trash, test: "signatures::mixed_signatures_count_only_surviving_signers", seconds: 180}
+          - {package: actual-trash, test: "signatures::damaged_signatures_release_only_verified_leaves", seconds: 180}
           - {package: actual-trash, test: "signatures_survive_short_and_interrupted_io", seconds: 180}
-          - {package: actual-trash, test: "header::tests::properties::discovery_preserves_wire_order_and_the_entire_tree", seconds: 120}
+          - {package: actual-trash, test: "header::tests::properties::discovery_preserves_wire_order_and_body", seconds: 120}
           - {package: actual-trash, test: "kemeleon::properties::ciphertext_decoding_matches_scalar_reference", seconds: 120}
           - {package: actual-trash, test: "index_io::conversion_and_staging_preserve_io_errors_and_exact_prefixes", seconds: 120}
           - {package: actual-trash, test: "index_io::indexed_io_failures_preserve_the_error_and_written_prefix", seconds: 120}
@@ -35,8 +35,6 @@ jobs:
           - {package: actual-trash, test: "ranges::encrypted_and_signed_ranges_match_the_requested_slice", seconds: 120}
           - {package: actual-trash, test: "ranges::reader_operations_match_plaintext_cursor", seconds: 120}
           - {package: actual-trash, test: "rejects_changed_signatures_and_files", seconds: 120}
-          - {package: actual-trash, test: "signature_thresholds_match_distinct_signer_ids", seconds: 120}
-          - {package: actual-trash, test: "signatures::incompatible_files_require_the_same_signers_across_the_requested_bytes", seconds: 120}
           - {package: actual-trash, test: "signcryption_propagates_io_failures", seconds: 120}
           - {package: actual-trash, test: "header::tests::properties::signed_field_combinations", seconds: 60}
           - {package: actual-trash, test: "first_acceptable_signer", seconds: 60}

@@ -11,15 +11,14 @@ pub enum Error {
     /// limit. The padded count must include every real recipient and stay
     /// within [`crate::MAX_RECIPIENTS`].
     InvalidRecipients,
-    /// The passphrase starts with a byte-order mark or its normalized UTF-8
-    /// encoding is empty or exceeds `u32::MAX` bytes.
+    /// The passphrase starts with a byte-order mark, is empty, or exceeds
+    /// [`crate::MAX_PASSPHRASE_LEN`] bytes.
     InvalidPassphrase,
     /// A setting is outside the range accepted by [`crate::Argon2Params::new`].
     InvalidArgon2Params,
     /// The file size, encrypted message size or output position is out of bounds.
     InvalidLength,
-    /// A detached signature or index is invalid, or the supplied signer
-    /// threshold is invalid or unmet.
+    /// A detached signature or index is invalid, or no acceptable signer key matched.
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,
@@ -39,11 +38,13 @@ impl fmt::Display for Error {
                 crate::MAX_RECIPIENTS
             ),
             Self::InvalidKey => f.write_str("missing or invalid key, or incorrect passphrase"),
-            Self::InvalidPassphrase => {
-                f.write_str("passphrase is empty, too long or starts with a byte-order mark")
-            }
+            Self::InvalidPassphrase => write!(
+                f,
+                "passphrase is empty, exceeds {} bytes or starts with a byte-order mark",
+                crate::MAX_PASSPHRASE_LEN
+            ),
             Self::InvalidArgon2Params => f.write_str(
-                "Argon2id requires 8192 to 2097152 KiB, 1 to 16 iterations and 1 to 16 lanes",
+                "Argon2id requires 32768 to 524288 KiB, 2 to 8 iterations and 1 to 16 lanes",
             ),
             Self::InvalidLength => {
                 f.write_str("file size, encrypted message size or output position out of bounds")

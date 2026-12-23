@@ -2,15 +2,12 @@
 mod range;
 pub use range::{verify_range, verify_stream};
 
-use std::{
-    collections::{HashMap, HashSet},
-    io::{self, Read, Write},
-};
+use std::io::{self, Read, Write};
 
 use super::{
-    Flat,
+    Flat, context,
     index::{left_count, read_field},
-    matching_key, split, strip_index, transcript,
+    signer_lookup, split, strip_index, transcript,
 };
 use crate::{
     Error, PublicKey, SEGMENT_SIZE,
@@ -30,27 +27,32 @@ struct Index<'a, R> {
     pending: Vec<(u64, Hash)>,
 }
 
-enum Candidate<'a, R> {
-    Flat(Box<Flat>),
+enum Opened<'a, R> {
+    Flat { key: &'a PublicKey, flat: Box<Flat> },
     Indexed(Index<'a, R>),
-    Rejected,
 }
 
-impl<'a, R: Read> Candidate<'a, R> {
+impl<'a, R: Read> Opened<'a, R> {
     fn read(signers: &'a [PublicKey], mut input: R) -> Result<Self, Error> {
+        let lookup = signer_lookup(signers)?;
         let flat = strip_index(&mut input)?;
+        let (pkh, salt, sig) = split(&flat);
+        let &key = lookup.get(pkh).ok_or(Error::InvalidSignature)?;
         let Some(first) = next_byte(&mut input)? else {
-            return Ok(Self::Flat(Box::new(flat)));
+            return Ok(Self::Flat {
+                key,
+                flat: Box::new(flat),
+            });
         };
-        let (salt, sig) = split(&flat);
         let mut bytes = [0; 8];
         bytes[0] = first;
         read_field(&mut input, &mut bytes[1..])?;
         let length = u64::from_be_bytes(bytes);
         let mut root = [0; 64];
         read_field(&mut input, &mut root)?;
-        let key = matching_key(signers, &transcript(salt, length, root), sig)
-            .ok_or(Error::InvalidSignature)?;
+        key.vk()
+            .verify(&transcript(salt, length, root), &context(key), sig)
+            .map_err(|_| Error::InvalidSignature)?;
         let mut pending = Vec::new();
         if length != 0 {
             pending.push((length.div_ceil(SEGMENT_SIZE as u64), root));
@@ -103,220 +105,77 @@ impl<R: Read> Index<'_, R> {
     }
 }
 
-#[derive(Default)]
-struct SaltState {
-    leaves: Vec<Hash>,
-    indexes: usize,
-    // Only flat signatures need a bottom-up computation of the root.
-    tree: Option<Tree>,
-}
-
-// Only signatures for the same file length can count together.
-fn qualifying_length<'a>(
-    mut indexes: impl Iterator<Item = (u64, &'a PublicKey)>,
-    threshold: usize,
-) -> Option<u64> {
-    if threshold == 1 {
-        return indexes.next().map(|(length, _)| length);
-    }
-    let mut lengths = HashMap::<u64, Vec<_>>::new();
-    indexes.find_map(|(length, key)| {
-        let keys = lengths.entry(length).or_default();
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-        (keys.len() == threshold).then_some(length)
-    })
-}
-
-fn check_possible<R>(candidates: &[Candidate<'_, R>], threshold: usize) -> Result<(), Error> {
-    if candidates.len() < threshold {
-        return Err(Error::InvalidSignature);
-    }
-    if threshold == 1 {
-        return Ok(());
-    }
-    // Each flat signature could still match a different key at EOF.
-    let flat = candidates
-        .iter()
-        .filter(|c| matches!(c, Candidate::Flat(_)))
-        .count();
-    if flat < threshold {
-        let indexes = candidates.iter().filter_map(|c| match c {
-            Candidate::Indexed(index) => Some((index.length, index.key)),
-            _ => None,
-        });
-        qualifying_length(indexes, threshold - flat).ok_or(Error::InvalidSignature)?;
-    }
-    Ok(())
-}
-
-fn validate(signers: &[PublicKey], count: usize, threshold: usize) -> Result<(), Error> {
-    if signers.is_empty() {
-        return Err(Error::InvalidKey);
-    }
-    if threshold == 0
-        || threshold > count
-        || (threshold > 1 && threshold > signers.iter().collect::<HashSet<_>>().len())
-    {
-        return Err(Error::InvalidSignature);
-    }
-    Ok(())
-}
-
-fn matches<'a>(
-    mut results: impl ExactSizeIterator<Item = Option<&'a PublicKey>>,
-    threshold: usize,
-    key_count: usize,
-) -> Result<Vec<&'a PublicKey>, Error> {
-    let mut keys = Vec::new();
-    while let Some(result) = results.next() {
-        if let Some(key) = result
-            && !keys.contains(&key)
-        {
-            keys.push(key);
-            if keys.len() == key_count {
-                break;
-            }
-        }
-        if keys.len() + results.len() < threshold {
-            return Err(Error::InvalidSignature);
-        }
-    }
-    if keys.len() < threshold {
-        return Err(Error::InvalidSignature);
-    }
-    Ok(keys)
-}
-
-/// Verify flat or indexed signatures from separate readers in one file pass.
+/// Verify a flat or indexed signature from a reader and copy the checked file
+/// bytes to `staging` in one pass.
 ///
-/// As in [`super::verify_many_with_staging`], keep `staging` private until
-/// verification succeeds. Pass [`io::sink`] to discard the copy. Each input
-/// ends at EOF. A malformed signature or index disqualifies only that input.
-/// Verification can stop reading early if the threshold becomes impossible.
+/// Keep `staging` private until this function succeeds and discard it on error.
+/// Pass [`io::sink`] to check without saving a copy. An invalid index is never
+/// retried as a flat signature.
 ///
 /// # Errors
-/// As for [`super::verify_many_with_staging`]. An I/O error on any reader
-/// fails the operation even when other signatures meet the threshold.
-pub fn verify_readers<'a>(
-    signers: &'a [PublicKey],
+/// Returns [`Error::InvalidKey`] for an empty signer list,
+/// [`Error::InvalidSignature`] if the signature or index is invalid or no key
+/// matches, [`Error::Io`] on a read, write or flush failure, or
+/// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
+pub fn verify_reader(
+    signers: &[PublicKey],
     file: impl Read,
-    signatures: &mut [impl Read],
-    threshold: usize,
+    signature: impl Read,
     mut staging: impl Write,
-) -> Result<Vec<&'a PublicKey>, Error> {
-    validate(signers, signatures.len(), threshold)?;
-    let mut candidates = Vec::new();
-    let mut salts = HashMap::<Salt, SaltState>::new();
-    for input in signatures {
-        let candidate = match Candidate::read(signers, input) {
-            Err(Error::InvalidSignature) => continue,
-            result => result?,
-        };
-        match &candidate {
-            Candidate::Flat(flat) => {
-                salts
-                    .entry(*split(flat).0)
-                    .or_default()
-                    .tree
-                    .get_or_insert_default();
-            }
-            Candidate::Indexed(index) => {
-                salts.entry(index.salt).or_default().indexes += 1;
-            }
-            Candidate::Rejected => unreachable!(),
+) -> Result<&PublicKey, Error> {
+    let opened = Opened::read(signers, signature)?;
+    match opened {
+        Opened::Flat { key, flat } => {
+            let (_, salt, sig) = split(&flat);
+            let mut tree = Tree::default();
+            let mut hashes = Vec::new();
+            let mut first = 0u64;
+            let length = batch::batches(digest::batch_size, file, u64::MAX, |bytes| {
+                digest::leaves(salt, first, bytes, &mut hashes);
+                tree.update(salt, &hashes, &mut io::sink())?;
+                first += bytes.len().div_ceil(SEGMENT_SIZE) as u64;
+                staging.write_all(bytes)?;
+                Ok(())
+            })?;
+            let root = tree.root(salt, &mut io::sink())?;
+            key.vk()
+                .verify(&transcript(salt, length, root), &context(key), sig)
+                .map_err(|_| Error::InvalidSignature)?;
+            staging.flush()?;
+            Ok(key)
         }
-        candidates.push(candidate);
-    }
-    check_possible(&candidates, threshold)?;
-
-    let mut first = 0;
-    let length = batch::batches(digest::batch_size, file, u64::MAX, |bytes| {
-        for (salt, state) in &mut salts {
-            digest::leaves(salt, first, bytes, &mut state.leaves);
-            if let Some(tree) = &mut state.tree {
-                tree.update(salt, &state.leaves, &mut io::sink())?;
-            }
-        }
-        let mut rejected = false;
-        for candidate in &mut candidates {
-            if let Candidate::Indexed(index) = candidate {
-                let state = salts.get_mut(&index.salt).unwrap();
-                for &hash in &state.leaves {
-                    match index.check_leaf(hash) {
-                        Ok(()) => (),
-                        Err(Error::InvalidSignature) => {
-                            state.indexes -= 1;
-                            *candidate = Candidate::Rejected;
-                            rejected = true;
-                            break;
-                        }
-                        Err(e) => return Err(e),
-                    }
+        Opened::Indexed(mut index) => {
+            let mut hashes = Vec::new();
+            let mut first = 0u64;
+            let length = batch::batches(digest::batch_size, file, u64::MAX, |bytes| {
+                digest::leaves(&index.salt, first, bytes, &mut hashes);
+                for &hash in &hashes {
+                    index.check_leaf(hash)?;
                 }
-            }
-        }
-        if rejected {
-            candidates.retain(|c| !matches!(c, Candidate::Rejected));
-            check_possible(&candidates, threshold)?;
-            salts.retain(|_, state| state.indexes > 0 || state.tree.is_some());
-        }
-        first += bytes.len().div_ceil(SEGMENT_SIZE) as u64;
-        staging.write_all(bytes)?;
-        Ok(())
-    })?;
-    let mut roots = HashMap::new();
-    for (salt, state) in salts {
-        if let Some(tree) = state.tree {
-            roots.insert(salt, tree.root(&salt, &mut io::sink())?);
+                first += bytes.len().div_ceil(SEGMENT_SIZE) as u64;
+                staging.write_all(bytes)?;
+                Ok(())
+            })?;
+            index.finish(length)?;
+            staging.flush()?;
+            Ok(index.key)
         }
     }
-    for candidate in &mut candidates {
-        if let Candidate::Indexed(index) = candidate {
-            match index.finish(length) {
-                Ok(()) => (),
-                Err(Error::InvalidSignature) => *candidate = Candidate::Rejected,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    let results = candidates.iter().map(|candidate| match candidate {
-        Candidate::Flat(flat) => {
-            let (salt, sig) = split(flat);
-            matching_key(signers, &transcript(salt, length, roots[salt]), sig)
-        }
-        Candidate::Indexed(index) => Some(index.key),
-        Candidate::Rejected => None,
-    });
-    let keys = matches(results, threshold, signers.len())?;
-    staging.flush()?;
-    Ok(keys)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::SecretKey;
+
     #[test]
-    fn verification_stops_only_when_the_result_is_decided() {
-        let a = SecretKey::from_seed(&[1; 32]).unwrap().public_key();
-        let b = SecretKey::from_seed(&[2; 32]).unwrap().public_key();
-        let check = |n: usize| -> Option<&PublicKey> {
-            match n {
-                0 => None,
-                1 => Some(&b),
-                2 => Some(&a),
-                _ => panic!("unnecessary signature check"),
-            }
-        };
-        assert_eq!(
-            matches([1, 2, 3].into_iter().map(check), 1, 2).unwrap(),
-            [&b, &a]
-        );
-        assert!(matches!(
-            matches([0, 3].into_iter().map(check), 2, 2),
-            Err(Error::InvalidSignature)
-        ));
+    fn first_duplicate_signer_pointer_is_preserved() {
+        let key = SecretKey::from_seed(&[1; 64]).unwrap();
+        let pk = key.public_key();
+        let signers = [pk.clone(), pk];
+        let sig = key.sign(b"hello".as_slice()).unwrap();
+        let matched =
+            verify_reader(&signers, b"hello".as_slice(), sig.as_slice(), io::sink()).unwrap();
+        assert!(std::ptr::eq(matched, &signers[0]));
     }
 }

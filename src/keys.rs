@@ -6,7 +6,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use unicode_normalization::UnicodeNormalization;
+use subtle::ConstantTimeEq;
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
     error::PasswordHashError,
@@ -17,17 +17,28 @@ use verified_garbage::{
 };
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Error, MAX_PASSPHRASE_LEN};
 
 const PUBLIC_KEY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
+const SEED_SIZE: usize = 64;
+const STORED_KEY_VERSION: u8 = 1;
 
-const MEMORY_KIB: Range<usize> = 0..4;
+const VERSION: usize = 0;
+const MEMORY_KIB: Range<usize> = 1..5;
 const ITERATIONS: Range<usize> = MEMORY_KIB.end..MEMORY_KIB.end + 4;
 const LANES: Range<usize> = ITERATIONS.end..ITERATIONS.end + 4;
 const SALT: Range<usize> = LANES.end..LANES.end + 16;
-const ENCRYPTED_SEED: Range<usize> = SALT.end..SALT.end + 32;
+const HEADER: Range<usize> = 0..SALT.end;
+const KEY_COMMITMENT: Range<usize> = HEADER.end..HEADER.end + 64;
+const AD: Range<usize> = 0..KEY_COMMITMENT.end;
+const ENCRYPTED_SEED: Range<usize> = KEY_COMMITMENT.end..KEY_COMMITMENT.end + SEED_SIZE;
 const SEED_TAG: Range<usize> = ENCRYPTED_SEED.end..ENCRYPTED_SEED.end + AesGcm::TAG_SIZE;
 const STORED_KEY_SIZE: usize = SEED_TAG.end;
+
+const _: () = assert!(HEADER.end == 29);
+const _: () = assert!(STORED_KEY_SIZE == 173);
+
+const STORED_KEY_LABEL: &[u8] = b"actual-trash kdf:stored-key";
 
 pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Zeroizing<[u8; N]> {
     const { assert!(N <= 255 * Sha512::OUTPUT_SIZE) };
@@ -152,6 +163,7 @@ impl PublicKey {
     pub(crate) fn hash(&self) -> &[u8; 64] {
         self.0.hash.get_or_init(|| {
             let mut h = Sha512::default();
+            h.update(b"actual-trash hash:public-key");
             h.update(self.ek().as_bytes());
             h.update(self.vk().as_bytes());
             h.finalize()
@@ -173,10 +185,11 @@ impl Argon2Params {
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgon2Params`] if `memory_kib` is outside
-    /// `8192..=2_097_152` or either `iterations` or `lanes` is outside `1..=16`.
+    /// `32_768..=524_288`, `iterations` is outside `2..=8`, or `lanes` is
+    /// outside `1..=16`.
     pub fn new(memory_kib: u32, iterations: u32, lanes: u32) -> Result<Self, Error> {
-        if !(8192..=2_097_152).contains(&memory_kib)
-            || !(1..=16).contains(&iterations)
+        if !(32_768..=524_288).contains(&memory_kib)
+            || !(2..=8).contains(&iterations)
             || !(1..=16).contains(&lanes)
         {
             return Err(Error::InvalidArgon2Params);
@@ -205,12 +218,16 @@ impl Argon2Params {
     }
 
     fn write_to(self, header: &mut [u8]) {
+        header[VERSION] = STORED_KEY_VERSION;
         header[MEMORY_KIB].copy_from_slice(&self.memory_kib().to_be_bytes());
         header[ITERATIONS].copy_from_slice(&self.iterations().to_be_bytes());
         header[LANES].copy_from_slice(&self.lanes().to_be_bytes());
     }
 
     fn read_from(header: &[u8]) -> Result<Self, Error> {
+        if header[VERSION] != STORED_KEY_VERSION {
+            return Err(Error::InvalidKey);
+        }
         Self::new(
             u32::from_be_bytes(header[MEMORY_KIB].try_into().unwrap()),
             u32::from_be_bytes(header[ITERATIONS].try_into().unwrap()),
@@ -230,11 +247,11 @@ impl Default for Argon2Params {
 ///
 /// Create one with [`Self::generate`] and share its [`public key`](Self::public_key).
 /// Use [`Self::encrypt`] to protect it with a passphrase for storage.
-/// A single 32-byte seed determines both the signing and decryption keys.
+/// A single 64-byte seed determines both the signing and decryption keys.
 pub struct SecretKey(Box<SecretKeyInner>);
 
 struct SecretKeyInner {
-    seed: Zeroizing<[u8; 32]>,
+    seed: Zeroizing<[u8; SEED_SIZE]>,
     dk: DecapsulationKey1024,
     sk: SigningKey87,
     public: PublicKey,
@@ -256,12 +273,12 @@ impl SecretKey {
     /// Returns [`Error::Randomness`] if the seed cannot be generated or
     /// [`Error::Cryptography`] if key derivation fails.
     pub fn generate() -> Result<Self, Error> {
-        let mut seed = Zeroizing::new([0; 32]);
+        let mut seed = Zeroizing::new([0; SEED_SIZE]);
         getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
         Self::expand(seed)
     }
 
-    /// Derive the same signing and decryption keys from the same 32-byte seed.
+    /// Derive the same signing and decryption keys from the same 64-byte seed.
     ///
     /// Use a uniformly random seed and keep it private. Anyone with the
     /// seed can recreate the key without a passphrase. To create a new key
@@ -269,14 +286,14 @@ impl SecretKey {
     ///
     /// # Errors
     /// Returns [`Error::Cryptography`] if key derivation fails.
-    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, Error> {
+    pub fn from_seed(seed: &[u8; SEED_SIZE]) -> Result<Self, Error> {
         Self::expand(Zeroizing::new(*seed))
     }
 
-    fn expand(seed: Zeroizing<[u8; 32]>) -> Result<Self, Error> {
+    fn expand(seed: Zeroizing<[u8; SEED_SIZE]>) -> Result<Self, Error> {
         let hkdf = Hkdf::<Sha512>::new(None, &*seed);
-        let kem = hkdf_expand(&hkdf, b"actual-trash ml-kem-1024");
-        let dsa = hkdf_expand(&hkdf, b"actual-trash ml-dsa-87");
+        let kem = hkdf_expand(&hkdf, b"actual-trash kdf:ml-kem-1024");
+        let dsa = hkdf_expand(&hkdf, b"actual-trash kdf:ml-dsa-87");
         let dk = DecapsulationKey1024::from_seed(&kem).map_err(|_| Error::Cryptography)?;
         let sk = SigningKey87::from_seed(&dsa).map_err(|_| Error::Cryptography)?;
         let public =
@@ -339,14 +356,15 @@ impl SecretKey {
         params: Argon2Params,
         salt: &[u8; 16],
     ) -> Result<String, Error> {
-        let cipher = passphrase.cipher(params, salt)?;
         let mut bytes = Zeroizing::new([0; STORED_KEY_SIZE]);
-        let (header, body) = bytes.split_at_mut(SALT.end);
-        params.write_to(header);
-        header[SALT].copy_from_slice(salt);
-        let (seed, tag_bytes) = body.split_at_mut(ENCRYPTED_SEED.len());
+        params.write_to(&mut bytes[HEADER]);
+        bytes[SALT].copy_from_slice(salt);
+        let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
+        bytes[KEY_COMMITMENT].copy_from_slice(&*kcm);
+        let (ad, body) = bytes.split_at_mut(AD.end);
+        let (seed, tag_bytes) = body.split_at_mut(SEED_SIZE);
         seed.copy_from_slice(&*self.0.seed);
-        let tag = cipher.encrypt_in_place(&[0; 12], header, seed).unwrap();
+        let tag = cipher.encrypt_in_place(&[0; 12], ad, seed).unwrap();
         tag_bytes.copy_from_slice(&tag);
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
     }
@@ -354,10 +372,11 @@ impl SecretKey {
     /// Unlock a stored secret key with its passphrase.
     ///
     /// Pass the bytes returned by [`Self::encrypt`] or [`Self::encrypt_with_params`],
-    /// optionally followed by a single `\n`. This function checks the stored
-    /// settings before running Argon2id, then verifies the encrypted seed
-    /// before deriving either private key. Even an invalid key file can
-    /// request up to 2 GiB of memory and 16 passes.
+    /// optionally followed by a single `\n`. This function checks the version
+    /// byte and stored settings before running Argon2id, compares the key
+    /// commitment in constant time, and verifies the encrypted seed before
+    /// deriving either private key. Even an invalid key file can request up
+    /// to 512 MiB of memory and 8 passes.
     ///
     /// # Errors
     /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
@@ -365,63 +384,67 @@ impl SecretKey {
     /// derivation fails.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
-        let header = &bytes[..SALT.end];
-        let params = Argon2Params::read_from(header)?;
-        let cipher = passphrase.cipher(params, header[SALT].try_into().unwrap())?;
-        let mut seed = Zeroizing::new([0; 32]);
+        let params = Argon2Params::read_from(&bytes[HEADER])?;
+        let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
+        if !bool::from(kcm.ct_eq(&bytes[KEY_COMMITMENT])) {
+            return Err(Error::InvalidKey);
+        }
+        let mut seed = Zeroizing::new([0; SEED_SIZE]);
         seed.copy_from_slice(&bytes[ENCRYPTED_SEED]);
         let tag = bytes[SEED_TAG].try_into().unwrap();
         cipher
-            .decrypt_in_place(&[0; 12], header, &mut *seed, tag)
+            .decrypt_in_place(&[0; 12], &bytes[AD], &mut *seed, tag)
             .map_err(|_| Error::InvalidKey)?;
         Self::expand(seed)
     }
 }
-
-const _: () = assert!(matches!(unicode_normalization::UNICODE_VERSION, (18, 0, 0)));
 
 /// A passphrase for protecting and unlocking a stored [`SecretKey`].
 #[derive(PartialEq, Eq)]
 pub struct Passphrase(Zeroizing<String>);
 
 impl Passphrase {
-    /// Normalize the text to Unicode 18.0.0 NFC, preserving case and
-    /// whitespace. If you read a line from a file, remove the line ending
-    /// first unless it belongs to the passphrase.
+    /// Validate a passphrase using its raw UTF-8 bytes without Unicode
+    /// normalization, trimming or case folding.
+    ///
+    /// Because no normalization is performed, canonically equivalent forms
+    /// such as NFC `"café"` and NFD `"cafe\u{301}"` derive different keys.
     ///
     /// # Errors
     /// Returns [`Error::InvalidPassphrase`] for an initial byte-order mark or
-    /// a normalized UTF-8 length outside 1 to `u32::MAX` bytes.
+    /// a UTF-8 byte length outside `1..=MAX_PASSPHRASE_LEN` (4096 bytes).
     pub fn new(text: &str) -> Result<Self, Error> {
-        if text.starts_with('\u{feff}') {
+        if text.starts_with('\u{feff}') || !(1..=MAX_PASSPHRASE_LEN).contains(&text.len()) {
             return Err(Error::InvalidPassphrase);
         }
-        let normalized = Zeroizing::new(text.nfc().collect::<String>());
-        Self::check_length(normalized.len())?;
-        Ok(Self(normalized))
+        Ok(Self(Zeroizing::new(text.to_owned())))
     }
 
-    fn check_length(bytes: usize) -> Result<(), Error> {
-        if !(1..=u32::MAX as usize).contains(&bytes) {
-            return Err(Error::InvalidPassphrase);
-        }
-        Ok(())
-    }
-
-    fn cipher(&self, params: Argon2Params, salt: &[u8; 16]) -> Result<AesGcm, Error> {
-        let mut key = Zeroizing::new([0; 32]);
+    fn derive_stored_key(
+        &self,
+        params: Argon2Params,
+        header: &[u8],
+    ) -> Result<(Zeroizing<[u8; 64]>, AesGcm), Error> {
+        let salt: &[u8; 16] = header[SALT].try_into().unwrap();
+        let mut ikm = Zeroizing::new([0; 32]);
         argon2::derive(
             &params.0,
             self.0.as_bytes(),
             salt,
             params.memory_kib() as usize * 1024,
-            &mut *key,
+            &mut *ikm,
         )
         .map_err(|err| {
             debug_assert_eq!(err, PasswordHashError::AllocationFailed);
             Error::Cryptography
         })?;
-        Ok(AesGcm::new(&*key).unwrap())
+        let mut info = [0; STORED_KEY_LABEL.len() + HEADER.end];
+        info[..STORED_KEY_LABEL.len()].copy_from_slice(STORED_KEY_LABEL);
+        info[STORED_KEY_LABEL.len()..].copy_from_slice(header);
+        let derived = hkdf_expand::<96>(&Hkdf::<Sha512>::new(None, &*ikm), &info);
+        let kcm = Zeroizing::new(derived[..64].try_into().unwrap());
+        let kw: &[u8; 32] = derived[64..].try_into().unwrap();
+        Ok((kcm, AesGcm::new(kw).unwrap()))
     }
 }
 
@@ -431,12 +454,12 @@ mod tests {
     use crate::vectors::KEYS;
 
     #[test]
-    fn passphrase_nfc() {
-        let pw = Passphrase::new("cafe\u{301}").unwrap();
-        assert_eq!(pw.0.as_str(), "café");
-        assert!(pw == Passphrase::new("café").unwrap());
+    fn passphrase_raw_utf8() {
+        let nfc = Passphrase::new("café").unwrap();
+        let nfd = Passphrase::new("cafe\u{301}").unwrap();
+        assert!(nfc != nfd);
 
-        let unchanged = " A\u{a0}ﬁ\u{378} ";
+        let unchanged = " A\u{a0}ﬁ\u{378}\nline2 ";
         assert_eq!(Passphrase::new(unchanged).unwrap().0.as_str(), unchanged);
     }
 
@@ -444,10 +467,9 @@ mod tests {
     fn passphrase_length_limits() {
         assert!(matches!(Passphrase::new(""), Err(Error::InvalidPassphrase)));
         assert!(Passphrase::new("a").is_ok());
-        assert!(Passphrase::check_length(u32::MAX as usize).is_ok());
-        #[cfg(target_pointer_width = "64")]
+        assert!(Passphrase::new(&"a".repeat(MAX_PASSPHRASE_LEN)).is_ok());
         assert!(matches!(
-            Passphrase::check_length(u32::MAX as usize + 1),
+            Passphrase::new(&"a".repeat(MAX_PASSPHRASE_LEN + 1)),
             Err(Error::InvalidPassphrase)
         ));
     }
@@ -480,7 +502,7 @@ mod tests {
 
     #[test]
     fn argon2_cost_bounds() {
-        for (m, t, p) in [(8192, 1, 1), (2_097_152, 16, 16)] {
+        for (m, t, p) in [(32_768, 2, 1), (524_288, 8, 16)] {
             let params = Argon2Params::new(m, t, p).unwrap();
             assert_eq!(
                 (params.memory_kib(), params.iterations(), params.lanes()),
@@ -489,12 +511,12 @@ mod tests {
         }
         let pw = Passphrase::new("sample").unwrap();
         for (m, t, p) in [
-            (8191, 1, 1),
-            (2_097_153, 1, 1),
-            (8192, 0, 1),
-            (8192, 17, 1),
-            (8192, 1, 0),
-            (8192, 1, 17),
+            (32_767, 2, 1),
+            (524_289, 2, 1),
+            (32_768, 1, 1),
+            (32_768, 9, 1),
+            (32_768, 2, 0),
+            (32_768, 2, 17),
             (u32::MAX, u32::MAX, u32::MAX),
         ] {
             assert!(matches!(
@@ -502,6 +524,7 @@ mod tests {
                 Err(Error::InvalidArgon2Params)
             ));
             let mut bytes = [0; STORED_KEY_SIZE];
+            bytes[VERSION] = STORED_KEY_VERSION;
             bytes[MEMORY_KIB].copy_from_slice(&m.to_be_bytes());
             bytes[ITERATIONS].copy_from_slice(&t.to_be_bytes());
             bytes[LANES].copy_from_slice(&p.to_be_bytes());
@@ -618,10 +641,13 @@ mod tests {
             Err(Error::InvalidKey)
         ));
         for index in [
+            VERSION,
             MEMORY_KIB.end - 1,
             ITERATIONS.end - 1,
             LANES.end - 1,
             SALT.start,
+            KEY_COMMITMENT.start,
+            KEY_COMMITMENT.end - 1,
             ENCRYPTED_SEED.start,
             SEED_TAG.start,
         ] {

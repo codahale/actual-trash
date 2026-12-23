@@ -1,4 +1,4 @@
-//! Default Kemeleon ciphertext encoding for ML-KEM-1024 (§5.2).
+//! Kemeleon ciphertext encoding for ML-KEM-1024 (t = 140, 392 bytes/poly, §5.2).
 use fearless_simd::{Level, dispatch, prelude::*, u32x16, u64x8};
 use verified_garbage::mlkem1024::EncapsulationKey1024;
 use zeroize::Zeroizing;
@@ -8,7 +8,8 @@ use crate::Error;
 const Q: u32 = 3329;
 const RADIX: u64 = (Q * Q) as u64;
 const WIDTHS: [usize; 5] = [11, 11, 11, 11, 5];
-const VECTOR_SIZE: usize = 384;
+const VECTOR_SIZE: usize = 392;
+const MULTIPLIER_BYTES: usize = 18;
 const CT_SIZE: usize = EncapsulationKey1024::CIPHERTEXT_SIZE;
 pub(crate) const ENCODED_SIZE: usize = WIDTHS.len() * VECTOR_SIZE;
 
@@ -59,6 +60,13 @@ const fn weights<const M: usize, const N: usize>(source: u64, target: u64) -> [[
 static ENCODE_WEIGHTS: [Limbs; 129] = weights(RADIX, 1 << 32);
 static DECODE_WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = weights(1 << 32, RADIX);
 
+// q^256 < 2^2996 fits in 94 u32 limbs, so limbs 94..98 are zero and
+// multiplying by a 5-limb (141-bit) multiplier never produces limb index >= 98.
+const _: () = {
+    let q256 = weights::<129, { VECTOR_SIZE / 4 }>(RADIX, 1 << 32)[128];
+    assert!(q256[94] == 0 && q256[95] == 0 && q256[96] == 0 && q256[97] == 0);
+};
+
 // Accumulate 16 adjacent digits at a time. In either direction each sum
 // is below 128 * 2^32 * q², which fits in u64. Skip known zero weights.
 fn accumulate<const N: usize>(
@@ -69,7 +77,8 @@ fn accumulate<const N: usize>(
 ) {
     let level = Level::new();
     dispatch!(level, simd => {
-        for (block, out) in sums.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let (chunks, tail) = sums.as_chunks_mut::<16>();
+        for (block, out) in chunks.iter_mut().enumerate() {
             let start = block * 16;
             let mut lo = u64x8::splat(simd, 0);
             let mut hi = lo;
@@ -81,6 +90,15 @@ fn accumulate<const N: usize>(
             }
             lo.store_slice(&mut out[..8]);
             hi.store_slice(&mut out[8..]);
+        }
+        if !tail.is_empty() {
+            let start = chunks.len() * 16;
+            for (&word, row) in input.iter().zip(rows).skip(first_row(start)) {
+                let word = u64::from(word);
+                for (sum, &weight) in tail.iter_mut().zip(&row[start..]) {
+                    *sum += word * u64::from(weight);
+                }
+            }
         }
     });
 }
@@ -94,22 +112,31 @@ fn encode_digits(
     let mut sums = Zeroizing::new([0u64; VECTOR_SIZE / 4]);
     accumulate(digits, &ENCODE_WEIGHTS, |start| start * 32 / 24, &mut sums);
 
-    // Add m*q^256 while propagating the carries of x. A 77-bit multiplier
-    // times a 32-bit limb, plus the sum and carry, fits in u128. On overflow
-    // retry only m, retaining the same preimages and uncarried sums.
+    // Add m*q^256 while propagating the carries of x. The 141-bit multiplier
+    // spans 5 u32 limbs (18 bytes, top 3 bits masked). Because q^256 occupies
+    // 94 limbs, no product m[k]*q256[j] reaches limb 98 or above; overflow past
+    // 2^3136 is detected solely by carry != 0 out of limb 97. On overflow retry
+    // only m, retaining the same preimages and uncarried sums.
+    let q256 = &ENCODE_WEIGHTS[128];
     let mut words = Zeroizing::new([0u32; VECTOR_SIZE / 4]);
-    let mut bytes = Zeroizing::new([0u8; 16]);
+    let mut bytes = Zeroizing::new([0u8; 20]);
+    let mut m_limbs = Zeroizing::new([0u32; 5]);
     loop {
-        for b in &mut bytes[..10] {
+        for b in &mut bytes[..MULTIPLIER_BYTES] {
             *b = byte()?;
         }
-        bytes[9] &= 0x1f;
-        let m = u128::from_le_bytes(*bytes);
-        let mut carry = 0;
+        bytes[MULTIPLIER_BYTES - 1] &= 0x1f;
+        for (limb, chunk) in m_limbs.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *limb = u32::from_le_bytes(*chunk);
+        }
+        let mut carry = 0u128;
         for i in 0..words.len() {
-            let x = m * u128::from(ENCODE_WEIGHTS[128][i]) + u128::from(sums[i]) + carry;
-            words[i] = x as u32;
-            carry = x >> 32;
+            let mut acc = u128::from(sums[i]) + carry;
+            for k in 0..m_limbs.len().min(i + 1) {
+                acc += u128::from(m_limbs[k]) * u128::from(q256[i - k]);
+            }
+            words[i] = acc as u32;
+            carry = acc >> 32;
         }
         if carry == 0 {
             break;
@@ -250,13 +277,16 @@ mod tests {
 
     #[test]
     fn multiplier_overflow_boundary() {
-        // Divide 2^3072 - 1 by q^256. Its quotient and remainder must
+        // Divide 2^3136 - 1 by q^256. Its quotient and remainder must
         // reconstruct the largest encoding, but one more must retry.
-        let m = 0x17db_f2ed_10a1_3b10_710c_u128.to_le_bytes();
+        let m: [u8; MULTIPLIER_BYTES] = [
+            0x6c, 0xd3, 0xa0, 0x95, 0xab, 0x16, 0x6d, 0xb7, 0x0c, 0x71, 0x10, 0x3b, 0xa1, 0x10,
+            0xed, 0xf2, 0xdb, 0x17,
+        ];
         let mut digits = radix_digits(&[u32::MAX; VECTOR_SIZE / 4]);
         let mut out = [0; VECTOR_SIZE];
         let attempt = |digits: &[u32; 128], out: &mut [u8; VECTOR_SIZE]| {
-            let mut draws = m[..10].iter().copied();
+            let mut draws = m.iter().copied();
             encode_digits(digits, out, &mut || draws.next().ok_or(Error::Randomness))
         };
         attempt(&digits, &mut out).unwrap();
@@ -271,10 +301,10 @@ mod tests {
         for v in crate::vectors::ENCRYPTION {
             for i in v.recipient_indices() {
                 let ct = v.bytes(&format!("ct_{i}"));
-                let expected = v.bytes_at("header", 4725 + i * 2032);
+                let expected = v.bytes_at("header", 4850 + i * 2104);
                 assert_eq!(decode(&expected), ct);
 
-                let draws = v.bytes::<{ 5 * (256 + 10) }>(&format!("draws_{i}"));
+                let draws = v.bytes::<{ 5 * (256 + MULTIPLIER_BYTES) }>(&format!("draws_{i}"));
                 let mut bytes = draws.into_iter();
                 let encoded = encode_with(&ct, || bytes.next().ok_or(Error::Randomness)).unwrap();
                 assert_eq!(encoded, expected);
@@ -311,11 +341,11 @@ mod tests {
     #[test]
     fn rejection_retries_only_the_current_draw() {
         // Reject index 127 for the first zero, then select residue 1.
-        // Reject the largest 77-bit multiplier, then accept zero.
-        let mut bytes = [0; 1 + 256 + 20];
+        // Reject the largest 141-bit multiplier, then accept zero.
+        let mut bytes = [0; 1 + 256 + 2 * MULTIPLIER_BYTES];
         bytes[0] = 127;
         bytes[1] = 1;
-        bytes[257..267].fill(0xff);
+        bytes[257..257 + MULTIPLIER_BYTES].fill(0xff);
         let mut draws = bytes.into_iter();
         let mut out = [0xff; VECTOR_SIZE];
         encode_vector(&[0; 160], 5, &mut out, &mut || {

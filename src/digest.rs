@@ -11,22 +11,27 @@ pub(crate) mod batch;
 pub(crate) type Salt = [u8; 32];
 pub(crate) type Hash = [u8; 64];
 
+const LEAF_LABEL: &[u8] = b"actual-trash-v1 hash:detached:leaf";
+const NODE_LABEL: &[u8] = b"actual-trash-v1 hash:detached:node";
+const EMPTY_LABEL: &[u8] = b"actual-trash-v1 hash:detached:empty";
+
 pub(crate) fn batch_size() -> usize {
     rayon::current_num_threads().min(8) * SEGMENT_SIZE
 }
 
 pub(crate) fn leaf(salt: &Salt, i: u64, segment: &[u8]) -> Hash {
     let mut h = Sha512::default();
-    h.update(&[0]);
+    h.update(LEAF_LABEL);
     h.update(salt);
     h.update(&i.to_be_bytes());
+    h.update(&(segment.len() as u64).to_be_bytes());
     h.update(segment);
     h.finalize()
 }
 
 pub(crate) fn node(salt: &Salt, children: &[Hash; 2]) -> Hash {
     let mut h = Sha512::default();
-    h.update(&[1]);
+    h.update(NODE_LABEL);
     h.update(salt);
     h.update(children.as_flattened());
     h.finalize()
@@ -34,7 +39,7 @@ pub(crate) fn node(salt: &Salt, children: &[Hash; 2]) -> Hash {
 
 pub(crate) fn empty(salt: &Salt) -> Hash {
     let mut h = Sha512::default();
-    h.update(&[2]);
+    h.update(EMPTY_LABEL);
     h.update(salt);
     h.finalize()
 }

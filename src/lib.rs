@@ -13,17 +13,16 @@
 //!
 //! ```
 //! use actual_trash::{SecretKey, decrypt, encrypt};
-//! use std::io::Cursor;
 //!
 //! let alice = SecretKey::generate()?;
 //! let bob = SecretKey::generate()?;
 //! let recipients = [bob.public_key()];
 //! let senders = [alice.public_key()];
-//! let mut message = Cursor::new(Vec::new());
+//! let mut message = Vec::new();
 //! encrypt(&alice, &recipients, b"Hello, Bob.".as_slice(), &mut message)?;
 //!
 //! let mut file = Vec::new();
-//! let matched = decrypt(&[bob], &senders, message.get_ref().as_slice(), &mut file)?;
+//! let matched = decrypt(&[bob], &senders, message.as_slice(), &mut file)?;
 //! assert_eq!(matched.sender, senders[0]);
 //! assert_eq!(matched.recipient, recipients[0]);
 //! assert_eq!(file, b"Hello, Bob.");
@@ -34,25 +33,22 @@
 //! Include Alice's own public key if she needs to decrypt it later. Use
 //! [`encrypt_with_padding`] to disguise the recipient count or file size.
 //!
-//! [`encrypt`] reads the file once and needs a seekable destination.
-//! [`decrypt`] can read from a pipe and write to another pipe. It verifies
-//! each chunk before writing it, but a later check can still fail. Always
-//! check the result, even if you've received the whole file.
+//! [`encrypt`] and [`decrypt`] both run in a single pass from pipe to pipe
+//! without seeking. [`decrypt`] verifies each 16 MiB chunk before writing it,
+//! but a later check can still fail. Always check the result, even if you've
+//! received the whole file.
 //!
 //! Use [`authenticate`] to check the entire message without decrypting the
-//! file contents, or [`decrypt_reader`] to read part of a seekable file.
-//! Both require the same keys as [`decrypt`].
+//! file contents, or [`decrypt_reader`] to read part of a seekable file in
+//! `O(1)` seeks. Both require the same keys as [`decrypt`].
 //!
-//! Encryption, decryption and whole-message verification buffer up to
-//! 1 MiB of file data per Rayon worker, capped at 8 MiB per operation,
-//! plus metadata. [`DecryptReader`] caches one chunk of up to 1 MiB.
+//! [`DecryptReader`] caches one verified chunk of up to 16 MiB.
 //!
 //! # Sign and verify a file
 //!
 //! [`SecretKey::sign`] creates a flat detached signature. Use
 //! [`SecretKey::sign_indexed`] to include the file length and tree hashes.
-//! [`verify`] checks either encoding. [`verify_many`] and [`verify_readers`]
-//! can require several distinct keys in one pass over the file.
+//! [`verify`] and [`verify_reader`] check either encoding.
 //!
 //! ```
 //! use actual_trash::{SecretKey, verify};
@@ -66,10 +62,11 @@
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! An index also lets you verify chunks as they arrive with [`verify_stream`]
-//! or check part of a seekable file with [`verify_range`]. Either operation
-//! can fail after writing authenticated bytes. Use [`index_signature`] and
-//! [`strip_index`] to convert between encodings without signing again.
+//! An index also lets you verify 1 MiB leaves as they arrive with
+//! [`verify_stream`] or check part of a seekable file with [`verify_range`].
+//! Either operation can fail after writing authenticated bytes. Use
+//! [`index_signature`] and [`strip_index`] to convert between encodings
+//! without signing again.
 //!
 //! ```
 //! use actual_trash::{SecretKey, index_signature, strip_index, verify_range};
@@ -83,9 +80,8 @@
 //! index_signature(&flat, file, Cursor::new(Vec::new()), &mut indexed)?;
 //! assert_eq!(strip_index(indexed.as_slice())?, flat);
 //!
-//! let mut signatures = [Cursor::new(indexed)];
 //! let mut part = Vec::new();
-//! verify_range(&signers, Cursor::new(file), &mut signatures, 1, 8, Some(5), &mut part)?;
+//! verify_range(&signers, Cursor::new(file), Cursor::new(indexed), 8, Some(5), &mut part)?;
 //! assert_eq!(part, b"notes");
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
@@ -111,6 +107,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod chunks;
 mod dem;
 mod digest;
 mod error;
@@ -120,17 +117,16 @@ mod keys;
 mod layout;
 mod signature;
 mod signcryption;
-mod tree;
 
 pub use error::Error;
 pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
 pub use signature::{
-    FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_many,
-    verify_many_with_staging, verify_range, verify_readers, verify_stream,
+    FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_range, verify_reader,
+    verify_stream,
 };
 pub use signcryption::{
-    Authentication, DecryptReader, Identities, authenticate, authenticate_frame, decrypt,
-    decrypt_frame, decrypt_reader, encrypt, encrypt_with_padding,
+    Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
+    encrypt_with_padding,
 };
 
 /// Maximum number of recipients, including any dummy recipients added by
@@ -144,6 +140,13 @@ pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 /// Maximum encrypted message size in bytes, including all padding (512 TiB).
 pub const MAX_MESSAGE_LEN: u64 = layout::MAX_MESSAGE;
 
+/// Maximum passphrase length in UTF-8 bytes (4 KiB).
+pub const MAX_PASSPHRASE_LEN: usize = 4096;
+
+/// Size of an encrypted message chunk and padding segment in bytes (16 MiB).
+pub const CHUNK_SIZE: usize = 1 << 24;
+
+/// Size of a detached signature Merkle tree leaf in bytes (1 MiB).
 const SEGMENT_SIZE: usize = 1 << 20;
 
 #[cfg(test)]

@@ -1,17 +1,29 @@
 //! Recipient placement, wrapping and ordered discovery (§§5.2, 6.2).
+use std::collections::HashMap;
+
 use subtle::ConstantTimeEq;
 use verified_garbage::{error::MlKemError, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
-use super::{MessageKeys, open, seal};
+use super::{MANIFEST_SIZE, METADATA_SIZE, MessageKeys, open_gcm, seal_gcm};
 use crate::{
     Error, Identities, PublicKey, SecretKey,
+    dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
     keys::hkdf_expand,
     layout::RECIPIENT_ENTRY_SIZE,
+    signature::ML_DSA_SIGNATURE_SIZE,
 };
 
-const RECIPIENT: &[u8] = b"actual-trash-v1 recipient";
+const RECIPIENT_LABEL: &[u8] = b"actual-trash-v1 kdf:recipient";
+const WRAPPED_SIZE: usize = 64 + 16;
+
+pub(super) struct Matched {
+    pub(super) identities: Identities,
+    pub(super) dem: Dem,
+    pub(super) metadata_0: [u8; METADATA_SIZE],
+    pub(super) signature_0: [u8; ML_DSA_SIGNATURE_SIZE],
+}
 
 pub(super) fn assign(
     recipients: &[PublicKey],
@@ -44,10 +56,12 @@ pub(super) fn assign(
     Ok(recipient_entries)
 }
 
-fn derive(ss: &[u8; 32], recipient: &PublicKey) -> Zeroizing<[u8; 96]> {
-    let mut info = [0; RECIPIENT.len() + 64];
-    info[..RECIPIENT.len()].copy_from_slice(RECIPIENT);
-    info[RECIPIENT.len()..].copy_from_slice(recipient.hash());
+fn derive(ss: &[u8; 32], cm: &[u8; 64], recipient: &PublicKey) -> Zeroizing<[u8; 96]> {
+    let mut info = [0; RECIPIENT_LABEL.len() + 64 + 64];
+    let a = RECIPIENT_LABEL.len();
+    info[..a].copy_from_slice(RECIPIENT_LABEL);
+    info[a..a + 64].copy_from_slice(cm);
+    info[a + 64..].copy_from_slice(recipient.hash());
     hkdf_expand(&Hkdf::new(None, ss), &info)
 }
 
@@ -61,18 +75,18 @@ fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
 pub(super) fn generate(
     recipient: Option<&PublicKey>,
     cm: &[u8; 64],
-    z: &[u8; 32],
+    z: &[u8; 64],
 ) -> Result<[u8; RECIPIENT_ENTRY_SIZE], Error> {
     let Some(pk) = recipient else {
-        let mut filler = [0; RECIPIENT_ENTRY_SIZE];
-        getrandom::fill(&mut filler).map_err(|_| Error::Randomness)?;
-        return Ok(filler);
+        let mut dummy = [0; RECIPIENT_ENTRY_SIZE];
+        getrandom::fill(&mut dummy).map_err(|_| Error::Randomness)?;
+        return Ok(dummy);
     };
     let (ss, ct) = pk.ek().encapsulate().map_err(|e| match e {
         MlKemError::Randomness => Error::Randomness,
         _ => Error::Cryptography,
     })?;
-    let keys = derive(&Zeroizing::new(ss), pk);
+    let keys = derive(&Zeroizing::new(ss), cm, pk);
     let encoded = kemeleon::encode(&ct)?;
     Ok(wrap(&encoded, &keys, cm, z))
 }
@@ -81,26 +95,27 @@ fn wrap(
     encoded: &[u8; ENCODED_SIZE],
     keys: &[u8; 96],
     cm: &[u8; 64],
-    z: &[u8; 32],
+    z: &[u8; 64],
 ) -> [u8; RECIPIENT_ENTRY_SIZE] {
     let (rcm, key) = keys.split_at(64);
-    let mut recipient_entry = [0; RECIPIENT_ENTRY_SIZE];
-    let (ec, rest) = recipient_entry.split_at_mut(ENCODED_SIZE);
+    let mut entry = [0; RECIPIENT_ENTRY_SIZE];
+    let (ec, rest) = entry.split_at_mut(ENCODED_SIZE);
     let (commitment, wrapped) = rest.split_at_mut(64);
     ec.copy_from_slice(encoded);
     commitment.copy_from_slice(rcm);
-    wrapped[..32].copy_from_slice(z);
-    seal(key.try_into().unwrap(), &aad(cm, rcm), wrapped);
-    recipient_entry
+    wrapped[..64].copy_from_slice(z);
+    seal_gcm(key.try_into().unwrap(), &aad(cm, rcm), wrapped);
+    entry
 }
 
 pub(super) fn find(
-    recipient_entry: &[u8; RECIPIENT_ENTRY_SIZE],
+    entry: &[u8; RECIPIENT_ENTRY_SIZE],
     cm: &[u8; 64],
+    manifest_sealed: &[u8; MANIFEST_SIZE],
     receivers: &[SecretKey],
-    senders: &[PublicKey],
-) -> Result<Option<(Identities, MessageKeys)>, Error> {
-    let (encoded, rest) = recipient_entry.split_first_chunk::<ENCODED_SIZE>().unwrap();
+    senders: &HashMap<[u8; 64], &PublicKey>,
+) -> Result<Option<Box<Matched>>, Error> {
+    let (encoded, rest) = entry.split_first_chunk::<ENCODED_SIZE>().unwrap();
     let (rcm, wrapped) = rest.split_at(64);
     let ct = kemeleon::decode(encoded);
     for receiver in receivers {
@@ -110,25 +125,37 @@ pub(super) fn find(
                 .decapsulate(&ct)
                 .map_err(|_| Error::InvalidMessage)?,
         );
-        let keys = derive(&ss, receiver.as_ref());
-        let (expected, key) = keys.split_at(64);
+        let keys = derive(&ss, cm, receiver.as_ref());
+        let (expected, wrap_key) = keys.split_at(64);
         if !bool::from(expected.ct_eq(rcm)) {
             continue;
         }
-        let mut copy = Zeroizing::new(<[u8; 48]>::try_from(wrapped).unwrap());
-        let Ok(z) = open(key.try_into().unwrap(), &aad(cm, rcm), &mut *copy) else {
+        let mut copy = Zeroizing::new(<[u8; WRAPPED_SIZE]>::try_from(wrapped).unwrap());
+        let Ok(z_slice) = open_gcm(wrap_key.try_into().unwrap(), &aad(cm, rcm), &mut *copy) else {
             continue;
         };
-        let hkdf = Hkdf::new(None, z);
-        for sender in senders {
-            let keys = MessageKeys::derive(&hkdf, sender);
-            if bool::from(keys.cm.ct_eq(cm)) {
-                let matched = Identities {
+        let z: &[u8; 64] = z_slice.try_into().unwrap();
+        let (stream_key, manifest_key) = MessageKeys::derive_keys(z);
+        let mut manifest_buf = Zeroizing::new(manifest_sealed.to_vec());
+        let Ok(plain) = open_gcm(&manifest_key, cm, &mut manifest_buf) else {
+            continue;
+        };
+        let (metadata_0, sig_slice) = plain.split_first_chunk::<METADATA_SIZE>().unwrap();
+        let pkh_s: &[u8; 64] = metadata_0[..64].try_into().unwrap();
+        let cm_check = MessageKeys::derive_cm(z, pkh_s);
+        if !bool::from(cm_check.ct_eq(cm)) {
+            continue;
+        }
+        if let Some(&sender) = senders.get(pkh_s) {
+            return Ok(Some(Box::new(Matched {
+                identities: Identities {
                     sender: sender.clone(),
                     recipient: receiver.public_key(),
-                };
-                return Ok(Some((matched, keys)));
-            }
+                },
+                dem: Dem::new(&stream_key),
+                metadata_0: *metadata_0,
+                signature_0: sig_slice.try_into().unwrap(),
+            })));
         }
     }
     Ok(None)
@@ -142,15 +169,17 @@ mod tests {
     #[test]
     fn reference_recipient_entries() {
         for v in ENCRYPTION {
+            let cm = v.bytes("cm");
+            let z = v.bytes("z");
             for i in v.recipient_indices() {
                 let pk = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
-                let keys = derive(&v.bytes(&format!("ss_{i}")), pk.as_ref());
+                let keys = derive(&v.bytes(&format!("ss_{i}")), &cm, pk.as_ref());
                 assert_eq!(keys[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(keys[64..], v.bytes::<32>(&format!("w_{i}")));
                 let offset = PREFIX + i * RECIPIENT_ENTRY_SIZE;
                 let encoded = v.bytes_at("header", offset);
-                let recipient_entry = wrap(&encoded, &keys, &v.bytes("cm"), &v.bytes("z"));
-                assert_eq!(recipient_entry, v.bytes_at("header", offset));
+                let entry = wrap(&encoded, &keys, &cm, &z);
+                assert_eq!(entry, v.bytes_at("header", offset));
             }
         }
     }
@@ -162,26 +191,30 @@ mod tests {
         let sender = SecretKey::from_seed(&v.bytes("sender"))
             .unwrap()
             .public_key();
-        let keys = derive(&v.bytes("ss_0"), receiver.as_ref());
-        let encoded = v.bytes_at::<ENCODED_SIZE>("header", PREFIX);
         let cm = v.bytes("cm");
+        let manifest: [u8; MANIFEST_SIZE] = v.bytes_at("header", 64);
+        let keys = derive(&v.bytes("ss_0"), &cm, receiver.as_ref());
+        let encoded = v.bytes_at::<ENCODED_SIZE>("header", PREFIX);
         let original = wrap(&encoded, &keys, &cm, &v.bytes("z"));
+        let mut senders = HashMap::new();
+        senders.insert(*sender.hash(), &sender);
         assert!(
             find(
                 &original,
                 &cm,
+                &manifest,
                 std::slice::from_ref(&receiver),
-                std::slice::from_ref(&sender)
+                &senders
             )
             .unwrap()
             .is_some()
         );
 
-        let mut changed_z = v.bytes::<32>("z");
+        let mut changed_z = v.bytes::<64>("z");
         changed_z[0] ^= 1;
         let rewrapped = wrap(&encoded, &keys, &cm, &changed_z);
         assert!(
-            find(&rewrapped, &cm, &[receiver], &[sender])
+            find(&rewrapped, &cm, &manifest, &[receiver], &senders)
                 .unwrap()
                 .is_none()
         );
