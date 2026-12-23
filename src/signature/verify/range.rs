@@ -11,9 +11,9 @@ use crate::{
 const S: u64 = SEGMENT_SIZE as u64;
 
 impl<R: Read + Seek> Index<'_, R> {
-    fn path(&mut self, mut i: u64, actual: Hash) -> Result<(), Error> {
+    fn path(&mut self, outboard: u64, mut i: u64, actual: Hash) -> Result<(), Error> {
         let (mut leaves, mut expected) = self.pending[0];
-        let mut pos = self.outboard;
+        let mut pos = outboard;
         if leaves > 1 {
             self.input.seek(SeekFrom::Start(pos))?;
         }
@@ -93,10 +93,10 @@ pub fn verify_range(
         .seek(SeekFrom::End(0))?
         .checked_sub(base)
         .ok_or(Error::InvalidLength)?;
-    index.outboard = index.input.stream_position()?;
+    let outboard = index.input.stream_position()?;
     let end = index.input.seek(SeekFrom::End(0))?;
     let pairs = size.div_ceil(S).saturating_sub(1);
-    if index.length != size || end.checked_sub(index.outboard) != Some(pairs * NODE_SIZE) {
+    if index.length != size || end.checked_sub(outboard) != Some(pairs * NODE_SIZE) {
         return Err(Error::InvalidSignature);
     }
     let remaining = size.checked_sub(offset).ok_or(Error::InvalidLength)?;
@@ -113,7 +113,7 @@ pub fn verify_range(
             size,
             offset..offset + len,
             &mut output,
-            |idx, i, hash| idx.path(i, hash),
+            |idx, i, hash| idx.path(outboard, i, hash),
         )?;
     }
     output.flush()?;

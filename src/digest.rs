@@ -19,13 +19,13 @@ pub(crate) fn batch_size() -> usize {
     rayon::current_num_threads().min(8) * SEGMENT_SIZE
 }
 
-pub(crate) fn leaf(salt: &Salt, i: u64, segment: &[u8]) -> Hash {
+pub(crate) fn leaf(salt: &Salt, i: u64, bytes: &[u8]) -> Hash {
     let mut h = Sha512::default();
     h.update(LEAF_LABEL);
     h.update(salt);
     h.update(&i.to_be_bytes());
-    h.update(&(segment.len() as u64).to_be_bytes());
-    h.update(segment);
+    h.update(&(bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
     h.finalize()
 }
 
@@ -63,7 +63,7 @@ pub(crate) fn leaves(salt: &Salt, first: u64, bytes: &[u8], hashes: &mut Vec<Has
     bytes
         .par_chunks(SEGMENT_SIZE)
         .enumerate()
-        .map(|(j, chunk)| leaf(salt, first + j as u64, chunk))
+        .map(|(j, leaf_bytes)| leaf(salt, first + j as u64, leaf_bytes))
         .collect_into_vec(hashes);
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn build(
 ) -> Result<(u64, Hash), Error> {
     let mut tree = Tree::default();
     let mut hashes = Vec::new();
-    let length = batch::batches(batch_size, file, u64::MAX, |bytes| {
+    let length = batch::batches(batch_size, file, |bytes| {
         leaves(salt, tree.count, bytes, &mut hashes);
         tree.update(salt, &hashes, &mut scratch)?;
         Ok(())
@@ -119,32 +119,8 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, vectors::SIGNATURES};
+    use crate::vectors::SIGNATURES;
     use std::io::{self, Read};
-
-    #[test]
-    fn length_limit_is_checked_before_processing_a_batch() {
-        let capacity = batch_size();
-        let limit = capacity as u64;
-        for n in [limit, limit + 1] {
-            let mut processed = 0;
-            let result = batch::batches(
-                || capacity,
-                io::repeat(0).take(n),
-                limit,
-                |bytes| {
-                    processed += bytes.len() as u64;
-                    Ok(())
-                },
-            );
-            assert_eq!(processed, limit);
-            if n == limit {
-                assert_eq!(result.unwrap(), limit);
-            } else {
-                assert!(matches!(result, Err(Error::InvalidLength)));
-            }
-        }
-    }
 
     #[test]
     fn single_leaf_inputs_skip_the_worker_query() {
@@ -153,7 +129,6 @@ mod tests {
             let length = batch::batches(
                 || panic!("unexpected worker query"),
                 io::repeat(1).take(n as u64),
-                u64::MAX,
                 |bytes| {
                     assert_eq!(bytes.len(), n);
                     calls += 1;
@@ -191,12 +166,12 @@ mod tests {
             let file = vector.file();
             let salt = vector.bytes("salt");
             let mut tree = Tree::default();
-            for (i, chunk) in file.chunks(SEGMENT_SIZE).enumerate() {
+            for (i, leaf_bytes) in file.chunks(SEGMENT_SIZE).enumerate() {
                 assert_eq!(
-                    leaf(&salt, i as u64, chunk),
+                    leaf(&salt, i as u64, leaf_bytes),
                     vector.bytes(&format!("leaf_{i}"))
                 );
-                tree.update(&salt, &[leaf(&salt, i as u64, chunk)], &mut io::sink())
+                tree.update(&salt, &[leaf(&salt, i as u64, leaf_bytes)], &mut io::sink())
                     .unwrap();
             }
             assert_eq!(

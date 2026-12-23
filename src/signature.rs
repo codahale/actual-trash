@@ -1,8 +1,5 @@
 //! Detached signatures (§§6.3–6.4).
-use std::{
-    collections::HashMap,
-    io::{self, Read, Seek, Write},
-};
+use std::io::{self, Read, Seek, Write};
 
 use verified_garbage::{error::MlDsaError, mldsa87::VerifyingKey87};
 
@@ -53,15 +50,11 @@ fn split(signature: &Flat) -> (&[u8; 64], &Salt, &[u8; ML_DSA_SIGNATURE_SIZE]) {
     )
 }
 
-fn signer_lookup(signers: &[PublicKey]) -> Result<HashMap<[u8; 64], &PublicKey>, Error> {
-    if signers.is_empty() {
-        return Err(Error::InvalidKey);
-    }
-    let mut map = HashMap::with_capacity(signers.len());
-    for pk in signers {
-        map.entry(*pk.hash()).or_insert(pk);
-    }
-    Ok(map)
+fn find_signer<'a>(signers: &'a [PublicKey], pkh: &[u8; 64]) -> Result<&'a PublicKey, Error> {
+    signers
+        .iter()
+        .find(|pk| pk.hash() == pkh)
+        .ok_or(Error::InvalidSignature)
 }
 
 impl SecretKey {

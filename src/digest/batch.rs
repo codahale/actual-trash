@@ -45,7 +45,6 @@ pub(super) fn fill_batch(
 pub(crate) fn batches(
     capacity: impl FnOnce() -> usize,
     mut input: impl Read,
-    limit: u64,
     mut process: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let mut buffer = Zeroizing::new(Vec::new());
@@ -53,7 +52,6 @@ pub(crate) fn batches(
     let mut submit = |bytes: &[u8]| {
         total = total
             .checked_add(bytes.len() as u64)
-            .filter(|&end| end <= limit)
             .ok_or(Error::InvalidLength)?;
         process(bytes)
     };

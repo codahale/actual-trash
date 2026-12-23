@@ -5,9 +5,9 @@ pub use range::{verify_range, verify_stream};
 use std::io::{self, Read, Write};
 
 use super::{
-    Flat, context,
+    Flat, context, find_signer,
     index::{left_count, read_field},
-    signer_lookup, split, strip_index, transcript,
+    split, strip_index, transcript,
 };
 use crate::{
     Error, PublicKey, SEGMENT_SIZE,
@@ -22,7 +22,6 @@ struct Index<'a, R> {
     salt: Salt,
     length: u64,
     input: R,
-    outboard: u64,
     // Expected subtree hashes in reverse order of traversal.
     pending: Vec<(u64, Hash)>,
 }
@@ -34,10 +33,12 @@ enum Opened<'a, R> {
 
 impl<'a, R: Read> Opened<'a, R> {
     fn read(signers: &'a [PublicKey], mut input: R) -> Result<Self, Error> {
-        let lookup = signer_lookup(signers)?;
+        if signers.is_empty() {
+            return Err(Error::InvalidKey);
+        }
         let flat = strip_index(&mut input)?;
         let (pkh, salt, sig) = split(&flat);
-        let &key = lookup.get(pkh).ok_or(Error::InvalidSignature)?;
+        let key = find_signer(signers, pkh)?;
         let Some(first) = next_byte(&mut input)? else {
             return Ok(Self::Flat {
                 key,
@@ -64,7 +65,6 @@ impl<'a, R: Read> Opened<'a, R> {
             salt: *salt,
             length,
             input,
-            outboard: 0,
             pending,
         }))
     }
@@ -119,7 +119,7 @@ impl<R: Read> Index<'_, R> {
 /// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn verify_reader(
     signers: &[PublicKey],
-    file: impl Read,
+    mut file: impl Read,
     signature: impl Read,
     mut staging: impl Write,
 ) -> Result<&PublicKey, Error> {
@@ -130,10 +130,10 @@ pub fn verify_reader(
             let mut tree = Tree::default();
             let mut hashes = Vec::new();
             let mut first = 0u64;
-            let length = batch::batches(digest::batch_size, file, u64::MAX, |bytes| {
+            let length = batch::batches(digest::batch_size, file, |bytes| {
                 digest::leaves(salt, first, bytes, &mut hashes);
                 tree.update(salt, &hashes, &mut io::sink())?;
-                first += bytes.len().div_ceil(SEGMENT_SIZE) as u64;
+                first += hashes.len() as u64;
                 staging.write_all(bytes)?;
                 Ok(())
             })?;
@@ -147,15 +147,19 @@ pub fn verify_reader(
         Opened::Indexed(mut index) => {
             let mut hashes = Vec::new();
             let mut first = 0u64;
-            let length = batch::batches(digest::batch_size, file, u64::MAX, |bytes| {
+            let bound = index.length.saturating_add(1);
+            let length = batch::batches(digest::batch_size, (&mut file).take(bound), |bytes| {
                 digest::leaves(&index.salt, first, bytes, &mut hashes);
                 for &hash in &hashes {
                     index.check_leaf(hash)?;
                 }
-                first += bytes.len().div_ceil(SEGMENT_SIZE) as u64;
+                first += hashes.len() as u64;
                 staging.write_all(bytes)?;
                 Ok(())
             })?;
+            if index.length == u64::MAX && next_byte(&mut file)?.is_some() {
+                return Err(Error::InvalidSignature);
+            }
             index.finish(length)?;
             staging.flush()?;
             Ok(index.key)
