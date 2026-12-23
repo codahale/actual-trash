@@ -67,13 +67,17 @@ pub(super) fn assign(
     Ok(recipient_entries)
 }
 
-fn derive(ss: &[u8; 32], cm: &[u8; 64], recipient: &PublicKey) -> Zeroizing<[u8; 96]> {
+fn recipient_info(cm: &[u8; 64], recipient: &PublicKey) -> [u8; RECIPIENT_LABEL.len() + 64 + 64] {
     let mut info = [0; RECIPIENT_LABEL.len() + 64 + 64];
     let a = RECIPIENT_LABEL.len();
     info[..a].copy_from_slice(RECIPIENT_LABEL);
     info[a..a + 64].copy_from_slice(cm);
     info[a + 64..].copy_from_slice(recipient.hash());
-    hkdf_expand(&Hkdf::new(None, ss), &info)
+    info
+}
+
+fn derive(ss: &[u8; 32], cm: &[u8; 64], recipient: &PublicKey) -> Zeroizing<[u8; 96]> {
+    hkdf_expand(&Hkdf::new(None, ss), &recipient_info(cm, recipient))
 }
 
 fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
@@ -136,13 +140,17 @@ pub(super) fn find(
                 .decapsulate(&ct)
                 .map_err(|_| Error::InvalidMessage)?,
         );
-        let keys = derive(&ss, cm, receiver.as_ref());
-        let (expected, wrap_key) = keys.split_at(64);
+        let info = recipient_info(cm, receiver.as_ref());
+        let hkdf = Hkdf::<Sha512>::new(None, &*ss);
+        // Check the first 64-byte HKDF block (rcm_i) before expanding the wrap key block.
+        let expected = hkdf_expand::<64>(&hkdf, &info);
         if !bool::from(expected.ct_eq(rcm)) {
             continue;
         }
+        let keys = hkdf_expand::<96>(&hkdf, &info);
+        let wrap_key: &[u8; 32] = keys[64..].try_into().unwrap();
         let mut copy = Zeroizing::new(<[u8; WRAPPED_SIZE]>::try_from(wrapped).unwrap());
-        let Ok(z_slice) = open_gcm(wrap_key.try_into().unwrap(), &aad(cm, rcm), &mut *copy) else {
+        let Ok(z_slice) = open_gcm(wrap_key, &aad(cm, rcm), &mut *copy) else {
             continue;
         };
         let z: &[u8; 64] = z_slice.try_into().unwrap();
