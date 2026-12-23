@@ -42,11 +42,22 @@ pub(super) fn assign(
     }
     recipient_entries.resize(padded_recipient_count, None);
     // Shuffle real and dummy recipients together. Reject out-of-range draws to
-    // give each remaining position exactly the same probability.
+    // give each remaining position exactly the same probability. Each draw
+    // needs at most 10 bits (MAX_RECIPIENTS == 1024), so buffer 256 bytes per
+    // OS entropy call.
+    const { assert!(crate::MAX_RECIPIENTS <= 1 << 16) };
+    let mut rng = Zeroizing::new([0u8; 256]);
+    let mut pos = rng.len();
     for n in (2..=padded_recipient_count).rev() {
         let mask = n.next_power_of_two() - 1;
         loop {
-            let i = getrandom::u32().map_err(|_| Error::Randomness)? as usize & mask;
+            if pos == rng.len() {
+                getrandom::fill(&mut *rng).map_err(|_| Error::Randomness)?;
+                pos = 0;
+            }
+            let draw = u16::from_le_bytes([rng[pos], rng[pos + 1]]);
+            pos += 2;
+            let i = usize::from(draw) & mask;
             if i < n {
                 recipient_entries.swap(i, n - 1);
                 break;

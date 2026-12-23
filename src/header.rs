@@ -354,6 +354,9 @@ pub(crate) fn read<R: Read>(
     }
     let retained = batch[used..].to_vec();
     let mut missing = remaining - used;
+    if missing > batch.len() {
+        batch.resize(missing.min(64 * 1024), 0);
+    }
     while missing != 0 {
         let n = missing.min(batch.len());
         read_exact(input, &mut batch[..n])?;

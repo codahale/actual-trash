@@ -41,9 +41,16 @@ impl Dem {
         if bytes.is_empty() {
             return;
         }
-        debug_assert!(bytes.len() <= CHUNK_SIZE);
         let (_, body_key) = self.chunk_keys(i);
-        AesCtr::new(&*body_key, &[0; 16])
+        Self::apply_chunk_with_key(&body_key, bytes);
+    }
+
+    pub(crate) fn apply_chunk_with_key(body_key: &[u8; 32], bytes: &mut [u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        debug_assert!(bytes.len() <= CHUNK_SIZE);
+        AesCtr::new(body_key, &[0; 16])
             .unwrap()
             .apply_keystream_final(bytes);
     }

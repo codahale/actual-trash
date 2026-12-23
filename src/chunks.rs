@@ -93,6 +93,21 @@ fn chunk_aad(cm: &[u8; 64], i: u64) -> [u8; 72] {
     aad
 }
 
+pub(crate) fn seal_chunk_header_with_key(
+    hdr_key: &[u8; 32],
+    cm: &[u8; 64],
+    i: u64,
+    meta: &[u8; CHUNK_META_SIZE],
+    sig: &[u8; ML_DSA_SIGNATURE_SIZE],
+) -> [u8; CHUNK_HEADER_SIZE] {
+    let mut bytes = [0; CHUNK_HEADER_SIZE];
+    bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
+    bytes[CHUNK_META_SIZE..CHUNK_HEADER_PLAIN].copy_from_slice(sig);
+    seal_gcm(hdr_key, &chunk_aad(cm, i), &mut bytes);
+    bytes
+}
+
+#[cfg(test)]
 pub(crate) fn seal_chunk_header(
     dem: &Dem,
     cm: &[u8; 64],
@@ -101,11 +116,13 @@ pub(crate) fn seal_chunk_header(
     sig: &[u8; ML_DSA_SIGNATURE_SIZE],
 ) -> [u8; CHUNK_HEADER_SIZE] {
     let (hdr_key, _) = dem.chunk_keys(i);
-    let mut bytes = [0; CHUNK_HEADER_SIZE];
-    bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
-    bytes[CHUNK_META_SIZE..CHUNK_HEADER_PLAIN].copy_from_slice(sig);
-    seal_gcm(&hdr_key, &chunk_aad(cm, i), &mut bytes);
-    bytes
+    seal_chunk_header_with_key(&hdr_key, cm, i, meta, sig)
+}
+
+struct OpenedChunkHeader<'a> {
+    meta: &'a [u8; CHUNK_META_SIZE],
+    sig: &'a [u8; ML_DSA_SIGNATURE_SIZE],
+    body_key: Zeroizing<[u8; 32]>,
 }
 
 fn open_chunk_header<'a>(
@@ -113,11 +130,15 @@ fn open_chunk_header<'a>(
     cm: &[u8; 64],
     i: u64,
     bytes: &'a mut [u8; CHUNK_HEADER_SIZE],
-) -> Result<(&'a [u8; CHUNK_META_SIZE], &'a [u8; ML_DSA_SIGNATURE_SIZE]), Error> {
-    let (hdr_key, _) = dem.chunk_keys(i);
+) -> Result<OpenedChunkHeader<'a>, Error> {
+    let (hdr_key, body_key) = dem.chunk_keys(i);
     let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), bytes)?;
     let (meta, sig) = plain.split_first_chunk::<CHUNK_META_SIZE>().unwrap();
-    Ok((meta, sig.try_into().unwrap()))
+    Ok(OpenedChunkHeader {
+        meta,
+        sig: sig.try_into().unwrap(),
+        body_key,
+    })
 }
 
 pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8; 64] {
@@ -217,6 +238,19 @@ impl Drop for ChunkBuf {
             self.bytes.zeroize();
         }
     }
+}
+
+/// Grow a zeroizing `Vec<u8>` to `next_len` bytes, zeroizing the old heap
+/// allocation on reallocation.
+pub(crate) fn grow_zeroizing_vec(buf: &mut Zeroizing<Vec<u8>>, filled: usize, next_len: usize) {
+    if buf.capacity() >= next_len {
+        buf.resize(next_len, 0);
+        return;
+    }
+    let mut next = Zeroizing::new(Vec::with_capacity(next_len));
+    next.extend_from_slice(&buf[..filled]);
+    next.resize(next_len, 0);
+    *buf = next;
 }
 
 /// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
@@ -358,6 +392,7 @@ enum VerifyKind {
     Subsequent {
         meta: [u8; CHUNK_META_SIZE],
         hdr: Zeroizing<Vec<u8>>,
+        body_key: Zeroizing<[u8; 32]>,
     },
 }
 
@@ -446,8 +481,7 @@ impl<T> OrderedPipeline<T> {
     ) -> Result<(), Error> {
         while matches!(self.pending.front(), Some(Some(_))) {
             let item = self.pending.pop_front().unwrap().unwrap();
-            let mut buf = on_ready(item)?;
-            buf.clear();
+            let buf = on_ready(item)?;
             self.free.push(buf);
             self.next_index += 1;
         }
@@ -538,12 +572,13 @@ impl ChunkWriter<'_> {
         pad: u64,
         data: &mut [u8],
     ) -> Result<Box<[u8; CHUNK_HEADER_SIZE]>, Error> {
-        self.dem.apply_chunk(index, data);
+        let (hdr_key, body_key) = self.dem.chunk_keys(index);
+        Dem::apply_chunk_with_key(&body_key, data);
         let meta = chunk_meta(data.len() as u32, is_final, pad);
         let d_i = chunk_digest(self.cm, index, &meta, data);
         let sig_i = Zeroizing::new(self.sender.sign_bytes(&d_i, CHUNK_SIG_CTX)?);
-        Ok(Box::new(seal_chunk_header(
-            self.dem, self.cm, index, &meta, &sig_i,
+        Ok(Box::new(seal_chunk_header_with_key(
+            &hdr_key, self.cm, index, &meta, &sig_i,
         )))
     }
 
@@ -710,7 +745,7 @@ fn verify_chunk(
 ) -> bool {
     let ok = match kind {
         VerifyKind::First(h_0) => first_chunk_hash(data) == *h_0,
-        VerifyKind::Subsequent { meta, hdr } => {
+        VerifyKind::Subsequent { meta, hdr, .. } => {
             let sig: &[u8; ML_DSA_SIGNATURE_SIZE] =
                 hdr[CHUNK_META_SIZE..CHUNK_HEADER_PLAIN].try_into().unwrap();
             let d_i = chunk_digest(&opened.cm, index, meta, data);
@@ -723,7 +758,10 @@ fn verify_chunk(
         }
     };
     if ok && decrypt && !data.is_empty() {
-        opened.dem.apply_chunk(index, data);
+        match kind {
+            VerifyKind::First(_) => opened.dem.apply_chunk(0, data),
+            VerifyKind::Subsequent { body_key, .. } => Dem::apply_chunk_with_key(body_key, data),
+        }
     }
     ok
 }
@@ -739,7 +777,11 @@ fn read_subsequent_chunk<R: Read>(
     let mut hdr = Zeroizing::new(vec![0u8; CHUNK_HEADER_SIZE]);
     read_exact(stream, &mut hdr)?;
     let hdr_arr: &mut [u8; CHUNK_HEADER_SIZE] = (&mut hdr[..]).try_into().unwrap();
-    let (meta_bytes, _) = open_chunk_header(&opened.dem, &opened.cm, i, hdr_arr)?;
+    let OpenedChunkHeader {
+        meta: meta_bytes,
+        body_key,
+        ..
+    } = open_chunk_header(&opened.dem, &opened.cm, i, hdr_arr)?;
     let meta = *meta_bytes;
     let (len_i, is_final_i, p_i) = parse_chunk_meta(&meta)?;
     if !is_final_i {
@@ -768,7 +810,11 @@ fn read_subsequent_chunk<R: Read>(
 
     data.resize(len_i as usize, 0);
     read_exact(stream, data)?;
-    let kind = VerifyKind::Subsequent { meta, hdr };
+    let kind = VerifyKind::Subsequent {
+        meta,
+        hdr,
+        body_key,
+    };
     Ok((len_i, is_final_i, p_i, kind))
 }
 
@@ -1013,7 +1059,11 @@ impl SeekableState {
         let n = chunk_count(self.payload_len);
         let mut hdr_bytes = Zeroizing::new([0u8; CHUNK_HEADER_SIZE]);
         read_exact(input, &mut *hdr_bytes)?;
-        let (meta_bytes, sig_i) = open_chunk_header(&self.dem, &self.cm, i, &mut hdr_bytes)?;
+        let OpenedChunkHeader {
+            meta: meta_bytes,
+            sig: sig_i,
+            body_key,
+        } = open_chunk_header(&self.dem, &self.cm, i, &mut hdr_bytes)?;
         let (len_i, is_final_i, p_i) = parse_chunk_meta(meta_bytes)?;
         let expect_final = i == n - 1;
         let expect_pad = if expect_final { self.padding_len } else { 0 };
@@ -1026,7 +1076,7 @@ impl SeekableState {
             .vk()
             .verify(&d_i, CHUNK_SIG_CTX, sig_i)
             .map_err(|_| Error::InvalidMessage)?;
-        self.dem.apply_chunk(i, out);
+        Dem::apply_chunk_with_key(&body_key, out);
         Ok(())
     }
 }

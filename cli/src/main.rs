@@ -577,7 +577,7 @@ impl VerifyArgs {
                 )
             })?
         } else {
-            let signature = open_input(&self.signature)?;
+            let signature = io::BufReader::new(open_input(&self.signature)?);
             let body = open_input(&self.input)?;
             Self::verify_to(output, |out| {
                 actual_trash::verify_reader(&signers, body, signature, out)
@@ -778,7 +778,7 @@ fn run(command: Command) -> Result<()> {
             let key = signer.unlock()?;
             if indexed {
                 let scratch = tempfile::spooled_tempfile(128 * 1024);
-                output.write(|out| key.sign_indexed(body, scratch, out))
+                output.write(|out| key.sign_indexed(body, scratch, io::BufWriter::new(out)))
             } else {
                 let sig = key.sign(body)?;
                 output.write(|out| out.write_all(&sig))

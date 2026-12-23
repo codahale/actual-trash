@@ -58,7 +58,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
         let frame = signed_frame(&sender, &keys, fields, &region, &[]);
         let mut input = Bounded {
             bytes: &frame,
-            max_request: MANIFEST_SIZE,
+            max_request: 64 * 1024,
             chunk: usize::MAX,
         };
         let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);

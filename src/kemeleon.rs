@@ -65,6 +65,38 @@ static ENCODE_WEIGHTS: [Limbs; 129] = {
     assert!(q256[94] == 0 && q256[95] == 0 && q256[96] == 0 && q256[97] == 0);
     table
 };
+// floor((2^3136 - 1) / q^256) in little-endian u32 limbs. Any multiplier above
+// this bound overflows 2^3136 regardless of x and can be rejected immediately.
+const MAX_MULTIPLIER: [u32; 5] = [
+    0x95a0_d36c,
+    0xb76d_16ab,
+    0x3b10_710c,
+    0xf2ed_10a1,
+    0x0000_17db,
+];
+const _: () = {
+    const fn overflows(m: [u32; 5]) -> bool {
+        let q256 = ENCODE_WEIGHTS[128];
+        let mut carry = 0u128;
+        let mut i = 0;
+        while i < VECTOR_SIZE / 4 {
+            let mut acc = carry;
+            let mut k = 0;
+            let limit = if m.len() < i + 1 { m.len() } else { i + 1 };
+            while k < limit {
+                acc += (m[k] as u128) * (q256[i - k] as u128);
+                k += 1;
+            }
+            carry = acc >> 32;
+            i += 1;
+        }
+        carry != 0
+    }
+    assert!(!overflows(MAX_MULTIPLIER));
+    let mut next = MAX_MULTIPLIER;
+    next[0] += 1;
+    assert!(overflows(next));
+};
 static DECODE_WEIGHTS: [[u32; 128]; VECTOR_SIZE / 4] = weights(1 << 32, RADIX);
 
 // Accumulate 16 adjacent digits at a time. In either direction each sum
@@ -112,11 +144,21 @@ fn encode_digits(
     let mut sums = [0u64; VECTOR_SIZE / 4];
     accumulate(digits, &ENCODE_WEIGHTS, |start| start * 32 / 24, &mut sums);
 
-    // Add m*q^256 while propagating the carries of x. The 141-bit multiplier
-    // spans 5 u32 limbs (18 bytes, top 3 bits masked). Because q^256 occupies
-    // 94 limbs, no product m[k]*q256[j] reaches limb 98 or above; overflow past
-    // 2^3136 is detected solely by carry != 0 out of limb 97. On overflow retry
-    // only m, retaining the same preimages and uncarried sums.
+    // Pre-carry x once before the multiplier retry loop.
+    let mut base = [0u32; VECTOR_SIZE / 4];
+    let mut base_carry = 0u64;
+    for (slot, &sum) in base.iter_mut().zip(&sums) {
+        let acc = sum + base_carry;
+        *slot = acc as u32;
+        base_carry = acc >> 32;
+    }
+    debug_assert_eq!(base_carry, 0);
+
+    // Add m*q^256 to x. The 141-bit multiplier spans 5 u32 limbs (18 bytes,
+    // top 3 bits masked). Reject m > floor((2^3136 - 1) / q^256) upfront (~22%
+    // of draws) before multiplying. Because q^256 occupies 94 limbs, no product
+    // m[k]*q256[j] reaches limb 98 or above; boundary overflow past 2^3136 is
+    // detected solely by carry != 0 out of limb 97.
     let q256 = &ENCODE_WEIGHTS[128];
     let mut words = [0u32; VECTOR_SIZE / 4];
     let mut bytes = Zeroizing::new([0u8; 20]);
@@ -129,9 +171,12 @@ fn encode_digits(
         for (limb, chunk) in m_limbs.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *limb = u32::from_le_bytes(*chunk);
         }
+        if m_limbs.iter().rev().gt(MAX_MULTIPLIER.iter().rev()) {
+            continue;
+        }
         let mut carry = 0u128;
         for i in 0..words.len() {
-            let mut acc = u128::from(sums[i]) + carry;
+            let mut acc = u128::from(base[i]) + carry;
             for k in 0..m_limbs.len().min(i + 1) {
                 acc += u128::from(m_limbs[k]) * u128::from(q256[i - k]);
             }

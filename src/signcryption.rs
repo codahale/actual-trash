@@ -431,13 +431,12 @@ pub fn decrypt_reader<R: Read + Seek>(
     };
     let state = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;
-    let capacity = state.payload_len.min(CHUNK_SIZE as u64) as usize;
     let reader = DecryptReader {
         input,
         state,
         position: 0,
         cached: None,
-        buffer: Zeroizing::new(vec![0; capacity]),
+        buffer: Zeroizing::new(Vec::new()),
     };
     Ok((matched, reader))
 }
@@ -480,6 +479,9 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
         if self.cached != Some(index) {
             // A failed read may have overwritten the previously cached chunk.
             self.cached = None;
+            if self.buffer.len() < len {
+                chunks::grow_zeroizing_vec(&mut self.buffer, 0, len);
+            }
             self.state
                 .read_chunk(&mut self.input, index, &mut self.buffer[..len])
                 .map_err(|err| match err {
