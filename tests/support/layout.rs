@@ -66,3 +66,20 @@ pub const OUTBOARD: usize = INDEX_ROOT + 64;
 pub fn indexed_len(file_len: usize) -> usize {
     OUTBOARD + file_len.div_ceil(SEGMENT).saturating_sub(1) * NODE
 }
+
+// Compute the leaf range [start..end) covered by preorder node `node` in a tree with `leaves` leaves.
+pub fn node_leaf_range(mut leaves: usize, mut node: usize) -> std::ops::Range<usize> {
+    let mut first = 0;
+    while node > 0 {
+        let left = leaves.next_power_of_two() / 2;
+        if node < left {
+            node -= 1;
+            leaves = left;
+        } else {
+            first += left;
+            leaves -= left;
+            node -= left;
+        }
+    }
+    first..first + leaves
+}

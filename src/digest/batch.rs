@@ -1,18 +1,6 @@
 use std::io::{self, Read};
 
-use crate::{Error, SEGMENT_SIZE};
-
-pub(crate) fn next_byte(input: &mut impl Read) -> io::Result<Option<u8>> {
-    let mut buf = [0];
-    loop {
-        match input.read(&mut buf) {
-            Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(buf[0])),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
+use crate::{Error, SEGMENT_SIZE, io_util::next_byte};
 
 pub(super) fn fill_batch(
     input: &mut impl Read,

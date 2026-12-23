@@ -110,7 +110,7 @@ pub fn strip_index(mut signature: impl Read) -> Result<[u8; FLAT_SIGNATURE_SIZE]
 // Distinguish a short field at the supplied boundary from a transport
 // error, including UnexpectedEof returned by the reader itself.
 pub(super) fn read_field(input: &mut impl Read, field: &mut [u8]) -> Result<(), Error> {
-    crate::signcryption::read_exact(input, field).map_err(|e| match e {
+    crate::io_util::read_exact(input, field).map_err(|e| match e {
         Error::InvalidMessage => Error::InvalidSignature,
         other => other,
     })

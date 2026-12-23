@@ -44,9 +44,11 @@ enum Task {
     Fmt,
     /// Lint all workspace targets with warnings denied.
     Clippy,
+    /// Build library API docs with warnings denied.
+    Doc,
     /// Test all workspace targets with Rust 1.95.0.
     Msrv,
-    /// Check formatting, run Clippy, and test in debug and release modes.
+    /// Check formatting, run Clippy, check docs, and test in debug and release modes.
     Ci,
 }
 
@@ -138,6 +140,13 @@ fn clippy() -> io::Result<()> {
     ]))
 }
 
+fn doc() -> io::Result<()> {
+    run(
+        cargo(&["doc", "--locked", "-p", "actual-trash", "--no-deps"])
+            .env("RUSTDOCFLAGS", "-D warnings"),
+    )
+}
+
 fn execute(task: Task) -> io::Result<()> {
     match task {
         Task::Test { release } => run(&mut tests(release)),
@@ -175,6 +184,7 @@ fn execute(task: Task) -> io::Result<()> {
         Task::Vectors { output } => vectors(output),
         Task::Fmt => fmt(),
         Task::Clippy => clippy(),
+        Task::Doc => doc(),
         Task::Msrv => run(&mut cargo(&[
             "+1.95.0",
             "test",
@@ -185,6 +195,7 @@ fn execute(task: Task) -> io::Result<()> {
         Task::Ci => {
             fmt()?;
             clippy()?;
+            doc()?;
             run(tests(false).env("RAYON_NUM_THREADS", "1"))?;
             run(tests(true).env("RAYON_NUM_THREADS", "4"))
         }

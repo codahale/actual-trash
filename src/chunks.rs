@@ -13,14 +13,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PublicKey, SecretKey,
     dem::Dem,
-    digest::batch::next_byte,
     header::{MANIFEST_SIZE, Opened, open_gcm, seal_gcm},
+    io_util::{next_byte, read_exact},
     layout::{
         CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, chunk_count, chunk_offset, chunk_size,
         min_multi_chunk_frame_len, padding_len,
     },
     signature::ML_DSA_SIGNATURE_SIZE,
-    signcryption::{FrameReader, read_exact},
+    signcryption::FrameReader,
 };
 
 const FIRST_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:first";

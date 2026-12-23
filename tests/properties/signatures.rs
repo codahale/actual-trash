@@ -1,23 +1,6 @@
 use super::*;
 use actual_trash::{verify_range, verify_reader, verify_stream};
 
-// Identify the first leaf that needs a given preorder node.
-fn first_leaf(mut leaves: usize, mut node: usize) -> usize {
-    let mut first = 0;
-    while node > 0 {
-        let left = leaves.next_power_of_two() / 2;
-        if node < left {
-            node -= 1;
-            leaves = left;
-        } else {
-            first += left;
-            leaves -= left;
-            node -= left;
-        }
-    }
-    first
-}
-
 const SIG_LENGTHS: [usize; 19] = [
     0,
     SEGMENT - 1,
@@ -142,7 +125,7 @@ fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
                 let p = if at >= size {
                     len
                 } else if at >= OUTBOARD {
-                    first_leaf(leaves, (at - OUTBOARD) / NODE) * SEGMENT
+                    node_leaf_range(leaves, (at - OUTBOARD) / NODE).start * SEGMENT
                 } else {
                     0
                 };

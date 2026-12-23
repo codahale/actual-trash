@@ -112,6 +112,7 @@ mod dem;
 mod digest;
 mod error;
 mod header;
+mod io_util;
 mod kemeleon;
 mod keys;
 mod layout;

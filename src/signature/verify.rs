@@ -11,10 +11,8 @@ use super::{
 };
 use crate::{
     Error, PublicKey, SEGMENT_SIZE,
-    digest::{
-        self, Hash, Salt, Tree,
-        batch::{self, next_byte},
-    },
+    digest::{self, Hash, Salt, Tree, batch},
+    io_util::next_byte,
 };
 
 struct Index<'a, R> {

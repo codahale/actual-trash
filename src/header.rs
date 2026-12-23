@@ -11,10 +11,11 @@ use zeroize::Zeroizing;
 use crate::{
     CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, PublicKey, SecretKey, chunks,
     dem::Dem,
+    io_util::{read_at_least, read_exact},
     keys::hkdf_expand,
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
     signature::ML_DSA_SIGNATURE_SIZE,
-    signcryption::{FrameReader, read_at_least, read_exact},
+    signcryption::FrameReader,
 };
 
 mod recipients;

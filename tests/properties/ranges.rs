@@ -251,23 +251,6 @@ fn reader_operations_match_plaintext_cursor() {
     property!(ops).for_each(|ops| check_reader_ops(&ops));
 }
 
-// Compute the leaf range [start..end) covered by preorder node `node` in a tree with `leaves` leaves.
-fn node_leaf_range(mut leaves: usize, mut node: usize) -> std::ops::Range<usize> {
-    let mut first = 0;
-    while node > 0 {
-        let left = leaves.next_power_of_two() / 2;
-        if node < left {
-            node -= 1;
-            leaves = left;
-        } else {
-            first += left;
-            leaves -= left;
-            node -= left;
-        }
-    }
-    first..first + leaves
-}
-
 // Multiple Merkle tree shapes: 0, 1, 2, 3, 5, 6, 8, 9 leaves (covering asymmetric splits).
 const RANGE_SIG_LENGTHS: [usize; 8] = [
     0,
