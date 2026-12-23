@@ -25,7 +25,6 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.22"
-fearless_simd = "1.3"
 getrandom = "0.4"
 rayon = "1"
 subtle = "2"
