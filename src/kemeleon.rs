@@ -109,7 +109,7 @@ fn encode_digits(
     byte: &mut impl FnMut() -> Result<u8, Error>,
 ) -> Result<(), Error> {
     // q² < 2^24, so rows with 24*i < 32*start are zero in this block.
-    let mut sums = Zeroizing::new([0u64; VECTOR_SIZE / 4]);
+    let mut sums = [0u64; VECTOR_SIZE / 4];
     accumulate(digits, &ENCODE_WEIGHTS, |start| start * 32 / 24, &mut sums);
 
     // Add m*q^256 while propagating the carries of x. The 141-bit multiplier
@@ -118,7 +118,7 @@ fn encode_digits(
     // 2^3136 is detected solely by carry != 0 out of limb 97. On overflow retry
     // only m, retaining the same preimages and uncarried sums.
     let q256 = &ENCODE_WEIGHTS[128];
-    let mut words = Zeroizing::new([0u32; VECTOR_SIZE / 4]);
+    let mut words = [0u32; VECTOR_SIZE / 4];
     let mut bytes = Zeroizing::new([0u8; 20]);
     let mut m_limbs = Zeroizing::new([0u32; 5]);
     loop {
@@ -154,7 +154,7 @@ fn encode_vector(
     out: &mut [u8; VECTOR_SIZE],
     byte: &mut impl FnMut() -> Result<u8, Error>,
 ) -> Result<(), Error> {
-    let mut digits = Zeroizing::new([0u32; 128]);
+    let mut digits = [0u32; 128];
     // Eight consecutive coefficients occupy exactly width bytes.
     let mask = (1 << width) - 1;
     for (chunk, group) in input.chunks_exact(width).zip(digits.as_chunks_mut::<4>().0) {

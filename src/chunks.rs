@@ -2,12 +2,13 @@
 use std::{
     collections::VecDeque,
     io::{self, Read, Seek, SeekFrom, Write},
+    ops::{Deref, DerefMut},
     sync::mpsc,
 };
 
 use subtle::ConstantTimeEq;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PublicKey, SecretKey,
@@ -174,13 +175,57 @@ fn read_and_verify_trailer(
     Ok((p_trailer, l_trailer))
 }
 
+/// Chunk buffer that zeroizes its heap allocation on drop only when holding
+/// plaintext (`encrypt` / `decrypt`), skipping volatile wipes for public
+/// ciphertext in `authenticate`.
+pub(crate) struct ChunkBuf {
+    bytes: Vec<u8>,
+    sensitive: bool,
+}
+
+impl ChunkBuf {
+    pub(crate) fn sensitive(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            sensitive: true,
+        }
+    }
+
+    fn new(bytes: Vec<u8>, sensitive: bool) -> Self {
+        Self { bytes, sensitive }
+    }
+}
+
+impl Deref for ChunkBuf {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl DerefMut for ChunkBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.bytes
+    }
+}
+
+impl Drop for ChunkBuf {
+    fn drop(&mut self) {
+        if self.sensitive {
+            self.bytes.clear();
+            self.bytes.zeroize();
+        }
+    }
+}
+
 /// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
-fn grow_zeroizing(buf: &mut Zeroizing<Vec<u8>>, filled: usize, next_len: usize) {
+fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
     if buf.capacity() >= next_len {
         buf.resize(next_len, 0);
         return;
     }
-    let mut next = Zeroizing::new(Vec::with_capacity(next_len));
+    let mut next = ChunkBuf::new(Vec::with_capacity(next_len), buf.sensitive);
     next.extend_from_slice(&buf[..filled]);
     next.resize(next_len, 0);
     *buf = next;
@@ -193,7 +238,7 @@ fn grow_zeroizing(buf: &mut Zeroizing<Vec<u8>>, filled: usize, next_len: usize) 
 pub(crate) fn read_chunk_with_lookahead(
     input: &mut impl Read,
     carry: Option<u8>,
-    buf: &mut Zeroizing<Vec<u8>>,
+    buf: &mut ChunkBuf,
 ) -> Result<Option<u8>, Error> {
     buf.clear();
     let mut filled = 0;
@@ -235,7 +280,7 @@ pub(crate) fn write_padding(output: &mut impl Write, dem: &Dem, padding: u64) ->
     if padding == 0 {
         return Ok(());
     }
-    let mut buf = Zeroizing::new(vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize]);
+    let mut buf = vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize];
     let mut remaining = padding;
     let mut seg = 0u64;
     while remaining > 0 {
@@ -257,13 +302,21 @@ pub(crate) fn write_padding(output: &mut impl Write, dem: &Dem, padding: u64) ->
     Ok(())
 }
 
+fn is_all_zero_ct(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut acc = chunks
+        .iter()
+        .fold(0u64, |acc, chunk| acc | u64::from_ne_bytes(*chunk));
+    acc |= u64::from(tail.iter().fold(0u8, |acc, &b| acc | b));
+    bool::from(acc.ct_eq(&0))
+}
+
 pub(crate) fn verify_padding(input: &mut impl Read, dem: &Dem, padding: u64) -> Result<(), Error> {
     if padding == 0 {
         return Ok(());
     }
     let cap = padding.min(PAD_BUF_SIZE as u64) as usize;
-    let mut expected = Zeroizing::new(vec![0u8; cap]);
-    let mut actual = Zeroizing::new(vec![0u8; cap]);
+    let mut actual = vec![0u8; cap];
     let mut remaining = padding;
     let mut seg = 0u64;
     while remaining > 0 {
@@ -272,18 +325,16 @@ pub(crate) fn verify_padding(input: &mut impl Read, dem: &Dem, padding: u64) -> 
         remaining -= seg_rem as u64;
         while seg_rem > PAD_BUF_SIZE {
             read_exact(input, &mut actual)?;
-            expected.fill(0);
-            ctr.apply_keystream(&mut expected).unwrap();
-            if !bool::from(actual.ct_eq(&expected)) {
+            ctr.apply_keystream(&mut actual).unwrap();
+            if !is_all_zero_ct(&actual) {
                 return Err(Error::InvalidMessage);
             }
             seg_rem -= PAD_BUF_SIZE;
         }
-        read_exact(input, &mut actual[..seg_rem])?;
-        let exp = &mut expected[..seg_rem];
-        exp.fill(0);
-        ctr.apply_keystream_final(exp);
-        if !bool::from(actual[..seg_rem].ct_eq(exp)) {
+        let slice = &mut actual[..seg_rem];
+        read_exact(input, slice)?;
+        ctr.apply_keystream_final(slice);
+        if !is_all_zero_ct(slice) {
             return Err(Error::InvalidMessage);
         }
         seg += 1;
@@ -299,7 +350,7 @@ enum EncryptedHeader {
 struct EncryptedChunk {
     index: u64,
     header: EncryptedHeader,
-    data: Zeroizing<Vec<u8>>,
+    data: ChunkBuf,
 }
 
 enum VerifyKind {
@@ -312,7 +363,7 @@ enum VerifyKind {
 
 struct VerifiedChunk {
     index: u64,
-    data: Zeroizing<Vec<u8>>,
+    data: ChunkBuf,
     valid: bool,
 }
 
@@ -342,10 +393,11 @@ fn recv_item<T>(rx: &mpsc::Receiver<T>) -> T {
 /// Bounded in-order completion queue with reusable chunk buffers.
 struct OrderedPipeline<T> {
     rx: mpsc::Receiver<Result<T, Error>>,
-    free: Vec<Zeroizing<Vec<u8>>>,
+    free: Vec<ChunkBuf>,
     pending: VecDeque<Option<T>>,
     max_buffers: usize,
     allocated: usize,
+    sensitive: bool,
     in_flight: usize,
     next_index: u64,
 }
@@ -355,6 +407,7 @@ impl<T> OrderedPipeline<T> {
         rx: mpsc::Receiver<Result<T, Error>>,
         max_buffers: usize,
         initial_allocated: usize,
+        sensitive: bool,
     ) -> Self {
         Self {
             rx,
@@ -362,6 +415,7 @@ impl<T> OrderedPipeline<T> {
             pending: VecDeque::with_capacity(max_buffers),
             max_buffers,
             allocated: initial_allocated,
+            sensitive,
             in_flight: 0,
             next_index: 0,
         }
@@ -388,7 +442,7 @@ impl<T> OrderedPipeline<T> {
 
     fn flush_ready(
         &mut self,
-        on_ready: &mut impl FnMut(T) -> Result<Zeroizing<Vec<u8>>, Error>,
+        on_ready: &mut impl FnMut(T) -> Result<ChunkBuf, Error>,
     ) -> Result<(), Error> {
         while matches!(self.pending.front(), Some(Some(_))) {
             let item = self.pending.pop_front().unwrap().unwrap();
@@ -403,8 +457,8 @@ impl<T> OrderedPipeline<T> {
     fn acquire_buf(
         &mut self,
         index_of: impl Fn(&T) -> u64 + Copy,
-        on_ready: &mut impl FnMut(T) -> Result<Zeroizing<Vec<u8>>, Error>,
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        on_ready: &mut impl FnMut(T) -> Result<ChunkBuf, Error>,
+    ) -> Result<ChunkBuf, Error> {
         while let Ok(msg) = self.rx.try_recv() {
             self.store(msg, index_of)?;
         }
@@ -419,14 +473,14 @@ impl<T> OrderedPipeline<T> {
         }
         Ok(self.free.pop().unwrap_or_else(|| {
             self.allocated += 1;
-            Zeroizing::new(Vec::new())
+            ChunkBuf::new(Vec::new(), self.sensitive)
         }))
     }
 
     fn finish(
         &mut self,
         index_of: impl Fn(&T) -> u64 + Copy,
-        on_ready: &mut impl FnMut(T) -> Result<Zeroizing<Vec<u8>>, Error>,
+        on_ready: &mut impl FnMut(T) -> Result<ChunkBuf, Error>,
     ) -> Result<(), Error> {
         while self.in_flight > 0 {
             let msg = recv_item(&self.rx);
@@ -451,7 +505,7 @@ fn read_next_multi_chunk(
     body: &mut impl Read,
     carry: u8,
     payload_len: &mut u64,
-    buf: &mut Zeroizing<Vec<u8>>,
+    buf: &mut ChunkBuf,
 ) -> Result<Option<u8>, Error> {
     let lookahead = read_chunk_with_lookahead(body, Some(carry), buf)?;
     *payload_len = payload_len
@@ -537,7 +591,7 @@ impl ChunkWriter<'_> {
         padded_len: impl FnOnce(u64) -> u64,
         mut body: impl Read,
         mut carry: u8,
-        mut chunk_0: Zeroizing<Vec<u8>>,
+        mut chunk_0: ChunkBuf,
         output: &mut impl Write,
     ) -> Result<(), Error> {
         let workers = worker_budget();
@@ -569,9 +623,9 @@ impl ChunkWriter<'_> {
             let finish_0 = &finish_chunk_0;
             rayon::in_place_scope(|scope| -> Result<(u64, Box<[u8; TRAILER_SIZE]>), Error> {
                 let (tx, rx) = mpsc::channel();
-                let mut pipe = OrderedPipeline::new(rx, max_buffers, 1);
+                let mut pipe = OrderedPipeline::new(rx, max_buffers, 1, true);
                 let index_of = |chunk: &EncryptedChunk| chunk.index;
-                let mut on_ready = |chunk: EncryptedChunk| -> Result<Zeroizing<Vec<u8>>, Error> {
+                let mut on_ready = |chunk: EncryptedChunk| -> Result<ChunkBuf, Error> {
                     self.write_chunk(output, &chunk.header, &chunk.data)?;
                     Ok(chunk.data)
                 };
@@ -726,8 +780,9 @@ pub(crate) fn verify_body<R: Read>(
     stream: &mut FrameReader<R>,
     mut output: Option<&mut dyn Write>,
 ) -> Result<u64, Error> {
+    let decrypt = output.is_some();
     if opened.is_final_0 {
-        let mut buf = Zeroizing::new(vec![0u8; opened.len_0 as usize]);
+        let mut buf = ChunkBuf::new(vec![0u8; opened.len_0 as usize], decrypt);
         read_exact(stream, &mut buf)?;
         if first_chunk_hash(&buf) != opened.h_0 {
             return Err(Error::InvalidMessage);
@@ -746,9 +801,8 @@ pub(crate) fn verify_body<R: Read>(
     }
 
     let workers = worker_budget();
-    let decrypt = output.is_some();
     let (l_seen, n_seen, p_last) = if workers == 1 {
-        let mut buf = Zeroizing::new(vec![0u8; opened.len_0 as usize]);
+        let mut buf = ChunkBuf::new(vec![0u8; opened.len_0 as usize], decrypt);
         read_exact(stream, &mut buf)?;
         if !verify_chunk(opened, decrypt, 0, &VerifyKind::First(opened.h_0), &mut buf) {
             return Err(Error::InvalidMessage);
@@ -783,9 +837,9 @@ pub(crate) fn verify_body<R: Read>(
         let max_buffers = workers + 1;
         rayon::in_place_scope(|scope| -> Result<(u64, u64, u64), Error> {
             let (tx, rx) = mpsc::channel();
-            let mut pipe = OrderedPipeline::new(rx, max_buffers, 0);
+            let mut pipe = OrderedPipeline::new(rx, max_buffers, 0, decrypt);
             let index_of = |chunk: &VerifiedChunk| chunk.index;
-            let mut on_ready = |chunk: VerifiedChunk| -> Result<Zeroizing<Vec<u8>>, Error> {
+            let mut on_ready = |chunk: VerifiedChunk| -> Result<ChunkBuf, Error> {
                 if !chunk.valid {
                     return Err(Error::InvalidMessage);
                 }

@@ -1,7 +1,5 @@
 use std::io::{self, Read};
 
-use zeroize::Zeroizing;
-
 use crate::{Error, SEGMENT_SIZE};
 
 pub(crate) fn next_byte(input: &mut impl Read) -> io::Result<Option<u8>> {
@@ -47,7 +45,7 @@ pub(crate) fn batches(
     mut input: impl Read,
     mut process: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<u64, Error> {
-    let mut buffer = Zeroizing::new(Vec::new());
+    let mut buffer = Vec::new();
     let mut total = 0u64;
     let mut submit = |bytes: &[u8]| {
         total = total
@@ -85,7 +83,6 @@ pub(crate) fn batches(
             break;
         }
         submit(&buffer)?;
-        // Zeroizing wipes spare capacity in bulk, including the final partial batch.
         buffer.clear();
         if n != capacity {
             break;

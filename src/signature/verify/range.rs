@@ -50,8 +50,8 @@ fn copy_range<R: Read>(
     output: &mut impl Write,
     mut check: impl FnMut(&mut Index<'_, R>, u64, Hash) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut buffer = zeroize::Zeroizing::new(vec![0; size.min(S) as usize]);
-    let result = (range.start / S..range.end.div_ceil(S)).try_for_each(|i| {
+    let mut buffer = vec![0; size.min(S) as usize];
+    (range.start / S..range.end.div_ceil(S)).try_for_each(|i| {
         let at = i * S;
         let bytes = &mut buffer[..(size - at).min(S) as usize];
         read_field(file, bytes)?;
@@ -61,10 +61,7 @@ fn copy_range<R: Read>(
         let to = (range.end - at).min(S) as usize;
         output.write_all(&bytes[from..to])?;
         Ok(())
-    });
-    // Let Zeroizing wipe the whole allocation in bulk, including on error.
-    buffer.clear();
-    result
+    })
 }
 
 /// Verify a range of a signed file using an indexed signature, writing just the

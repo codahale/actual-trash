@@ -179,7 +179,7 @@ pub(crate) fn encrypt_stream(
     let (region, region_digest) = build_region(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
-    let mut chunk_buf = Zeroizing::new(Vec::new());
+    let mut chunk_buf = chunks::ChunkBuf::sensitive(Vec::new());
     let lookahead = chunks::read_chunk_with_lookahead(&mut body, None, &mut chunk_buf)?;
 
     let seal_chunk_0 =
