@@ -334,18 +334,23 @@ impl Output {
         f: impl FnOnce(&mut WithPath<'_, &mut File>) -> std::result::Result<T, E>,
     ) -> Result<T> {
         let path = &self.output;
-        let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
-        if !private {
+        let mut tmp = {
             use std::os::unix::fs::PermissionsExt;
-            // open(2) masks 0o666 with the process umask; private files keep tempfile's 0o600.
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
+            let mut builder = tempfile::Builder::new();
+            if !private {
+                // open(2) masks 0o666 with the process umask; private files keep tempfile's 0o600.
+                builder.permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            builder.tempfile_in(self.parent_dir())
         }
+        .map_err(|e| file_error(path, e))?;
         #[cfg(not(unix))]
-        let _ = private;
-        let mut tmp = builder
-            .tempfile_in(self.parent_dir())
-            .map_err(|e| file_error(path, e))?;
+        let mut tmp = {
+            let _ = private;
+            tempfile::NamedTempFile::new_in(self.parent_dir())
+        }
+        .map_err(|e| file_error(path, e))?;
         let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
         // Surface deferred write errors before publishing the file.
         tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
