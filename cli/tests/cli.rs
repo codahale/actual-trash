@@ -853,6 +853,11 @@ fn rejects_empty_bom_and_invalid_utf8_passphrases() {
     for pw in [b"\n".as_slice(), b"\xef\xbb\xbfpass", b"\xff"] {
         let result = run(tmp.path(), &["keygen", "--passphrase-file", "-"], pw, false);
         assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("\"-\": "),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 }
 
@@ -1362,4 +1367,228 @@ fn closed_stderr_does_not_change_the_exit_status() {
         Some(0)
     );
     assert_eq!(status(&["verify", "-s", "pub", "-S", "sig", "pw"]), Some(1));
+}
+
+#[test]
+fn trailing_slash_output_is_rejected_before_opening_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for bad_out in ["nonexistent/", "nonexistent/."] {
+        for args in [
+            ["keygen", "--passphrase-file", "missing"].as_slice(),
+            &["public-key", "-i", "key", "--passphrase-file", "missing"],
+            &ENCRYPT,
+            &DECRYPT,
+            &["sign", "-i", "key", "--passphrase-file", "missing"],
+            &["verify", "-s", "missing", "-S", "sig"],
+        ] {
+            let result = run(dir, &[args, &["-o", bad_out]].concat(), b"", false);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains(bad_out) && !stderr.contains("missing"),
+                "{args:?} -o {bad_out}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn directory_input_is_rejected_before_reading_the_passphrase() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("input_dir")).unwrap();
+    for args in [
+        ["sign", "-i", "key"].as_slice(),
+        &["encrypt", "-i", "key", "-r", "pub", "-o", "message"],
+        &["decrypt", "-i", "key", "-s", "pub", "-o", "plain"],
+        &[
+            "decrypt", "-i", "key", "-s", "pub", "--offset", "0", "-o", "plain",
+        ],
+    ] {
+        let args = [args, &["--passphrase-file", "missing.pw", "input_dir"]].concat();
+        let bad = run(dir, &args, b"", false);
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("input_dir") && !stderr.contains("missing.pw"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_identities_decrypt_once_and_report_first_path() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    encrypt(dir, b"hello");
+    let key = fs::read_to_string(dir.join("key")).unwrap();
+    fs::write(dir.join("key_copy"), format!("{}\n", key.trim_end())).unwrap();
+
+    let result = run(
+        dir,
+        &[
+            "decrypt",
+            "-i",
+            "key",
+            "-i",
+            "key_copy",
+            "-s",
+            "pub",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "-",
+            "message",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(result.stdout, b"hello");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr),
+        "Verified message from \"pub\" for \"key\"\n"
+    );
+
+    // Invalid second identity still fails before reading the passphrase.
+    fs::write(dir.join("bad.key"), "not-a-key").unwrap();
+    let bad = run(
+        dir,
+        &[
+            "decrypt",
+            "-i",
+            "key",
+            "-i",
+            "bad.key",
+            "-s",
+            "pub",
+            "--passphrase-file",
+            "missing.pw",
+            "-o",
+            "-",
+            "message",
+        ],
+        b"",
+        false,
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("bad.key") && !stderr.contains("missing.pw"));
+}
+
+#[test]
+#[cfg(unix)]
+fn output_permissions_follow_umask_except_keygen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("pw"), "passphrase\n").unwrap();
+    fs::write(dir.join("body"), b"contents").unwrap();
+
+    let run_with_umask = |umask: &str, args: &[&str]| {
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir)
+            .args(["-c", &format!("umask {umask} && \"$@\""), "--"])
+            .arg(env!("CARGO_BIN_EXE_actual-trash"))
+            .args(args);
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "umask {umask} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mode = |name: &str| fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+
+    run_with_umask(
+        "022",
+        &[
+            "keygen",
+            "--passphrase-file",
+            "pw",
+            "--memory-kib",
+            "32768",
+            "--iterations",
+            "2",
+            "-o",
+            "alice.key",
+        ],
+    );
+    assert_eq!(mode("alice.key"), 0o600);
+
+    run_with_umask(
+        "022",
+        &[
+            "public-key",
+            "-i",
+            "alice.key",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "alice.pub",
+        ],
+    );
+    assert_eq!(mode("alice.pub"), 0o644);
+
+    run_with_umask(
+        "027",
+        &[
+            "encrypt",
+            "-i",
+            "alice.key",
+            "--passphrase-file",
+            "pw",
+            "-r",
+            "alice.pub",
+            "-o",
+            "msg.at",
+            "body",
+        ],
+    );
+    assert_eq!(mode("msg.at"), 0o640);
+
+    run_with_umask(
+        "022",
+        &[
+            "decrypt",
+            "-i",
+            "alice.key",
+            "-s",
+            "alice.pub",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "plain.txt",
+            "msg.at",
+        ],
+    );
+    assert_eq!(mode("plain.txt"), 0o644);
+
+    run_with_umask(
+        "077",
+        &[
+            "sign",
+            "-i",
+            "alice.key",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "body.sig",
+            "body",
+        ],
+    );
+    assert_eq!(mode("body.sig"), 0o600);
+
+    run_with_umask(
+        "022",
+        &[
+            "verify",
+            "-s",
+            "alice.pub",
+            "-S",
+            "body.sig",
+            "-o",
+            "verified.txt",
+            "body",
+        ],
+    );
+    assert_eq!(mode("verified.txt"), 0o644);
 }

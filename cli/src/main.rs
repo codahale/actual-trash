@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt::{self, Display},
     fs::File,
@@ -18,7 +18,6 @@ use actual_trash::{
 #[cfg(fuzzing)]
 use bolero as _;
 use clap::{Args, Parser, Subcommand};
-use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -249,6 +248,21 @@ struct Output {
     output: PathBuf,
 }
 
+fn has_file_name(path: &Path) -> bool {
+    if path.file_name().is_none() {
+        return false;
+    }
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let is_sep = |b: u8| std::path::is_separator(char::from(b));
+    if bytes.last().is_some_and(|&b| is_sep(b)) {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == b'.' && is_sep(bytes[bytes.len() - 2]) {
+        return false;
+    }
+    true
+}
+
 impl Output {
     fn parent_dir(&self) -> &Path {
         self.output
@@ -272,6 +286,12 @@ impl Output {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(file_error(path, e)),
         }
+        if !has_file_name(path) {
+            return Err(file_error(
+                path,
+                io::Error::new(io::ErrorKind::InvalidInput, "output path must name a file"),
+            ));
+        }
         match self.parent_dir().metadata() {
             Ok(meta) if meta.is_dir() => Ok(()),
             Ok(_) => Err(file_error(path, io::ErrorKind::NotADirectory.into())),
@@ -283,22 +303,49 @@ impl Output {
         &self,
         f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
     ) -> Result<T> {
+        self.write_with_mode(false, f)
+    }
+
+    fn write_private<T, E: Error + 'static>(
+        &self,
+        f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
+    ) -> Result<T> {
+        self.write_with_mode(true, f)
+    }
+
+    fn write_with_mode<T, E: Error + 'static>(
+        &self,
+        private: bool,
+        f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
+    ) -> Result<T> {
         if is_stdio(&self.output) {
             let mut out = open_stdout()?;
             let result = f(&mut out)?;
             out.flush()?;
             Ok(result)
         } else {
-            self.write_file(|file| f(file))
+            self.write_file(private, |file| f(file))
         }
     }
 
     fn write_file<T, E: Error + 'static>(
         &self,
+        private: bool,
         f: impl FnOnce(&mut WithPath<'_, &mut File>) -> std::result::Result<T, E>,
     ) -> Result<T> {
         let path = &self.output;
-        let mut tmp = NamedTempFile::new_in(self.parent_dir()).map_err(|e| file_error(path, e))?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        if !private {
+            use std::os::unix::fs::PermissionsExt;
+            // open(2) masks 0o666 with the process umask; private files keep tempfile's 0o600.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut tmp = builder
+            .tempfile_in(self.parent_dir())
+            .map_err(|e| file_error(path, e))?;
         let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
         // Surface deferred write errors before publishing the file.
         tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
@@ -334,7 +381,18 @@ fn parse_passphrase_bytes(path: &Path, bytes: &mut Zeroizing<Vec<u8>>) -> Result
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| format!("{path:?}: passphrase must be valid UTF-8"))?;
-    Ok(Passphrase::new(text)?)
+    Passphrase::new(text).map_err(|e| format!("{path:?}: {e}").into())
+}
+
+fn passphrase_matches(expected: &Passphrase, confirm: &str) -> bool {
+    Passphrase::new(confirm).is_ok_and(|pw| pw == *expected)
+}
+
+fn prompt_error(err: io::Error) -> Box<dyn Error> {
+    format!(
+        "could not read passphrase from terminal: {err} (use --passphrase-file when no terminal is attached)"
+    )
+    .into()
 }
 
 impl Password {
@@ -350,8 +408,14 @@ impl Password {
         Ok(Some(parse_passphrase_bytes(path, &mut bytes)?))
     }
 
+    fn prompt_raw(prompt: &str) -> Result<Zeroizing<String>> {
+        rpassword::prompt_password(prompt)
+            .map(Zeroizing::new)
+            .map_err(prompt_error)
+    }
+
     fn prompt(prompt: &str) -> Result<Passphrase> {
-        let text = Zeroizing::new(rpassword::prompt_password(prompt)?);
+        let text = Self::prompt_raw(prompt)?;
         Ok(Passphrase::new(&text)?)
     }
 
@@ -367,7 +431,8 @@ impl Password {
             return Ok(pw);
         }
         let pw = Self::prompt("New passphrase: ")?;
-        if pw != Self::prompt("Confirm passphrase: ")? {
+        let confirm = Self::prompt_raw("Confirm passphrase: ")?;
+        if !passphrase_matches(&pw, &confirm) {
             return Err("passphrases do not match".into());
         }
         Ok(pw)
@@ -415,6 +480,9 @@ fn open_input_file(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
     } else {
         open_file(path)?
     };
+    if file.metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err(file_error(path, io::ErrorKind::IsADirectory.into()).into());
+    }
     if !range {
         return Ok(WithPath(path, file));
     }
@@ -468,10 +536,13 @@ fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
 }
 
 fn read_encrypted_key(path: &Path) -> Result<Vec<u8>> {
-    let encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
+    let mut encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
     SecretKey::encrypted_params(&encoded).map_err(|_| {
         format!("{path:?}: could not unlock secret key. Check the key file and passphrase")
     })?;
+    if encoded.ends_with(b"\n") {
+        encoded.pop();
+    }
     Ok(encoded)
 }
 
@@ -485,23 +556,34 @@ fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<Se
     })
 }
 
-fn unlock_identities(paths: &[PathBuf], password: &Password) -> Result<Vec<SecretKey>> {
-    let encoded = paths
-        .iter()
-        .map(|path| read_encrypted_key(path))
-        .collect::<Result<Vec<_>>>()?;
+fn unlock_identities<'a>(
+    paths: &'a [PathBuf],
+    password: &Password,
+) -> Result<(Vec<&'a Path>, Vec<SecretKey>)> {
+    let mut unique_encoded = Vec::with_capacity(paths.len());
+    let mut seen_encoded = HashSet::with_capacity(paths.len());
+    for path in paths {
+        let key = read_encrypted_key(path)?;
+        if seen_encoded.insert(key.clone()) {
+            unique_encoded.push((path.as_path(), key));
+        }
+    }
     let shared = password.read_file()?;
-    paths
-        .iter()
-        .zip(encoded)
-        .map(|(path, key)| {
-            let pw = match &shared {
-                Some(pw) => pw,
-                None => &Password::prompt(&format!("Passphrase for {path:?}: "))?,
-            };
-            unlock_key(path, &key, pw)
-        })
-        .collect()
+    let mut kept_paths = Vec::with_capacity(unique_encoded.len());
+    let mut keys = Vec::with_capacity(unique_encoded.len());
+    let mut seen_public = HashSet::with_capacity(unique_encoded.len());
+    for (path, key) in unique_encoded {
+        let pw = match &shared {
+            Some(pw) => pw,
+            None => &Password::prompt(&format!("Passphrase for {path:?}: "))?,
+        };
+        let unlocked = unlock_key(path, &key, pw)?;
+        if seen_public.insert(unlocked.public_key()) {
+            kept_paths.push(path);
+            keys.push(unlocked);
+        }
+    }
+    Ok((kept_paths, keys))
 }
 
 // File reports bad descriptors that stdio treats as EOF or successful writes.
@@ -539,14 +621,14 @@ fn diagnostic(message: impl Display) {
 }
 
 fn key_path<'a, 'k>(
-    paths: &'a [PathBuf],
+    paths: impl IntoIterator<Item = &'a Path>,
     keys: impl IntoIterator<Item = &'k PublicKey>,
     matched: &PublicKey,
 ) -> &'a Path {
     paths
-        .iter()
+        .into_iter()
         .zip(keys)
-        .find_map(|(path, key)| (key == matched).then_some(path.as_path()))
+        .find_map(|(path, key)| (key == matched).then_some(path))
         .unwrap()
 }
 
@@ -597,7 +679,7 @@ impl VerifyArgs {
         if self.quiet {
             return Ok(());
         }
-        let path = key_path(&self.signer, &signers, matched);
+        let path = key_path(self.signer.iter().map(PathBuf::as_path), &signers, matched);
         if range {
             diagnostic(format_args!("Verified requested range with {path:?}"));
         } else {
@@ -621,10 +703,10 @@ impl DecryptArgs {
             out.check()?;
         }
         let range = self.offset.is_some() || self.length.is_some();
-        let (matched, original_size, senders, identities) = if range {
+        let (matched, original_size, senders, identity_paths, identities) = if range {
             let file = open_input_file(&self.input, true)?;
             let senders = read_public_keys(&self.sender)?;
-            let identities = unlock_identities(&self.identity, &self.password)?;
+            let (identity_paths, identities) = unlock_identities(&self.identity, &self.password)?;
             let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
             Self::copy_range(
                 reader,
@@ -632,11 +714,11 @@ impl DecryptArgs {
                 self.length,
                 output.unwrap(),
             )?;
-            (matched, None, senders, identities)
+            (matched, None, senders, identity_paths, identities)
         } else {
             let file = open_input(&self.input)?;
             let senders = read_public_keys(&self.sender)?;
-            let identities = unlock_identities(&self.identity, &self.password)?;
+            let (identity_paths, identities) = unlock_identities(&self.identity, &self.password)?;
             match output {
                 None => {
                     let result = actual_trash::authenticate(&identities, &senders, file)?;
@@ -644,6 +726,7 @@ impl DecryptArgs {
                         result.identities,
                         Some(result.payload_len),
                         senders,
+                        identity_paths,
                         identities,
                     )
                 }
@@ -667,16 +750,20 @@ impl DecryptArgs {
                             return Err(err);
                         }
                     };
-                    (matched, None, senders, identities)
+                    (matched, None, senders, identity_paths, identities)
                 }
             }
         };
         if self.quiet {
             return Ok(());
         }
-        let from = key_path(&self.sender, &senders, &matched.sender);
+        let from = key_path(
+            self.sender.iter().map(PathBuf::as_path),
+            &senders,
+            &matched.sender,
+        );
         let to = key_path(
-            &self.identity,
+            identity_paths,
             identities.iter().map(AsRef::as_ref),
             &matched.recipient,
         );
@@ -743,7 +830,7 @@ fn run(command: Command) -> Result<()> {
             output.check()?;
             let pw = password.read_new()?;
             let key = SecretKey::generate()?.encrypt_with_params(&pw, params)?;
-            output.write(|out| writeln!(out, "{key}"))
+            output.write_private(|out| writeln!(out, "{key}"))
         }
         Command::PublicKey { signer, output } => {
             check_stdin(signer.inputs())?;
@@ -834,6 +921,88 @@ fn output_created_after_check_is_preserved() {
     assert_eq!(std::fs::read(&output.output).unwrap(), b"keep");
 }
 
+#[test]
+fn output_check_rejects_directory_like_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    for bad in [
+        PathBuf::new(),
+        base.join("missing/"),
+        base.join("missing/."),
+        base.join("missing/.."),
+        base.join("a/b/"),
+    ] {
+        let output = Output { output: bad };
+        assert!(output.check().is_err(), "{:?}", output.output);
+    }
+    #[cfg(windows)]
+    {
+        let output = Output {
+            output: PathBuf::from(format!("{}\\missing\\", base.display())),
+        };
+        assert!(output.check().is_err());
+    }
+    for ok in [base.join("out"), base.join(".hidden"), base.join("name.")] {
+        let output = Output { output: ok };
+        output.check().unwrap();
+    }
+}
+
+#[test]
+fn passphrase_confirmation_treats_invalid_confirm_as_mismatch() {
+    let expected = Passphrase::new("correct").unwrap();
+    assert!(passphrase_matches(&expected, "correct"));
+    assert!(!passphrase_matches(&expected, "wrong"));
+    assert!(!passphrase_matches(&expected, ""));
+    assert!(!passphrase_matches(&expected, "\u{feff}correct"));
+    assert!(!passphrase_matches(
+        &expected,
+        &"a".repeat(MAX_PASSPHRASE_LEN + 1)
+    ));
+}
+
+#[test]
+fn prompt_error_mentions_passphrase_file() {
+    let err = prompt_error(io::Error::from_raw_os_error(6));
+    let message = err.to_string();
+    assert!(message.contains("--passphrase-file"), "{message}");
+    assert!(message.contains("terminal"), "{message}");
+}
+
+#[test]
+fn unlock_identities_deduplicates_duplicate_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let pw_path = dir.path().join("pw");
+    std::fs::write(&pw_path, "secret\n").unwrap();
+    let pw = Passphrase::new("secret").unwrap();
+    let params = Argon2Params::new(32768, 2, 1).unwrap();
+
+    let key_a = SecretKey::from_seed(&[1; 64]).unwrap();
+    let key_b = SecretKey::from_seed(&[2; 64]).unwrap();
+    let stored_a1 = key_a.encrypt_with_params(&pw, params).unwrap();
+    let stored_a2 = key_a.encrypt_with_params(&pw, params).unwrap();
+    let stored_b = key_b.encrypt_with_params(&pw, params).unwrap();
+
+    let path_a1 = dir.path().join("a1.key");
+    let path_a1_nl = dir.path().join("a1_nl.key");
+    let path_a2 = dir.path().join("a2.key");
+    let path_b = dir.path().join("b.key");
+    std::fs::write(&path_a1, &stored_a1).unwrap();
+    std::fs::write(&path_a1_nl, format!("{stored_a1}\n")).unwrap();
+    std::fs::write(&path_a2, &stored_a2).unwrap();
+    std::fs::write(&path_b, &stored_b).unwrap();
+
+    let password = Password {
+        passphrase_file: Some(pw_path),
+    };
+    let paths = [path_a1.clone(), path_a1_nl, path_a2, path_b.clone()];
+    let (kept_paths, keys) = unlock_identities(&paths, &password).unwrap();
+    assert_eq!(kept_paths, vec![path_a1.as_path(), path_b.as_path()]);
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].public_key(), key_a.public_key());
+    assert_eq!(keys[1].public_key(), key_b.public_key());
+}
+
 #[cfg(test)]
 #[path = "../../tests/support/short_cases.rs"]
 mod short_cases;
@@ -860,13 +1029,19 @@ mod properties {
                 && std::str::from_utf8(trimmed).is_ok_and(|s| !s.starts_with('\u{feff}'))
         };
         assert_eq!(res.is_ok(), expected_ok, "raw len={}", raw.len());
-        if let Ok(pw) = res {
-            let trimmed = raw
-                .strip_suffix(b"\r\n")
-                .or_else(|| raw.strip_suffix(b"\n"))
-                .unwrap_or(raw);
-            let direct = Passphrase::new(std::str::from_utf8(trimmed).unwrap()).unwrap();
-            assert_eq!(pw, direct);
+        match res {
+            Ok(pw) => {
+                let trimmed = raw
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| raw.strip_suffix(b"\n"))
+                    .unwrap_or(raw);
+                let direct = Passphrase::new(std::str::from_utf8(trimmed).unwrap()).unwrap();
+                assert_eq!(pw, direct);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(msg.starts_with("\"pw\": "), "missing path prefix: {msg}");
+            }
         }
     }
 

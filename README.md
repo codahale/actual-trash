@@ -234,7 +234,9 @@ both options to check the entire file and index.
 ### Use pipes and save output
 
 Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI creates
-the named file only on success and never overwrites an existing file.
+the named file only on success and never overwrites an existing file. On Unix,
+`keygen -o FILE` creates owner-only (`0600`) files; other `-o FILE` outputs
+follow `umask`.
 
 - `encrypt` accepts piped input and requires `-o FILE` or `-o -` so binary
   ciphertext is not accidentally dumped to a terminal. Pipe-to-pipe
@@ -492,9 +494,9 @@ Rayon checks them. A pipe only needs to supply one complete entry at a time.
 Encryption, decryption and authentication use a bounded ordered pipeline
 with up to four Rayon workers and up to `workers + 1` chunk buffers (at
 most five 16 MiB chunks, or 80 MiB) so I/O overlaps with chunk
-processing, plus 64 KiB (write) or 128 KiB (verify) of padding buffers.
+processing, plus a 64 KiB padding buffer.
 Single-chunk messages (up to 16 MiB) and single-worker runs allocate only
-one chunk buffer; encryption grows each buffer incrementally from 64 KiB
+one chunk buffer; each chunk buffer grows incrementally from 64 KiB
 for smaller inputs. Additional buffers are allocated only as more chunks
 arrive. `DecryptReader` caches one verified chunk of up to 16 MiB.
 
