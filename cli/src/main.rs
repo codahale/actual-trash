@@ -250,6 +250,13 @@ struct Output {
 }
 
 impl Output {
+    fn parent_dir(&self) -> &Path {
+        self.output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
     // Fail before prompting for a passphrase or processing input. Publication
     // still uses persist_noclobber in case the path appears after this check.
     fn check(&self) -> io::Result<()> {
@@ -261,8 +268,13 @@ impl Output {
             return Err(file_error(path, io::ErrorKind::InvalidInput.into()));
         }
         match path.symlink_metadata() {
-            Ok(_) => Err(file_error(path, io::ErrorKind::AlreadyExists.into())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => return Err(file_error(path, io::ErrorKind::AlreadyExists.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(file_error(path, e)),
+        }
+        match self.parent_dir().metadata() {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(file_error(path, io::ErrorKind::NotADirectory.into())),
             Err(e) => Err(file_error(path, e)),
         }
     }
@@ -286,8 +298,7 @@ impl Output {
         f: impl FnOnce(&mut WithPath<'_, &mut File>) -> std::result::Result<T, E>,
     ) -> Result<T> {
         let path = &self.output;
-        let mut tmp = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-            .map_err(|e| file_error(path, e))?;
+        let mut tmp = NamedTempFile::new_in(self.parent_dir()).map_err(|e| file_error(path, e))?;
         let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
         // Surface deferred write errors before publishing the file.
         tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
@@ -457,7 +468,11 @@ fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
 }
 
 fn read_encrypted_key(path: &Path) -> Result<Vec<u8>> {
-    read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)
+    let encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
+    SecretKey::encrypted_params(&encoded).map_err(|_| {
+        format!("{path:?}: could not unlock secret key. Check the key file and passphrase")
+    })?;
+    Ok(encoded)
 }
 
 fn unlock_key(path: &Path, encoded: &[u8], passphrase: &Passphrase) -> Result<SecretKey> {

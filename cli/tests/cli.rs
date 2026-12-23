@@ -613,11 +613,18 @@ fn filesystem_errors_identify_the_path() {
 
     let output = run(
         dir,
-        &["keygen", "--passphrase-file", "-", "-o", "missing/new.key"],
-        b"pw",
+        &[
+            "keygen",
+            "--passphrase-file",
+            "missing.pw",
+            "-o",
+            "missing/new.key",
+        ],
+        b"",
         false,
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("new.key"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("new.key") && !stderr.contains("missing.pw"));
 }
 
 #[test]
@@ -650,6 +657,18 @@ fn invalid_keys_identify_the_failing_path() {
     assert_eq!(
         bad.stderr,
         b"actual-trash: \"key\": could not unlock secret key. Check the key file and passphrase\n"
+    );
+
+    // Malformed secret key files fail before reading the passphrase.
+    let wrong_file = run(
+        dir,
+        &["public-key", "-i", "pub", "--passphrase-file", "missing.pw"],
+        b"",
+        false,
+    );
+    assert_eq!(
+        wrong_file.stderr,
+        b"actual-trash: \"pub\": could not unlock secret key. Check the key file and passphrase\n"
     );
 }
 
