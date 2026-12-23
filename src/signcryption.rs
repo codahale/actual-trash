@@ -4,11 +4,9 @@ use std::{
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
 };
 
-use zeroize::Zeroizing;
-
 use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, PublicKey, SecretKey,
-    chunks::{self, SeekableState},
+    chunks::{self, ChunkBuf, SeekableState},
     header,
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
 };
@@ -347,7 +345,7 @@ pub struct DecryptReader<R> {
     state: SeekableState,
     position: u64,
     cached: Option<u64>,
-    buffer: Zeroizing<Vec<u8>>,
+    buffer: ChunkBuf,
 }
 
 /// Open an encrypted message so you can read part of the original file in `O(1)` seeks.
@@ -411,7 +409,7 @@ pub fn decrypt_reader<R: Read + Seek>(
         state,
         position: 0,
         cached: None,
-        buffer: Zeroizing::new(Vec::new()),
+        buffer: ChunkBuf::sensitive(Vec::new()),
     };
     Ok((matched, reader))
 }
@@ -471,7 +469,7 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
             // A failed read may have overwritten the previously cached chunk.
             self.cached = None;
             if self.buffer.len() < len {
-                chunks::grow_zeroizing_vec(&mut self.buffer, 0, len);
+                chunks::grow_zeroizing(&mut self.buffer, 0, len);
             }
             self.state
                 .read_chunk(&mut self.input, index, &mut self.buffer[..len])

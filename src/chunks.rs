@@ -240,21 +240,8 @@ impl Drop for ChunkBuf {
     }
 }
 
-/// Grow a zeroizing `Vec<u8>` to `next_len` bytes, zeroizing the old heap
-/// allocation on reallocation.
-pub(crate) fn grow_zeroizing_vec(buf: &mut Zeroizing<Vec<u8>>, filled: usize, next_len: usize) {
-    if buf.capacity() >= next_len {
-        buf.resize(next_len, 0);
-        return;
-    }
-    let mut next = Zeroizing::new(Vec::with_capacity(next_len));
-    next.extend_from_slice(&buf[..filled]);
-    next.resize(next_len, 0);
-    *buf = next;
-}
-
 /// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
-fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
+pub(crate) fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
     if buf.capacity() >= next_len {
         buf.resize(next_len, 0);
         return;
