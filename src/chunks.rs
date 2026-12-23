@@ -107,16 +107,16 @@ pub(crate) fn seal_chunk_header(
     bytes
 }
 
-fn open_chunk_header(
+fn open_chunk_header<'a>(
     dem: &Dem,
     cm: &[u8; 64],
     i: u64,
-    bytes: &mut [u8; CHUNK_HEADER_SIZE],
-) -> Result<([u8; CHUNK_META_SIZE], [u8; ML_DSA_SIGNATURE_SIZE]), Error> {
+    bytes: &'a mut [u8; CHUNK_HEADER_SIZE],
+) -> Result<(&'a [u8; CHUNK_META_SIZE], &'a [u8; ML_DSA_SIGNATURE_SIZE]), Error> {
     let (hdr_key, _) = dem.chunk_keys(i);
     let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), bytes)?;
     let (meta, sig) = plain.split_first_chunk::<CHUNK_META_SIZE>().unwrap();
-    Ok((*meta, sig.try_into().unwrap()))
+    Ok((meta, sig.try_into().unwrap()))
 }
 
 pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8; 64] {
@@ -144,43 +144,72 @@ pub(crate) fn seal_trailer(
     bytes
 }
 
-fn open_trailer(
+fn open_trailer<'a>(
     dem: &Dem,
     cm: &[u8; 64],
-    bytes: &mut [u8; TRAILER_SIZE],
-) -> Result<(u64, u64, [u8; ML_DSA_SIGNATURE_SIZE]), Error> {
+    bytes: &'a mut [u8; TRAILER_SIZE],
+) -> Result<(u64, u64, &'a [u8; ML_DSA_SIGNATURE_SIZE]), Error> {
     let key = dem.trailer_key();
     let plain = open_gcm(&key, cm, bytes)?;
     let total = u64::from_be_bytes(plain[..8].try_into().unwrap());
     let payload_len = u64::from_be_bytes(plain[8..16].try_into().unwrap());
-    let sig: [u8; ML_DSA_SIGNATURE_SIZE] = plain[16..].try_into().unwrap();
+    let sig: &[u8; ML_DSA_SIGNATURE_SIZE] = plain[16..].try_into().unwrap();
     Ok((total, payload_len, sig))
 }
 
+fn read_and_verify_trailer(
+    dem: &Dem,
+    cm: &[u8; 64],
+    sender: &PublicKey,
+    input: &mut impl Read,
+) -> Result<(u64, u64), Error> {
+    let mut trailer_bytes = Zeroizing::new([0u8; TRAILER_SIZE]);
+    read_exact(input, &mut *trailer_bytes)?;
+    let (p_trailer, l_trailer, sig_end) = open_trailer(dem, cm, &mut trailer_bytes)?;
+    let d_end = trailer_digest(cm, p_trailer, l_trailer);
+    sender
+        .vk()
+        .verify(&d_end, TRAILER_SIG_CTX, sig_end)
+        .map_err(|_| Error::InvalidMessage)?;
+    Ok((p_trailer, l_trailer))
+}
+
+/// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
+fn grow_zeroizing(buf: &mut Zeroizing<Vec<u8>>, filled: usize, next_len: usize) {
+    if buf.capacity() >= next_len {
+        buf.resize(next_len, 0);
+        return;
+    }
+    let mut next = Zeroizing::new(Vec::with_capacity(next_len));
+    next.extend_from_slice(&buf[..filled]);
+    next.resize(next_len, 0);
+    *buf = next;
+}
+
 /// Fill `buf` with up to `CHUNK_SIZE` bytes (starting from `carry`), growing
-/// incrementally without exceeding `CHUNK_SIZE` capacity. If `CHUNK_SIZE`
-/// bytes were filled, read one lookahead byte to detect whether more data follows.
+/// from 64 KiB up to `CHUNK_SIZE` without leaving unzeroized plaintext copies.
+/// If `CHUNK_SIZE` bytes were filled, read one lookahead byte to detect
+/// whether more data follows.
 pub(crate) fn read_chunk_with_lookahead(
     input: &mut impl Read,
     carry: Option<u8>,
-    buf: &mut Vec<u8>,
+    buf: &mut Zeroizing<Vec<u8>>,
 ) -> Result<Option<u8>, Error> {
     buf.clear();
     let mut filled = 0;
     if let Some(byte) = carry {
-        buf.push(byte);
+        grow_zeroizing(buf, 0, buf.capacity().clamp(READ_STEP, CHUNK_SIZE));
+        buf[0] = byte;
         filled = 1;
     }
     while filled < CHUNK_SIZE {
         if filled == buf.len() {
             let next_len = if buf.capacity() > filled {
                 buf.capacity().min(CHUNK_SIZE)
-            } else if filled == 0 {
-                READ_STEP
             } else {
-                (filled * 2).min(CHUNK_SIZE)
+                (filled * 2).clamp(READ_STEP, CHUNK_SIZE)
             };
-            buf.resize(next_len, 0);
+            grow_zeroizing(buf, filled, next_len);
         }
         let read = loop {
             match input.read(&mut buf[filled..]) {
@@ -207,18 +236,23 @@ pub(crate) fn write_padding(output: &mut impl Write, dem: &Dem, padding: u64) ->
         return Ok(());
     }
     let mut buf = Zeroizing::new(vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize]);
-    let mut offset = 0u64;
-    while offset < padding {
-        let seg = offset / CHUNK_SIZE as u64;
-        let in_seg = (offset % CHUNK_SIZE as u64) as usize;
-        let step = ((padding - offset) as usize)
-            .min(PAD_BUF_SIZE)
-            .min(CHUNK_SIZE - in_seg);
-        let slice = &mut buf[..step];
+    let mut remaining = padding;
+    let mut seg = 0u64;
+    while remaining > 0 {
+        let mut ctr = dem.padding_stream(seg);
+        let mut seg_rem = remaining.min(CHUNK_SIZE as u64) as usize;
+        remaining -= seg_rem as u64;
+        while seg_rem > PAD_BUF_SIZE {
+            buf.fill(0);
+            ctr.apply_keystream(&mut buf).unwrap();
+            output.write_all(&buf)?;
+            seg_rem -= PAD_BUF_SIZE;
+        }
+        let slice = &mut buf[..seg_rem];
         slice.fill(0);
-        dem.padding_block(seg, (in_seg / 16) as u128, slice);
+        ctr.apply_keystream_final(slice);
         output.write_all(slice)?;
-        offset += step as u64;
+        seg += 1;
     }
     Ok(())
 }
@@ -230,21 +264,29 @@ pub(crate) fn verify_padding(input: &mut impl Read, dem: &Dem, padding: u64) -> 
     let cap = padding.min(PAD_BUF_SIZE as u64) as usize;
     let mut expected = Zeroizing::new(vec![0u8; cap]);
     let mut actual = Zeroizing::new(vec![0u8; cap]);
-    let mut offset = 0u64;
-    while offset < padding {
-        let seg = offset / CHUNK_SIZE as u64;
-        let in_seg = (offset % CHUNK_SIZE as u64) as usize;
-        let step = ((padding - offset) as usize)
-            .min(PAD_BUF_SIZE)
-            .min(CHUNK_SIZE - in_seg);
-        read_exact(input, &mut actual[..step])?;
-        let exp = &mut expected[..step];
+    let mut remaining = padding;
+    let mut seg = 0u64;
+    while remaining > 0 {
+        let mut ctr = dem.padding_stream(seg);
+        let mut seg_rem = remaining.min(CHUNK_SIZE as u64) as usize;
+        remaining -= seg_rem as u64;
+        while seg_rem > PAD_BUF_SIZE {
+            read_exact(input, &mut actual)?;
+            expected.fill(0);
+            ctr.apply_keystream(&mut expected).unwrap();
+            if !bool::from(actual.ct_eq(&expected)) {
+                return Err(Error::InvalidMessage);
+            }
+            seg_rem -= PAD_BUF_SIZE;
+        }
+        read_exact(input, &mut actual[..seg_rem])?;
+        let exp = &mut expected[..seg_rem];
         exp.fill(0);
-        dem.padding_block(seg, (in_seg / 16) as u128, exp);
-        if !bool::from(actual[..step].ct_eq(exp)) {
+        ctr.apply_keystream_final(exp);
+        if !bool::from(actual[..seg_rem].ct_eq(exp)) {
             return Err(Error::InvalidMessage);
         }
-        offset += step as u64;
+        seg += 1;
     }
     Ok(())
 }
@@ -264,7 +306,7 @@ enum VerifyKind {
     First([u8; 64]),
     Subsequent {
         meta: [u8; CHUNK_META_SIZE],
-        sig: Box<[u8; ML_DSA_SIGNATURE_SIZE]>,
+        hdr: Zeroizing<Vec<u8>>,
     },
 }
 
@@ -297,6 +339,106 @@ fn recv_item<T>(rx: &mpsc::Receiver<T>) -> T {
     }
 }
 
+/// Bounded in-order completion queue with reusable chunk buffers.
+struct OrderedPipeline<T> {
+    rx: mpsc::Receiver<Result<T, Error>>,
+    free: Vec<Zeroizing<Vec<u8>>>,
+    pending: VecDeque<Option<T>>,
+    max_buffers: usize,
+    allocated: usize,
+    in_flight: usize,
+    next_index: u64,
+}
+
+impl<T> OrderedPipeline<T> {
+    fn new(
+        rx: mpsc::Receiver<Result<T, Error>>,
+        max_buffers: usize,
+        initial_allocated: usize,
+    ) -> Self {
+        Self {
+            rx,
+            free: Vec::with_capacity(max_buffers),
+            pending: VecDeque::with_capacity(max_buffers),
+            max_buffers,
+            allocated: initial_allocated,
+            in_flight: 0,
+            next_index: 0,
+        }
+    }
+
+    fn note_spawned(&mut self) {
+        self.in_flight += 1;
+    }
+
+    fn is_idle(&self) -> bool {
+        self.in_flight == 0 && self.pending.is_empty()
+    }
+
+    fn store(&mut self, msg: Result<T, Error>, index_of: impl Fn(&T) -> u64) -> Result<(), Error> {
+        self.in_flight -= 1;
+        let item = msg?;
+        let slot = (index_of(&item) - self.next_index) as usize;
+        if self.pending.len() <= slot {
+            self.pending.resize_with(slot + 1, || None);
+        }
+        self.pending[slot] = Some(item);
+        Ok(())
+    }
+
+    fn flush_ready(
+        &mut self,
+        on_ready: &mut impl FnMut(T) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<(), Error> {
+        while matches!(self.pending.front(), Some(Some(_))) {
+            let item = self.pending.pop_front().unwrap().unwrap();
+            let mut buf = on_ready(item)?;
+            buf.clear();
+            self.free.push(buf);
+            self.next_index += 1;
+        }
+        Ok(())
+    }
+
+    fn acquire_buf(
+        &mut self,
+        index_of: impl Fn(&T) -> u64 + Copy,
+        on_ready: &mut impl FnMut(T) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.store(msg, index_of)?;
+        }
+        self.flush_ready(on_ready)?;
+        while self.free.is_empty() && self.allocated == self.max_buffers {
+            let msg = recv_item(&self.rx);
+            self.store(msg, index_of)?;
+            while let Ok(msg) = self.rx.try_recv() {
+                self.store(msg, index_of)?;
+            }
+            self.flush_ready(on_ready)?;
+        }
+        Ok(self.free.pop().unwrap_or_else(|| {
+            self.allocated += 1;
+            Zeroizing::new(Vec::new())
+        }))
+    }
+
+    fn finish(
+        &mut self,
+        index_of: impl Fn(&T) -> u64 + Copy,
+        on_ready: &mut impl FnMut(T) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<(), Error> {
+        while self.in_flight > 0 {
+            let msg = recv_item(&self.rx);
+            self.store(msg, index_of)?;
+            self.flush_ready(on_ready)?;
+        }
+        debug_assert!(self.pending.is_empty());
+        self.free.clear();
+        Ok(())
+    }
+}
+
 pub(crate) struct ChunkWriter<'a> {
     pub(crate) sender: &'a SecretKey,
     pub(crate) cm: &'a [u8; 64],
@@ -305,7 +447,36 @@ pub(crate) struct ChunkWriter<'a> {
     pub(crate) region: &'a [u8],
 }
 
+fn read_next_multi_chunk(
+    body: &mut impl Read,
+    carry: u8,
+    payload_len: &mut u64,
+    buf: &mut Zeroizing<Vec<u8>>,
+) -> Result<Option<u8>, Error> {
+    let lookahead = read_chunk_with_lookahead(body, Some(carry), buf)?;
+    *payload_len = payload_len
+        .checked_add(buf.len() as u64)
+        .filter(|&total| total <= MAX_PAYLOAD_LEN)
+        .ok_or(Error::InvalidLength)?;
+    if *payload_len == MAX_PAYLOAD_LEN && lookahead.is_some() {
+        return Err(Error::InvalidLength);
+    }
+    Ok(lookahead)
+}
+
 impl ChunkWriter<'_> {
+    fn finalize_lengths(
+        &self,
+        payload_len: u64,
+        padded_len: impl FnOnce(u64) -> u64,
+    ) -> Result<(u64, u64), Error> {
+        let b = body_len(payload_len)?;
+        let minimum = self.header_len + b + TRAILER_SIZE as u64;
+        let total = padded_len(minimum);
+        let pad = padding_len(minimum, total)?;
+        Ok((total, pad))
+    }
+
     fn encrypt_subsequent(
         &self,
         index: u64,
@@ -370,21 +541,14 @@ impl ChunkWriter<'_> {
         output: &mut impl Write,
     ) -> Result<(), Error> {
         let workers = worker_budget();
-        if workers == 1 {
+        let (pad, trailer) = if workers == 1 {
             let manifest = finish_chunk_0(&mut chunk_0)?;
             self.write_chunk(output, &EncryptedHeader::Manifest(manifest), &chunk_0)?;
             let mut payload_len = CHUNK_SIZE as u64;
             let mut i = 1u64;
             loop {
-                let lookahead = read_chunk_with_lookahead(&mut body, Some(carry), &mut chunk_0)?;
-                let len_i = chunk_0.len() as u64;
-                payload_len = payload_len
-                    .checked_add(len_i)
-                    .filter(|&total| total <= MAX_PAYLOAD_LEN)
-                    .ok_or(Error::InvalidLength)?;
-                if payload_len == MAX_PAYLOAD_LEN && lookahead.is_some() {
-                    return Err(Error::InvalidLength);
-                }
+                let lookahead =
+                    read_next_multi_chunk(&mut body, carry, &mut payload_len, &mut chunk_0)?;
                 if let Some(next) = lookahead {
                     let hdr = self.encrypt_subsequent(i, false, 0, &mut chunk_0)?;
                     self.write_chunk(output, &EncryptedHeader::Chunk(hdr), &chunk_0)?;
@@ -392,67 +556,28 @@ impl ChunkWriter<'_> {
                     i += 1;
                     continue;
                 }
-                let b = body_len(payload_len)?;
-                let minimum = self.header_len + b + TRAILER_SIZE as u64;
-                let total = padded_len(minimum);
-                let pad = padding_len(minimum, total)?;
+                let (total, pad) = self.finalize_lengths(payload_len, padded_len)?;
                 let hdr = self.encrypt_subsequent(i, true, pad, &mut chunk_0)?;
                 self.write_chunk(output, &EncryptedHeader::Chunk(hdr), &chunk_0)?;
                 chunk_0.clear();
-                write_padding(output, self.dem, pad)?;
-                let trailer = self.build_trailer(total, payload_len)?;
-                output.write_all(&*trailer)?;
-                output.flush()?;
-                return Ok(());
+                break (pad, self.build_trailer(total, payload_len)?);
             }
-        }
-
-        // Bounded ordered pipeline: main thread owns all Read/Write while up to
-        // `workers` Rayon threads process chunks and the trailer concurrently.
-        let max_buffers = workers + 1;
-        let finish_0 = &finish_chunk_0;
-        let (pad, trailer) =
+        } else {
+            // Bounded ordered pipeline: main thread owns all Read/Write while
+            // up to `workers + 1` chunk tasks and the trailer task run on Rayon.
+            let max_buffers = workers + 1;
+            let finish_0 = &finish_chunk_0;
             rayon::in_place_scope(|scope| -> Result<(u64, Box<[u8; TRAILER_SIZE]>), Error> {
-                let (tx, rx) = mpsc::channel::<Result<EncryptedChunk, Error>>();
-                let mut free: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(max_buffers);
-                let mut pending: VecDeque<Option<EncryptedChunk>> =
-                    VecDeque::with_capacity(max_buffers);
-                let mut allocated = 1usize; // chunk_0
-                let mut in_flight = 0usize;
-                let mut next_to_write = 0u64;
-
-                let store = |msg: Result<EncryptedChunk, Error>,
-                             in_flight: &mut usize,
-                             pending: &mut VecDeque<Option<EncryptedChunk>>,
-                             next_to_write: u64|
-                 -> Result<(), Error> {
-                    *in_flight -= 1;
-                    let chunk = msg?;
-                    let slot = (chunk.index - next_to_write) as usize;
-                    if pending.len() <= slot {
-                        pending.resize_with(slot + 1, || None);
-                    }
-                    pending[slot] = Some(chunk);
-                    Ok(())
-                };
-
-                let flush_ready = |output: &mut dyn Write,
-                                   pending: &mut VecDeque<Option<EncryptedChunk>>,
-                                   free: &mut Vec<Zeroizing<Vec<u8>>>,
-                                   next_to_write: &mut u64|
-                 -> Result<(), Error> {
-                    while matches!(pending.front(), Some(Some(_))) {
-                        let mut chunk = pending.pop_front().unwrap().unwrap();
-                        self.write_chunk(output, &chunk.header, &chunk.data)?;
-                        chunk.data.clear();
-                        free.push(chunk.data);
-                        *next_to_write += 1;
-                    }
-                    Ok(())
+                let (tx, rx) = mpsc::channel();
+                let mut pipe = OrderedPipeline::new(rx, max_buffers, 1);
+                let index_of = |chunk: &EncryptedChunk| chunk.index;
+                let mut on_ready = |chunk: EncryptedChunk| -> Result<Zeroizing<Vec<u8>>, Error> {
+                    self.write_chunk(output, &chunk.header, &chunk.data)?;
+                    Ok(chunk.data)
                 };
 
                 // Dispatch chunk 0 immediately so it overlaps with reading chunk 1+.
-                in_flight += 1;
+                pipe.note_spawned();
                 let tx0 = tx.clone();
                 scope.spawn(move |_| {
                     let result = finish_0(&mut chunk_0).map(|manifest| EncryptedChunk {
@@ -466,38 +591,15 @@ impl ChunkWriter<'_> {
                 let mut payload_len = CHUNK_SIZE as u64;
                 let mut next_index = 1u64;
                 let (pad, trailer_rx) = loop {
-                    while let Ok(msg) = rx.try_recv() {
-                        store(msg, &mut in_flight, &mut pending, next_to_write)?;
-                    }
-                    flush_ready(output, &mut pending, &mut free, &mut next_to_write)?;
-                    while free.is_empty() && allocated == max_buffers {
-                        let msg = recv_item(&rx);
-                        store(msg, &mut in_flight, &mut pending, next_to_write)?;
-                        while let Ok(msg) = rx.try_recv() {
-                            store(msg, &mut in_flight, &mut pending, next_to_write)?;
-                        }
-                        flush_ready(output, &mut pending, &mut free, &mut next_to_write)?;
-                    }
-
-                    let mut buf = free.pop().unwrap_or_else(|| {
-                        allocated += 1;
-                        Zeroizing::new(Vec::new())
-                    });
-                    let lookahead = read_chunk_with_lookahead(&mut body, Some(carry), &mut buf)?;
-                    let len_i = buf.len() as u64;
-                    payload_len = payload_len
-                        .checked_add(len_i)
-                        .filter(|&total| total <= MAX_PAYLOAD_LEN)
-                        .ok_or(Error::InvalidLength)?;
-                    if payload_len == MAX_PAYLOAD_LEN && lookahead.is_some() {
-                        return Err(Error::InvalidLength);
-                    }
+                    let mut buf = pipe.acquire_buf(index_of, &mut on_ready)?;
+                    let lookahead =
+                        read_next_multi_chunk(&mut body, carry, &mut payload_len, &mut buf)?;
                     let index = next_index;
                     next_index += 1;
 
                     if let Some(next) = lookahead {
                         carry = next;
-                        in_flight += 1;
+                        pipe.note_spawned();
                         let tx_i = tx.clone();
                         scope.spawn(move |_| {
                             let result =
@@ -510,12 +612,8 @@ impl ChunkWriter<'_> {
                             let _ = tx_i.send(result);
                         });
                     } else {
-                        let b = body_len(payload_len)?;
-                        let minimum = self.header_len + b + TRAILER_SIZE as u64;
-                        let total = padded_len(minimum);
-                        let pad = padding_len(minimum, total)?;
-
-                        in_flight += 1;
+                        let (total, pad) = self.finalize_lengths(payload_len, padded_len)?;
+                        pipe.note_spawned();
                         let tx_last = tx.clone();
                         scope.spawn(move |_| {
                             let result =
@@ -536,16 +634,11 @@ impl ChunkWriter<'_> {
                     }
                 };
 
-                while in_flight > 0 {
-                    let msg = recv_item(&rx);
-                    store(msg, &mut in_flight, &mut pending, next_to_write)?;
-                    flush_ready(output, &mut pending, &mut free, &mut next_to_write)?;
-                }
-                debug_assert!(pending.is_empty());
-                free.clear();
+                pipe.finish(index_of, &mut on_ready)?;
                 let trailer = recv_item(&trailer_rx)?;
                 Ok((pad, trailer))
-            })?;
+            })?
+        };
 
         write_padding(output, self.dem, pad)?;
         output.write_all(&*trailer)?;
@@ -563,7 +656,9 @@ fn verify_chunk(
 ) -> bool {
     let ok = match kind {
         VerifyKind::First(h_0) => first_chunk_hash(data) == *h_0,
-        VerifyKind::Subsequent { meta, sig } => {
+        VerifyKind::Subsequent { meta, hdr } => {
+            let sig: &[u8; ML_DSA_SIGNATURE_SIZE] =
+                hdr[CHUNK_META_SIZE..CHUNK_HEADER_PLAIN].try_into().unwrap();
             let d_i = chunk_digest(&opened.cm, index, meta, data);
             opened
                 .identities
@@ -587,10 +682,12 @@ fn read_subsequent_chunk<R: Read>(
     n_seen: u64,
     data: &mut Vec<u8>,
 ) -> Result<(u32, bool, u64, VerifyKind), Error> {
-    let mut hdr_bytes = Zeroizing::new([0u8; CHUNK_HEADER_SIZE]);
-    read_exact(stream, &mut *hdr_bytes)?;
-    let (meta_bytes, sig_i) = open_chunk_header(&opened.dem, &opened.cm, i, &mut hdr_bytes)?;
-    let (len_i, is_final_i, p_i) = parse_chunk_meta(&meta_bytes)?;
+    let mut hdr = Zeroizing::new(vec![0u8; CHUNK_HEADER_SIZE]);
+    read_exact(stream, &mut hdr)?;
+    let hdr_arr: &mut [u8; CHUNK_HEADER_SIZE] = (&mut hdr[..]).try_into().unwrap();
+    let (meta_bytes, _) = open_chunk_header(&opened.dem, &opened.cm, i, hdr_arr)?;
+    let meta = *meta_bytes;
+    let (len_i, is_final_i, p_i) = parse_chunk_meta(&meta)?;
     if !is_final_i {
         if len_i as usize != CHUNK_SIZE
             || p_i != 0
@@ -617,10 +714,7 @@ fn read_subsequent_chunk<R: Read>(
 
     data.resize(len_i as usize, 0);
     read_exact(stream, data)?;
-    let kind = VerifyKind::Subsequent {
-        meta: meta_bytes,
-        sig: Box::new(sig_i),
-    };
+    let kind = VerifyKind::Subsequent { meta, hdr };
     Ok((len_i, is_final_i, p_i, kind))
 }
 
@@ -684,47 +778,21 @@ pub(crate) fn verify_body<R: Read>(
         (l_seen, n_seen, p_last)
     } else {
         // Bounded ordered pipeline: main thread reads chunk headers/ciphertexts
-        // and writes verified plaintext strictly in wire order while Rayon
-        // verifies and decrypts chunks concurrently.
+        // and writes verified plaintext strictly in wire order while up to
+        // `workers + 1` Rayon tasks verify and decrypt chunks concurrently.
         let max_buffers = workers + 1;
         rayon::in_place_scope(|scope| -> Result<(u64, u64, u64), Error> {
-            let (tx, rx) = mpsc::channel::<VerifiedChunk>();
-            let mut free: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(max_buffers);
-            let mut pending: VecDeque<Option<VerifiedChunk>> = VecDeque::with_capacity(max_buffers);
-            let mut allocated = 0usize;
-            let mut in_flight = 0usize;
-            let mut next_to_write = 0u64;
-
-            let store = |chunk: VerifiedChunk,
-                         in_flight: &mut usize,
-                         pending: &mut VecDeque<Option<VerifiedChunk>>,
-                         next_to_write: u64| {
-                *in_flight -= 1;
-                let slot = (chunk.index - next_to_write) as usize;
-                if pending.len() <= slot {
-                    pending.resize_with(slot + 1, || None);
+            let (tx, rx) = mpsc::channel();
+            let mut pipe = OrderedPipeline::new(rx, max_buffers, 0);
+            let index_of = |chunk: &VerifiedChunk| chunk.index;
+            let mut on_ready = |chunk: VerifiedChunk| -> Result<Zeroizing<Vec<u8>>, Error> {
+                if !chunk.valid {
+                    return Err(Error::InvalidMessage);
                 }
-                pending[slot] = Some(chunk);
-            };
-
-            let flush_ready = |output: &mut Option<&mut dyn Write>,
-                               pending: &mut VecDeque<Option<VerifiedChunk>>,
-                               free: &mut Vec<Zeroizing<Vec<u8>>>,
-                               next_to_write: &mut u64|
-             -> Result<(), Error> {
-                while matches!(pending.front(), Some(Some(_))) {
-                    let mut chunk = pending.pop_front().unwrap().unwrap();
-                    if !chunk.valid {
-                        return Err(Error::InvalidMessage);
-                    }
-                    if let Some(out) = output.as_deref_mut() {
-                        out.write_all(&chunk.data)?;
-                    }
-                    chunk.data.clear();
-                    free.push(chunk.data);
-                    *next_to_write += 1;
+                if let Some(out) = output.as_deref_mut() {
+                    out.write_all(&chunk.data)?;
                 }
-                Ok(())
+                Ok(chunk.data)
             };
 
             let mut l_seen = 0u64;
@@ -734,40 +802,23 @@ pub(crate) fn verify_body<R: Read>(
             let mut deferred_err = None;
 
             loop {
-                while let Ok(chunk) = rx.try_recv() {
-                    store(chunk, &mut in_flight, &mut pending, next_to_write);
-                }
-                flush_ready(&mut output, &mut pending, &mut free, &mut next_to_write)?;
-                while free.is_empty() && allocated == max_buffers {
-                    let chunk = recv_item(&rx);
-                    store(chunk, &mut in_flight, &mut pending, next_to_write);
-                    while let Ok(chunk) = rx.try_recv() {
-                        store(chunk, &mut in_flight, &mut pending, next_to_write);
-                    }
-                    flush_ready(&mut output, &mut pending, &mut free, &mut next_to_write)?;
-                }
-
-                let mut buf = free.pop().unwrap_or_else(|| {
-                    allocated += 1;
-                    Zeroizing::new(Vec::new())
-                });
-
+                let mut buf = pipe.acquire_buf(index_of, &mut on_ready)?;
                 if i == 0 {
                     buf.resize(opened.len_0 as usize, 0);
                     read_exact(stream, &mut buf)?;
                     l_seen = u64::from(opened.len_0);
                     n_seen = 1;
                     i = 1;
-                    in_flight += 1;
+                    pipe.note_spawned();
                     let tx0 = tx.clone();
                     let kind = VerifyKind::First(opened.h_0);
                     scope.spawn(move |_| {
                         let valid = verify_chunk(opened, decrypt, 0, &kind, &mut buf);
-                        let _ = tx0.send(VerifiedChunk {
+                        let _ = tx0.send(Ok(VerifiedChunk {
                             index: 0,
                             data: buf,
                             valid,
-                        });
+                        }));
                     });
                     continue;
                 }
@@ -778,15 +829,15 @@ pub(crate) fn verify_body<R: Read>(
                         l_seen += u64::from(len_i);
                         n_seen += 1;
                         i += 1;
-                        in_flight += 1;
+                        pipe.note_spawned();
                         let tx_i = tx.clone();
                         scope.spawn(move |_| {
                             let valid = verify_chunk(opened, decrypt, index, &kind, &mut buf);
-                            let _ = tx_i.send(VerifiedChunk {
+                            let _ = tx_i.send(Ok(VerifiedChunk {
                                 index,
                                 data: buf,
                                 valid,
-                            });
+                            }));
                         });
                         if is_final_i {
                             final_pad = Some(p_i);
@@ -794,7 +845,7 @@ pub(crate) fn verify_body<R: Read>(
                         }
                     }
                     Err(err) => {
-                        if in_flight == 0 && pending.is_empty() {
+                        if pipe.is_idle() {
                             return Err(err);
                         }
                         deferred_err = Some(err);
@@ -803,13 +854,7 @@ pub(crate) fn verify_body<R: Read>(
                 }
             }
 
-            while in_flight > 0 {
-                let chunk = recv_item(&rx);
-                store(chunk, &mut in_flight, &mut pending, next_to_write);
-                flush_ready(&mut output, &mut pending, &mut free, &mut next_to_write)?;
-            }
-            debug_assert!(pending.is_empty());
-            free.clear();
+            pipe.finish(index_of, &mut on_ready)?;
             if let Some(err) = deferred_err {
                 return Err(err);
             }
@@ -822,17 +867,8 @@ pub(crate) fn verify_body<R: Read>(
     let p_expected = m + p_last;
     verify_padding(stream, &opened.dem, p_last)?;
 
-    let mut trailer_bytes = Zeroizing::new([0u8; TRAILER_SIZE]);
-    read_exact(stream, &mut *trailer_bytes)?;
-    let (p_trailer, l_trailer, sig_end) =
-        open_trailer(&opened.dem, &opened.cm, &mut trailer_bytes)?;
-    let d_end = trailer_digest(&opened.cm, p_trailer, l_trailer);
-    opened
-        .identities
-        .sender
-        .vk()
-        .verify(&d_end, TRAILER_SIG_CTX, &sig_end)
-        .map_err(|_| Error::InvalidMessage)?;
+    let (p_trailer, l_trailer) =
+        read_and_verify_trailer(&opened.dem, &opened.cm, &opened.identities.sender, stream)?;
     if l_trailer != l_seen || p_trailer != p_expected || stream.has_trailing_byte()? {
         return Err(Error::InvalidMessage);
     }
@@ -873,17 +909,8 @@ impl SeekableState {
                 return Err(Error::InvalidMessage);
             }
             input.seek(SeekFrom::Start(base + frame_len - TRAILER_SIZE as u64))?;
-            let mut trailer_bytes = Zeroizing::new([0u8; TRAILER_SIZE]);
-            read_exact(input, &mut *trailer_bytes)?;
-            let (p_trailer, l_trailer, sig_end) =
-                open_trailer(&opened.dem, &opened.cm, &mut trailer_bytes)?;
-            let d_end = trailer_digest(&opened.cm, p_trailer, l_trailer);
-            opened
-                .identities
-                .sender
-                .vk()
-                .verify(&d_end, TRAILER_SIG_CTX, &sig_end)
-                .map_err(|_| Error::InvalidMessage)?;
+            let (p_trailer, l_trailer) =
+                read_and_verify_trailer(&opened.dem, &opened.cm, &opened.identities.sender, input)?;
             if l_trailer <= CHUNK_SIZE as u64 || l_trailer > MAX_PAYLOAD_LEN {
                 return Err(Error::InvalidMessage);
             }
@@ -933,17 +960,17 @@ impl SeekableState {
         let mut hdr_bytes = Zeroizing::new([0u8; CHUNK_HEADER_SIZE]);
         read_exact(input, &mut *hdr_bytes)?;
         let (meta_bytes, sig_i) = open_chunk_header(&self.dem, &self.cm, i, &mut hdr_bytes)?;
-        let (len_i, is_final_i, p_i) = parse_chunk_meta(&meta_bytes)?;
+        let (len_i, is_final_i, p_i) = parse_chunk_meta(meta_bytes)?;
         let expect_final = i == n - 1;
         let expect_pad = if expect_final { self.padding_len } else { 0 };
         if len_i as usize != expected_len || is_final_i != expect_final || p_i != expect_pad {
             return Err(Error::InvalidMessage);
         }
         read_exact(input, out)?;
-        let d_i = chunk_digest(&self.cm, i, &meta_bytes, out);
+        let d_i = chunk_digest(&self.cm, i, meta_bytes, out);
         self.sender
             .vk()
-            .verify(&d_i, CHUNK_SIG_CTX, &sig_i)
+            .verify(&d_i, CHUNK_SIG_CTX, sig_i)
             .map_err(|_| Error::InvalidMessage)?;
         self.dem.apply_chunk(i, out);
         Ok(())

@@ -136,22 +136,10 @@ impl<R: Read> FrameReader<R> {
     }
 
     pub(crate) fn drain_on_reject(&mut self) -> Result<(), Error> {
-        if self.eof || self.exceeded {
-            return Ok(());
-        }
         let mut buf = [0u8; 8192];
         while !self.eof && !self.exceeded {
-            let cap = (self.max_frame + 1 - self.bytes_read).min(buf.len() as u64) as usize;
-            match self.inner.read(&mut buf[..cap]) {
-                Ok(0) => self.eof = true,
-                Ok(n) => {
-                    self.bytes_read += n as u64;
-                    if self.bytes_read > self.max_frame {
-                        self.exceeded = true;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Error::Io(e)),
+            if self.read(&mut buf)? == 0 {
+                break;
             }
         }
         Ok(())
@@ -165,23 +153,8 @@ impl<R: Read> FrameReader<R> {
             return Ok(false);
         }
         let mut byte = [0u8; 1];
-        loop {
-            match self.inner.read(&mut byte) {
-                Ok(0) => {
-                    self.eof = true;
-                    return Ok(false);
-                }
-                Ok(_) => {
-                    self.bytes_read += 1;
-                    if self.bytes_read > self.max_frame {
-                        self.exceeded = true;
-                    }
-                    return Ok(true);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Error::Io(e)),
-            }
-        }
+        let n = self.read(&mut byte)?;
+        Ok(n > 0 || self.exceeded)
     }
 
     #[cfg(test)]
@@ -197,10 +170,10 @@ impl<R: Read> FrameReader<R> {
     ) -> FrameReader<io::Chain<io::Cursor<Vec<u8>>, R>> {
         let len = retained.len() as u64;
         FrameReader {
+            eof: self.eof && retained.is_empty(),
             inner: io::Cursor::new(retained).chain(self.inner),
             bytes_read: self.bytes_read - len,
             max_frame: self.max_frame,
-            eof: false,
             exceeded: self.exceeded,
         }
     }
@@ -208,17 +181,10 @@ impl<R: Read> FrameReader<R> {
 
 impl<R: Read> Read for FrameReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.exceeded {
+        if buf.is_empty() || self.eof || self.exceeded {
             return Ok(0);
         }
         let allowed = (self.max_frame + 1 - self.bytes_read).min(buf.len() as u64) as usize;
-        if allowed == 0 {
-            self.exceeded = true;
-            return Ok(0);
-        }
         loop {
             match self.inner.read(&mut buf[..allowed]) {
                 Ok(0) => {
@@ -272,10 +238,11 @@ struct CountingWriter<'a>(&'a mut dyn Write, bool);
 
 impl Write for CountingWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if !buf.is_empty() {
+        let n = self.0.write(buf)?;
+        if n > 0 {
             self.1 = true;
         }
-        self.0.write(buf)
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -293,7 +260,7 @@ fn verify_message(
         return Err(Error::InvalidMessage);
     }
     let mut reader = FrameReader::new(input, MAX_MESSAGE_LEN);
-    let opened = match header::read(&mut reader, identities, senders) {
+    let mut opened = match header::read(&mut reader, identities, senders) {
         Ok(opened) => opened,
         Err(Error::InvalidMessage) => {
             reader.drain_on_reject()?;
@@ -301,25 +268,17 @@ fn verify_message(
         }
         Err(err) => return Err(err),
     };
-    let retained = opened.retained.clone();
+    let retained = std::mem::take(&mut opened.retained);
     let mut stream = reader.with_retained(retained);
-    let result = match output {
-        Some(out) => {
-            let mut counted = CountingWriter(out, false);
-            let res = chunks::verify_body(&opened, &mut stream, Some(&mut counted));
-            if matches!(res, Err(Error::InvalidMessage)) && !counted.1 {
-                stream.drain_on_reject()?;
-            }
-            res
-        }
-        None => {
-            let res = chunks::verify_body(&opened, &mut stream, None);
-            if matches!(res, Err(Error::InvalidMessage)) {
-                stream.drain_on_reject()?;
-            }
-            res
-        }
-    };
+    let mut counted = output.map(|out| CountingWriter(out, false));
+    let result = chunks::verify_body(
+        &opened,
+        &mut stream,
+        counted.as_mut().map(|w| w as &mut dyn Write),
+    );
+    if matches!(result, Err(Error::InvalidMessage)) && !counted.is_some_and(|w| w.1) {
+        stream.drain_on_reject()?;
+    }
     let payload_len = result?;
     Ok(Authentication {
         identities: opened.identities,
@@ -333,13 +292,15 @@ fn verify_message(
 /// you trust in `senders`. On success you get the matching public keys
 /// and the original file size.
 ///
-/// The input must end immediately after the message. On any authentication
-/// failure, the function drains the remaining input (up to `MAX_MESSAGE_LEN + 1`
+/// The input must end immediately after the message. Empty key lists fail
+/// immediately without reading input. On any other authentication failure,
+/// the function drains the remaining input (up to [`crate::MAX_MESSAGE_LEN`] + 1
 /// bytes) before returning [`Error::InvalidMessage`].
 ///
 /// # Errors
-/// Returns [`Error::InvalidMessage`] if verification fails or the keys
-/// don't match, and [`Error::Io`] if reading fails.
+/// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
+/// truncated messages, missing matches, or failed authentication, and
+/// [`Error::Io`] if reading fails.
 pub fn authenticate(
     identities: &[SecretKey],
     senders: &[PublicKey],
@@ -361,7 +322,7 @@ pub fn authenticate(
 ///
 /// The input must end immediately after the message. If verification fails
 /// before any plaintext is released, the function reads and discards the
-/// remaining input (up to `MAX_MESSAGE_LEN + 1` bytes) before returning
+/// remaining input (up to [`crate::MAX_MESSAGE_LEN`] + 1 bytes) before returning
 /// [`Error::InvalidMessage`].
 ///
 /// # Errors
@@ -519,7 +480,10 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
     }
 
     fn consume(&mut self, amt: usize) {
-        self.position = self.position.saturating_add(amt as u64);
+        self.position = self
+            .position
+            .saturating_add(amt as u64)
+            .min(self.payload_len());
     }
 }
 

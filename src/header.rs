@@ -14,7 +14,7 @@ use crate::{
     keys::hkdf_expand,
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
     signature::ML_DSA_SIGNATURE_SIZE,
-    signcryption::{FrameReader, read_at_least},
+    signcryption::{FrameReader, read_at_least, read_exact},
 };
 
 mod recipients;
@@ -40,17 +40,15 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive_cm(z: &[u8; 64], pkh_s: &[u8; 64]) -> [u8; 64] {
-        let hkdf = Hkdf::<Sha512>::new(None, z);
+    fn derive_cm_from(hkdf: &Hkdf<Sha512>, pkh_s: &[u8; 64]) -> [u8; 64] {
         let mut info = [0; COMMITMENT_LABEL.len() + 64];
         info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
         info[COMMITMENT_LABEL.len()..].copy_from_slice(pkh_s);
-        *hkdf_expand::<64>(&hkdf, &info)
+        *hkdf_expand::<64>(hkdf, &info)
     }
 
-    fn derive_keys(z: &[u8; 64]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-        let hkdf = Hkdf::<Sha512>::new(None, z);
-        let material = hkdf_expand::<64>(&hkdf, MESSAGE_LABEL);
+    fn derive_keys_from(hkdf: &Hkdf<Sha512>) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        let material = hkdf_expand::<64>(hkdf, MESSAGE_LABEL);
         (
             Zeroizing::new(material[..32].try_into().unwrap()),
             Zeroizing::new(material[32..].try_into().unwrap()),
@@ -59,15 +57,12 @@ impl MessageKeys {
 
     fn derive(z: &[u8; 64], sender: &PublicKey) -> Self {
         let hkdf = Hkdf::<Sha512>::new(None, z);
-        let mut info = [0; COMMITMENT_LABEL.len() + 64];
-        info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
-        info[COMMITMENT_LABEL.len()..].copy_from_slice(sender.hash());
-        let cm = *hkdf_expand::<64>(&hkdf, &info);
-        let ka = hkdf_expand::<64>(&hkdf, MESSAGE_LABEL);
+        let cm = Self::derive_cm_from(&hkdf, sender.hash());
+        let (stream, manifest) = Self::derive_keys_from(&hkdf);
         Self {
             cm,
-            stream: Zeroizing::new(ka[..32].try_into().unwrap()),
-            manifest: Zeroizing::new(ka[32..].try_into().unwrap()),
+            stream,
+            manifest,
         }
     }
 }
@@ -187,48 +182,37 @@ pub(crate) fn encrypt_stream(
     let mut chunk_buf = Zeroizing::new(Vec::new());
     let lookahead = chunks::read_chunk_with_lookahead(&mut body, None, &mut chunk_buf)?;
 
+    let seal_chunk_0 =
+        |data: &mut [u8], is_final: bool, pad: u64| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
+            dem.apply_chunk(0, data);
+            let h_0 = chunks::first_chunk_hash(data);
+            let metadata_0 = build_metadata_0(
+                sender.as_ref().hash(),
+                padded_recipient_count,
+                data.len() as u32,
+                is_final,
+                pad,
+                &h_0,
+            );
+            let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
+            let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
+            Ok(Box::new(seal_manifest(&keys, &metadata_0, &sig_0)))
+        };
+
     let Some(carry) = lookahead else {
-        dem.apply_chunk(0, &mut chunk_buf);
-        let h_0 = chunks::first_chunk_hash(&chunk_buf);
         let minimum = h + chunk_buf.len() as u64;
         let total = padded_len(minimum);
         let pad = padding_len(minimum, total)?;
-        let metadata_0 = build_metadata_0(
-            sender.as_ref().hash(),
-            padded_recipient_count,
-            chunk_buf.len() as u32,
-            true,
-            pad,
-            &h_0,
-        );
-        let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
-        let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
-        let manifest = seal_manifest(&keys, &metadata_0, &sig_0);
+        let manifest = seal_chunk_0(&mut chunk_buf, true, pad)?;
 
         output.write_all(&keys.cm)?;
-        output.write_all(&manifest)?;
+        output.write_all(&*manifest)?;
         output.write_all(region.as_flattened())?;
         output.write_all(&chunk_buf)?;
         chunk_buf.clear();
         chunks::write_padding(&mut output, &dem, pad)?;
         output.flush()?;
         return Ok(());
-    };
-
-    let finish_chunk_0 = |data: &mut [u8]| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
-        dem.apply_chunk(0, data);
-        let h_0 = chunks::first_chunk_hash(data);
-        let metadata_0 = build_metadata_0(
-            sender.as_ref().hash(),
-            padded_recipient_count,
-            CHUNK_SIZE as u32,
-            false,
-            0,
-            &h_0,
-        );
-        let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
-        let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
-        Ok(Box::new(seal_manifest(&keys, &metadata_0, &sig_0)))
     };
 
     chunks::ChunkWriter {
@@ -239,7 +223,7 @@ pub(crate) fn encrypt_stream(
         region: region.as_flattened(),
     }
     .write_multi_chunk(
-        finish_chunk_0,
+        |data| seal_chunk_0(data, false, 0),
         padded_len,
         body,
         carry,
@@ -249,7 +233,7 @@ pub(crate) fn encrypt_stream(
 }
 
 /// Verified header state returned only after `σ_0` passes (§6.2).
-/// Prefix the remaining stream with `retained.as_slice()` for sequential reads.
+/// Pass `opened.retained` to `FrameReader::with_retained` for sequential reads.
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
     pub(crate) cm: [u8; 64],
@@ -278,9 +262,9 @@ pub(crate) fn read<R: Read>(
     }
 
     let mut cm = [0; 64];
-    let mut sealed = Zeroizing::new([0; MANIFEST_SIZE]);
-    read_at_least(input, &mut cm, 64)?;
-    read_at_least(input, &mut *sealed, MANIFEST_SIZE)?;
+    let mut sealed = [0; MANIFEST_SIZE];
+    read_exact(input, &mut cm)?;
+    read_exact(input, &mut sealed)?;
 
     // Grow read-ahead from 1 to 8, 32 and 128 entries after misses. A pipe
     // only needs to supply enough bytes to complete one more entry.
@@ -357,17 +341,22 @@ pub(crate) fn read<R: Read>(
     // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
     let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;
     let used = remaining.min(batch.len());
-    if used < batch.len() {
+    let candidates_bytes = batch
+        .as_chunks::<RECIPIENT_ENTRY_SIZE>()
+        .0
+        .as_flattened()
+        .len();
+    if used < candidates_bytes {
         region.update(&batch[..used]);
     } else {
         region = updated;
-        region.update(batch.as_chunks::<RECIPIENT_ENTRY_SIZE>().1);
+        region.update(&batch[candidates_bytes..used]);
     }
     let retained = batch[used..].to_vec();
     let mut missing = remaining - used;
     while missing != 0 {
         let n = missing.min(batch.len());
-        read_at_least(input, &mut batch[..n], n)?;
+        read_exact(input, &mut batch[..n])?;
         region.update(&batch[..n]);
         missing -= n;
     }

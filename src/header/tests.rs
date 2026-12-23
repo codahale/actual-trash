@@ -331,9 +331,8 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
 
 #[test]
 fn wire_order_precedes_identity_order() {
-    // ENCRYPTION[4] = 16777215 with [B, -, A], pad = C_SIZE + 15.
-    // Use ENCRYPTION[7] (33554432) or small synthetic 4-slot frame with [dummy, A, B, dummy].
-    let v = &ENCRYPTION[4]; // [B, -, A]
+    // ENCRYPTION[4] = 16777215 with 3 entries [B, -, A], pad = C_SIZE + 15.
+    let v = &ENCRYPTION[4];
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
     let b = SecretKey::from_seed(&v.bytes("recipient_0")).unwrap();
     let a = SecretKey::from_seed(&v.bytes("recipient_2")).unwrap();
@@ -343,7 +342,7 @@ fn wire_order_precedes_identity_order() {
     let body_offset = PREFIX + 3 * RECIPIENT_ENTRY_SIZE;
     assert_eq!(header.len(), body_offset);
 
-    // Split after first match, inside next entry, or past header.
+    // Split after first match, inside next entry, or at the end of header.
     for split in [
         PREFIX + RECIPIENT_ENTRY_SIZE,
         PREFIX + RECIPIENT_ENTRY_SIZE + 7,

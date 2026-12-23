@@ -233,6 +233,17 @@ fn discovery_preserves_wire_order_and_body() {
     Dem::new(&keys.stream).apply_chunk(0, &mut body);
     let h_0 = chunks::first_chunk_hash(&body);
 
+    static POOLS: std::sync::LazyLock<(rayon::ThreadPool, rayon::ThreadPool)> =
+        std::sync::LazyLock::new(|| {
+            let make = |n| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .unwrap()
+            };
+            (make(1), make(4))
+        });
+
     let check = |position: usize, chunk: usize, reverse: bool, parallel: bool| {
         let count = if position < MAX_RECIPIENTS {
             position + 1
@@ -256,10 +267,7 @@ fn discovery_preserves_wire_order_and_body() {
             max_request: 128 * RECIPIENT_ENTRY_SIZE,
             chunk,
         };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(if parallel { 4 } else { 1 })
-            .build()
-            .unwrap();
+        let pool = if parallel { &POOLS.1 } else { &POOLS.0 };
         let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
         let result = pool.install(|| read(&mut reader, &receivers[usize::from(reverse)], &senders));
         if position > MAX_RECIPIENTS {

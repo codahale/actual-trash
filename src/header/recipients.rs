@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use subtle::ConstantTimeEq;
-use verified_garbage::{error::MlKemError, kdf::hkdf::Hkdf};
+use verified_garbage::{error::MlKemError, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
 use super::{MANIFEST_SIZE, METADATA_SIZE, MessageKeys, open_gcm, seal_gcm};
@@ -135,14 +135,15 @@ pub(super) fn find(
             continue;
         };
         let z: &[u8; 64] = z_slice.try_into().unwrap();
-        let (stream_key, manifest_key) = MessageKeys::derive_keys(z);
+        let z_hkdf = Hkdf::<Sha512>::new(None, z);
+        let (stream_key, manifest_key) = MessageKeys::derive_keys_from(&z_hkdf);
         let mut manifest_buf = Zeroizing::new(manifest_sealed.to_vec());
         let Ok(plain) = open_gcm(&manifest_key, cm, &mut manifest_buf) else {
             continue;
         };
         let (metadata_0, sig_slice) = plain.split_first_chunk::<METADATA_SIZE>().unwrap();
         let pkh_s: &[u8; 64] = metadata_0[..64].try_into().unwrap();
-        let cm_check = MessageKeys::derive_cm(z, pkh_s);
+        let cm_check = MessageKeys::derive_cm_from(&z_hkdf, pkh_s);
         if !bool::from(cm_check.ct_eq(cm)) {
             continue;
         }

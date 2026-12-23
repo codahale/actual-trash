@@ -48,18 +48,9 @@ impl Dem {
             .apply_keystream_final(bytes);
     }
 
-    pub(crate) fn padding_block(&self, b: u64, counter: u128, bytes: &mut [u8]) {
-        debug_assert!(
-            !bytes.is_empty()
-                && counter
-                    .checked_mul(16)
-                    .and_then(|start| start.checked_add(bytes.len() as u128))
-                    .is_some_and(|end| end <= CHUNK_SIZE as u128)
-        );
+    pub(crate) fn padding_stream(&self, b: u64) -> AesCtr {
         let key = self.padding_key(b);
-        AesCtr::new(&*key, &counter.to_be_bytes())
-            .unwrap()
-            .apply_keystream_final(bytes);
+        AesCtr::new(&*key, &[0; 16]).unwrap()
     }
 }
 
@@ -90,13 +81,16 @@ mod tests {
         }
 
         for b in [0u64, 1, (1 << 25) - 1] {
-            assert_eq!(*dem.padding_key(b), DEM.bytes(&format!("padding_{b}_key")));
+            let key = dem.padding_key(b);
+            assert_eq!(*key, DEM.bytes(&format!("padding_{b}_key")));
             let mut first = [0u8; 33];
-            dem.padding_block(b, 0, &mut first);
+            dem.padding_stream(b).apply_keystream_final(&mut first);
             assert_eq!(first, DEM.bytes::<33>(&format!("padding_{b}_first")));
 
             let mut last = [0u8; 128];
-            dem.padding_block(b, last_counter, &mut last);
+            AesCtr::new(&*key, &last_counter.to_be_bytes())
+                .unwrap()
+                .apply_keystream_final(&mut last);
             assert_eq!(last, DEM.bytes::<128>(&format!("padding_{b}_last")));
         }
 
