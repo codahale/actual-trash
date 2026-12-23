@@ -145,7 +145,7 @@ fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
             // Avoid accidentally triggering an expensive Argon2id derivation with
             // valid header parameters by checking only PublicKey when mutating inside
             // valid base64url bytes, or check both when the byte is invalid base64.
-            let (public, password, encoded, stored) = key_text_fixture();
+            let (_, password, encoded, stored) = key_text_fixture();
             let mut pk_bytes = encoded.as_bytes().to_vec();
             let at = index(position, pk_bytes.len());
             pk_bytes[at] = byte;
@@ -163,7 +163,6 @@ fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
                     Err(Error::InvalidKey)
                 ));
             }
-            let _ = public;
         }
         KeyTextEdit::Suffix => check_key_text(0, &suffix, None),
     });

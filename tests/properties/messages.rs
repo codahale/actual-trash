@@ -163,7 +163,14 @@ fn message_fixtures() -> &'static [MessageFixture; 10] {
 
 // Edits are in distinct regions of the original frame. A short read or
 // the earliest altered region determines the last complete verified chunk.
-fn check_damaged_message(case: usize, edits: &[usize], mask: u8, received: usize, parallel: bool) {
+fn check_damaged_message(
+    case: usize,
+    edits: &[usize],
+    mask: u8,
+    received: usize,
+    parallel: bool,
+    check_reader: bool,
+) {
     let (ring_sec, ring_pub) = key_ring();
     let keys = &ring_sec[1..2];
     let recipients = &ring_pub[1..2];
@@ -206,6 +213,10 @@ fn check_damaged_message(case: usize, edits: &[usize], mask: u8, received: usize
             if expected.is_empty() {
                 assert_eq!(dec_in.pos, received);
             }
+        }
+
+        if !check_reader {
+            return;
         }
 
         // Check DecryptReader: opening validates header, trailer (multi-chunk), and exact frame_len,
@@ -282,29 +293,38 @@ fn short_inputs_cover_message_changes() {
 fn damaged_messages_boundaries() {
     for (case, fixture) in message_fixtures().iter().enumerate() {
         let end = fixture.frame.len();
-        for region in fixture.boundaries.windows(2) {
+        let small = fixture.body.len() < CHUNK;
+        for (idx, region) in fixture.boundaries.windows(2).enumerate() {
+            let check_reader = small || idx == 0 || region[1] == end;
             let boundary = |at| {
-                check_damaged_message(case, &[], 1, at, false);
-                check_damaged_message(case, &[at], 1, end, false);
+                check_damaged_message(case, &[], 1, at, false, check_reader);
+                check_damaged_message(case, &[at], 1, end, false, check_reader);
             };
             boundary(region[0]);
-            // On smaller fixtures (<= 1 chunk), also test the last byte of every region;
-            // on 32 MiB fixtures, test the final byte of the last region (trailer/EOF) here
+            // On smaller fixtures (< 1 chunk), also test the last byte of every region;
+            // on 16-32 MiB fixtures, test the final byte of the last region (trailer/EOF) here
             // and let the Bolero target fuzz interior region offsets in release/fuzz builds.
-            if region[1] - region[0] > 1 && (fixture.body.len() <= CHUNK || region[1] == end) {
+            if region[1] - region[0] > 1 && (small || region[1] == end) {
                 boundary(region[1] - 1);
             }
         }
-        check_damaged_message(case, &[], 1, end + 1, false);
+        check_damaged_message(case, &[], 1, end + 1, false, true);
     }
     let case = 9; // Two full chunks, a partial chunk, padding, and trailer.
     let end = message_fixtures()[case].frame.len();
     for parallel in [false, true] {
-        check_damaged_message(case, &[], 1, end, parallel);
-        check_damaged_message(case, &[], 1, end + 17, parallel);
-        check_damaged_message(case, &[COMMITMENT, PREFIX], 1, end, parallel);
-        check_damaged_message(case, &[end - 1, header_len(2) + CHUNK], 1, end, parallel);
-        check_damaged_message(case, &[body_end(2, 2 * CHUNK)], 1, end - 1, parallel);
+        check_damaged_message(case, &[], 1, end, parallel, true);
+        check_damaged_message(case, &[], 1, end + 17, parallel, true);
+        check_damaged_message(case, &[COMMITMENT, PREFIX], 1, end, parallel, true);
+        check_damaged_message(
+            case,
+            &[end - 1, header_len(2) + CHUNK],
+            1,
+            end,
+            parallel,
+            true,
+        );
+        check_damaged_message(case, &[body_end(2, 2 * CHUNK)], 1, end - 1, parallel, true);
     }
 }
 
@@ -323,12 +343,12 @@ fn damaged_messages_release_only_complete_verified_chunks() {
             let a = boundaries[i] + index(first_pos, boundaries[i + 1] - boundaries[i]);
             let b = boundaries[j] + index(second_pos, boundaries[j + 1] - boundaries[j]);
             match change {
-                Change::Intact => check_damaged_message(case, &[], mask, end, parallel),
-                Change::Flip => check_damaged_message(case, &[a], mask, end, parallel),
-                Change::Truncate => check_damaged_message(case, &[], mask, a, parallel),
-                Change::Pair => check_damaged_message(case, &[a, b], mask, end, parallel),
+                Change::Intact => check_damaged_message(case, &[], mask, end, parallel, true),
+                Change::Flip => check_damaged_message(case, &[a], mask, end, parallel, true),
+                Change::Truncate => check_damaged_message(case, &[], mask, a, parallel, true),
+                Change::Pair => check_damaged_message(case, &[a, b], mask, end, parallel, true),
                 Change::FlipThenTruncate => {
-                    check_damaged_message(case, &[a.min(b)], mask, a.max(b), parallel)
+                    check_damaged_message(case, &[a.min(b)], mask, a.max(b), parallel, true)
                 }
                 Change::Append => check_damaged_message(
                     case,
@@ -336,6 +356,7 @@ fn damaged_messages_release_only_complete_verified_chunks() {
                     mask,
                     end + 1 + usize::from(mask % 64),
                     parallel,
+                    true,
                 ),
             }
         },

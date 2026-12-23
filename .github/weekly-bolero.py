@@ -1,6 +1,7 @@
 """Run the same bounded Bolero checks locally and in GitHub Actions."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -142,6 +143,11 @@ def check_discovery(report, targets):
 
 def seed_committed_corpus(slug, corpus, repo_root=REPO_ROOT):
     """Copy any committed __fuzz__/<slug>/corpus/ regressions into the run corpus."""
+    seen = {
+        hashlib.sha256(p.read_bytes()).digest()
+        for p in corpus.iterdir()
+        if p.is_file()
+    }
     seeded = 0
     for base in (repo_root / "src", repo_root / "tests", repo_root / "cli"):
         if not base.is_dir():
@@ -152,10 +158,16 @@ def seed_committed_corpus(slug, corpus, repo_root=REPO_ROOT):
             for path in committed.iterdir():
                 if not path.is_file() or path.stat().st_size > MAX_BYTES:
                     continue
+                data = path.read_bytes()
+                digest = hashlib.sha256(data).digest()
+                if digest in seen:
+                    continue
                 dest = corpus / path.name
-                if not dest.exists():
-                    dest.write_bytes(path.read_bytes())
-                    seeded += 1
+                if dest.exists():
+                    dest = corpus / digest.hex()[:16]
+                dest.write_bytes(data)
+                seen.add(digest)
+                seeded += 1
     return seeded
 
 

@@ -732,21 +732,14 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                     assert_eq!(out.as_slice(), body.as_slice());
                 }
 
+                static REVERSED_3: LazyLock<[SecretKey; 3]> = LazyLock::new(|| {
+                    [3u8, 2, 1].map(|seed| SecretKey::from_seed(&[seed; 64]).unwrap())
+                });
                 let first = authenticate(keys, &senders, frame.as_slice()).unwrap();
-                let reversed: Vec<_> = (1..=recipients).rev().map(|i| &ring_sec[i]).collect();
-                // Check wire-order invariance when receivers are reversed (use slice when >1).
-                if reversed.len() == 1 {
-                    assert_eq!(first.identities.recipient, public[0]);
-                } else {
-                    // Build a two-element reversed slice from the first two recipients.
-                    let pair = [
-                        SecretKey::from_seed(&[2; 64]).unwrap(),
-                        SecretKey::from_seed(&[1; 64]).unwrap(),
-                    ];
-                    let reordered = authenticate(&pair, &senders, frame.as_slice()).unwrap();
-                    let forward = authenticate(&keys[..2], &senders, frame.as_slice()).unwrap();
-                    assert_eq!(forward, reordered);
-                }
+                let reordered =
+                    authenticate(&REVERSED_3[3 - recipients..], &senders, frame.as_slice())
+                        .unwrap();
+                assert_eq!(first, reordered);
 
                 assert!(matches!(
                     authenticate(&ring_sec[8..9], &senders, frame.as_slice()),
@@ -774,4 +767,61 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
             });
         },
     );
+}
+
+#[test]
+fn short_inputs_cover_top_level_properties() {
+    // first_acceptable_signer
+    let cases = short_cases::<9, _>((positions(), positions(), produce::<bool>()));
+    assert!(cases.iter().any(|&(_, _, idx)| !idx));
+    assert!(cases.iter().any(|&(_, _, idx)| idx));
+    assert!(cases.iter().any(|&(a, b, _)| index(a, 5) < index(b, 5)));
+    assert!(cases.iter().any(|&(a, b, _)| index(a, 5) > index(b, 5)));
+
+    // rejects_changed_signatures_and_files
+    let cases = short_cases::<9, _>((lengths(), 0u8..8, positions(), produce::<bool>()));
+    assert!(cases.iter().any(|&(len, ..)| len >= SEGMENT - 1));
+    assert!(cases.iter().any(|&(.., idx)| !idx));
+    assert!(cases.iter().any(|&(.., idx)| idx));
+
+    // signcryption_propagates_io_failures
+    let cases = short_cases::<4, _>((0u8..6, produce::<bool>()));
+    for c in 0u8..6 {
+        assert!(cases.iter().any(|&(case, _)| case == c));
+    }
+    assert!(cases.iter().any(|&(_, p)| !p));
+    assert!(cases.iter().any(|&(_, p)| p));
+
+    // signatures_survive_short_and_interrupted_io
+    let cases = short_cases::<5, _>((produce::<bool>(), produce::<bool>(), lengths()));
+    for idx in [false, true] {
+        for par in [false, true] {
+            assert!(cases.iter().any(|&(i, p, _)| i == idx && p == par));
+        }
+    }
+    assert!(cases.iter().any(|&(.., len)| len >= SEGMENT - 1));
+
+    // encryption_survives_short_and_interrupted_io
+    let cases = short_cases::<5, _>((produce::<bool>(), produce::<u8>(), chunk_lengths()));
+    assert!(cases.iter().any(|&(p, ..)| !p));
+    assert!(cases.iter().any(|&(p, ..)| p));
+    assert!(cases.iter().any(|&(.., len)| len >= CHUNK - 1));
+
+    // padded_multirecipient_frames_match_an_independent_layout
+    let len = (0u8..8, produce::<u8>()).map_gen(|(case, raw)| match case {
+        0..=5 => usize::from(raw % 65),
+        6 => CHUNK - 1 + usize::from(raw % 3),
+        _ => 2 * CHUNK - 1 + usize::from(raw % 3),
+    });
+    let padding = (0u8..8, produce::<u8>()).map_gen(|(case, raw)| match case {
+        0..=6 => usize::from(raw % 129),
+        _ => CHUNK - 1 + usize::from(raw % 3),
+    });
+    let cases = short_cases::<7, _>((1u8..=3, 0u8..=3, produce::<bool>(), len, padding));
+    for r in 1u8..=3 {
+        assert!(cases.iter().any(|&(rec, ..)| rec == r));
+    }
+    assert!(cases.iter().any(|&(_, d, ..)| d > 0));
+    assert!(cases.iter().any(|&(_, _, _, l, _)| l >= CHUNK - 1));
+    assert!(cases.iter().any(|&(_, _, _, _, p)| p >= CHUNK - 1));
 }

@@ -181,6 +181,7 @@ class WeeklyBolero(unittest.TestCase):
             committed = repo / "src/chunks/__fuzz__/chunks__properties__sample/corpus"
             committed.mkdir(parents=True)
             (committed / "reg1").write_bytes(b"abc")
+            (committed / "dup_content").write_bytes(b"keep")
             (committed / "oversize").write_bytes(b"x" * (weekly.MAX_BYTES + 1))
             corpus = Path(tmp) / "corpus"
             corpus.mkdir()
@@ -188,6 +189,7 @@ class WeeklyBolero(unittest.TestCase):
             seeded = weekly.seed_committed_corpus("chunks__properties__sample", corpus, repo_root=repo)
             self.assertEqual(seeded, 1)
             self.assertEqual((corpus / "reg1").read_bytes(), b"abc")
+            self.assertFalse((corpus / "dup_content").exists())
             self.assertFalse((corpus / "oversize").exists())
             self.assertEqual((corpus / "existing").read_bytes(), b"keep")
 
