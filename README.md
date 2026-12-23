@@ -16,9 +16,9 @@ the `actual-trash` command line tool.
 > [!IMPORTANT]
 > **AI disclosure**
 >
-> I developed the protocol design using ChatGPT Astra-6.3 for analysis and
-> review. All contents of this repository were generated using ChatGPT
-> Astra-6.3.
+> I developed the protocol design using Gemini (Neon) and ChatGPT
+> (Sol-6 Daybreak, Astra-6.3) for analysis and review. All contents of
+> this repository were generated using those models.
 
 ## What the experiment explores
 
