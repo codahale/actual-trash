@@ -1,5 +1,8 @@
 //! Message operations (§6).
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::{
+    fmt,
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
+};
 
 use zeroize::Zeroizing;
 
@@ -11,7 +14,7 @@ use crate::{
 };
 
 /// The public keys that matched the sender and recipient of a message.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identities {
     /// The first matching public key in your list of trusted senders.
     pub sender: PublicKey,
@@ -106,7 +109,7 @@ pub fn encrypt_with_padding(
 }
 
 /// The result of checking a whole message with [`authenticate`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authentication {
     /// The matching sender and recipient public keys.
     pub identities: Identities,
@@ -425,10 +428,7 @@ pub fn decrypt_reader<R: Read + Seek>(
     input.seek(SeekFrom::Start(base))?;
     let mut reader = FrameReader::new((&mut input).take(frame_len), frame_len);
     let opened = header::read(&mut reader, identities, senders)?;
-    let matched = Identities {
-        sender: opened.identities.sender.clone(),
-        recipient: opened.identities.recipient.clone(),
-    };
+    let matched = opened.identities.clone();
     let state = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;
     let reader = DecryptReader {
@@ -441,10 +441,26 @@ pub fn decrypt_reader<R: Read + Seek>(
     Ok((matched, reader))
 }
 
+impl<R: fmt::Debug> fmt::Debug for DecryptReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptReader")
+            .field("input", &self.input)
+            .field("position", &self.position)
+            .field("payload_len", &self.state.payload_len)
+            .field("cached", &self.cached)
+            .finish()
+    }
+}
+
 impl<R> DecryptReader<R> {
     /// Size of the original file in bytes, as signed by the sender.
     pub fn payload_len(&self) -> u64 {
         self.state.payload_len
+    }
+
+    /// Borrow the underlying encrypted input.
+    pub fn get_ref(&self) -> &R {
+        &self.input
     }
 
     /// Return the underlying encrypted input without changing its position.

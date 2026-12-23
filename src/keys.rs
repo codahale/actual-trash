@@ -3,7 +3,7 @@ use std::{
     fmt,
     ops::{Range, RangeInclusive},
     str::FromStr,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -41,10 +41,6 @@ const _: () = assert!(STORED_KEY_SIZE == 173);
 
 const STORED_KEY_LABEL: &[u8] = b"actual-trash kdf:stored-key";
 
-pub(crate) const ARGON2_MEMORY_KIB: RangeInclusive<u32> = 32_768..=524_288;
-pub(crate) const ARGON2_ITERATIONS: RangeInclusive<u32> = 2..=8;
-pub(crate) const ARGON2_LANES: RangeInclusive<u32> = 1..=16;
-
 pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Zeroizing<[u8; N]> {
     const { assert!(N <= 255 * Sha512::OUTPUT_SIZE) };
     let mut material = Zeroizing::new([0; N]);
@@ -79,12 +75,13 @@ pub struct PublicKey(Arc<PublicKeyInner>);
 struct PublicKeyInner {
     ek: EncapsulationKey1024,
     vk: VerifyingKey87,
-    hash: OnceLock<[u8; 64]>,
+    hash: [u8; 64],
 }
 
 impl PartialEq for PublicKey {
     fn eq(&self, other: &Self) -> bool {
-        self.ek() == other.ek() && self.vk() == other.vk()
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.hash == other.0.hash && self.ek() == other.ek() && self.vk() == other.vk())
     }
 }
 
@@ -126,10 +123,14 @@ impl PublicKey {
     pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
 
     pub(crate) fn from_parts(ek: EncapsulationKey1024, vk: VerifyingKey87) -> Self {
+        let mut h = Sha512::default();
+        h.update(b"actual-trash hash:public-key");
+        h.update(ek.as_bytes());
+        h.update(vk.as_bytes());
         Self(Arc::new(PublicKeyInner {
             ek,
             vk,
-            hash: OnceLock::new(),
+            hash: h.finalize(),
         }))
     }
 
@@ -169,13 +170,7 @@ impl PublicKey {
     }
 
     pub(crate) fn hash(&self) -> &[u8; 64] {
-        self.0.hash.get_or_init(|| {
-            let mut h = Sha512::default();
-            h.update(b"actual-trash hash:public-key");
-            h.update(self.ek().as_bytes());
-            h.update(self.vk().as_bytes());
-            h.finalize()
-        })
+        &self.0.hash
     }
 }
 
@@ -188,17 +183,24 @@ impl PublicKey {
 pub struct Argon2Params(argon2::Params);
 
 impl Argon2Params {
+    /// Accepted total memory cost range in KiB (`32_768..=524_288`).
+    pub const MEMORY_KIB: RangeInclusive<u32> = 32_768..=524_288;
+    /// Accepted pass count range (`2..=8`).
+    pub const ITERATIONS: RangeInclusive<u32> = 2..=8;
+    /// Accepted lane count range (`1..=16`).
+    pub const LANES: RangeInclusive<u32> = 1..=16;
+
     /// Choose the total memory in KiB, the number of passes over that
     /// memory and the number of Argon2id lanes.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgon2Params`] if `memory_kib` is outside
-    /// `32_768..=524_288`, `iterations` is outside `2..=8`, or `lanes` is
-    /// outside `1..=16`.
+    /// [`Self::MEMORY_KIB`], `iterations` is outside [`Self::ITERATIONS`],
+    /// or `lanes` is outside [`Self::LANES`].
     pub fn new(memory_kib: u32, iterations: u32, lanes: u32) -> Result<Self, Error> {
-        if !ARGON2_MEMORY_KIB.contains(&memory_kib)
-            || !ARGON2_ITERATIONS.contains(&iterations)
-            || !ARGON2_LANES.contains(&lanes)
+        if !Self::MEMORY_KIB.contains(&memory_kib)
+            || !Self::ITERATIONS.contains(&iterations)
+            || !Self::LANES.contains(&lanes)
         {
             return Err(Error::InvalidArgon2Params);
         }
@@ -381,6 +383,20 @@ impl SecretKey {
         let tag = cipher.encrypt_in_place(&[0; 12], ad, seed).unwrap();
         tag_bytes.copy_from_slice(&tag);
         Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
+    }
+
+    /// Validate a stored secret key's framing and return its Argon2id settings
+    /// without unlocking it.
+    ///
+    /// Checks canonical base64 encoding, length, format version and parameter
+    /// bounds. This does not verify the passphrase, key commitment or seed.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if the encoding, version or Argon2id
+    /// parameters are invalid.
+    pub fn encrypted_params(encoded: &[u8]) -> Result<Argon2Params, Error> {
+        let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
+        Argon2Params::read_from(&bytes[HEADER])
     }
 
     /// Unlock a stored secret key with its passphrase.
@@ -590,32 +606,35 @@ mod tests {
     }
 
     #[test]
-    fn public_key_hash_is_lazy_and_independent_of_equality() {
+    fn public_key_hash_is_shared_across_clones_and_secret_keys() {
         let encoded = KEYS.field("public");
         let pk = PublicKey::decode(encoded.as_bytes()).unwrap();
-        let other = SecretKey::from_seed(&KEYS.bytes("seed"))
-            .unwrap()
-            .public_key();
-        assert!(pk.0.hash.get().is_none());
+        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
+        let other = key.public_key();
         let hash = pk.hash();
         assert!(std::ptr::eq(hash, pk.hash()));
-        assert_eq!(pk, other);
-        assert!(other.0.hash.get().is_none());
-        assert_eq!(pk.encode(), encoded);
         assert!(std::ptr::eq(hash, pk.clone().hash()));
+        assert_eq!(pk, other);
+        assert_eq!(hash, other.hash());
+        assert_eq!(pk.encode(), encoded);
+        assert!(std::ptr::eq(key.as_ref().hash(), other.hash()));
+        assert!(std::ptr::eq(key.as_ref().hash(), key.public_key().hash()));
     }
 
     #[test]
-    fn secret_key_caches_the_public_key_hash() {
-        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
-        let pk = key.public_key();
-        assert!(key.as_ref().0.hash.get().is_none());
-        assert!(pk.0.hash.get().is_none());
-
-        let hash = key.as_ref().hash();
-        assert!(std::ptr::eq(hash, pk.hash()));
-        assert!(std::ptr::eq(hash, key.as_ref().hash()));
-        assert_eq!(key.public_key().0.hash.get(), Some(hash));
+    fn encrypted_params_validates_header_without_passphrase() {
+        assert_eq!(
+            SecretKey::encrypted_params(KEYS.field("stored").as_bytes()).unwrap(),
+            Argon2Params::default()
+        );
+        assert_eq!(
+            SecretKey::encrypted_params(KEYS.field("stored_custom").as_bytes()).unwrap(),
+            Argon2Params::new(81921, 2, 3).unwrap()
+        );
+        assert!(matches!(
+            SecretKey::encrypted_params(KEYS.field("public").as_bytes()),
+            Err(Error::InvalidKey)
+        ));
     }
 
     #[test]

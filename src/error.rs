@@ -2,6 +2,7 @@ use std::{fmt, io};
 
 /// Errors returned by key, signature, and message operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// A key is malformed, a stored key could not be unlocked, or no signer was supplied.
     InvalidKey,
@@ -47,12 +48,12 @@ impl fmt::Display for Error {
             Self::InvalidArgon2Params => write!(
                 f,
                 "Argon2id requires {} to {} KiB, {} to {} iterations and {} to {} lanes",
-                crate::keys::ARGON2_MEMORY_KIB.start(),
-                crate::keys::ARGON2_MEMORY_KIB.end(),
-                crate::keys::ARGON2_ITERATIONS.start(),
-                crate::keys::ARGON2_ITERATIONS.end(),
-                crate::keys::ARGON2_LANES.start(),
-                crate::keys::ARGON2_LANES.end(),
+                crate::Argon2Params::MEMORY_KIB.start(),
+                crate::Argon2Params::MEMORY_KIB.end(),
+                crate::Argon2Params::ITERATIONS.start(),
+                crate::Argon2Params::ITERATIONS.end(),
+                crate::Argon2Params::LANES.start(),
+                crate::Argon2Params::LANES.end(),
             ),
             Self::InvalidLength => {
                 f.write_str("file size, encrypted message size or byte range out of bounds")

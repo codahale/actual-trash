@@ -447,10 +447,6 @@ fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
         return Err(format!("at most {MAX_RECIPIENTS} recipients are allowed").into());
     }
     let keys = read_public_keys(paths)?;
-    #[allow(
-        clippy::mutable_key_type,
-        reason = "PublicKey only mutates its digest cache"
-    )]
     let mut seen = HashMap::new();
     for (key, path) in keys.iter().zip(paths) {
         if let Some(first) = seen.insert(key, path) {
