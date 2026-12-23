@@ -331,7 +331,7 @@ impl Password {
         let Some(path) = &self.passphrase_file else {
             return Ok(None);
         };
-        let mut bytes = Zeroizing::new(Vec::new());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_LEN + 3));
         // Read up to MAX_PASSPHRASE_LEN + 2 (for trailing CRLF) plus 1 sentinel byte.
         open_input(path)?
             .take((MAX_PASSPHRASE_LEN + 3) as u64)
@@ -637,8 +637,25 @@ impl DecryptArgs {
                     )
                 }
                 Some(output) => {
-                    let matched = output
-                        .write(|out| actual_trash::decrypt(&identities, &senders, file, out))?;
+                    let staged = !is_stdio(&output.output);
+                    let mut limited = file.take(actual_trash::MAX_MESSAGE_LEN + 1);
+                    let matched = match output.write(|out| {
+                        actual_trash::decrypt(&identities, &senders, &mut limited, out)
+                    }) {
+                        Ok(matched) => matched,
+                        Err(err) => {
+                            // Staged decryption releases nothing on error, so drain any unread
+                            // tail up to MAX_MESSAGE_LEN + 1 before reporting rejection (§6.2).
+                            if staged
+                                && err.downcast_ref::<actual_trash::Error>().is_some_and(|e| {
+                                    matches!(e, actual_trash::Error::InvalidMessage)
+                                })
+                            {
+                                io::copy(&mut limited, &mut io::sink())?;
+                            }
+                            return Err(err);
+                        }
+                    };
                     (matched, None, senders, identities)
                 }
             }

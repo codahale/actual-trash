@@ -97,16 +97,8 @@ fn check_frame_reader(
         got.extend_from_slice(&buf[..n]);
     }
     let expected_len = data_len.min(max_frame);
-    // Note: if phase 1 already exceeded `max_frame` while returning `retained`, `stream.exceeded`
-    // is already true so `read` stops early and `has_trailing_byte()` reports `true`.
-    if data_len <= max_frame {
-        assert_eq!(got, expected_data[..expected_len]);
-        assert!(!stream.has_trailing_byte().unwrap());
-    } else {
-        assert!(got.len() <= expected_len);
-        assert_eq!(got, expected_data[..got.len()]);
-        assert!(stream.has_trailing_byte().unwrap());
-    }
+    assert_eq!(got, expected_data[..expected_len]);
+    assert_eq!(stream.has_trailing_byte().unwrap(), data_len > max_frame);
 
     // Draining after trailing check must never read past `max_frame + 1`.
     stream.drain_on_reject().unwrap();

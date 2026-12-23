@@ -118,6 +118,8 @@ pub struct Authentication {
 /// ceiling across both normal reads and rejection draining (§6.2).
 pub(crate) struct FrameReader<R> {
     inner: R,
+    retained: Vec<u8>,
+    retained_pos: usize,
     bytes_read: u64,
     max_frame: u64,
     eof: bool,
@@ -128,6 +130,8 @@ impl<R: Read> FrameReader<R> {
     pub(crate) fn new(inner: R, max_frame: u64) -> Self {
         Self {
             inner,
+            retained: Vec::new(),
+            retained_pos: 0,
             bytes_read: 0,
             max_frame,
             eof: false,
@@ -136,6 +140,8 @@ impl<R: Read> FrameReader<R> {
     }
 
     pub(crate) fn drain_on_reject(&mut self) -> Result<(), Error> {
+        self.retained.clear();
+        self.retained_pos = 0;
         let mut buf = [0u8; 8192];
         while !self.eof && !self.exceeded {
             if self.read(&mut buf)? == 0 {
@@ -146,7 +152,7 @@ impl<R: Read> FrameReader<R> {
     }
 
     pub(crate) fn has_trailing_byte(&mut self) -> Result<bool, Error> {
-        if self.exceeded {
+        if self.retained_pos < self.retained.len() || self.exceeded {
             return Ok(true);
         }
         if self.eof {
@@ -163,25 +169,32 @@ impl<R: Read> FrameReader<R> {
     }
 
     /// Prepend `retained` lookahead bytes ahead of the unread tail while
-    /// preserving total `bytes_read` accounting and `max_frame` enforcement.
-    pub(crate) fn with_retained(
-        self,
-        retained: Vec<u8>,
-    ) -> FrameReader<io::Chain<io::Cursor<Vec<u8>>, R>> {
-        let len = retained.len() as u64;
-        FrameReader {
-            eof: self.eof && retained.is_empty(),
-            inner: io::Cursor::new(retained).chain(self.inner),
-            bytes_read: self.bytes_read - len,
-            max_frame: self.max_frame,
-            exceeded: self.exceeded,
-        }
+    /// preserving `max_frame` enforcement even if `inner` already crossed it.
+    pub(crate) fn with_retained(mut self, retained: Vec<u8>) -> Self {
+        debug_assert_eq!(self.retained_pos, self.retained.len());
+        self.retained = retained;
+        self.retained_pos = 0;
+        self
     }
 }
 
 impl<R: Read> Read for FrameReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.eof || self.exceeded {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.retained_pos < self.retained.len() {
+            let avail = &self.retained[self.retained_pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.retained_pos += n;
+            if self.retained_pos == self.retained.len() {
+                self.retained = Vec::new();
+                self.retained_pos = 0;
+            }
+            return Ok(n);
+        }
+        if self.eof || self.exceeded {
             return Ok(0);
         }
         let allowed = (self.max_frame + 1 - self.bytes_read).min(buf.len() as u64) as usize;

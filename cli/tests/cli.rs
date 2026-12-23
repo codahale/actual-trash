@@ -366,6 +366,21 @@ fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     );
     assert!(rejected.stdout.is_empty());
     assert!(!dir.join("rejected").exists());
+
+    // Staged decryption from an unframed pipe must drain the remaining input
+    // on a late rejection before closing stdin (§6.2).
+    let mut padded = message;
+    padded[chunk1_end] ^= 1;
+    padded.extend_from_slice(&vec![0u8; 512 * 1024]);
+    let drained = run(
+        dir,
+        &[DECRYPT.as_slice(), &["-o", "rejected"]].concat(),
+        &padded,
+        false,
+    );
+    assert!(drained.stdout.is_empty());
+    assert_eq!(drained.stderr, b"actual-trash: message rejected\n");
+    assert!(!dir.join("rejected").exists());
 }
 
 #[test]
