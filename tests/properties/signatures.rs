@@ -18,92 +18,235 @@ fn first_leaf(mut leaves: usize, mut node: usize) -> usize {
     first
 }
 
-#[test]
-fn damaged_signatures_release_only_verified_leaves() {
-    let keys = [1, 2].map(|n| SecretKey::from_seed(&[n; 64]).unwrap());
-    let public = keys.each_ref().map(SecretKey::public_key);
-    let bytes = payload(23, 9 * SEGMENT + 1);
-    let mut lengths = vec![0];
-    for n in [1, 2, 3, 7, 8, 9] {
-        lengths.extend(n * SEGMENT - 1..=n * SEGMENT + 1);
-    }
-    let check = |len: usize, cut: bool, at: usize| {
-        let file = &bytes[..len];
-        let leaves = len.div_ceil(SEGMENT);
-        let size = indexed_len(len);
-        let mut sig = indexed(&keys[0], file);
-        assert_eq!(sig.len(), size);
-        assert_eq!(&sig[FLAT..INDEX_ROOT], &(len as u64).to_be_bytes());
-        if cut {
-            sig.truncate(at);
-        } else if at == size {
-            sig.push(1);
-        } else {
-            sig[at] ^= 1;
-        }
-        let intact = cut && at == size;
-        let flat = cut && at == FLAT;
+const SIG_LENGTHS: [usize; 19] = [
+    0,
+    SEGMENT - 1,
+    SEGMENT,
+    SEGMENT + 1,
+    2 * SEGMENT - 1,
+    2 * SEGMENT,
+    2 * SEGMENT + 1,
+    3 * SEGMENT - 1,
+    3 * SEGMENT,
+    3 * SEGMENT + 1,
+    7 * SEGMENT - 1,
+    7 * SEGMENT,
+    7 * SEGMENT + 1,
+    8 * SEGMENT - 1,
+    8 * SEGMENT,
+    8 * SEGMENT + 1,
+    9 * SEGMENT - 1,
+    9 * SEGMENT,
+    9 * SEGMENT + 1,
+];
 
-        let mut out = Vec::new();
-        let reader_res = verify_reader(&public, file, sig.as_slice(), &mut out);
-        if intact || flat {
-            assert!(std::ptr::eq(reader_res.unwrap(), &public[0]));
-            assert!(out == file);
-            assert!(std::ptr::eq(
-                verify(&public, file, sig.as_slice()).unwrap(),
-                &public[0]
-            ));
-        } else {
-            assert!(matches!(reader_res, Err(Error::InvalidSignature)));
-            assert!(file.starts_with(&out));
-            assert!(matches!(
-                verify(&public, file, sig.as_slice()),
-                Err(Error::InvalidSignature)
-            ));
-        }
+struct SigFixtures {
+    bytes: Vec<u8>,
+    sigs: [Vec<u8>; 19],
+}
 
-        // Only intact indexed signatures pass verify_stream and verify_range.
-        // A malformed pair stops streaming release at its first leaf; a
-        // trailing byte is detected after streaming the whole file.
-        let prefix = if at == size {
-            len
-        } else if at >= OUTBOARD {
-            first_leaf(leaves, (at - OUTBOARD) / NODE) * SEGMENT
-        } else {
-            0
-        };
-        out.clear();
-        let stream_res = verify_stream(&public, file, sig.as_slice(), &mut out);
-        if intact {
-            assert!(std::ptr::eq(stream_res.unwrap(), &public[0]));
-        } else {
-            assert!(matches!(stream_res, Err(Error::InvalidSignature)));
-        }
-        assert!(out == file[..prefix]);
+fn sig_fixtures() -> &'static SigFixtures {
+    static FIXTURES: LazyLock<SigFixtures> = LazyLock::new(|| {
+        let (ring_sec, _) = key_ring();
+        let bytes = payload(23, 9 * SEGMENT + 1);
+        let sigs = SIG_LENGTHS.map(|len| {
+            let sig = indexed(&ring_sec[1], &bytes[..len]);
+            assert_eq!(sig.len(), indexed_len(len));
+            assert_eq!(&sig[FLAT..INDEX_ROOT], &(len as u64).to_be_bytes());
+            sig
+        });
+        SigFixtures { bytes, sigs }
+    });
+    &FIXTURES
+}
 
-        out.clear();
-        let range_res = verify_range(
-            &public,
-            Cursor::new(file),
-            Cursor::new(sig.as_slice()),
-            0,
-            None,
-            &mut out,
-        );
-        if intact {
-            assert!(std::ptr::eq(range_res.unwrap(), &public[0]));
-        } else {
-            assert!(matches!(range_res, Err(Error::InvalidSignature)));
+#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+enum SigMutation {
+    Intact,
+    SigTruncate,
+    SigFlip,
+    FileFlip,
+    FileTruncate,
+    FileAppend,
+}
+
+fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
+    let (_, ring_pub) = key_ring();
+    let public = &ring_pub[1..3];
+    let fixtures = sig_fixtures();
+    let len = SIG_LENGTHS[case];
+    let leaves = len.div_ceil(SEGMENT);
+    let size = indexed_len(len);
+    let base_file = &fixtures.bytes[..len];
+    let base_sig = &fixtures.sigs[case];
+
+    let mut file_buf;
+    let mut sig_buf;
+    let (file, sig): (&[u8], &[u8]) = match mutation {
+        SigMutation::Intact => (base_file, base_sig.as_slice()),
+        SigMutation::SigTruncate => (base_file, &base_sig[..at.min(size)]),
+        SigMutation::SigFlip => {
+            sig_buf = base_sig.clone();
+            if at >= size {
+                sig_buf.push(1);
+            } else {
+                sig_buf[at] ^= 1;
+            }
+            (base_file, sig_buf.as_slice())
         }
-        // Seekable indexes have their exact size checked before output.
-        let range_prefix = if sig.len() != size { 0 } else { prefix };
-        assert!(out == file[..range_prefix]);
+        SigMutation::FileFlip => {
+            if len == 0 {
+                file_buf = vec![1];
+            } else {
+                file_buf = base_file.to_vec();
+                file_buf[at % len] ^= 1;
+            }
+            (file_buf.as_slice(), base_sig.as_slice())
+        }
+        SigMutation::FileTruncate => (&base_file[..at.min(len)], base_sig.as_slice()),
+        SigMutation::FileAppend => {
+            file_buf = Vec::with_capacity(len + 1);
+            file_buf.extend_from_slice(base_file);
+            file_buf.push(1);
+            (file_buf.as_slice(), base_sig.as_slice())
+        }
     };
-    for &len in &lengths {
-        let size = indexed_len(len);
-        check(len, true, size);
+
+    let intact = matches!(mutation, SigMutation::Intact)
+        || (matches!(mutation, SigMutation::SigTruncate) && at >= size)
+        || (matches!(mutation, SigMutation::FileTruncate) && at >= len);
+    let flat = matches!(mutation, SigMutation::SigTruncate) && at == FLAT;
+
+    let mut out = Vec::new();
+    let reader_res = verify_reader(public, file, sig, &mut out);
+    if intact || flat {
+        assert!(std::ptr::eq(reader_res.unwrap(), &public[0]));
+        assert!(out == base_file);
+        assert!(std::ptr::eq(verify(public, file, sig).unwrap(), &public[0]));
+    } else {
+        assert!(matches!(reader_res, Err(Error::InvalidSignature)));
+        assert!(file.starts_with(&out));
+        assert!(matches!(
+            verify(public, file, sig),
+            Err(Error::InvalidSignature)
+        ));
     }
-    let len = 8 * SEGMENT + 1;
+
+    // Only intact indexed signatures + files pass verify_stream and verify_range.
+    let (stream_prefix, range_prefix) = if intact {
+        (len, len)
+    } else {
+        match mutation {
+            SigMutation::Intact => (len, len),
+            SigMutation::SigTruncate | SigMutation::SigFlip => {
+                let p = if at >= size {
+                    len
+                } else if at >= OUTBOARD {
+                    first_leaf(leaves, (at - OUTBOARD) / NODE) * SEGMENT
+                } else {
+                    0
+                };
+                // Seekable indexes have their exact size checked before output.
+                let rp = if sig.len() != size { 0 } else { p };
+                (p, rp)
+            }
+            SigMutation::FileFlip => {
+                if len == 0 {
+                    // Empty file became 1-byte file: stream verifies 0 leaves then detects extra byte;
+                    // range rejects immediately on file.len() != index.length.
+                    (0, 0)
+                } else {
+                    let bad_leaf = (at % len) / SEGMENT;
+                    let p = bad_leaf * SEGMENT;
+                    (p, p)
+                }
+            }
+            SigMutation::FileTruncate => {
+                let p = (at / SEGMENT) * SEGMENT;
+                // Seekable range checks exact file length before reading leaves.
+                (p, 0)
+            }
+            SigMutation::FileAppend => {
+                // Streaming releases all verified leaves, then fails on trailing file byte;
+                // seekable range rejects immediately on file length mismatch.
+                (len, 0)
+            }
+        }
+    };
+
+    out.clear();
+    let stream_res = verify_stream(public, file, sig, &mut out);
+    if intact {
+        assert!(std::ptr::eq(stream_res.unwrap(), &public[0]));
+    } else {
+        assert!(matches!(stream_res, Err(Error::InvalidSignature)));
+    }
+    assert!(
+        out == base_file[..stream_prefix],
+        "stream mismatch for case={case} mutation={mutation:?} at={at}"
+    );
+
+    out.clear();
+    let range_res = verify_range(
+        public,
+        Cursor::new(file),
+        Cursor::new(sig),
+        0,
+        None,
+        &mut out,
+    );
+    if intact {
+        assert!(std::ptr::eq(range_res.unwrap(), &public[0]));
+    } else {
+        assert!(matches!(range_res, Err(Error::InvalidSignature)));
+    }
+    assert!(
+        out == base_file[..range_prefix],
+        "range mismatch for case={case} mutation={mutation:?} at={at}"
+    );
+}
+
+fn sig_inputs() -> impl ValueGenerator<Output = (u8, SigMutation, u8, usize)> {
+    (
+        0u8..SIG_LENGTHS.len() as u8,
+        produce::<SigMutation>(),
+        0u8..7,
+        positions(),
+    )
+}
+
+#[test]
+fn short_inputs_cover_damaged_signatures() {
+    let cases = short_cases::<4, _>(sig_inputs());
+    use SigMutation::*;
+    for m in [
+        Intact,
+        SigTruncate,
+        SigFlip,
+        FileFlip,
+        FileTruncate,
+        FileAppend,
+    ] {
+        assert!(
+            cases.iter().any(|&(_, mode, ..)| mode == m),
+            "short inputs missed {m:?}"
+        );
+    }
+    for region in 0u8..7 {
+        assert!(
+            cases.iter().any(|&(_, _, r, _)| r == region),
+            "short inputs missed region {region}"
+        );
+    }
+}
+
+#[test]
+fn damaged_signatures_boundaries() {
+    for case in 0..SIG_LENGTHS.len() {
+        check_sig_mutation(case, SigMutation::Intact, 0);
+    }
+    let case = 15; // 8 * SEGMENT + 1
+    let len = SIG_LENGTHS[case];
     let size = indexed_len(len);
     for at in [
         0,
@@ -117,31 +260,53 @@ fn damaged_signatures_release_only_verified_leaves() {
         size - 1,
         size,
     ] {
-        check(len, true, at);
-        check(len, false, at);
+        check_sig_mutation(case, SigMutation::SigTruncate, at);
+        check_sig_mutation(case, SigMutation::SigFlip, at);
     }
-    check(0, true, FLAT);
-    check(0, false, OUTBOARD);
-    let inputs = (
-        one_value_of(lengths.as_slice()),
-        produce::<bool>(),
-        0usize..7,
-        produce::<usize>(),
-    );
-    property!(inputs).for_each(|(len, cut, region, position)| {
+    for at in [0, SEGMENT - 1, SEGMENT, 4 * SEGMENT, len - 1] {
+        check_sig_mutation(case, SigMutation::FileFlip, at);
+        check_sig_mutation(case, SigMutation::FileTruncate, at);
+    }
+    check_sig_mutation(case, SigMutation::FileAppend, 0);
+    check_sig_mutation(0, SigMutation::SigTruncate, FLAT);
+    check_sig_mutation(0, SigMutation::SigFlip, OUTBOARD);
+    check_sig_mutation(0, SigMutation::FileAppend, 0);
+}
+
+#[test]
+fn damaged_signatures_release_only_verified_leaves() {
+    // Warm up fixtures once before fuzzing starts.
+    let _ = sig_fixtures();
+    property!(sig_inputs()).for_each(|(case, mutation, region, position)| {
+        let case = usize::from(case);
+        let len = SIG_LENGTHS[case];
         let size = indexed_len(len);
-        let fields = [
-            0,
-            PKH,
-            PKH + SALT,
-            FLAT,
-            INDEX_ROOT,
-            OUTBOARD,
-            size,
-            size + 1,
-        ];
-        let start = fields[region];
-        let at = start + index(position, fields[region + 1] - start);
-        check(len, cut, at);
+        let at = match mutation {
+            SigMutation::Intact | SigMutation::FileAppend => 0,
+            SigMutation::SigTruncate | SigMutation::SigFlip => {
+                let fields = [
+                    0,
+                    PKH,
+                    PKH + SALT,
+                    FLAT,
+                    INDEX_ROOT,
+                    OUTBOARD,
+                    size,
+                    size + 1,
+                ];
+                let r = usize::from(region);
+                let start = fields[r];
+                start + index(position, fields[r + 1] - start)
+            }
+            SigMutation::FileFlip => {
+                if len == 0 {
+                    0
+                } else {
+                    index(position, len)
+                }
+            }
+            SigMutation::FileTruncate => index(position, len + 1),
+        };
+        check_sig_mutation(case, mutation, at);
     });
 }

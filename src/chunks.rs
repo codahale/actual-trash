@@ -976,3 +976,7 @@ impl SeekableState {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "chunks/properties.rs"]
+mod properties;

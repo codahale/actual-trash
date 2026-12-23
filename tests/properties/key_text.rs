@@ -2,36 +2,103 @@ use super::*;
 use actual_trash::{Argon2Params, Passphrase};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-#[test]
-fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
-    let (keys, public) = keys();
-    let password = Passphrase::new("test").unwrap();
-    let stored = keys[0]
-        .encrypt_with_params(&password, Argon2Params::new(32_768, 2, 1).unwrap())
-        .unwrap();
-    let encoded = public[0].encode();
-    assert_eq!(encoded.len(), PublicKey::ENCODED_LEN);
-    assert_eq!(stored.len(), SecretKey::ENCRYPTED_LEN);
-    let check = |drop: usize, suffix: &[u8], replace: Option<(usize, u8)>| {
-        let edit = |text: &str| {
-            let mut bytes = text.as_bytes()[..text.len().saturating_sub(drop)].to_vec();
-            if let Some((position, byte)) = replace {
-                let at = index(position, bytes.len());
-                bytes[at] = byte;
-            }
-            bytes.extend_from_slice(suffix);
-            bytes
-        };
-        let pk = PublicKey::decode(&edit(&encoded));
-        let sk = SecretKey::decrypt(&edit(&stored), &password);
-        if drop == 0 && replace.is_none() && matches!(suffix, b"" | b"\n") {
-            assert_eq!(pk.unwrap(), public[0]);
-            assert_eq!(sk.unwrap().public_key(), public[0]);
-        } else {
-            assert!(matches!(pk, Err(Error::InvalidKey)));
-            assert!(matches!(sk, Err(Error::InvalidKey)));
+fn key_text_fixture() -> (
+    &'static PublicKey,
+    &'static Passphrase,
+    &'static str,
+    &'static str,
+) {
+    static FIXTURE: std::sync::LazyLock<(Passphrase, String, String)> =
+        std::sync::LazyLock::new(|| {
+            let (keys, public) = keys();
+            let password = Passphrase::new("test").unwrap();
+            let stored = keys[0]
+                .encrypt_with_params(&password, Argon2Params::new(32_768, 2, 1).unwrap())
+                .unwrap();
+            let encoded = public[0].encode();
+            assert_eq!(encoded.len(), PublicKey::ENCODED_LEN);
+            assert_eq!(stored.len(), SecretKey::ENCRYPTED_LEN);
+            (password, encoded, stored)
+        });
+    let (_, public) = keys();
+    let (password, encoded, stored) = &*FIXTURE;
+    (&public[0], password, encoded.as_str(), stored.as_str())
+}
+
+fn check_key_text(drop: usize, suffix: &[u8], replace: Option<(usize, u8)>) {
+    let (public, password, encoded, stored) = key_text_fixture();
+    let edit = |text: &str| {
+        let mut bytes = text.as_bytes()[..text.len().saturating_sub(drop)].to_vec();
+        if let Some((position, byte)) = replace
+            && !bytes.is_empty()
+        {
+            let at = index(position, bytes.len());
+            bytes[at] = byte;
         }
+        bytes.extend_from_slice(suffix);
+        bytes
     };
+    let pk_bytes = edit(encoded);
+    let sk_bytes = edit(stored);
+    let pk = PublicKey::decode(&pk_bytes);
+    let sk = SecretKey::decrypt(&sk_bytes, password);
+    let unchanged_pk = pk_bytes == encoded.as_bytes()
+        || (pk_bytes.len() == encoded.len() + 1
+            && pk_bytes.starts_with(encoded.as_bytes())
+            && pk_bytes.ends_with(b"\n"));
+    let unchanged_sk = sk_bytes == stored.as_bytes()
+        || (sk_bytes.len() == stored.len() + 1
+            && sk_bytes.starts_with(stored.as_bytes())
+            && sk_bytes.ends_with(b"\n"));
+
+    if unchanged_pk {
+        assert_eq!(pk.unwrap(), *public);
+    } else if let Ok(decoded) = pk {
+        // A valid base64 replacement inside pk can produce a distinct valid public key,
+        // which must still round-trip canonically.
+        assert_eq!(decoded.encode().as_bytes(), pk_bytes.as_slice());
+        assert_ne!(decoded, *public);
+    }
+    if unchanged_sk {
+        assert_eq!(sk.unwrap().public_key(), *public);
+    } else {
+        assert!(matches!(sk, Err(Error::InvalidKey)));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+enum KeyTextEdit {
+    Drop,
+    ReplacePunctuation,
+    ReplaceAny,
+    Suffix,
+}
+
+fn key_text_inputs() -> impl ValueGenerator<Output = (KeyTextEdit, u8, u8, usize, Vec<u8>)> {
+    (
+        produce::<KeyTextEdit>(),
+        1u8..=8,
+        one_of((one_value_of(*b"=+/ \r\n\0\xff"), produce::<u8>())),
+        positions(),
+        produce_with::<Vec<u8>>().len(1..=8),
+    )
+}
+
+#[test]
+fn short_inputs_cover_key_text_edits() {
+    let cases = short_cases::<4, _>((produce::<KeyTextEdit>(), 1u8..=8, produce::<u8>()));
+    use KeyTextEdit::*;
+    for mode in [Drop, ReplacePunctuation, ReplaceAny, Suffix] {
+        assert!(
+            cases.iter().any(|&(m, ..)| m == mode),
+            "short inputs missed {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn key_text_canonical_boundaries() {
+    let (_, password, encoded, stored) = key_text_fixture();
     for suffix in [
         b"".as_slice(),
         b"\n",
@@ -42,10 +109,10 @@ fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
         b"A",
         b"\nA",
     ] {
-        check(0, suffix, None);
+        check_key_text(0, suffix, None);
     }
-    check(1, b"", None);
-    check(usize::MAX, b"", None);
+    check_key_text(1, b"", None);
+    check_key_text(usize::MAX, b"", None);
     // Set an unused low bit in the last base64 digit of each encoding.
     let noncanonical = |text: &str| {
         let alphabet = base64::alphabet::URL_SAFE.as_str().as_bytes();
@@ -57,70 +124,86 @@ fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
         bytes
     };
     assert!(matches!(
-        PublicKey::decode(&noncanonical(&encoded)),
+        PublicKey::decode(&noncanonical(encoded)),
         Err(Error::InvalidKey)
     ));
     assert!(matches!(
-        SecretKey::decrypt(&noncanonical(&stored), &password),
+        SecretKey::decrypt(&noncanonical(stored), password),
         Err(Error::InvalidKey)
     ));
-    let inputs = (
-        1usize..=8,
-        produce::<usize>(),
-        one_value_of(*b"=+/ \r\n\0\xff"),
-        produce_with::<Vec<u8>>().len(2..=8),
-    );
-    property!(inputs).for_each(|(drop, position, byte, suffix)| {
-        check(drop, b"", None);
-        check(0, b"", Some((position, byte)));
-        check(0, &suffix, None);
-    });
 }
 
 #[test]
-fn stored_parameters_are_checked_before_derivation() {
-    let password = Passphrase::new("test").unwrap();
-    let (keys, _) = keys();
-    let stored = keys[0]
-        .encrypt_with_params(&password, Argon2Params::new(32_768, 2, 1).unwrap())
-        .unwrap();
-    let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
-    assert_eq!(raw.len(), 173);
-    assert_eq!(raw[0], 1);
-    for bad_version in [0u8, 2, 255] {
-        let mut bytes = raw.clone();
-        bytes[0] = bad_version;
+fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
+    property!(key_text_inputs()).for_each(|(mode, drop, byte, position, suffix)| match mode {
+        KeyTextEdit::Drop => check_key_text(usize::from(drop), b"", None),
+        KeyTextEdit::ReplacePunctuation => {
+            let punct = b"=+/ \r\n\0\xff"[usize::from(byte) % 8];
+            check_key_text(0, b"", Some((position, punct)));
+        }
+        KeyTextEdit::ReplaceAny => {
+            // Avoid accidentally triggering an expensive Argon2id derivation with
+            // valid header parameters by checking only PublicKey when mutating inside
+            // valid base64url bytes, or check both when the byte is invalid base64.
+            let (public, password, encoded, stored) = key_text_fixture();
+            let mut pk_bytes = encoded.as_bytes().to_vec();
+            let at = index(position, pk_bytes.len());
+            pk_bytes[at] = byte;
+            if let Ok(decoded) = PublicKey::decode(&pk_bytes) {
+                assert_eq!(decoded.encode().as_bytes(), pk_bytes.as_slice());
+            } else {
+                assert_ne!(pk_bytes.as_slice(), encoded.as_bytes());
+            }
+            if !byte.is_ascii_alphanumeric() && byte != b'-' && byte != b'_' {
+                let mut sk_bytes = stored.as_bytes().to_vec();
+                let sk_at = index(position, sk_bytes.len());
+                sk_bytes[sk_at] = byte;
+                assert!(matches!(
+                    SecretKey::decrypt(&sk_bytes, password),
+                    Err(Error::InvalidKey)
+                ));
+            }
+            let _ = public;
+        }
+        KeyTextEdit::Suffix => check_key_text(0, &suffix, None),
+    });
+}
+
+fn check_stored_params(
+    raw: &[u8],
+    password: &Passphrase,
+    version: u8,
+    memory: u32,
+    passes: u32,
+    lanes: u32,
+) {
+    let valid_params = (32_768..=524_288).contains(&memory)
+        && (2..=8).contains(&passes)
+        && (1..=16).contains(&lanes);
+    let params = Argon2Params::new(memory, passes, lanes);
+    if valid_params {
+        let params = params.unwrap();
+        assert_eq!(
+            (params.memory_kib(), params.iterations(), params.lanes()),
+            (memory, passes, lanes)
+        );
+    } else {
+        assert!(matches!(params, Err(Error::InvalidArgon2Params)));
+    }
+    if version != 1 || !valid_params {
+        let mut bytes = raw.to_vec();
+        bytes[0] = version;
+        bytes[1..13].copy_from_slice([memory, passes, lanes].map(u32::to_be_bytes).as_flattened());
         let text = URL_SAFE_NO_PAD.encode(bytes);
         assert!(matches!(
-            SecretKey::decrypt(text.as_bytes(), &password),
+            SecretKey::decrypt(text.as_bytes(), password),
             Err(Error::InvalidKey)
         ));
     }
-    let check = |memory: u32, passes: u32, lanes: u32| {
-        let params = Argon2Params::new(memory, passes, lanes);
-        if (32_768..=524_288).contains(&memory)
-            && (2..=8).contains(&passes)
-            && (1..=16).contains(&lanes)
-        {
-            // Check large valid settings without deriving a key.
-            let params = params.unwrap();
-            assert_eq!(
-                (params.memory_kib(), params.iterations(), params.lanes()),
-                (memory, passes, lanes)
-            );
-        } else {
-            assert!(matches!(params, Err(Error::InvalidArgon2Params)));
-            let mut bytes = raw.clone();
-            bytes[1..13]
-                .copy_from_slice([memory, passes, lanes].map(u32::to_be_bytes).as_flattened());
-            let text = URL_SAFE_NO_PAD.encode(bytes);
-            assert!(matches!(
-                SecretKey::decrypt(text.as_bytes(), &password),
-                Err(Error::InvalidKey)
-            ));
-        }
-    };
-    let memory = [
+}
+
+fn param_inputs() -> impl ValueGenerator<Output = (u8, u32, u32, u32)> {
+    const MEMORY: [u32; 8] = [
         0,
         32_767,
         32_768,
@@ -130,38 +213,86 @@ fn stored_parameters_are_checked_before_derivation() {
         524_289,
         u32::MAX,
     ];
-    let passes = [0, 1, 2, 3, 7, 8, 9, u32::MAX];
-    let lanes = [0, 1, 2, 15, 16, 17, u32::MAX];
-    for m in memory {
-        check(m, 2, 1);
+    const PASSES: [u32; 8] = [0, 1, 2, 3, 7, 8, 9, u32::MAX];
+    const LANES: [u32; 8] = [0, 1, 2, 15, 16, 17, 18, u32::MAX];
+    const VERSIONS: [u8; 4] = [1, 0, 2, 255];
+
+    // Branch 0 picks all four parameters from boundary tables in 4 bytes total;
+    // branch 1 allows arbitrary full-width u8/u32 values.
+    let bounded = (0u8..4, 0u8..8, 0u8..8, 0u8..8).map_gen(|(v, m, t, p)| {
+        (
+            VERSIONS[usize::from(v)],
+            MEMORY[usize::from(m)],
+            PASSES[usize::from(t)],
+            LANES[usize::from(p)],
+        )
+    });
+    let arbitrary = (
+        produce::<u8>(),
+        produce::<u32>(),
+        produce::<u32>(),
+        produce::<u32>(),
+    );
+    one_of((bounded, arbitrary))
+}
+
+#[test]
+fn short_inputs_cover_stored_parameter_bounds() {
+    let cases = short_cases::<5, _>(param_inputs());
+    assert!(cases.iter().any(|&(v, ..)| v != 1));
+    assert!(cases.iter().any(|&(v, ..)| v == 1));
+    assert!(cases.iter().any(|&(_, m, ..)| m < 32_768));
+    assert!(cases.iter().any(|&(_, m, ..)| m > 524_288));
+    assert!(cases.iter().any(|&(_, _, t, _)| t < 2));
+    assert!(cases.iter().any(|&(_, _, t, _)| t > 8));
+    assert!(cases.iter().any(|&(_, _, _, p)| p == 0));
+    assert!(cases.iter().any(|&(_, _, _, p)| p > 16));
+}
+
+#[test]
+fn stored_parameters_and_field_authentication_boundaries() {
+    let (_, password, _, stored) = key_text_fixture();
+    let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
+    assert_eq!(raw.len(), 173);
+    assert_eq!(raw[0], 1);
+    for bad_version in [0u8, 2, 255] {
+        check_stored_params(&raw, password, bad_version, 32_768, 2, 1);
     }
-    for t in passes {
-        check(32_768, t, 1);
+    for m in [
+        0,
+        32_767,
+        32_768,
+        32_769,
+        524_287,
+        524_288,
+        524_289,
+        u32::MAX,
+    ] {
+        check_stored_params(&raw, password, 1, m, 2, 1);
     }
-    for p in lanes {
-        check(32_768, 2, p);
+    for t in [0, 1, 2, 3, 7, 8, 9, u32::MAX] {
+        check_stored_params(&raw, password, 1, 32_768, t, 1);
     }
-    // Keep the original low costs for changes to version, salt, kcm, seed and tag.
-    let changed = |at: usize| {
+    for p in [0, 1, 2, 15, 16, 17, u32::MAX] {
+        check_stored_params(&raw, password, 1, 32_768, 2, p);
+    }
+    // Check authentication rejection across every field of the 173-byte stored key
+    // (version, salt, kcm, encrypted seed, and GCM tag) at low cost.
+    for at in [0, 13, 20, 28, 29, 60, 92, 93, 124, 156, 157, 164, 172] {
         let mut bytes = raw.clone();
         bytes[at] ^= 1;
         let text = URL_SAFE_NO_PAD.encode(bytes);
         assert!(matches!(
-            SecretKey::decrypt(text.as_bytes(), &password),
+            SecretKey::decrypt(text.as_bytes(), password),
             Err(Error::InvalidKey)
         ));
-    };
-    for at in [0, 13, 28, 29, 92, 93, 156, 157, 172] {
-        changed(at);
     }
-    let inputs = (
-        one_value_of(memory),
-        one_value_of(passes),
-        one_value_of(lanes),
-        13..raw.len(),
-    );
-    property!(inputs).for_each(|(m, t, p, at)| {
-        check(m, t, p);
-        changed(at);
-    });
+}
+
+#[test]
+fn stored_parameters_are_checked_before_derivation() {
+    let (_, password, _, stored) = key_text_fixture();
+    let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
+    property!(param_inputs())
+        .for_each(|(v, m, t, p)| check_stored_params(&raw, password, v, m, t, p));
 }

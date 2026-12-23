@@ -63,11 +63,13 @@ class WeeklyBolero(unittest.TestCase):
     def test_matrix_merges_only_complete_passing_targets(self):
         targets = {"tests::long": ("actual-trash", 180), "short": ("actual-trash-cli", 60)}
 
-        def run(command, log, progress, timer):
+        def run(command, log, progress=None, timer=None):
             name = command[-1]
             package, seconds = targets[name]
             self.assertEqual(command[command.index("-p") + 1], package)
             self.assertNotIn("-T", command)
+            if "--engine-args=-merge=1" in command:
+                return "passed"
             self.assertIn("--engine-args=-reload=0", command)
             self.assertEqual(command[command.index("--timeout") + 1], "10s")
             self.assertEqual(timer.interval, seconds)
@@ -133,6 +135,7 @@ class WeeklyBolero(unittest.TestCase):
                 summary = (report / "summary.md").read_text()
                 self.assertIn("Bolero results for 2 targets", summary)
                 self.assertIn("| 362 | 0 | 0.000 | — | 360 | 180.00 | 2.0 | 0 | 1 | 1 |", summary)
+                self.assertIn("Warning: `tests::long` ran at 2.0 new inputs/s", summary)
                 if scenario == "passed":
                     self.assertIn("2 passed, 0 failed", summary)
                     self.assertEqual(summary.count("| `"), 2)
@@ -172,10 +175,67 @@ class WeeklyBolero(unittest.TestCase):
                 if path.name != "oversize":
                     self.assertEqual((snapshot / path.name).read_bytes(), path.read_bytes())
 
+    def test_seed_committed_corpus_copies_bounded_regressions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            committed = repo / "src/chunks/__fuzz__/chunks__properties__sample/corpus"
+            committed.mkdir(parents=True)
+            (committed / "reg1").write_bytes(b"abc")
+            (committed / "oversize").write_bytes(b"x" * (weekly.MAX_BYTES + 1))
+            corpus = Path(tmp) / "corpus"
+            corpus.mkdir()
+            (corpus / "existing").write_bytes(b"keep")
+            seeded = weekly.seed_committed_corpus("chunks__properties__sample", corpus, repo_root=repo)
+            self.assertEqual(seeded, 1)
+            self.assertEqual((corpus / "reg1").read_bytes(), b"abc")
+            self.assertFalse((corpus / "oversize").exists())
+            self.assertEqual((corpus / "existing").read_bytes(), b"keep")
+
+    def test_minimize_corpus_uses_merge_and_falls_back_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = root / "corpus"
+            failures = root / "failures"
+            corpus.mkdir()
+            failures.mkdir()
+            (corpus / "a").write_bytes(b"1")
+            (corpus / "b").write_bytes(b"2")
+
+            def merge_ok(command, log):
+                self.assertIn("--engine-args=-merge=1", command)
+                dest = command[command.index("--corpus-dir") + 1]
+                (dest / "a").write_bytes(b"1")
+                return "passed"
+
+            with patch.object(weekly, "run", merge_ok):
+                tmp_ok = root / "t1"
+                tmp_ok.mkdir()
+                out = weekly.minimize_corpus(
+                    "actual-trash", "sample", corpus, failures, root / "m1.log", tmp_ok
+                )
+                self.assertEqual([p.name for p in out.iterdir()], ["a"])
+
+            with patch.object(weekly, "run", return_value="exit 1"):
+                tmp_fail = root / "t2"
+                tmp_fail.mkdir()
+                out = weekly.minimize_corpus(
+                    "actual-trash", "sample", corpus, failures, root / "m2.log", tmp_fail
+                )
+                self.assertEqual(out, corpus)
+
     def test_failed_run_saves_only_passing_targets(self):
         targets = {name: ("actual-trash", 2) for name in ("crash", "slow", "tests::ok")}
 
-        def run(command, log, progress, timer):
+        def run(command, log, progress=None, timer=None):
+            if "--engine-args=-merge=1" in command:
+                dest = command[command.index("--corpus-dir") + 1]
+                src = Path(
+                    next(a for a in command if str(a).startswith("--engine-args=") and "corpus" in str(a))
+                    .removeprefix("--engine-args=")
+                )
+                for p in src.iterdir():
+                    (dest / p.name).write_bytes(p.read_bytes())
+                return "passed"
             corpus = command[command.index("--corpus-dir") + 1]
             (corpus / "new").write_bytes(b"new input")
             if command[-1] == "crash":
@@ -183,7 +243,7 @@ class WeeklyBolero(unittest.TestCase):
                 return "exit 1"
             progress.replayed = 1
             progress.generation_seconds = 2
-            progress.generated = 1 if command[-1] == "slow" else 10
+            progress.generated = 1 if command[-1] == "slow" else 30
             progress.runs = 2 + progress.generated
             return "passed"
 
@@ -210,6 +270,7 @@ class WeeklyBolero(unittest.TestCase):
             self.assertIn("| `slow` | insufficient generation |", summary)
             self.assertEqual(summary.count("| 1 | 2 | 0 |\n"), 2)
             self.assertIn("1 passed, 2 failed or skipped.", summary)
+            self.assertNotIn("Warning:", summary)
 
     def test_generation_excludes_replay_and_startup(self):
         for seconds, new, expected in [
@@ -240,8 +301,10 @@ class WeeklyBolero(unittest.TestCase):
                 self.assertEqual(progress.result(120, 393), "incomplete corpus replay")
 
     def test_stop_file_and_timer_cleanup(self):
-        def run(command, log, progress, timer):
+        def run(command, log, progress=None, timer=None):
             nonlocal stop_file
+            if "--engine-args=-merge=1" in command:
+                return "passed"
             prefix = "--engine-args=-stop_file="
             flag = next(arg for arg in command if str(arg).startswith(prefix))
             stop_file = Path(flag.removeprefix(prefix))

@@ -23,13 +23,14 @@ enum Change {
     Append,
 }
 
-type MessageInput = (usize, Change, u8, u8, u8, usize, usize);
+type MessageInput = (u8, Change, bool, u8, u8, u8, usize, usize);
 
 fn message_inputs() -> impl ValueGenerator<Output = MessageInput> {
     // Select behavior before byte positions so short inputs reach every mode.
     (
-        0..FIXTURES.len(),
+        0u8..FIXTURES.len() as u8,
         produce::<Change>(),
+        produce::<bool>(),
         produce::<u8>(),
         produce::<u8>(),
         1u8..=255,
@@ -88,10 +89,175 @@ impl Read for Damaged<'_> {
     }
 }
 
+impl Seek for Damaged<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => (self.len as u64).checked_add_signed(n),
+            SeekFrom::Current(n) => (self.pos as u64).checked_add_signed(n),
+        };
+        let next = next.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        self.pos =
+            usize::try_from(next).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(next)
+    }
+}
+
+struct MessageFixture {
+    body: Vec<u8>,
+    frame: Vec<u8>,
+    boundaries: Vec<usize>,
+}
+
+fn message_fixtures() -> &'static [MessageFixture; 10] {
+    static BUILT: LazyLock<[MessageFixture; 10]> = LazyLock::new(|| {
+        let (ring_sec, ring_pub) = key_ring();
+        let keys = &ring_sec[1..2];
+        let recipients = &ring_pub[1..2];
+        let sender = &ring_sec[2];
+        let senders = &ring_pub[2..3];
+        let bytes = payload(17, 2 * CHUNK + 17);
+        FIXTURES.map(|(len, padding)| {
+            let body = bytes[..len].to_vec();
+            let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(2)];
+            for (i, chunk) in ciphertext_chunks(2, len).enumerate() {
+                if i > 0 {
+                    boundaries.push(chunk.start - CHUNK_HEADER);
+                }
+                boundaries.extend([chunk.start, chunk.end]);
+            }
+            let body_finish = body_end(2, len);
+            let pad_end = body_finish + padding;
+            boundaries.extend((body_finish..pad_end).step_by(CHUNK));
+            boundaries.push(pad_end);
+            let end = pad_end + trailer_len(len);
+            boundaries.push(end);
+            boundaries.dedup();
+
+            let mut frame = Vec::new();
+            encrypt_with_padding(
+                sender,
+                recipients,
+                2,
+                |n| n + padding as u64,
+                body.as_slice(),
+                &mut frame,
+            )
+            .unwrap();
+            assert_eq!(frame.len(), end);
+            assert_eq!(
+                authenticate(keys, senders, frame.as_slice())
+                    .unwrap()
+                    .payload_len,
+                len as u64
+            );
+            MessageFixture {
+                body,
+                frame,
+                boundaries,
+            }
+        })
+    });
+    &BUILT
+}
+
+// Edits are in distinct regions of the original frame. A short read or
+// the earliest altered region determines the last complete verified chunk.
+fn check_damaged_message(case: usize, edits: &[usize], mask: u8, received: usize, parallel: bool) {
+    let (ring_sec, ring_pub) = key_ring();
+    let keys = &ring_sec[1..2];
+    let recipients = &ring_pub[1..2];
+    let senders = &ring_pub[2..3];
+    let fixture = &message_fixtures()[case];
+    let body = fixture.body.as_slice();
+    let frame = fixture.frame.as_slice();
+    let end = frame.len();
+    let first = edits.iter().copied().fold(received, usize::min);
+    let pool = if parallel { &pools().1 } else { &pools().0 };
+
+    pool.install(|| {
+        let mut auth_in = Damaged::new(frame, edits, mask, received);
+        let auth = authenticate(keys, senders, &mut auth_in);
+
+        let mut dec_in = Damaged::new(frame, edits, mask, received);
+        let mut out = Vec::new();
+        let result = decrypt(keys, senders, &mut dec_in, &mut out);
+
+        if first >= end && received == end {
+            let auth = auth.unwrap();
+            assert_eq!(auth.payload_len, body.len() as u64);
+            assert_eq!(auth.identities.sender, senders[0]);
+            assert_eq!(auth.identities.recipient, recipients[0]);
+            assert_eq!(result.unwrap(), auth.identities);
+            assert!(out == body);
+            assert_eq!(auth_in.pos, end);
+            assert_eq!(dec_in.pos, end);
+        } else {
+            assert!(matches!(auth, Err(Error::InvalidMessage)));
+            assert!(matches!(result, Err(Error::InvalidMessage)));
+            let expected = verified_prefix(body, 2, first);
+            assert!(
+                out == expected,
+                "case {case}, edits {edits:?}, mask {mask}, received {received}"
+            );
+            // §6.2.1: authenticate MUST always drain the full frame on rejection.
+            assert_eq!(auth_in.pos, received);
+            // §6.2: decrypt MUST drain the full frame if no plaintext was released.
+            if expected.is_empty() {
+                assert_eq!(dec_in.pos, received);
+            }
+        }
+
+        // Check DecryptReader: opening validates header, trailer (multi-chunk), and exact frame_len,
+        // while ignoring padding and unread chunks.
+        let hdr_end = header_len(2);
+        let t_len = trailer_len(body.len());
+        let open_damaged = received != end
+            || edits
+                .iter()
+                .any(|&at| at < hdr_end || (t_len > 0 && at >= end - t_len));
+        let opened = decrypt_reader(keys, senders, Damaged::new(frame, edits, mask, received));
+        if open_damaged {
+            assert!(matches!(opened, Err(Error::InvalidMessage)));
+        } else {
+            let (ids, mut reader) = opened.unwrap();
+            assert_eq!(ids.sender, senders[0]);
+            assert_eq!(ids.recipient, recipients[0]);
+            assert_eq!(reader.payload_len(), body.len() as u64);
+            // Check every chunk that contains an edit (must fail InvalidData) plus one
+            // undamaged chunk (must decrypt cleanly), avoiding redundant 32 MiB reads.
+            let mut checked_clean = false;
+            for (i, ct_range) in ciphertext_chunks(2, body.len()).enumerate() {
+                let wire_start = if i == 0 {
+                    ct_range.start
+                } else {
+                    ct_range.start - CHUNK_HEADER
+                };
+                let chunk_damaged = edits
+                    .iter()
+                    .any(|&at| at >= wire_start && at < ct_range.end);
+                if !chunk_damaged && checked_clean {
+                    continue;
+                }
+                reader.seek(SeekFrom::Start((i * CHUNK) as u64)).unwrap();
+                let buf = reader.fill_buf();
+                if chunk_damaged {
+                    assert_eq!(buf.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                } else {
+                    let start = i * CHUNK;
+                    let stop = (start + CHUNK).min(body.len());
+                    assert!(buf.unwrap() == &body[start..stop]);
+                    checked_clean = true;
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn short_inputs_cover_message_changes() {
-    let cases = short_cases::<3, _>(message_inputs());
-    for case in 0..FIXTURES.len() {
+    let cases = short_cases::<4, _>(message_inputs());
+    for case in 0..FIXTURES.len() as u8 {
         assert!(
             cases.iter().any(|&(index, ..)| index == case),
             "missing fixture {case}"
@@ -104,121 +270,73 @@ fn short_inputs_cover_message_changes() {
             "short inputs missed {change:?}"
         );
     }
+    for parallel in [false, true] {
+        assert!(
+            cases.iter().any(|&(_, _, p, ..)| p == parallel),
+            "short inputs missed parallel={parallel}"
+        );
+    }
+}
+
+#[test]
+fn damaged_messages_boundaries() {
+    for (case, fixture) in message_fixtures().iter().enumerate() {
+        let end = fixture.frame.len();
+        for region in fixture.boundaries.windows(2) {
+            let boundary = |at| {
+                check_damaged_message(case, &[], 1, at, false);
+                check_damaged_message(case, &[at], 1, end, false);
+            };
+            boundary(region[0]);
+            // On smaller fixtures (<= 1 chunk), also test the last byte of every region;
+            // on 32 MiB fixtures, test the final byte of the last region (trailer/EOF) here
+            // and let the Bolero target fuzz interior region offsets in release/fuzz builds.
+            if region[1] - region[0] > 1 && (fixture.body.len() <= CHUNK || region[1] == end) {
+                boundary(region[1] - 1);
+            }
+        }
+        check_damaged_message(case, &[], 1, end + 1, false);
+    }
+    let case = 9; // Two full chunks, a partial chunk, padding, and trailer.
+    let end = message_fixtures()[case].frame.len();
+    for parallel in [false, true] {
+        check_damaged_message(case, &[], 1, end, parallel);
+        check_damaged_message(case, &[], 1, end + 17, parallel);
+        check_damaged_message(case, &[COMMITMENT, PREFIX], 1, end, parallel);
+        check_damaged_message(case, &[end - 1, header_len(2) + CHUNK], 1, end, parallel);
+        check_damaged_message(case, &[body_end(2, 2 * CHUNK)], 1, end - 1, parallel);
+    }
 }
 
 #[test]
 fn damaged_messages_release_only_complete_verified_chunks() {
-    let (keys, recipients) = keys();
-    let sender = SecretKey::from_seed(&[2; 64]).unwrap();
-    let senders = [sender.public_key()];
-    let bytes = payload(17, 2 * CHUNK + 17);
-    let fixtures = FIXTURES.map(|(len, padding)| {
-        let body = &bytes[..len];
-        let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(2)];
-        for (i, chunk) in ciphertext_chunks(2, len).enumerate() {
-            if i > 0 {
-                boundaries.push(chunk.start - CHUNK_HEADER);
-            }
-            boundaries.extend([chunk.start, chunk.end]);
-        }
-        let body_finish = body_end(2, len);
-        let pad_end = body_finish + padding;
-        boundaries.extend((body_finish..pad_end).step_by(CHUNK));
-        boundaries.push(pad_end);
-        let end = pad_end + trailer_len(len);
-        boundaries.push(end);
-        boundaries.dedup();
-
-        let mut frame = Vec::new();
-        encrypt_with_padding(
-            &sender,
-            &recipients,
-            2,
-            |n| n + padding as u64,
-            body,
-            &mut frame,
-        )
-        .unwrap();
-        assert_eq!(frame.len(), end);
-        assert_eq!(
-            authenticate(&keys, &senders, frame.as_slice())
-                .unwrap()
-                .payload_len,
-            len as u64
-        );
-        (body, frame, boundaries)
-    });
-
-    // Edits are in distinct regions of the original frame. A short read or
-    // the earliest altered region determines the last complete verified chunk.
-    let check = |case: usize, edits: &[usize], mask: u8, received: usize| {
-        let (body, frame, _) = &fixtures[case];
-        let end = frame.len();
-        let first = edits.iter().copied().fold(received, usize::min);
-        let mut out = Vec::new();
-        let auth = authenticate(&keys, &senders, Damaged::new(frame, edits, mask, received));
-        let result = decrypt(
-            &keys,
-            &senders,
-            Damaged::new(frame, edits, mask, received),
-            &mut out,
-        );
-        if first >= end && received == end {
-            let auth = auth.unwrap();
-            assert_eq!(auth.payload_len, body.len() as u64);
-            assert_eq!(auth.identities.sender, senders[0]);
-            assert_eq!(auth.identities.recipient, recipients[0]);
-            assert_eq!(result.unwrap(), auth.identities);
-            assert!(out == *body);
-        } else {
-            assert!(matches!(auth, Err(Error::InvalidMessage)));
-            assert!(matches!(result, Err(Error::InvalidMessage)));
-            let expected = verified_prefix(body, 2, first);
-            assert!(
-                out == expected,
-                "case {case}, edits {edits:?}, mask {mask}, received {received}"
-            );
-        }
-    };
-
-    for (case, (_, frame, boundaries)) in fixtures.iter().enumerate() {
-        let end = frame.len();
-        for region in boundaries.windows(2) {
-            let boundary = |at| {
-                check(case, &[], 1, at);
-                check(case, &[at], 1, end);
-            };
-            boundary(region[0]);
-            if region[1] - region[0] > 1 {
-                boundary(region[1] - 1);
-            }
-        }
-        check(case, &[], 1, end + 1);
-    }
-    let case = 9; // Two full chunks, a partial chunk, padding, and trailer.
-    let end = fixtures[case].1.len();
-    check(case, &[], 1, end);
-    check(case, &[], 1, end + 1);
-    check(case, &[COMMITMENT, PREFIX], 1, end);
-    check(case, &[end - 1, header_len(2) + CHUNK], 1, end);
-    check(case, &[body_end(2, 2 * CHUNK)], 1, end - 1);
-
+    let fixtures = message_fixtures();
     property!(message_inputs()).for_each(
-        |(case, change, region, other, mask, first_pos, second_pos)| {
-            let (_, frame, boundaries) = &fixtures[case];
-            let end = frame.len();
+        |(case, change, parallel, region, other, mask, first_pos, second_pos)| {
+            let case = usize::from(case);
+            let fixture = &fixtures[case];
+            let end = fixture.frame.len();
+            let boundaries = &fixture.boundaries;
             let regions = boundaries.len() - 1;
             let i = usize::from(region) % regions;
             let j = (i + 1 + usize::from(other) % (regions - 1)) % regions;
             let a = boundaries[i] + index(first_pos, boundaries[i + 1] - boundaries[i]);
             let b = boundaries[j] + index(second_pos, boundaries[j + 1] - boundaries[j]);
             match change {
-                Change::Intact => check(case, &[], mask, end),
-                Change::Flip => check(case, &[a], mask, end),
-                Change::Truncate => check(case, &[], mask, a),
-                Change::Pair => check(case, &[a, b], mask, end),
-                Change::FlipThenTruncate => check(case, &[a.min(b)], mask, a.max(b)),
-                Change::Append => check(case, &[], mask, end + 1),
+                Change::Intact => check_damaged_message(case, &[], mask, end, parallel),
+                Change::Flip => check_damaged_message(case, &[a], mask, end, parallel),
+                Change::Truncate => check_damaged_message(case, &[], mask, a, parallel),
+                Change::Pair => check_damaged_message(case, &[a, b], mask, end, parallel),
+                Change::FlipThenTruncate => {
+                    check_damaged_message(case, &[a.min(b)], mask, a.max(b), parallel)
+                }
+                Change::Append => check_damaged_message(
+                    case,
+                    &[],
+                    mask,
+                    end + 1 + usize::from(mask % 64),
+                    parallel,
+                ),
             }
         },
     );

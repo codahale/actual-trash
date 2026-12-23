@@ -371,9 +371,11 @@ cargo xtask properties
 ```
 
 `test` runs the workspace tests. Use `properties` to run just the property
-suite. Bolero generates 64 cases per property by default. Run
-`cargo test short_inputs` to check which signed header fields, message
-changes and CLI options the generators can reach with a few bytes.
+suite (accepts `--release`, `--iterations <N>`, `--seed <S>`, and
+`--short-inputs`). Bolero generates 64 cases per property by default. Run
+`cargo xtask properties --short-inputs` (or `cargo test short_inputs`) to
+check that structured generators reach their modes and boundaries with a few
+bytes.
 
 To replay a failure without generating additional cases, substitute the
 reported seed and test name below.
@@ -430,13 +432,15 @@ at least half the budget and the target ran at least one new input per
 budgeted second, with a minimum of two.
 
 Each target job writes JSON metrics, logs and failure inputs to `report/`.
+The runner also seeds each target from any committed
+`__fuzz__/<target>/corpus/` directory and minimizes passing corpora with
+libFuzzer `-merge=1` before saving inputs up to 4,096 bytes per file.
 The final job matches each result to its matrix entry, checks the number
 of saved inputs and writes the target list and Markdown summary. Only a
 complete, successful run publishes `bolero-corpus-v1` for automatic replay.
 GitHub Actions merges the two most recent successful default branch
-snapshots by target and content hash. It saves every generator input up to
-4,096 bytes per file. A compact input can select a message many chunks
-long.
+snapshots by target and content hash. A compact input can select a message
+many chunks long.
 
 If a run fails, GitHub keeps inputs from passing targets in
 `bolero-recovery-<attempt>` for 21 days. To replay them locally, extract

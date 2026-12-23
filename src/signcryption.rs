@@ -501,6 +501,10 @@ impl<R: Read + Seek> Seek for DecryptReader<R> {
 }
 
 #[cfg(test)]
+#[path = "signcryption/properties.rs"]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;

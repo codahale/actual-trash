@@ -16,6 +16,8 @@ from threading import Timer
 BOLERO = ["cargo", "+stable", "bolero"]
 PACKAGES = ("actual-trash", "actual-trash-cli")
 MAX_BYTES = 4096
+LOW_THROUGHPUT_PER_SEC = 10.0
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 @dataclass
@@ -138,8 +140,50 @@ def check_discovery(report, targets):
     print(f"Weekly matrix matches all {len(found)} discovered Bolero targets.")
 
 
+def seed_committed_corpus(slug, corpus, repo_root=REPO_ROOT):
+    """Copy any committed __fuzz__/<slug>/corpus/ regressions into the run corpus."""
+    seeded = 0
+    for base in (repo_root / "src", repo_root / "tests", repo_root / "cli"):
+        if not base.is_dir():
+            continue
+        for committed in base.glob(f"**/__fuzz__/{slug}/corpus"):
+            if not committed.is_dir():
+                continue
+            for path in committed.iterdir():
+                if not path.is_file() or path.stat().st_size > MAX_BYTES:
+                    continue
+                dest = corpus / path.name
+                if not dest.exists():
+                    dest.write_bytes(path.read_bytes())
+                    seeded += 1
+    return seeded
+
+
+def minimize_corpus(package, name, corpus, failures, log, tmp_root):
+    """Minimize the corpus with libFuzzer -merge=1 while preserving coverage."""
+    files = [p for p in corpus.iterdir() if p.is_file()]
+    if len(files) < 2:
+        return corpus
+    minimized = tmp_root / "minimized"
+    minimized.mkdir()
+    control = tmp_root / "merge.txt"
+    command = [
+        *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
+        "--timeout", "10s", "--max-input-length", str(MAX_BYTES),
+        "--engine-args=-merge=1",
+        f"--engine-args=-merge_control_file={control}",
+        "--corpus-dir", minimized,
+        f"--engine-args={corpus}",
+        "--crashes-dir", failures, name,
+    ]
+    status = run(command, log)
+    if status == "passed" and any(p.is_file() for p in minimized.iterdir()):
+        return minimized
+    return corpus
+
+
 def snapshot(corpus, destination):
-    # Hash order says nothing about coverage. Keep every bounded input.
+    # Keep every bounded input from the (minimized) corpus.
     destination.mkdir(parents=True)
     files = [p for p in corpus.iterdir() if p.is_file()]
     saved = 0
@@ -154,6 +198,15 @@ def rate(count, seconds):
     return f"{count / seconds:.1f}" if seconds and count else "—"
 
 
+def low_throughput_warning(result):
+    if result["status"] != "passed" or not result["generation_seconds"]:
+        return None
+    per_sec = result["generated"] / result["generation_seconds"]
+    if per_sec < LOW_THROUGHPUT_PER_SEC:
+        return f"`{result['test']}` ran at {per_sec:.1f} new inputs/s (< {LOW_THROUGHPUT_PER_SEC:.0f}/s)"
+    return None
+
+
 def summary_row(result):
     replay_rate = rate(result["replayed"], result["replay_seconds"])
     generation_rate = rate(result["generated"], result["generation_seconds"])
@@ -166,7 +219,7 @@ def summary_row(result):
     )
 
 
-def summarize(report, targets, rows, passed, errors=()):
+def summarize(report, targets, rows, passed, errors=(), warnings=()):
     with (report / "targets.jsonl").open("w") as output:
         for name, (package, _) in targets.items():
             print(json.dumps({"package": package, "test": name}), file=output)
@@ -180,6 +233,9 @@ def summarize(report, targets, rows, passed, errors=()):
         f"\n{passed} passed, {count - passed} failed or skipped.",
     ]
     print(lines[-1])
+    for warning in warnings:
+        print(f"warning: {warning}")
+        lines.append(f"\n- Warning: {warning}")
     for error in errors:
         print(error)
         lines.append(f"\n- {error}")
@@ -194,6 +250,7 @@ def merge(root, targets):
     rows = {}
     passed = 0
     errors = []
+    warnings = []
     for name, (package, seconds) in targets.items():
         slug = name.replace("::", "__")
         artifact = root / "targets" / f"bolero-target-{slug}"
@@ -211,10 +268,12 @@ def merge(root, targets):
                 if result["saved"]:
                     source.rename(snapshot_dir / slug)
                 passed += 1
+                if warning := low_throughput_warning(result):
+                    warnings.append(warning)
             rows[name] = row
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append(f"{name}: {error}")
-    return summarize(report, targets, rows, passed, errors)
+    return summarize(report, targets, rows, passed, errors, warnings)
 
 
 def main():
@@ -248,19 +307,23 @@ def main():
         return merge(root, targets)
     rows = {}
     passed = 0
+    warnings = []
     for name, (package, budget) in targets.items():
         seconds = args.seconds or budget
         slug = name.replace("::", "__")
         corpus = root / "corpus" / slug
         failures = (report if args.target else report / slug) / "failures"
         log = failures.parent / "run.log"
+        merge_log = failures.parent / "merge.log"
         corpus.mkdir(parents=True, exist_ok=True)
         failures.mkdir(parents=True)
+        seed_committed_corpus(slug, corpus)
         before = sum(p.is_file() for p in corpus.iterdir())
         start = time.monotonic()
         progress = Progress()
         with TemporaryDirectory(dir=root) as tmp:
-            stop_file = Path(tmp) / "stop"
+            tmp_path = Path(tmp)
+            stop_file = tmp_path / "stop"
             command = [
                 *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
                 "--timeout", "10s", "--max-input-length", str(MAX_BYTES),
@@ -277,15 +340,17 @@ def main():
                 timer.cancel()
                 if timer.is_alive():
                     timer.join()
-        elapsed = time.monotonic() - start
-        if status == "passed":
-            status = progress.result(seconds, before)
-        if status == "passed":
-            after, saved = snapshot(corpus, root / "snapshot" / slug)
-            passed += 1
-        else:
-            after = sum(p.is_file() for p in corpus.iterdir())
-            saved = 0
+            elapsed = time.monotonic() - start
+            if status == "passed":
+                status = progress.result(seconds, before)
+            if status == "passed":
+                after = sum(p.is_file() for p in corpus.iterdir())
+                source = minimize_corpus(package, name, corpus, failures, merge_log, tmp_path)
+                _, saved = snapshot(source, root / "snapshot" / slug)
+                passed += 1
+            else:
+                after = sum(p.is_file() for p in corpus.iterdir())
+                saved = 0
         result = {
             "package": package, "test": name, "seconds": seconds, "status": status,
             "elapsed_seconds": elapsed, **asdict(progress),
@@ -296,8 +361,10 @@ def main():
         if args.target:
             (report / "result.json").write_text(metrics + "\n")
             return int(status != "passed")
+        if warning := low_throughput_warning(result):
+            warnings.append(warning)
         rows[name] = summary_row(result)
-    return summarize(report, targets, rows, passed)
+    return summarize(report, targets, rows, passed, warnings=warnings)
 
 
 if __name__ == "__main__":

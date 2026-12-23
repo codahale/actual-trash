@@ -150,4 +150,7 @@ pub const CHUNK_SIZE: usize = 1 << 24;
 const SEGMENT_SIZE: usize = 1 << 20;
 
 #[cfg(test)]
+#[path = "../tests/support/short_cases.rs"]
+mod short_cases;
+#[cfg(test)]
 mod vectors;

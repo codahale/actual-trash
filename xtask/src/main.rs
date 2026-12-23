@@ -18,7 +18,20 @@ enum Task {
         release: bool,
     },
     /// Run only the property tests.
-    Properties,
+    Properties {
+        /// Use the release profile.
+        #[arg(long)]
+        release: bool,
+        /// Override BOLERO_RANDOM_ITERATIONS.
+        #[arg(long)]
+        iterations: Option<usize>,
+        /// Replay a specific BOLERO_RANDOM_SEED.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Run only the short_inputs generator reachability tests.
+        #[arg(long)]
+        short_inputs: bool,
+    },
     /// Run the protocol benchmarks.
     Bench,
     /// Check the reference vectors with Python and OpenSSL.
@@ -60,6 +73,26 @@ fn tests(release: bool) -> Command {
     let mut command = cargo(&["test", "--locked", "--workspace"]);
     if release {
         command.arg("--release");
+    }
+    command
+}
+
+fn property_command(
+    extra: &[&str],
+    release: bool,
+    iterations: Option<usize>,
+    seed: Option<u64>,
+) -> Command {
+    let mut command = cargo(&["test", "--locked"]);
+    if release {
+        command.arg("--release");
+    }
+    command.args(extra);
+    if let Some(n) = iterations {
+        command.env("BOLERO_RANDOM_ITERATIONS", n.to_string());
+    }
+    if let Some(s) = seed {
+        command.env("BOLERO_RANDOM_SEED", s.to_string());
     }
     command
 }
@@ -108,23 +141,35 @@ fn clippy() -> io::Result<()> {
 fn execute(task: Task) -> io::Result<()> {
     match task {
         Task::Test { release } => run(&mut tests(release)),
-        Task::Properties => {
-            run(&mut cargo(&[
-                "test",
-                "--locked",
-                "-p",
-                "actual-trash",
-                "--lib",
-                "properties::",
-            ]))?;
-            run(&mut cargo(&["test", "--locked", "--test", "properties"]))?;
-            run(&mut cargo(&[
-                "test",
-                "--locked",
-                "--test",
-                "cli",
-                "properties::",
-            ]))
+        Task::Properties {
+            release,
+            iterations,
+            seed,
+            short_inputs,
+        } => {
+            if short_inputs {
+                return run(&mut property_command(
+                    &["--workspace", "short_inputs"],
+                    release,
+                    iterations,
+                    seed,
+                ));
+            }
+            for extra in [
+                &["-p", "actual-trash", "--lib", "properties::"][..],
+                &["--test", "properties"][..],
+                &[
+                    "-p",
+                    "actual-trash-cli",
+                    "--bin",
+                    "actual-trash",
+                    "properties::",
+                ][..],
+                &["--test", "cli", "properties::"][..],
+            ] {
+                run(&mut property_command(extra, release, iterations, seed))?;
+            }
+            Ok(())
         }
         Task::Bench => run(&mut cargo(&["bench", "--locked", "--bench", "protocol"])),
         Task::Vectors { output } => vectors(output),
@@ -164,5 +209,23 @@ mod test {
                 .get_args()
                 .eq(["test", "--locked", "--workspace", "--release"])
         );
+    }
+
+    #[test]
+    fn property_command_flags() {
+        let cmd = property_command(&["--test", "properties"], true, Some(128), Some(42));
+        assert!(
+            cmd.get_args()
+                .eq(["test", "--locked", "--release", "--test", "properties"])
+        );
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("BOLERO_RANDOM_ITERATIONS"),
+            Some(std::ffi::OsStr::new("128"))
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("BOLERO_RANDOM_SEED"),
+            Some(std::ffi::OsStr::new("42"))
+        )));
     }
 }

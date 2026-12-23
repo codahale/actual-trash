@@ -117,6 +117,10 @@ pub(crate) fn build(
 }
 
 #[cfg(test)]
+#[path = "digest/properties.rs"]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vectors::SIGNATURES;

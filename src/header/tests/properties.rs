@@ -2,9 +2,7 @@ use super::*;
 use crate::{CHUNK_SIZE, chunks};
 use bolero::{ValueGenerator, one_of, one_value_of, produce};
 
-#[path = "../../../tests/support/short_cases.rs"]
-mod short_cases;
-use short_cases::short_cases;
+use crate::short_cases::short_cases;
 
 fn signed_frame(
     sender: &SecretKey,
@@ -150,24 +148,25 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, bool)> {
     let flags = one_value_of([0u8, 1, 2, 255]);
     let counts = one_of((
         one_value_of([
-            1,
+            1u16,
             0,
             2,
-            MAX_RECIPIENTS - 1,
-            MAX_RECIPIENTS,
-            MAX_RECIPIENTS + 1,
+            (MAX_RECIPIENTS - 1) as u16,
+            MAX_RECIPIENTS as u16,
+            (MAX_RECIPIENTS + 1) as u16,
         ]),
-        1..=MAX_RECIPIENTS,
+        1u16..=MAX_RECIPIENTS as u16,
     ));
     (
         lens,
         flags,
         counts,
-        0..=3,
-        one_value_of([0i64, -1, 1]),
+        0u8..=3,
+        one_value_of([0i8, -1, 1]),
         produce::<bool>(),
     )
         .map_gen(|(len_0, flag, count, pad_mode, delta, good_h0)| {
+            let count = usize::from(count);
             let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
             let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
             let p_0 = match pad_mode {
@@ -176,7 +175,7 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, bool)> {
                 2 => 214,
                 _ => u64::MAX,
             }
-            .saturating_add_signed(delta);
+            .saturating_add_signed(i64::from(delta));
             (len_0, flag, p_0, count, good_h0)
         })
 }
@@ -217,22 +216,66 @@ fn signed_field_combinations() {
         .for_each(|(len_0, flag, p_0, count, good_h0)| check(len_0, flag, p_0, count, good_h0));
 }
 
-#[test]
-fn discovery_preserves_wire_order_and_body() {
-    let v = &ENCRYPTION[7]; // [-, A, B, -]
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
-    let senders = [sender.public_key()];
-    let receiver = |i| SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
-    let receivers = [[receiver(1), receiver(2)], [receiver(2), receiver(1)]];
-    let first = receivers[0][0].public_key();
-    let entries =
-        v.bytes_at::<{ 2 * RECIPIENT_ENTRY_SIZE }>("header", PREFIX + RECIPIENT_ENTRY_SIZE);
-    let plain = crate::vectors::contents(8 * RECIPIENT_ENTRY_SIZE);
-    let mut body = plain.clone();
-    Dem::new(&keys.stream).apply_chunk(0, &mut body);
-    let h_0 = chunks::first_chunk_hash(&body);
+#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+enum DiscoveryScenario {
+    Normal,
+    MultipleSenders,
+    SkipDecoyWithWrongSender,
+    TruncatedRegion,
+}
 
+struct DiscoveryFixture {
+    sender: SecretKey,
+    decoy_sender: PublicKey,
+    keys: MessageKeys,
+    decoy_entry: [u8; RECIPIENT_ENTRY_SIZE],
+    receivers: [[SecretKey; 2]; 2],
+    first: PublicKey,
+    entries: [u8; 2 * RECIPIENT_ENTRY_SIZE],
+    plain: Vec<u8>,
+    body: Vec<u8>,
+    h_0: [u8; 64],
+}
+
+fn discovery_fixture() -> &'static DiscoveryFixture {
+    static FIXTURE: std::sync::LazyLock<DiscoveryFixture> = std::sync::LazyLock::new(|| {
+        let v = &ENCRYPTION[7]; // [-, A, B, -]
+        let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
+        let decoy_sender = SecretKey::from_seed(&[9; 64]).unwrap().public_key();
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+        let receiver = |i| SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
+        let receivers = [[receiver(1), receiver(2)], [receiver(2), receiver(1)]];
+        let first = receivers[0][0].public_key();
+        let entries =
+            v.bytes_at::<{ 2 * RECIPIENT_ENTRY_SIZE }>("header", PREFIX + RECIPIENT_ENTRY_SIZE);
+        let plain = crate::vectors::contents(8 * RECIPIENT_ENTRY_SIZE);
+        let mut body = plain.clone();
+        Dem::new(&keys.stream).apply_chunk(0, &mut body);
+        let h_0 = chunks::first_chunk_hash(&body);
+
+        // Build an entry that unwraps to a different master secret Z' for receiver A
+        // (valid rcm and wrap, but its manifest open fails, so discovery must skip it).
+        let mut wrong_z = v.bytes::<64>("z");
+        wrong_z[0] ^= 0x80;
+        let decoy_entry = recipients::generate(Some(&first), &keys.cm, &wrong_z).unwrap();
+
+        DiscoveryFixture {
+            sender,
+            decoy_sender,
+            keys,
+            decoy_entry,
+            receivers,
+            first,
+            entries,
+            plain,
+            body,
+            h_0,
+        }
+    });
+    &FIXTURE
+}
+
+fn discovery_pools() -> &'static (rayon::ThreadPool, rayon::ThreadPool) {
     static POOLS: std::sync::LazyLock<(rayon::ThreadPool, rayon::ThreadPool)> =
         std::sync::LazyLock::new(|| {
             let make = |n| {
@@ -243,72 +286,193 @@ fn discovery_preserves_wire_order_and_body() {
             };
             (make(1), make(4))
         });
+    &POOLS
+}
 
-    let check = |position: usize, chunk: usize, reverse: bool, parallel: bool| {
-        let count = if position < MAX_RECIPIENTS {
-            position + 1
-        } else {
-            position
-        };
-        let mut region = vec![0; count * RECIPIENT_ENTRY_SIZE];
-        let tail = &mut region[(position - 1) * RECIPIENT_ENTRY_SIZE..];
-        tail.copy_from_slice(&entries[..tail.len()]);
-        let fields = build_metadata_0(
-            sender.as_ref().hash(),
-            count,
-            body.len() as u32,
-            true,
-            0,
-            &h_0,
-        );
-        let frame = signed_frame(&sender, &keys, fields, &region, &body);
-        let mut input = Bounded {
-            bytes: &frame,
-            max_request: 128 * RECIPIENT_ENTRY_SIZE,
-            chunk,
-        };
-        let pool = if parallel { &POOLS.1 } else { &POOLS.0 };
-        let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-        let result = pool.install(|| read(&mut reader, &receivers[usize::from(reverse)], &senders));
-        if position > MAX_RECIPIENTS {
-            assert!(matches!(result, Err(Error::InvalidMessage)));
-            assert_eq!(
-                frame.len() - input.bytes.len(),
-                PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE
-            );
-            return;
-        }
-        let opened = result.unwrap();
-        assert_eq!(opened.identities.recipient, first);
-        assert_eq!(opened.identities.sender, senders[0]);
-        assert_eq!(opened.retained, body[..opened.retained.len()]);
-        assert_eq!(reader.inner().bytes, &body[opened.retained.len()..]);
-        let retained = opened.retained.clone();
-        let mut stream = reader.with_retained(retained);
-        let mut out = Vec::new();
-        chunks::verify_body(&opened, &mut stream, Some(&mut out)).unwrap();
-        assert!(out == plain);
+fn check_discovery(
+    position: usize,
+    chunk: usize,
+    reverse: bool,
+    parallel: bool,
+    scenario: DiscoveryScenario,
+) {
+    let f = discovery_fixture();
+    let count = if position < MAX_RECIPIENTS {
+        position + 1
+    } else {
+        position
     };
-
-    let positions = [
-        1, 2, 8, 9, 10, 32, 33, 41, 42, 128, 129, 169, 170, 1023, 1024, 1025,
-    ];
-    for position in positions {
-        check(position, usize::MAX, true, true);
-        check(position, RECIPIENT_ENTRY_SIZE + 1, false, false);
+    let mut region = vec![0; count * RECIPIENT_ENTRY_SIZE];
+    if scenario == DiscoveryScenario::SkipDecoyWithWrongSender && position > 1 {
+        region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&f.decoy_entry);
     }
-    check(9, 1, true, false);
-    check(41, RECIPIENT_ENTRY_SIZE - 1, true, true);
-    check(169, RECIPIENT_ENTRY_SIZE, false, true);
-    let inputs = (
-        one_value_of(positions),
-        1..=128 * RECIPIENT_ENTRY_SIZE,
-        produce::<bool>(),
-        produce::<bool>(),
+    let tail = &mut region[(position - 1) * RECIPIENT_ENTRY_SIZE..];
+    tail.copy_from_slice(&f.entries[..tail.len()]);
+    let fields = build_metadata_0(
+        f.sender.as_ref().hash(),
+        count,
+        f.body.len() as u32,
+        true,
+        0,
+        &f.h_0,
     );
+    let mut frame = signed_frame(&f.sender, &f.keys, fields, &region, &f.body);
+    let senders: Vec<PublicKey> = match scenario {
+        DiscoveryScenario::MultipleSenders => vec![
+            f.decoy_sender.clone(),
+            f.sender.public_key(),
+            f.sender.public_key(),
+        ],
+        _ => vec![f.sender.public_key()],
+    };
+    if scenario == DiscoveryScenario::TruncatedRegion {
+        // Truncate inside the region before the matching entry completes.
+        let cut = PREFIX + (position - 1) * RECIPIENT_ENTRY_SIZE + (chunk % RECIPIENT_ENTRY_SIZE);
+        frame.truncate(cut.min(frame.len() - 1));
+    }
+    let mut input = Bounded {
+        bytes: &frame,
+        max_request: 128 * RECIPIENT_ENTRY_SIZE,
+        chunk,
+    };
+    let pool = if parallel {
+        &discovery_pools().1
+    } else {
+        &discovery_pools().0
+    };
+    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
+    let result = pool.install(|| read(&mut reader, &f.receivers[usize::from(reverse)], &senders));
+    if scenario == DiscoveryScenario::TruncatedRegion {
+        assert!(matches!(result, Err(Error::InvalidMessage)));
+        return;
+    }
+    if position > MAX_RECIPIENTS {
+        assert!(matches!(result, Err(Error::InvalidMessage)));
+        assert_eq!(
+            frame.len() - input.bytes.len(),
+            PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE
+        );
+        return;
+    }
+    let opened = result.unwrap();
+    assert_eq!(opened.identities.recipient, f.first);
+    assert_eq!(opened.identities.sender, f.sender.public_key());
+    assert_eq!(opened.retained, f.body[..opened.retained.len()]);
+    assert_eq!(reader.inner().bytes, &f.body[opened.retained.len()..]);
+    let retained = opened.retained.clone();
+    let mut stream = reader.with_retained(retained);
+    let mut out = Vec::new();
+    chunks::verify_body(&opened, &mut stream, Some(&mut out)).unwrap();
+    assert!(out == f.plain);
+}
+
+const DISCOVERY_POSITIONS: [u16; 16] = [
+    1, 2, 8, 9, 10, 32, 33, 41, 42, 128, 129, 169, 170, 1023, 1024, 1025,
+];
+
+fn discovery_inputs() -> impl ValueGenerator<Output = (usize, usize, bool, bool, DiscoveryScenario)>
+{
+    let pos = one_of((
+        one_value_of(DISCOVERY_POSITIONS),
+        1u16..=(MAX_RECIPIENTS as u16 + 1),
+    ));
+    let chunk = one_of((
+        one_value_of([
+            1u32,
+            RECIPIENT_ENTRY_SIZE as u32 - 1,
+            RECIPIENT_ENTRY_SIZE as u32,
+            RECIPIENT_ENTRY_SIZE as u32 + 1,
+            (8 * RECIPIENT_ENTRY_SIZE) as u32,
+            (128 * RECIPIENT_ENTRY_SIZE) as u32,
+        ]),
+        1u32..=(128 * RECIPIENT_ENTRY_SIZE) as u32,
+    ));
+    // Place booleans and scenario before the 4-byte chunk size so short inputs reach all modes.
+    (
+        produce::<DiscoveryScenario>(),
+        produce::<bool>(),
+        produce::<bool>(),
+        pos,
+        chunk,
+    )
+        .map_gen(|(scenario, reverse, parallel, pos, chunk)| {
+            (
+                usize::from(pos),
+                chunk as usize,
+                reverse,
+                parallel,
+                scenario,
+            )
+        })
+}
+
+#[test]
+fn short_inputs_cover_discovery_options() {
+    let cases = short_cases::<6, _>(discovery_inputs());
+    use DiscoveryScenario::*;
+    for scenario in [
+        Normal,
+        MultipleSenders,
+        SkipDecoyWithWrongSender,
+        TruncatedRegion,
+    ] {
+        assert!(
+            cases.iter().any(|&(.., s)| s == scenario),
+            "missing scenario {scenario:?}"
+        );
+    }
+    for reverse in [false, true] {
+        assert!(cases.iter().any(|&(_, _, r, ..)| r == reverse));
+    }
+    for parallel in [false, true] {
+        assert!(cases.iter().any(|&(_, _, _, p, _)| p == parallel));
+    }
+}
+
+#[test]
+fn discovery_wire_order_boundaries() {
+    for position in DISCOVERY_POSITIONS {
+        let pos = usize::from(position);
+        check_discovery(pos, usize::MAX, true, true, DiscoveryScenario::Normal);
+        check_discovery(
+            pos,
+            RECIPIENT_ENTRY_SIZE + 1,
+            false,
+            false,
+            DiscoveryScenario::Normal,
+        );
+    }
+    check_discovery(9, 1, true, false, DiscoveryScenario::Normal);
+    check_discovery(
+        41,
+        RECIPIENT_ENTRY_SIZE - 1,
+        true,
+        true,
+        DiscoveryScenario::MultipleSenders,
+    );
+    check_discovery(
+        169,
+        RECIPIENT_ENTRY_SIZE,
+        false,
+        true,
+        DiscoveryScenario::SkipDecoyWithWrongSender,
+    );
+    check_discovery(
+        10,
+        RECIPIENT_ENTRY_SIZE - 1,
+        false,
+        true,
+        DiscoveryScenario::TruncatedRegion,
+    );
+}
+
+#[test]
+fn discovery_preserves_wire_order_and_body() {
     bolero::check!()
         .with_iterations(64)
-        .with_generator(inputs)
+        .with_generator(discovery_inputs())
         .cloned()
-        .for_each(|(position, chunk, reverse, parallel)| check(position, chunk, reverse, parallel));
+        .for_each(|(position, chunk, reverse, parallel, scenario)| {
+            check_discovery(position, chunk, reverse, parallel, scenario);
+        });
 }
