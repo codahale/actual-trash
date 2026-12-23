@@ -28,7 +28,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nFor encrypt, -o is required; use -o - for stdout. For verify, -o requires a filename.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nFor encrypt and decrypt (without --check), -o is required; use -o - for stdout.\nFor verify, -o requires a filename.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -167,7 +167,7 @@ struct VerifyArgs {
     /// Signed file or - for stdin.
     ///
     /// Using --offset or --length requires a seekable file, a seekable
-    /// signature, and an indexed signature. Only the chunks containing the
+    /// signature, and an indexed signature. Only the leaves containing the
     /// requested bytes are verified.
     #[arg(default_value = "-")]
     input: PathBuf,
@@ -256,6 +256,9 @@ impl Output {
         let path = &self.output;
         if is_stdio(path) {
             return Ok(());
+        }
+        if path.as_os_str().is_empty() {
+            return Err(file_error(path, io::ErrorKind::InvalidInput.into()));
         }
         match path.symlink_metadata() {
             Ok(_) => Err(file_error(path, io::ErrorKind::AlreadyExists.into())),
@@ -603,23 +606,37 @@ impl DecryptArgs {
             out.check()?;
         }
         let range = self.offset.is_some() || self.length.is_some();
-        let file = open_input_file(&self.input, range)?;
-        let senders = read_public_keys(&self.sender)?;
-        let identities = unlock_identities(&self.identity, &self.password)?;
-        let (matched, original_size) = match output {
-            None => {
-                let result = actual_trash::authenticate(&identities, &senders, file)?;
-                (result.identities, Some(result.payload_len))
-            }
-            Some(output) if range => {
-                let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
-                Self::copy_range(reader, self.offset.unwrap_or(0), self.length, output)?;
-                (matched, None)
-            }
-            Some(output) => {
-                let matched =
-                    output.write(|out| actual_trash::decrypt(&identities, &senders, file, out))?;
-                (matched, None)
+        let (matched, original_size, senders, identities) = if range {
+            let file = open_input_file(&self.input, true)?;
+            let senders = read_public_keys(&self.sender)?;
+            let identities = unlock_identities(&self.identity, &self.password)?;
+            let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
+            Self::copy_range(
+                reader,
+                self.offset.unwrap_or(0),
+                self.length,
+                output.unwrap(),
+            )?;
+            (matched, None, senders, identities)
+        } else {
+            let file = open_input(&self.input)?;
+            let senders = read_public_keys(&self.sender)?;
+            let identities = unlock_identities(&self.identity, &self.password)?;
+            match output {
+                None => {
+                    let result = actual_trash::authenticate(&identities, &senders, file)?;
+                    (
+                        result.identities,
+                        Some(result.payload_len),
+                        senders,
+                        identities,
+                    )
+                }
+                Some(output) => {
+                    let matched = output
+                        .write(|out| actual_trash::decrypt(&identities, &senders, file, out))?;
+                    (matched, None, senders, identities)
+                }
             }
         };
         if self.quiet {
@@ -647,15 +664,12 @@ impl DecryptArgs {
         output: Output,
     ) -> Result<()> {
         let file_size = reader.payload_len();
-        let remaining = file_size.checked_sub(offset).ok_or_else(|| {
-            format!("--offset {offset} is past the end of the original file (maximum {file_size})")
-        })?;
+        let remaining = file_size
+            .checked_sub(offset)
+            .ok_or(actual_trash::Error::InvalidMessage)?;
         let length = length.unwrap_or(remaining);
         if length > remaining {
-            return Err(format!(
-                "--length {length} is too large at offset {offset} (maximum {remaining})"
-            )
-            .into());
+            return Err(actual_trash::Error::InvalidMessage.into());
         }
         reader.seek(SeekFrom::Start(offset))?;
         output.write(|out| {

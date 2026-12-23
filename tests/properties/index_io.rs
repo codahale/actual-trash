@@ -123,7 +123,7 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
         assert_io_kind(index_signature(flat, input(), scratch(), &mut out), kind);
         assert!(out.is_empty());
         assert_io_kind(verify_reader(&public, input(), sig, &mut out), kind);
-        // With one worker a complete segment is staged before the next read.
+        // With one worker a complete leaf is staged before the next read.
         assert!(out == file[..at / SEGMENT * SEGMENT]);
 
         if field < FLAT {

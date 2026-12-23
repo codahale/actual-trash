@@ -106,10 +106,12 @@ signature can rebuild the index without Alice's secret key.
   Recipient discovery stops at the first matching entry, so timing and
   responses to replayed messages can reveal which keys a recipient holds,
   their position in the header, or which senders they accept.
-- **Index disclosure.** The index reveals the exact file size and tree
-  hashes. Anyone can check a candidate signing key or test guesses for
-  individual chunks without the rest of the file. The salt and chunk
-  position prevent direct hash comparisons across signing operations
+- **Detached signature & index disclosure.** Both flat and indexed
+  signatures start with the signer's public-key hash, so anyone can test
+  a candidate signing key without the file. An indexed signature also
+  reveals the exact file size and tree hashes, letting anyone test guesses
+  for individual 1 MiB leaves without the rest of the file. The salt and
+  leaf position prevent direct hash comparisons across signing operations
   and positions. Both encodings share the same flat signature.
 - **Replay.** Old messages remain valid. Detached signatures cover only
   the file bytes. They say nothing about the filename, release version,
@@ -141,9 +143,6 @@ actual-trash public-key -i bob.key -o bob.pub
 ```
 
 Share the `.pub` files. Keep the `.key` files and their passphrases private.
-If you have a self-signed public key file, run `actual-trash public-key`
-with the same secret key to generate a new public key file. Anyone using
-the new file should confirm it with you.
 
 ### Send a file to Bob
 
@@ -207,7 +206,7 @@ actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
 
 `sign` writes a 4,723-byte flat signature by default. Use `--indexed`
 to append the file length, root and pairs of child hashes. The indexed
-signature takes 4,795 bytes plus 128 bytes for each 1 MiB chunk after the
+signature takes 4,795 bytes plus 128 bytes for each 1 MiB leaf after the
 first. For either encoding, `sign` can read from stdin and write to stdout.
 
 Repeat `-s` to accept a signature from any of several trusted signers.
@@ -228,9 +227,9 @@ actual-trash verify -s alice.pub -S indexed.sig --offset 7 --length 3 -o name.tx
 Either range option requires a seekable file, a seekable signature and an
 indexed signature. The offset defaults to zero and the length defaults to
 the rest of the file. The command checks the file and index sizes, then
-verifies the complete 1 MiB chunks containing the requested bytes and their
-paths to the signed root. It saves only the requested bytes. Omit both
-options to check the entire file and index.
+verifies the complete 1 MiB leaves containing the requested bytes and
+their paths to the signed root. It saves only the requested bytes. Omit
+both options to check the entire file and index.
 
 ### Use pipes and save output
 
@@ -356,7 +355,7 @@ writing.
 - `verify_reader` reads the signature from a reader and copies the checked
   file bytes to a staging writer in one pass. Keep this copy private until
   success or pass `std::io::sink()`.
-- `verify_stream` writes each authenticated 1 MiB chunk as it arrives.
+- `verify_stream` writes each authenticated 1 MiB leaf as it arrives.
   `verify_range` reads seekable inputs and writes only the requested range.
   Both require an indexed signature. A later error can follow authenticated
   output, so check the result even after the last byte.
@@ -436,7 +435,7 @@ of saved inputs and writes the target list and Markdown summary. Only a
 complete, successful run publishes `bolero-corpus-v1` for automatic replay.
 GitHub Actions merges the two most recent successful default branch
 snapshots by target and content hash. It saves every generator input up to
-4,096 bytes per file. A compact input can select a message many segments
+4,096 bytes per file. A compact input can select a message many chunks
 long.
 
 If a run fails, GitHub keeps inputs from passing targets in
@@ -480,8 +479,8 @@ The benchmarks compare one and four Rayon workers. The library uses
 Rayon to hash files for detached signatures, prepare and search recipient
 entries, and process 16 MiB chunks in parallel on multi-chunk messages.
 
-When encrypting for many recipients, the calling thread hashes and writes
-up to 128 entries while Rayon prepares the next batch. When looking for a
+When encrypting for many recipients, Rayon generates the recipient entries
+in parallel before hashing them and writing the header. When looking for a
 matching key, the reader tries one entry first. If it misses, it reads
 ahead by up to 8, then 32, then 128 entries. It can hash the entries while
 Rayon checks them. A pipe only needs to supply one complete entry at a time.
@@ -489,11 +488,11 @@ Rayon checks them. A pipe only needs to supply one complete entry at a time.
 Encryption, decryption and authentication use a bounded ordered pipeline
 with up to four Rayon workers and up to `workers + 1` chunk buffers (at
 most five 16 MiB chunks, or 80 MiB) so I/O overlaps with chunk
-processing, plus a 64 KiB padding buffer. Single-chunk messages (up to
-16 MiB) and single-worker runs allocate only one buffer, growing
-incrementally from 64 KiB for smaller files. Additional buffers are
-allocated only as more chunks arrive. `DecryptReader` caches one verified
-chunk of up to 16 MiB.
+processing, plus 64 KiB (write) or 128 KiB (verify) of padding buffers.
+Single-chunk messages (up to 16 MiB) and single-worker runs allocate only
+one chunk buffer; encryption grows each buffer incrementally from 64 KiB
+for smaller inputs. Additional buffers are allocated only as more chunks
+arrive. `DecryptReader` caches one verified chunk of up to 16 MiB.
 
 Detached signing and whole-file verification buffer up to 8 MiB of file
 data across 1 MiB leaves. When building an index, the CLI stages 128 bytes

@@ -9,8 +9,8 @@ pub const ENTRY: usize = 2104;
 pub const CHUNK_HEADER: usize = 4656;
 pub const TRAILER: usize = 4659;
 
-pub fn header_len(slots: usize) -> usize {
-    PREFIX + slots * ENTRY
+pub fn header_len(entries: usize) -> usize {
+    PREFIX + entries * ENTRY
 }
 
 pub fn trailer_len(payload: usize) -> usize {
@@ -20,10 +20,10 @@ pub fn trailer_len(payload: usize) -> usize {
 // Chunk 0 immediately follows the header; chunks i >= 1 are each preceded by a
 // 4656-byte chunk header.
 pub fn ciphertext_chunks(
-    slots: usize,
+    entries: usize,
     payload: usize,
 ) -> impl Iterator<Item = std::ops::Range<usize>> {
-    let header = header_len(slots);
+    let header = header_len(entries);
     (0..payload)
         .step_by(CHUNK)
         .enumerate()
@@ -38,19 +38,19 @@ pub fn ciphertext_chunks(
         })
 }
 
-pub fn body_end(slots: usize, payload: usize) -> usize {
-    ciphertext_chunks(slots, payload)
+pub fn body_end(entries: usize, payload: usize) -> usize {
+    ciphertext_chunks(entries, payload)
         .last()
-        .map_or(header_len(slots), |chunk| chunk.end)
+        .map_or(header_len(entries), |chunk| chunk.end)
 }
 
-pub fn message_len(slots: usize, payload: usize) -> usize {
-    body_end(slots, payload) + trailer_len(payload)
+pub fn message_len(entries: usize, payload: usize) -> usize {
+    body_end(entries, payload) + trailer_len(payload)
 }
 
 // A failure immediately after a chunk still permits that entire chunk to be written.
-pub fn verified_prefix(body: &[u8], slots: usize, at: usize) -> &[u8] {
-    let bytes: usize = ciphertext_chunks(slots, body.len())
+pub fn verified_prefix(body: &[u8], entries: usize, at: usize) -> &[u8] {
+    let bytes: usize = ciphertext_chunks(entries, body.len())
         .take_while(|chunk| chunk.end <= at)
         .map(|chunk| chunk.len())
         .sum();

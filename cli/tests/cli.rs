@@ -317,6 +317,8 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
     assert!(!dir.join("rejected").exists());
 }
 
+const TRAILER_SIZE: usize = 4659;
+
 #[test]
 fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     let tmp = keypair_dir();
@@ -325,8 +327,8 @@ fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     let body: Vec<_> = (0..=250u8).cycle().take(chunk + 17).collect();
     encrypt(dir, &body);
     let mut message = fs::read(dir.join("message")).unwrap();
-    // Corrupt the last byte of chunk 1 (immediately before the 4659-byte trailer).
-    let chunk1_end = message.len() - 4659 - 1;
+    // Corrupt the last byte of chunk 1 (immediately before the trailer).
+    let chunk1_end = message.len() - TRAILER_SIZE - 1;
     message[chunk1_end] ^= 1;
     fs::write(dir.join("message"), &message).unwrap();
     let files = fs::read_dir(dir).unwrap().count();
@@ -562,6 +564,12 @@ fn existing_outputs_are_rejected_before_opening_inputs() {
         assert!(
             String::from_utf8_lossy(&result.stderr).contains("\"out\""),
             "{args:?}"
+        );
+        let empty = run(dir, &[args, &["-o", ""]].concat(), b"", false);
+        assert!(
+            !String::from_utf8_lossy(&empty.stderr).contains("missing"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&empty.stderr)
         );
     }
     assert_eq!(fs::read(dir.join("out")).unwrap(), b"keep");
@@ -933,7 +941,7 @@ fn range_decryption_rejects_piped_input_before_opening_keys() {
 }
 
 #[test]
-fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
+fn ranges_are_exact_and_require_authentication_of_the_requested_chunk() {
     let tmp = keypair_dir();
     let dir = tmp.path();
     let body = b"0123456789";
@@ -961,22 +969,13 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_leaf() {
             .stdout
             .is_empty()
     );
-    for (flags, expected) in [
-        (
-            ["--offset", "11"].as_slice(),
-            "--offset 11 is past the end of the original file (maximum 10)",
-        ),
-        (
-            &["--offset", "1", "--length", "18446744073709551615"],
-            "--length 18446744073709551615 is too large at offset 1 (maximum 9)",
-        ),
+    for flags in [
+        ["--offset", "11"].as_slice(),
+        &["--offset", "1", "--length", "18446744073709551615"],
     ] {
         let rejected = extract(flags, false);
         assert!(rejected.stdout.is_empty());
-        assert_eq!(
-            rejected.stderr,
-            format!("actual-trash: {expected}\n").as_bytes()
-        );
+        assert_eq!(rejected.stderr, b"actual-trash: message rejected\n");
     }
     for flags in [["--check", "--length", "1"], ["--check", "--offset", "0"]] {
         let rejected = run(dir, &[args.as_slice(), &flags].concat(), b"", false);
@@ -1065,12 +1064,6 @@ fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
     run(dir, &sign, b"", true);
     let verify = ["verify", "-s", "pub", "-S", "sig"];
     let invalid = "file size, encrypted message size or byte range out of bounds";
-    let past_end_msg = format!(
-        "--offset {} is past the end of the original file (maximum {})",
-        chunk + 8,
-        chunk + 7
-    );
-    let too_long_msg = format!("--length 8 is too large at offset {chunk} (maximum 7)");
     let past_end_arg = (chunk + 8).to_string();
     let end_arg = (chunk + 7).to_string();
     let chunk_arg = chunk.to_string();
@@ -1079,8 +1072,8 @@ fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
         (
             DECRYPT.as_slice(),
             "message",
-            past_end_msg.as_str(),
-            too_long_msg.as_str(),
+            "message rejected",
+            "message rejected",
             "message rejected",
             "Verified requested range from \"pub\" for \"key\"",
         ),
@@ -1130,7 +1123,7 @@ fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
         // The first three bytes pass before the next chunk/leaf fails.
         let mut bytes = fs::read(dir.join(path)).unwrap();
         let corrupt = if path == "message" {
-            bytes.len() - 4659 - 1
+            bytes.len() - TRAILER_SIZE - 1
         } else {
             bytes.len() - 1
         };

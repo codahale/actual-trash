@@ -162,14 +162,8 @@ fn range_options_and_publication() {
             Some("signature verification failed".to_owned())
         } else if verify && (start > size || len > remaining) {
             Some("file size, encrypted message size or byte range out of bounds".to_owned())
-        } else if start > size {
-            Some(format!(
-                "--offset {start} is past the end of the original file (maximum {size})"
-            ))
-        } else if len > remaining {
-            Some(format!(
-                "--length {len} is too large at offset {start} (maximum {remaining})"
-            ))
+        } else if start > size || len > remaining {
+            Some("message rejected".to_owned())
         } else {
             None
         };
