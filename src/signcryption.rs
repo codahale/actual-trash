@@ -468,11 +468,8 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
         if self.cached != Some(index) {
             // A failed read may have overwritten the previously cached chunk.
             self.cached = None;
-            if self.buffer.len() < len {
-                chunks::grow_zeroizing(&mut self.buffer, 0, len);
-            }
             self.state
-                .read_chunk(&mut self.input, index, &mut self.buffer[..len])
+                .read_chunk(&mut self.input, index, &mut self.buffer)
                 .map_err(|err| match err {
                     Error::Io(e) => e,
                     _ => io::Error::new(io::ErrorKind::InvalidData, Error::InvalidMessage),

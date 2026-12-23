@@ -13,7 +13,7 @@ use crate::{
     dem::Dem,
     io_util::{read_at_least, read_exact},
     keys::hkdf_expand,
-    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padding_len},
+    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len},
     signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::FrameReader,
 };
@@ -169,8 +169,8 @@ pub(crate) fn encrypt_stream(
     recipients: &[PublicKey],
     padded_recipient_count: usize,
     padded_len: impl FnOnce(u64) -> u64,
-    mut body: impl Read,
-    mut output: impl Write,
+    body: impl Read,
+    output: impl Write,
 ) -> Result<(), Error> {
     let h = header_len(padded_recipient_count)?;
     let assignment = recipients::assign(recipients, padded_recipient_count)?;
@@ -180,56 +180,36 @@ pub(crate) fn encrypt_stream(
     let (region, region_digest) = build_region(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
-    let mut chunk_buf = chunks::ChunkBuf::sensitive(Vec::new());
-    let lookahead = chunks::read_chunk_with_lookahead(&mut body, None, &mut chunk_buf)?;
-
-    let seal_chunk_0 =
-        |data: &mut [u8], is_final: bool, pad: u64| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
-            dem.apply_chunk(0, data);
-            let h_0 = chunks::first_chunk_hash(data);
-            let metadata_0 = build_metadata_0(
-                sender.as_ref().hash(),
-                padded_recipient_count,
-                data.len() as u32,
-                is_final,
-                pad,
-                &h_0,
-            );
-            let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
-            let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
-            Ok(Box::new(seal_manifest(&keys, &metadata_0, &sig_0)))
-        };
-
-    let Some(carry) = lookahead else {
-        let minimum = h + chunk_buf.len() as u64;
-        let total = padded_len(minimum);
-        let pad = padding_len(minimum, total)?;
-        let manifest = seal_chunk_0(&mut chunk_buf, true, pad)?;
-
-        output.write_all(&keys.cm)?;
-        output.write_all(&*manifest)?;
-        output.write_all(region.as_flattened())?;
-        output.write_all(&chunk_buf)?;
-        chunk_buf.clear();
-        chunks::write_padding(&mut output, &dem, pad)?;
-        output.flush()?;
-        return Ok(());
+    let seal_manifest = |len_0: u32,
+                         is_final: bool,
+                         pad: u64,
+                         h_0: &[u8; 64]|
+     -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
+        let metadata_0 = build_metadata_0(
+            sender.as_ref().hash(),
+            padded_recipient_count,
+            len_0,
+            is_final,
+            pad,
+            h_0,
+        );
+        let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
+        let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
+        Ok(Box::new(seal_manifest(&keys, &metadata_0, &sig_0)))
     };
 
-    chunks::ChunkWriter {
-        sender,
-        cm: &keys.cm,
-        dem: &dem,
-        header_len: h,
-        region: region.as_flattened(),
-    }
-    .write_multi_chunk(
-        |data| seal_chunk_0(data, false, 0),
+    chunks::encrypt_body(
+        &chunks::EncryptParams {
+            sender,
+            cm: &keys.cm,
+            dem: &dem,
+            header_len: h,
+            region: region.as_flattened(),
+            seal_manifest: &seal_manifest,
+        },
         padded_len,
         body,
-        carry,
-        chunk_buf,
-        &mut output,
+        output,
     )
 }
 

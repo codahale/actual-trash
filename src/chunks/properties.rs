@@ -1,9 +1,14 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use super::*;
+use super::{
+    stream::{read_subsequent_chunk, verify_chunk},
+    *,
+};
 use crate::{
+    MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, SecretKey,
     header::Opened,
-    layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
+    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, body_len, chunk_offset, min_multi_chunk_frame_len},
+    signcryption::FrameReader,
     vectors::ENCRYPTION,
 };
 use bolero::{ValueGenerator, one_value_of, produce};
@@ -201,7 +206,7 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
 
     let mut cursor = Cursor::new(wire.as_slice());
     let mut reader = FrameReader::new(&mut cursor, MAX_MESSAGE_LEN);
-    let mut data = Vec::new();
+    let mut data = ChunkBuf::new(Vec::new(), false);
     let res = read_subsequent_chunk(&opened, &mut reader, i, l_seen, n_seen, &mut data);
     if valid && ct_len == len_i as usize {
         let (got_len, got_final, got_pad, kind) = res.unwrap();
@@ -275,12 +280,12 @@ fn check_seekable_chunk_mismatch(len_i: u32, is_final_byte: u8, p_i: u64, pad: u
         chunk: Some((chunk_offset(opened.header_len, 1), chunk_bytes)),
     };
     let state = SeekableState::open(opened, 0, frame_len, &mut input).unwrap();
-    let mut out = vec![0u8; actual_len_1 as usize];
+    let mut out = ChunkBuf::new(Vec::new(), false);
     let res = state.read_chunk(&mut input, 1, &mut out);
     let matches_trailer = len_i == actual_len_1 && is_final_byte == 1 && p_i == pad;
     if matches_trailer {
         res.unwrap();
-        assert_eq!(out, vec![0x5au8; actual_len_1 as usize]);
+        assert_eq!(&*out, &vec![0x5au8; actual_len_1 as usize]);
     } else {
         assert!(matches!(res, Err(Error::InvalidMessage)));
     }
