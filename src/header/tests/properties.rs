@@ -69,17 +69,20 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool, bool) {
         } else {
             [1u8; WOTS_N]
         };
-        let mut fields = build_metadata_0(
-            sender.identity(),
-            count,
-            len_0,
-            false,
-            p_0,
-            &h_r,
-            &h_0,
-            &ht,
-            &ht,
-        );
+        let mut fields = ManifestMetadata {
+            vk_s: sender.identity(),
+            padded_recipient_count: count,
+            h_r,
+            chunk0: Chunk0Summary {
+                len: len_0,
+                is_final: false,
+                pad: p_0,
+                h_0,
+                ht_root: ht,
+                trailer_pk: ht,
+            },
+        }
+        .encode();
         fields[70] = is_final_byte;
 
         let valid_count = (1..=max_recipients).contains(&count);
@@ -408,17 +411,20 @@ fn check_discovery(
     let mut reg = region_hasher();
     reg.update(&region);
     let zero = [0u8; WOTS_N];
-    let fields = build_metadata_0(
-        f.sender.identity(),
-        count,
-        f.body.len() as u32,
-        true,
-        0,
-        &reg.finalize(),
-        &f.h_0,
-        &zero,
-        &zero,
-    );
+    let fields = ManifestMetadata {
+        vk_s: f.sender.identity(),
+        padded_recipient_count: count,
+        h_r: reg.finalize(),
+        chunk0: Chunk0Summary {
+            len: f.body.len() as u32,
+            is_final: true,
+            pad: 0,
+            h_0: f.h_0,
+            ht_root: zero,
+            trailer_pk: zero,
+        },
+    }
+    .encode();
     let will_verify = scenario != DiscoveryScenario::TruncatedRegion
         && position <= max_recipients
         && count <= max_recipients;

@@ -33,7 +33,10 @@ const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
 
 pub(crate) const CHUNK_META_SIZE: usize = 4 + 1 + 8;
 pub(crate) const CHUNK_SALT_SIZE: usize = 32;
-const CHUNK_HEADER_PLAIN: usize = CHUNK_META_SIZE + CHUNK_SALT_SIZE + WOTS_SIG_SIZE + HT_AUTH_SIZE;
+const CHUNK_SALT_OFFSET: usize = CHUNK_META_SIZE;
+const CHUNK_SIG_OFFSET: usize = CHUNK_SALT_OFFSET + CHUNK_SALT_SIZE;
+const CHUNK_PATH_OFFSET: usize = CHUNK_SIG_OFFSET + WOTS_SIG_SIZE;
+const CHUNK_HEADER_PLAIN: usize = CHUNK_PATH_OFFSET + HT_AUTH_SIZE;
 const TRAILER_PLAIN: usize = 8 + 8 + WOTS_SIG_SIZE;
 const PAD_BUF_SIZE: usize = 64 * 1024;
 const READ_STEP: usize = 64 * 1024;
@@ -57,23 +60,42 @@ pub(crate) fn empty_chunk_hash() -> [u8; 64] {
     first_chunk_hash(&[])
 }
 
-pub(crate) fn chunk_meta(len: u32, is_final: bool, p_if_final: u64) -> [u8; CHUNK_META_SIZE] {
-    let mut bytes = [0; CHUNK_META_SIZE];
-    bytes[..4].copy_from_slice(&len.to_be_bytes());
-    bytes[4] = u8::from(is_final);
-    bytes[5..13].copy_from_slice(&p_if_final.to_be_bytes());
-    bytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChunkMeta {
+    pub(super) len: u32,
+    pub(super) is_final: bool,
+    pub(super) pad: u64,
 }
 
-fn parse_chunk_meta(bytes: &[u8; CHUNK_META_SIZE]) -> Result<(u32, bool, u64), Error> {
-    let len = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-    let is_final = match bytes[4] {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::InvalidMessage),
-    };
-    let pad = u64::from_be_bytes(bytes[5..13].try_into().unwrap());
-    Ok((len, is_final, pad))
+impl ChunkMeta {
+    pub(super) fn encode(self) -> [u8; CHUNK_META_SIZE] {
+        let mut bytes = [0; CHUNK_META_SIZE];
+        bytes[..4].copy_from_slice(&self.len.to_be_bytes());
+        bytes[4] = u8::from(self.is_final);
+        bytes[5..13].copy_from_slice(&self.pad.to_be_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8; CHUNK_META_SIZE]) -> Result<Self, Error> {
+        let len = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let is_final = match bytes[4] {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::InvalidMessage),
+        };
+        let pad = u64::from_be_bytes(bytes[5..13].try_into().unwrap());
+        Ok(Self { len, is_final, pad })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn chunk_meta(len: u32, is_final: bool, p_if_final: u64) -> [u8; CHUNK_META_SIZE] {
+    ChunkMeta {
+        len,
+        is_final,
+        pad: p_if_final,
+    }
+    .encode()
 }
 
 pub(crate) fn chunk_digest(
@@ -110,14 +132,10 @@ fn seal_chunk_header_with_key(
     auth_path: &[u8; HT_AUTH_SIZE],
 ) -> [u8; CHUNK_HEADER_SIZE] {
     let mut bytes = [0; CHUNK_HEADER_SIZE];
-    let mut off = 0;
-    bytes[off..off + CHUNK_META_SIZE].copy_from_slice(meta);
-    off += CHUNK_META_SIZE;
-    bytes[off..off + CHUNK_SALT_SIZE].copy_from_slice(salt);
-    off += CHUNK_SALT_SIZE;
-    bytes[off..off + WOTS_SIG_SIZE].copy_from_slice(wots_sig);
-    off += WOTS_SIG_SIZE;
-    bytes[off..off + HT_AUTH_SIZE].copy_from_slice(auth_path);
+    bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
+    bytes[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET].copy_from_slice(salt);
+    bytes[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET].copy_from_slice(wots_sig);
+    bytes[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN].copy_from_slice(auth_path);
     seal_gcm(hdr_key, &chunk_aad(cm, i), &mut bytes);
     bytes
 }
@@ -136,31 +154,58 @@ pub(crate) fn seal_chunk_header(
     seal_chunk_header_with_key(&hdr_key, cm, i, meta, salt, wots_sig, auth_path)
 }
 
-struct OpenedChunkHeader<'a> {
-    meta: &'a [u8; CHUNK_META_SIZE],
-    salt: &'a [u8; CHUNK_SALT_SIZE],
-    wots_sig: &'a [u8; WOTS_SIG_SIZE],
-    auth_path: &'a [u8; HT_AUTH_SIZE],
+pub(super) struct ParsedChunkHeader {
+    plain: Box<Zeroizing<[u8; CHUNK_HEADER_SIZE]>>,
+    meta: ChunkMeta,
     body_key: Zeroizing<[u8; 32]>,
 }
 
-fn open_chunk_header<'a>(
+impl ParsedChunkHeader {
+    pub(super) fn meta(&self) -> ChunkMeta {
+        self.meta
+    }
+
+    pub(super) fn meta_bytes(&self) -> &[u8; CHUNK_META_SIZE] {
+        self.plain[..CHUNK_META_SIZE].try_into().unwrap()
+    }
+
+    pub(super) fn salt(&self) -> &[u8; CHUNK_SALT_SIZE] {
+        self.plain[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET]
+            .try_into()
+            .unwrap()
+    }
+
+    pub(super) fn wots_sig(&self) -> &[u8; WOTS_SIG_SIZE] {
+        self.plain[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET]
+            .try_into()
+            .unwrap()
+    }
+
+    pub(super) fn auth_path(&self) -> &[u8; HT_AUTH_SIZE] {
+        self.plain[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN]
+            .try_into()
+            .unwrap()
+    }
+
+    pub(super) fn body_key(&self) -> &[u8; 32] {
+        &self.body_key
+    }
+}
+
+fn open_chunk_header(
     dem: &Dem,
     cm: &[u8; 64],
     i: u64,
-    bytes: &'a mut [u8; CHUNK_HEADER_SIZE],
-) -> Result<OpenedChunkHeader<'a>, Error> {
+    mut bytes: Box<Zeroizing<[u8; CHUNK_HEADER_SIZE]>>,
+) -> Result<ParsedChunkHeader, Error> {
     let (hdr_key, body_key) = dem.chunk_keys(i);
-    let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), bytes)?;
-    let (meta, rest) = plain.split_first_chunk::<CHUNK_META_SIZE>().unwrap();
-    let (salt, rest) = rest.split_first_chunk::<CHUNK_SALT_SIZE>().unwrap();
-    let (wots_sig, rest) = rest.split_first_chunk::<WOTS_SIG_SIZE>().unwrap();
-    let auth_path: &[u8; HT_AUTH_SIZE] = rest.try_into().unwrap();
-    Ok(OpenedChunkHeader {
+    let meta = {
+        let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), &mut **bytes)?;
+        ChunkMeta::decode(plain[..CHUNK_META_SIZE].try_into().unwrap())?
+    };
+    Ok(ParsedChunkHeader {
+        plain: bytes,
         meta,
-        salt,
-        wots_sig,
-        auth_path,
         body_key,
     })
 }

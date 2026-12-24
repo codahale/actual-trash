@@ -4,8 +4,8 @@ use std::io::{Read, Seek, SeekFrom};
 use zeroize::Zeroizing;
 
 use super::{
-    ChunkBuf, OpenedChunkHeader, chunk_digest, first_chunk_hash, open_chunk_header,
-    parse_chunk_meta, read_and_verify_trailer, read_exact_growing,
+    ChunkBuf, ChunkMeta, chunk_digest, first_chunk_hash, open_chunk_header,
+    read_and_verify_trailer, read_exact_growing,
 };
 use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN,
@@ -142,34 +142,32 @@ impl SeekableState {
         let n = chunk_count(self.payload_len);
         let offset = self.base + chunk_hdr_offset(self.header_len, i);
         input.seek(SeekFrom::Start(offset))?;
-        let mut hdr_bytes = Zeroizing::new([0u8; CHUNK_HEADER_SIZE]);
-        read_exact(input, &mut *hdr_bytes)?;
-        let OpenedChunkHeader {
-            meta: meta_bytes,
-            salt,
-            wots_sig,
-            auth_path,
-            body_key,
-        } = open_chunk_header(&self.dem, &self.cm, i, &mut hdr_bytes)?;
-        let (len_i, is_final_i, p_i) = parse_chunk_meta(meta_bytes)?;
+        let mut hdr_bytes = Box::new(Zeroizing::new([0u8; CHUNK_HEADER_SIZE]));
+        read_exact(input, &mut **hdr_bytes)?;
+        let hdr = open_chunk_header(&self.dem, &self.cm, i, hdr_bytes)?;
+        let ChunkMeta {
+            len: len_i,
+            is_final: is_final_i,
+            pad: p_i,
+        } = hdr.meta();
         let expect_final = i == n - 1;
         let expect_pad = if expect_final { self.padding_len } else { 0 };
         if len_i as usize != expected_len || is_final_i != expect_final || p_i != expect_pad {
             return Err(Error::InvalidMessage);
         }
         read_exact_growing(input, expected_len, out)?;
-        let d_i = chunk_digest(&self.cm, i, salt, meta_bytes, out);
+        let d_i = chunk_digest(&self.cm, i, hdr.salt(), hdr.meta_bytes(), out);
         if !verify_subtree_proof(
             &self.cm,
             WotsAddr::chunk(i),
             &d_i,
-            wots_sig,
-            auth_path,
+            hdr.wots_sig(),
+            hdr.auth_path(),
             &expected_root,
         ) {
             return Err(Error::InvalidMessage);
         }
-        Dem::apply_chunk_with_key(&body_key, out);
+        Dem::apply_chunk_with_key(hdr.body_key(), out);
         Ok(())
     }
 }

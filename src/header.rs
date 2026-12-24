@@ -108,29 +108,60 @@ fn header_sign_message(
     msg
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_metadata_0(
+/// Summary of chunk 0 and hypertree roots sealed into the message manifest (§5.2).
+pub(crate) struct Chunk0Summary {
+    pub(crate) len: u32,
+    pub(crate) is_final: bool,
+    pub(crate) pad: u64,
+    pub(crate) h_0: [u8; 64],
+    pub(crate) ht_root: [u8; WOTS_N],
+    pub(crate) trailer_pk: [u8; WOTS_N],
+}
+
+struct ManifestMetadata {
     vk_s: Identity,
-    s: usize,
-    len_0: u32,
-    is_final: bool,
-    p_if_final: u64,
-    h_r: &[u8; 64],
-    h_0: &[u8; 64],
-    ht_root: &[u8; WOTS_N],
-    trailer_pk: &[u8; WOTS_N],
-) -> [u8; METADATA_SIZE] {
-    let mut bytes = [0; METADATA_SIZE];
-    bytes[..64].copy_from_slice(vk_s.as_bytes());
-    bytes[64..66].copy_from_slice(&(s as u16).to_be_bytes());
-    bytes[66..70].copy_from_slice(&len_0.to_be_bytes());
-    bytes[70] = u8::from(is_final);
-    bytes[71..79].copy_from_slice(&p_if_final.to_be_bytes());
-    bytes[79..143].copy_from_slice(h_r);
-    bytes[143..207].copy_from_slice(h_0);
-    bytes[207..239].copy_from_slice(ht_root);
-    bytes[239..271].copy_from_slice(trailer_pk);
-    bytes
+    padded_recipient_count: usize,
+    h_r: [u8; 64],
+    chunk0: Chunk0Summary,
+}
+
+impl ManifestMetadata {
+    fn encode(&self) -> [u8; METADATA_SIZE] {
+        let mut bytes = [0; METADATA_SIZE];
+        bytes[..64].copy_from_slice(self.vk_s.as_bytes());
+        bytes[64..66].copy_from_slice(&(self.padded_recipient_count as u16).to_be_bytes());
+        bytes[66..70].copy_from_slice(&self.chunk0.len.to_be_bytes());
+        bytes[70] = u8::from(self.chunk0.is_final);
+        bytes[71..79].copy_from_slice(&self.chunk0.pad.to_be_bytes());
+        bytes[79..143].copy_from_slice(&self.h_r);
+        bytes[143..207].copy_from_slice(&self.chunk0.h_0);
+        bytes[207..239].copy_from_slice(&self.chunk0.ht_root);
+        bytes[239..271].copy_from_slice(&self.chunk0.trailer_pk);
+        bytes
+    }
+
+    fn decode(bytes: &[u8; METADATA_SIZE]) -> Result<Self, Error> {
+        let is_final = match bytes[70] {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::InvalidMessage),
+        };
+        Ok(Self {
+            vk_s: Identity::from_bytes(bytes[..64].try_into().unwrap()),
+            padded_recipient_count: usize::from(u16::from_be_bytes(
+                bytes[64..66].try_into().unwrap(),
+            )),
+            h_r: bytes[79..143].try_into().unwrap(),
+            chunk0: Chunk0Summary {
+                len: u32::from_be_bytes(bytes[66..70].try_into().unwrap()),
+                is_final,
+                pad: u64::from_be_bytes(bytes[71..79].try_into().unwrap()),
+                h_0: bytes[143..207].try_into().unwrap(),
+                ht_root: bytes[207..239].try_into().unwrap(),
+                trailer_pk: bytes[239..271].try_into().unwrap(),
+            },
+        })
+    }
 }
 
 fn seal_manifest(
@@ -162,24 +193,14 @@ pub(crate) fn encrypt_stream(
     let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
-    let seal_manifest = |len_0: u32,
-                         is_final: bool,
-                         pad: u64,
-                         h_0: &[u8; 64],
-                         ht_root: &[u8; WOTS_N],
-                         trailer_pk: &[u8; WOTS_N]|
-     -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
-        let metadata_0 = build_metadata_0(
-            sender.identity(),
+    let seal_manifest = |chunk0: Chunk0Summary| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
+        let metadata_0 = ManifestMetadata {
+            vk_s: sender.identity(),
             padded_recipient_count,
-            len_0,
-            is_final,
-            pad,
-            &region_digest,
-            h_0,
-            ht_root,
-            trailer_pk,
-        );
+            h_r: region_digest,
+            chunk0,
+        }
+        .encode();
         let msg = header_sign_message(&keys.cm, &metadata_0);
         let sig_0 = Zeroizing::new(sender.sign_bytes(&msg, HEADER_SIG_CTX)?);
         Ok(seal_manifest(&keys, &metadata_0, &sig_0))
@@ -287,35 +308,28 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
     };
 
     let metadata_0 = &matched.metadata_0;
-    let s = usize::from(u16::from_be_bytes(metadata_0[64..66].try_into().unwrap()));
-    let len_0 = u32::from_be_bytes(metadata_0[66..70].try_into().unwrap());
-    let is_final_0 = match metadata_0[70] {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::InvalidMessage),
-    };
-    let p_0 = u64::from_be_bytes(metadata_0[71..79].try_into().unwrap());
-    let h_r_claimed: &[u8; 64] = metadata_0[79..143].try_into().unwrap();
-    let h_0: [u8; 64] = metadata_0[143..207].try_into().unwrap();
-    let ht_root: [u8; WOTS_N] = metadata_0[207..239].try_into().unwrap();
-    let trailer_pk: [u8; WOTS_N] = metadata_0[239..271].try_into().unwrap();
+    let meta = ManifestMetadata::decode(metadata_0)?;
+    debug_assert_eq!(meta.vk_s, matched.identities.sender);
+    let s = meta.padded_recipient_count;
+    let c0 = meta.chunk0;
 
     if s > max_recipients || index >= s {
         return Err(Error::InvalidMessage);
     }
     let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
-    if is_final_0 {
-        if len_0 as usize > CHUNK_SIZE || ht_root != [0; WOTS_N] || trailer_pk != [0; WOTS_N] {
+    if c0.is_final {
+        if c0.len as usize > CHUNK_SIZE || c0.ht_root != [0; WOTS_N] || c0.trailer_pk != [0; WOTS_N]
+        {
             return Err(Error::InvalidMessage);
         }
-        let m = h + u64::from(len_0);
-        if m > MAX_MESSAGE_LEN || p_0 > MAX_MESSAGE_LEN - m {
+        let m = h + u64::from(c0.len);
+        if m > MAX_MESSAGE_LEN || c0.pad > MAX_MESSAGE_LEN - m {
             return Err(Error::InvalidMessage);
         }
-        if len_0 == 0 && h_0 != chunks::empty_chunk_hash() {
+        if c0.len == 0 && c0.h_0 != chunks::empty_chunk_hash() {
             return Err(Error::InvalidMessage);
         }
-    } else if len_0 as usize != CHUNK_SIZE || p_0 != 0 {
+    } else if c0.len as usize != CHUNK_SIZE || c0.pad != 0 {
         return Err(Error::InvalidMessage);
     }
 
@@ -354,7 +368,7 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
         missing -= n;
     }
 
-    if !bool::from(region.finalize().ct_eq(h_r_claimed)) {
+    if !bool::from(region.finalize().ct_eq(&meta.h_r)) {
         return Err(Error::InvalidMessage);
     }
 
@@ -365,12 +379,12 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
         #[cfg(test)]
         padded_recipient_count: s,
         header_len: h,
-        len_0,
-        is_final_0,
-        p_0,
-        h_0,
-        ht_root,
-        trailer_pk,
+        len_0: c0.len,
+        is_final_0: c0.is_final,
+        p_0: c0.pad,
+        h_0: c0.h_0,
+        ht_root: c0.ht_root,
+        trailer_pk: c0.trailer_pk,
         retained,
     })
 }

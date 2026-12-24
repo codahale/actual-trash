@@ -56,17 +56,20 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     };
 
     let padding = v.u64("padding_length");
-    let metadata_0 = build_metadata_0(
-        sender.identity(),
-        v.padded_recipient_count(),
-        ct_0.len() as u32,
-        !multi,
-        if multi { 0 } else { padding },
-        &region_digest,
-        &h_0,
-        &ht_root,
-        &trailer_pk,
-    );
+    let metadata_0 = ManifestMetadata {
+        vk_s: sender.identity(),
+        padded_recipient_count: v.padded_recipient_count(),
+        h_r: region_digest,
+        chunk0: Chunk0Summary {
+            len: ct_0.len() as u32,
+            is_final: !multi,
+            pad: if multi { 0 } else { padding },
+            h_0,
+            ht_root,
+            trailer_pk,
+        },
+    }
+    .encode();
     assert_eq!(metadata_0, v.bytes("metadata_0"));
     assert_eq!(
         *seal_manifest(&keys, &metadata_0, &v.bytes("signature_0")),
@@ -497,17 +500,20 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     frame[total - RECIPIENT_ENTRY_SIZE..].copy_from_slice(&entry);
     let mut reg = region_hasher();
     reg.update(&frame[PREFIX..]);
-    let fields = build_metadata_0(
-        sender.identity(),
-        limit,
-        0,
-        true,
-        0,
-        &reg.finalize(),
-        &h_0,
-        &zero,
-        &zero,
-    );
+    let fields = ManifestMetadata {
+        vk_s: sender.identity(),
+        padded_recipient_count: limit,
+        h_r: reg.finalize(),
+        chunk0: Chunk0Summary {
+            len: 0,
+            is_final: true,
+            pad: 0,
+            h_0,
+            ht_root: zero,
+            trailer_pk: zero,
+        },
+    }
+    .encode();
     let sig = sender
         .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
         .unwrap();
@@ -537,17 +543,20 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     max_frame[PREFIX..PREFIX + RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
     let mut reg = region_hasher();
     reg.update(&max_frame[PREFIX..]);
-    let max_fields = build_metadata_0(
-        sender.identity(),
-        MAX_RECIPIENTS,
-        0,
-        true,
-        0,
-        &reg.finalize(),
-        &h_0,
-        &zero,
-        &zero,
-    );
+    let max_fields = ManifestMetadata {
+        vk_s: sender.identity(),
+        padded_recipient_count: MAX_RECIPIENTS,
+        h_r: reg.finalize(),
+        chunk0: Chunk0Summary {
+            len: 0,
+            is_final: true,
+            pad: 0,
+            h_0,
+            ht_root: zero,
+            trailer_pk: zero,
+        },
+    }
+    .encode();
     let sig = sender
         .sign_bytes(&header_sign_message(&keys.cm, &max_fields), HEADER_SIG_CTX)
         .unwrap();
@@ -611,17 +620,20 @@ fn rejected_openings_fail_immediately() {
         (1, 0, false, 0, h_0, nonzero, nonzero),
         (1, CHUNK_SIZE as u32, false, 1, h_0, nonzero, nonzero),
     ] {
-        let fields = build_metadata_0(
-            sender.identity(),
-            s,
-            len_0,
-            is_final_0,
-            p_0,
-            &region,
-            &digest_0,
-            &ht_root,
-            &trailer_pk,
-        );
+        let fields = ManifestMetadata {
+            vk_s: sender.identity(),
+            padded_recipient_count: s,
+            h_r: region,
+            chunk0: Chunk0Summary {
+                len: len_0,
+                is_final: is_final_0,
+                pad: p_0,
+                h_0: digest_0,
+                ht_root,
+                trailer_pk,
+            },
+        }
+        .encode();
         let sig = sender
             .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
             .unwrap();
@@ -643,17 +655,20 @@ fn signed_padded_recipient_count_must_include_the_selected_recipient() {
     let zero = [0u8; WOTS_N];
     let mut reg = region_hasher();
     reg.update(&frame[PREFIX..h]);
-    let fields = build_metadata_0(
-        sender.identity(),
-        s,
-        0,
-        true,
-        0,
-        &reg.finalize(),
-        &h_0,
-        &zero,
-        &zero,
-    );
+    let fields = ManifestMetadata {
+        vk_s: sender.identity(),
+        padded_recipient_count: s,
+        h_r: reg.finalize(),
+        chunk0: Chunk0Summary {
+            len: 0,
+            is_final: true,
+            pad: 0,
+            h_0,
+            ht_root: zero,
+            trailer_pk: zero,
+        },
+    }
+    .encode();
     let sig = sender
         .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
         .unwrap();
@@ -678,30 +693,21 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     let original_signature = v.bytes("signature_0");
     let senders = [sender.identity()];
 
-    for fields in [
-        build_metadata_0(
-            sender.identity(),
-            1,
-            17,
-            true,
-            1,
-            &region,
-            &h_0,
-            &zero,
-            &zero,
-        ),
-        build_metadata_0(
-            sender.identity(),
-            1,
-            16,
-            true,
-            0,
-            &region,
-            &h_0,
-            &zero,
-            &zero,
-        ),
-    ] {
+    for (len, pad) in [(17, 1), (16, 0)] {
+        let fields = ManifestMetadata {
+            vk_s: sender.identity(),
+            padded_recipient_count: 1,
+            h_r: region,
+            chunk0: Chunk0Summary {
+                len,
+                is_final: true,
+                pad,
+                h_0,
+                ht_root: zero,
+                trailer_pk: zero,
+            },
+        }
+        .encode();
         frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &original_signature));
         let mut output = Vec::new();
         assert!(matches!(
