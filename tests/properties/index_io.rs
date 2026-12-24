@@ -352,11 +352,21 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
 #[test]
 fn message_size_limits_do_not_require_large_outputs() {
     let (keys, public) = keys();
-    for total in (MAX_MESSAGE_LEN - 32..=MAX_MESSAGE_LEN + 32).chain([u64::MAX]) {
+    let max_pad = MAX_MESSAGE_LEN - header_len(1) as u64;
+    for pad in (max_pad - 32..=max_pad + 32).chain([MAX_MESSAGE_LEN, u64::MAX]) {
         // Allow the header to be written, then fail the first padding write.
         let output = Fail::new(Vec::new(), Fault::Write(header_len(1)));
-        let result = encrypt_with_padding(&keys[0], public, 1, |_| total, io::empty(), output);
-        if total <= MAX_MESSAGE_LEN {
+        let result = encrypt(
+            &keys[0],
+            public,
+            Padding {
+                recipients: PaddingPolicy::None,
+                message: PaddingPolicy::Extra(pad),
+            },
+            io::empty(),
+            output,
+        );
+        if pad <= max_pad {
             assert_io_error(result);
         } else {
             assert!(matches!(result, Err(Error::InvalidLength)));

@@ -306,13 +306,13 @@ The **signed opening** is the header `msg[0..h]` for every message, whether empt
 
 ### 5.1 Lengths and padding
 
-**Recipient padding.** For `r` distinct recipients, the application chooses a padded recipient count `s` before reading any plaintext. Require `1 ≤ r ≤ s ≤ MAX_RECIPIENTS`. The sender writes `r` real recipient entries and `s − r` dummy entries (§5.2). This fixes the body offset `h` independently of the plaintext length.
+**Recipient padding.** For `r` distinct recipients, the application chooses how many dummy entries to add before reading any plaintext, yielding a padded recipient count `s` with `1 ≤ r ≤ s ≤ MAX_RECIPIENTS`. The sender writes `r` real recipient entries and `s − r` dummy entries (§5.2). This fixes the body offset `h` independently of the plaintext length.
 
 ```
 h = PREFIX + s·RECIPIENT_ENTRY_SIZE
 ```
 
-For example, an application can round `r` up to a power of two or always use 1024 entries. Choosing `s = r` omits recipient padding. The receiver checks `1 ≤ s ≤ MAX_RECIPIENTS` and requires the selected entry index to be less than `s`. It need not determine which other entries are real.
+For example, an application can add no dummy entries (`s = r`), add `Padmé(r) − r` dummy entries (below), add an explicit number of dummy entries, or round `r` up to a power of two. The receiver checks `1 ≤ s ≤ MAX_RECIPIENTS` and requires the selected entry index to be less than `s`. It need not determine which other entries are real.
 
 **Body and trailer length.** Let `L` be the plaintext length in bytes and `n = ceil(L / C_SIZE)` the number of nonempty chunks. For `L ≤ C_SIZE`, the body contains only `ct_0` and no trailer is emitted (`T = 0`). For `L > C_SIZE` (`n ≥ 2`), chunks `1` through `n − 1` each carry a `CHUNK_HEADER_SIZE`-byte sealed header, and the frame ends with a `TRAILER_SIZE`-byte sealed trailer (`T = TRAILER_SIZE`). The header, body and trailer together occupy `M` bytes before trailing padding.
 
@@ -326,20 +326,21 @@ T = 0                                   if L ≤ C_SIZE
 M = h + B + T
 ```
 
-**Message padding.** At the end of the plaintext (before writing the final chunk), the sender knows `M`. The application chooses the total transmitted length `P`, any integer satisfying `M ≤ P ≤ MAX_MESSAGE`. The sender appends exactly `p = P − M` deterministic padding bytes after the final chunk ciphertext (§5.3), before the trailer if `T > 0`. Even an empty plaintext can have padding.
+**Message padding.** At the end of the plaintext (before writing the final chunk), the sender knows `M`. The application's message padding policy chooses the number of trailing padding bytes `p` to append, any integer satisfying `0 ≤ p ≤ MAX_MESSAGE − M`, giving total transmitted length `P = M + p`. The sender appends exactly `p` deterministic padding bytes after the final chunk ciphertext (§5.3), before the trailer if `T > 0`. Even an empty plaintext can have padding.
 
 The receiver MUST check the bounds on lengths and the padded recipient count before using the derived layout. It MUST NOT require a particular rounding policy for either choice.
 
-**Example policies.** An application can omit trailing padding (`P = M`), choose a fixed total length large enough for the message, or apply Padmé [PURBs, §4.4] once to `M`.
+**Example policies.** A padding policy maps an actual count or unpadded size `N` to the number of extra dummy entries or padding bytes to add: `0` (no padding), an explicit count, a Padmé [PURBs, §4.4] policy adding `Padmé(N) − N`, or another application-specific function.
 
 ```
-e = floor(log2 M)
-b = floor(log2 e) + 1
-q = 2^(e − b)
-Padmé(M) = ceil(M / q)·q
+Padmé(N) = N                    if N < 8
+e        = floor(log2 N)        if N ≥ 8
+b        = floor(log2 e) + 1
+q        = 2^(e − b)
+Padmé(N) = ceil(N / q)·q
 ```
 
-For an empty plaintext and one entry, `M = 6954`. Padmé selects `P = 7168`. The 214 bytes of padding follow the recipient region.
+For an empty plaintext and one entry, `M = 6954`. The Padmé policy computes `Padmé(6954) = 7168` and appends `p = 214` bytes of padding after the recipient region.
 
 <a id="52-message-keys-and-recipient-slots"></a>
 
@@ -463,17 +464,17 @@ manifest   = AES-256-GCM.Seal(a, u96(0), cm, metadata_0 ‖ σ_0)
 
 An operation MUST fail on a read, write, seek or flush error and on invalid input. Transient read/write interrupts (`EINTR`) MUST be retried. Partial output MUST NOT be reported as complete.
 
-### 6.1 Encrypt(sender seed, recipient public keys, plaintext, padded recipient count, length policy)
+### 6.1 Encrypt(sender seed, recipient public keys, plaintext, recipient padding policy, message padding policy)
 
 Read the plaintext once, in order, and write the ciphertext once, in order. Neither input nor output needs to be seekable; encryption can run from pipe to pipe without knowing the plaintext length in advance and uses `O(C_SIZE)` memory (one 16 MiB chunk buffer plus header state).
 
 **Initialization and first chunk.**
 
 1. Validate the public keys (§4.2). Require `1 ≤ r ≤ MAX_RECIPIENTS` recipients and reject the operation if the list contains duplicate public keys (comparing all 4160 bytes of `pk`, §4.2). Include the sender only if explicitly listed.
-2. Check the application's padded recipient count `r ≤ s ≤ MAX_RECIPIENTS` and compute `h` (§5.1).
+2. Apply the recipient padding policy to `r` to obtain the number of dummy entries, giving `s` with `r ≤ s ≤ MAX_RECIPIENTS`, and compute `h` (§5.1).
 3. Derive the sender keys (§4.1), generate `Z`, derive `cm, k, a` (§5.2) and construct the `s` recipient entries `R` in wire order along with `H_R = SHA-512(Label("hash:recipients") ‖ R)`.
 4. Read up to `C_SIZE` bytes of plaintext (accumulating short reads until `C_SIZE` bytes are filled or EOF), and if `C_SIZE` bytes were read, attempt to read one lookahead byte to determine whether more plaintext follows.
-   - If EOF was reached with `0 ≤ |pt_0| ≤ C_SIZE` bytes (`is_final = 1`): encrypt `pt_0` into `ct_0`, compute `H_0`, set `L = |ct_0|`, `M = h + L`, apply the application's length policy to obtain `M ≤ P ≤ MAX_MESSAGE`, and set `p_if_final = p = P − M`. Sign `σ_0` and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`, then stream `p` padding bytes (§5.3) and flush. Done.
+   - If EOF was reached with `0 ≤ |pt_0| ≤ C_SIZE` bytes (`is_final = 1`): encrypt `pt_0` into `ct_0`, compute `H_0`, set `L = |ct_0|`, `M = h + L`, apply the message padding policy to `M` to obtain `p` with `0 ≤ p ≤ MAX_MESSAGE − M`, and set `P = M + p` and `p_if_final = p`. Sign `σ_0` and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`, then stream `p` padding bytes (§5.3) and flush. Done.
    - If a lookahead byte arrived (`is_final = 0`): encrypt the full `C_SIZE`-byte `pt_0` into `ct_0`, compute `H_0`, set `p_if_final = 0`, sign `σ_0` and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`. Keep the lookahead byte as the first byte of chunk `1`, with running total `L = C_SIZE`.
 
 **Subsequent chunks (`i = 1, 2, …`, multi-chunk only).**
@@ -482,7 +483,7 @@ Read the plaintext once, in order, and write the ciphertext once, in order. Neit
 2. Add `|pt_i|` to `L` and encrypt `pt_i` into `ct_i` under `chunk_body_key(i)` (§5.3).
 3. If a lookahead byte arrived (`is_final = 0`), set `p_if_final = 0`, sign `σ_i`, seal `chunk_hdr_i`, write `chunk_hdr_i ‖ ct_i` and continue to chunk `i + 1` with the lookahead byte.
 4. Otherwise (`is_final = 1`, EOF reached with `n = i + 1` chunks):
-   - Compute `B = L + (n − 1)·CHUNK_HEADER_SIZE` and `M = h + B + TRAILER_SIZE` (§5.1). Apply the application's length policy to `M` and require `M ≤ P ≤ MAX_MESSAGE`. Set `p_if_final = p = P − M`.
+   - Compute `B = L + (n − 1)·CHUNK_HEADER_SIZE` and `M = h + B + TRAILER_SIZE` (§5.1). Apply the message padding policy to `M` to obtain `p` with `0 ≤ p ≤ MAX_MESSAGE − M`. Set `P = M + p` and `p_if_final = p`.
    - Sign `σ_i`, seal `chunk_hdr_i` and write `chunk_hdr_i ‖ ct_i`.
    - Stream exactly `p` padding bytes (§5.3).
    - Sign `σ_end`, seal `trailer` (§5.3), write `trailer` and flush.

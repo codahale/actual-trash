@@ -9,11 +9,12 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf:
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, PublicKey, SecretKey, chunks,
+    CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, PublicKey, SecretKey,
+    chunks,
     dem::Dem,
     io_util::{read_at_least, read_exact},
     keys::hkdf_expand,
-    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len},
+    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
     signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::FrameReader,
 };
@@ -167,11 +168,11 @@ fn build_region(
 pub(crate) fn encrypt_stream(
     sender: &SecretKey,
     recipients: &[PublicKey],
-    padded_recipient_count: usize,
-    padded_len: impl FnOnce(u64) -> u64,
+    padding: &Padding,
     body: impl Read,
     output: impl Write,
 ) -> Result<(), Error> {
+    let padded_recipient_count = padded_recipient_count(recipients.len(), &padding.recipients)?;
     let h = header_len(padded_recipient_count)?;
     let assignment = recipients::assign(recipients, padded_recipient_count)?;
     let mut z = Zeroizing::new([0; 64]);
@@ -207,7 +208,7 @@ pub(crate) fn encrypt_stream(
             region: region.as_flattened(),
             seal_manifest: &seal_manifest,
         },
-        padded_len,
+        &padding.message,
         body,
         output,
     )

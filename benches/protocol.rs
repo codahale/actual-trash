@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, CHUNK_SIZE, Error, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Passphrase, PublicKey,
-    SecretKey, authenticate, decrypt, decrypt_reader, encrypt, verify,
+    Argon2Params, CHUNK_SIZE, Error, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Padding, Passphrase,
+    PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
@@ -182,7 +182,9 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
                     PublicKey::decode(key.encode().as_bytes()).unwrap()
                 })
                 .collect();
-            measure(|| encrypt(&keys[0], &recipients, body(n), io::sink()).unwrap());
+            measure(|| {
+                encrypt(&keys[0], &recipients, Padding::none(), body(n), io::sink()).unwrap()
+            });
         }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
@@ -350,7 +352,7 @@ fn main() {
                 .unwrap();
         }
         let msg = File::create(dir.join("message")).unwrap();
-        encrypt(&key, &public, body(n), msg).unwrap();
+        encrypt(&key, &public, Padding::none(), body(n), msg).unwrap();
         for threads in [1, 4] {
             if signatures {
                 for op in ["sign", "sign-indexed", "verify", "verify-indexed"] {

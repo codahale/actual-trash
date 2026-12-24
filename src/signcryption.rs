@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, PublicKey, SecretKey,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, Padding, PublicKey, SecretKey,
     chunks::{self, ChunkBuf, SeekableState},
     header,
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
@@ -22,91 +22,58 @@ pub struct Identities {
     pub recipient: PublicKey,
 }
 
-/// Sign a file and encrypt it once for all recipients, without padding.
+/// Sign a file and encrypt it once for all recipients.
 ///
-/// Supply each recipient's public key once. Include the sender's public
-/// key if the sender also needs to decrypt the file. Recipients can tell
-/// how many keys you included. Use [`encrypt_with_padding`] to disguise
-/// that count or pad the encrypted file.
+/// Supply each real recipient's public key once. Include the sender's public
+/// key if the sender also needs to decrypt the file.
+///
+/// `padding` configures [`Padding::recipients`] (dummy recipients appended to
+/// the header) and [`Padding::message`] (trailing padding bytes appended after
+/// the encrypted body). [`Padding::default`] uses [`crate::PaddingPolicy::Padme`]
+/// for both; [`Padding::none`] omits all padding.
 ///
 /// This function reads `body` once and writes the ciphertext once without
 /// seeking, so both input and output can be pipes. Discard the output on error.
 ///
-/// # Errors
-/// Returns [`Error::InvalidRecipients`] for an empty list, duplicate keys
-/// or more than [`crate::MAX_RECIPIENTS`] recipients. See [`encrypt_with_padding`]
-/// for size limits and other errors.
-pub fn encrypt(
-    sender: &SecretKey,
-    recipients: &[PublicKey],
-    body: impl Read,
-    output: impl Write,
-) -> Result<(), Error> {
-    encrypt_with_padding(sender, recipients, recipients.len(), |n| n, body, output)
-}
-
-/// Sign and encrypt a file with optional padding for the recipient count and file size.
-///
-/// Supply only the real recipients' public keys. Set `padded_recipient_count`
-/// to the total number of real and dummy recipients. The library adds dummy
-/// recipients to reach that total. Pass `recipients.len()` to omit them, or
-/// `padme(recipients.len() as u64) as usize` (see [`crate::padme`]) to round
-/// the count with Padmé.
-///
-/// At the end of `body`, the library calls `padded_len` with the unpadded
-/// message size in bytes (including header, chunk headers and any trailer).
-/// Return the desired total size, including padding. Pass [`crate::padme`] for
-/// Padmé padding or `|bytes| bytes` to leave the size unchanged. Both input
-/// and output can be pipes.
-///
 /// # Examples
 ///
-/// Alice sends a file to Bob and pads the recipient count to four. Bob
-/// can tell there are at most four real recipients. Alice also rounds
-/// the encrypted file size up to a power of two.
+/// Alice sends a file to Bob with three dummy recipients and Padmé message
+/// padding. Bob can tell there are at most four real recipients.
 ///
 /// ```
-/// use actual_trash::{SecretKey, encrypt_with_padding};
+/// use actual_trash::{Padding, PaddingPolicy, SecretKey, encrypt};
 ///
 /// let alice = SecretKey::generate()?;
 /// let bob = SecretKey::generate()?;
 /// let mut message = Vec::new();
-/// encrypt_with_padding(
+/// encrypt(
 ///     &alice,
 ///     &[bob.public_key()],
-///     4,
-///     |bytes| bytes.next_power_of_two(),
+///     Padding {
+///         recipients: PaddingPolicy::Extra(3),
+///         message: PaddingPolicy::Padme,
+///     },
 ///     b"Hello, Bob.".as_slice(),
 ///     &mut message,
 /// )?;
-/// assert!(message.len().is_power_of_two());
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
 /// # Errors
 /// Returns [`Error::InvalidRecipients`] if the list is empty, a key appears
-/// twice, or the padded count is below `recipients.len()` or above
-/// [`crate::MAX_RECIPIENTS`].
+/// twice, or real plus dummy recipients exceed [`crate::MAX_RECIPIENTS`].
 ///
 /// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`],
-/// or `padded_len` returns less than its input or more than [`crate::MAX_MESSAGE_LEN`].
+/// or the unpadded message plus trailing padding exceeds [`crate::MAX_MESSAGE_LEN`].
 /// Other failures return [`Error::Io`], [`Error::Randomness`] or [`Error::Cryptography`].
-pub fn encrypt_with_padding(
+pub fn encrypt(
     sender: &SecretKey,
     recipients: &[PublicKey],
-    padded_recipient_count: usize,
-    padded_len: impl FnOnce(u64) -> u64,
+    padding: Padding,
     body: impl Read,
     output: impl Write,
 ) -> Result<(), Error> {
-    header::encrypt_stream(
-        sender,
-        recipients,
-        padded_recipient_count,
-        padded_len,
-        body,
-        output,
-    )
+    header::encrypt_stream(sender, recipients, &padding, body, output)
 }
 
 /// The result of checking a whole message with [`authenticate`].
@@ -368,13 +335,19 @@ pub struct DecryptReader<R> {
 /// Read three bytes starting at offset seven in the original file.
 ///
 /// ```
-/// use actual_trash::{SecretKey, decrypt_reader, encrypt};
+/// use actual_trash::{Padding, SecretKey, decrypt_reader, encrypt};
 /// use std::io::{Cursor, Read, Seek, SeekFrom};
 ///
 /// let alice = SecretKey::generate()?;
 /// let bob = SecretKey::generate()?;
 /// let mut message = Vec::new();
-/// encrypt(&alice, &[bob.public_key()], b"Hello, Bob.".as_slice(), &mut message)?;
+/// encrypt(
+///     &alice,
+///     &[bob.public_key()],
+///     Padding::default(),
+///     b"Hello, Bob.".as_slice(),
+///     &mut message,
+/// )?;
 ///
 /// let (_, mut file) = decrypt_reader(&[bob], &[alice.public_key()], Cursor::new(message))?;
 /// file.seek(SeekFrom::Start(7))?;
@@ -521,6 +494,7 @@ mod tests {
         encrypt(
             &keys[0],
             &recipients,
+            Padding::none(),
             io::repeat(7).take(CHUNK_SIZE as u64 + 1),
             &mut frame,
         )

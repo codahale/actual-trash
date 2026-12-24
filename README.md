@@ -296,36 +296,37 @@ cover key storage, encryption, decryption and detached signatures. Run
 
 ### Disguise the recipient count and file size
 
-`encrypt` signs and encrypts a file without padding.
-With `encrypt_with_padding` you can make two independent choices.
+`encrypt` takes a `Padding` struct with two independent `PaddingPolicy`
+fields (`recipients` and `message`). Each policy maps an actual count or
+unpadded message size to the number of extra dummy recipients or padding
+bytes to add:
 
-1. **Pad the recipient count.** Supply only the real recipients' public
-   keys. Choose a total between the number of keys and 1,024 (for example,
-   `padme(recipients.len() as u64) as usize`). The library adds dummy
-   recipients to reach that total. Pass the number of real recipients to
-   skip this step.
-2. **Pad the encrypted file.** After reading the input, the library calls
-   your function with the encrypted size in bytes, including any dummy
-   recipients. Pass `padme` to round up with Padmé, or return that size
-   unchanged or a larger size up to `MAX_MESSAGE_LEN`. The library appends
-   enough padding to reach the size you choose.
+- `PaddingPolicy::Padme` (the default for `Padding::default()`): adds
+  `Padmé(n) - n` extra dummy recipients or padding bytes.
+- `PaddingPolicy::None` (both fields in `Padding::none()`): adds none.
+- `PaddingPolicy::Extra(n)`: adds an exact number of dummy recipients or
+  padding bytes.
+- `PaddingPolicy::custom(f)`: computes the extra count or bytes with an
+  arbitrary function `Fn(u64) -> u64 + Send + Sync + 'static`.
 
-Here Alice sends a file to Bob and pads the recipient count to four.
-The library adds three dummy recipients, then rounds the encrypted size
-up to a power of two. Bob can tell there are at most four real recipients.
+Here Alice sends a file to Bob with three dummy recipients and rounds the
+encrypted size up to a power of two. Bob can tell there are at most four
+real recipients.
 
 ```rust
-use actual_trash::{SecretKey, encrypt_with_padding};
+use actual_trash::{Padding, PaddingPolicy, SecretKey, encrypt};
 
 fn main() -> Result<(), actual_trash::Error> {
     let alice = SecretKey::generate()?;
     let bob = SecretKey::generate()?;
     let mut message = Vec::new();
-    encrypt_with_padding(
+    encrypt(
         &alice,
         &[bob.public_key()],
-        4,
-        |bytes| bytes.next_power_of_two(),
+        Padding {
+            recipients: PaddingPolicy::Extra(3),
+            message: PaddingPolicy::custom(|bytes| bytes.next_power_of_two() - bytes),
+        },
         b"Hello, Bob.".as_slice(),
         &mut message,
     )?;
@@ -334,8 +335,8 @@ fn main() -> Result<(), actual_trash::Error> {
 }
 ```
 
-Both functions read the input and write the output in a single pass
-without seeking. Discard any partial output on error.
+`encrypt` reads the input and writes the output in a single pass without
+seeking. Discard any partial output on error.
 
 ### Check or decrypt an encrypted message
 

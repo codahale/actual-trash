@@ -135,11 +135,13 @@ fn message_fixtures() -> &'static [MessageFixture; 10] {
             boundaries.dedup();
 
             let mut frame = Vec::new();
-            encrypt_with_padding(
+            encrypt(
                 sender,
                 recipients,
-                2,
-                |n| n + padding as u64,
+                Padding {
+                    recipients: PaddingPolicy::Extra(1),
+                    message: PaddingPolicy::Extra(padding as u64),
+                },
                 body.as_slice(),
                 &mut frame,
             )

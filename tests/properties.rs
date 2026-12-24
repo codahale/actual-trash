@@ -6,8 +6,8 @@ use std::{
 };
 
 use actual_trash::{
-    Error, PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt,
-    encrypt_with_padding, index_signature, strip_index, verify, verify_reader, verify_stream,
+    Error, Padding, PaddingPolicy, PublicKey, SecretKey, authenticate, decrypt, decrypt_reader,
+    encrypt, index_signature, strip_index, verify, verify_reader, verify_stream,
 };
 use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
 use verified_garbage::hashes::sha3::Shake256;
@@ -225,6 +225,7 @@ fn check_encryption(
     encrypt(
         &keys[0],
         public,
+        Padding::none(),
         Scheduled::new(body, read),
         Scheduled::new(&mut msg, write),
     )
@@ -250,7 +251,7 @@ fn reader_recovers_after_a_partial_chunk_read() {
     let (keys, public) = keys();
     let body = payload(42, CHUNK + 17);
     let mut msg = Vec::new();
-    encrypt(&keys[0], public, &body[..], &mut msg).unwrap();
+    encrypt(&keys[0], public, Padding::none(), &body[..], &mut msg).unwrap();
 
     for rewind in [false, true] {
         let (input, arm) = FailReadAfter::controlled(&msg);
@@ -294,9 +295,9 @@ fn output_operations_propagate_flush_failures() {
     let signature = keys[0].sign(body).unwrap();
     let fail = || Fail::new(Vec::new(), Fault::Flush);
     assert_io_error(verify_reader(public, body, signature.as_slice(), fail()));
-    assert_io_error(encrypt(&keys[0], public, body, fail()));
+    assert_io_error(encrypt(&keys[0], public, Padding::none(), body, fail()));
     let mut msg = Vec::new();
-    encrypt(&keys[0], public, body, &mut msg).unwrap();
+    encrypt(&keys[0], public, Padding::none(), body, &mut msg).unwrap();
     assert_io_error(decrypt(keys, public, msg.as_slice(), fail()));
 }
 
@@ -309,7 +310,7 @@ fn multichunk_messages_and_signatures_work_across_worker_counts() {
     for (writer, reader) in [(one, four), (four, one)] {
         let mut msg = Vec::new();
         let sig = writer.install(|| {
-            encrypt(&keys[0], public, &enc_body[..], &mut msg).unwrap();
+            encrypt(&keys[0], public, Padding::none(), &enc_body[..], &mut msg).unwrap();
             keys[0].sign(sig_body).unwrap()
         });
         reader.install(|| {
@@ -347,12 +348,25 @@ fn encryption_preserves_lookahead_bytes_and_read_errors() {
             for n in [boundary, boundary + 1] {
                 let bytes = &body[..n];
                 let input = FailReadAfter::new(bytes, n);
-                assert_io_error(encrypt(&keys[0], public, input, io::sink()));
+                assert_io_error(encrypt(
+                    &keys[0],
+                    public,
+                    Padding::none(),
+                    input,
+                    io::sink(),
+                ));
 
                 // Interrupt the lookahead byte or the following read, then resume.
                 let steps = [CHUNK, 0, 1, 0, CHUNK - 1];
                 let mut frame = Vec::new();
-                encrypt(&keys[0], public, Scheduled::new(bytes, &steps), &mut frame).unwrap();
+                encrypt(
+                    &keys[0],
+                    public,
+                    Padding::none(),
+                    Scheduled::new(bytes, &steps),
+                    &mut frame,
+                )
+                .unwrap();
                 let mut out = Vec::new();
                 decrypt(keys, public, frame.as_slice(), &mut out).unwrap();
                 assert!(out == bytes);
@@ -555,7 +569,7 @@ fn signcryption_propagates_io_failures() {
             .map(|len| {
                 let body = max_body[..len].to_vec();
                 let mut msg = Vec::new();
-                encrypt(&keys[0], public, body.as_slice(), &mut msg).unwrap();
+                encrypt(&keys[0], public, Padding::none(), body.as_slice(), &mut msg).unwrap();
                 (body, msg)
             })
             .collect()
@@ -572,10 +586,17 @@ fn signcryption_propagates_io_failures() {
             // Test encrypt read & write I/O failures (keep encrypt failure checks fast on
             // large bodies by exercising read failure up to `offset` and write failure at `cut`).
             let input = FailReadAfter::new(body, offset);
-            assert_io_error(encrypt(&keys[0], public, input, io::sink()));
             assert_io_error(encrypt(
                 &keys[0],
                 public,
+                Padding::none(),
+                input,
+                io::sink(),
+            ));
+            assert_io_error(encrypt(
+                &keys[0],
+                public,
+                Padding::none(),
                 body.as_slice(),
                 Fail::new(Vec::new(), Fault::Write(cut)),
             ));
@@ -699,13 +720,15 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
             let mut frame = Vec::with_capacity(minimum + padding + suffix.len());
             let pool = if parallel { &pools().1 } else { &pools().0 };
             pool.install(|| {
-                encrypt_with_padding(
+                encrypt(
                     sender,
                     public,
-                    padded_recipient_count,
-                    |n| {
-                        assert_eq!(n, minimum as u64);
-                        n + padding as u64
+                    Padding {
+                        recipients: PaddingPolicy::Extra(dummy_recipients as u64),
+                        message: PaddingPolicy::custom(move |n| {
+                            assert_eq!(n, minimum as u64);
+                            padding as u64
+                        }),
                     },
                     body.as_slice(),
                     &mut frame,

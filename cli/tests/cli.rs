@@ -1202,11 +1202,11 @@ fn streaming_encryption_and_plaintext_output_across_multiple_chunks() {
         true,
     );
     let message = enc.stdout;
+    let unpadded =
+        (HEADER_1 + actual_trash::CHUNK_SIZE + CHUNK_HEADER_SIZE + 17 + TRAILER_SIZE) as u64;
     assert_eq!(
         message.len() as u64,
-        actual_trash::padme(
-            (HEADER_1 + actual_trash::CHUNK_SIZE + CHUNK_HEADER_SIZE + 17 + TRAILER_SIZE) as u64
-        )
+        unpadded + actual_trash::PaddingPolicy::Padme.extra(unpadded)
     );
     let dec = run(
         dir,
@@ -1616,12 +1616,13 @@ fn encrypt_padding_options_and_validation() {
     assert_eq!(default_empty.len() as u64, 7168);
     assert_eq!(
         default_empty.len() as u64,
-        actual_trash::padme(unpadded_empty)
+        unpadded_empty + actual_trash::PaddingPolicy::Padme.extra(unpadded_empty)
     );
 
+    let padme_body = unpadded_body + actual_trash::PaddingPolicy::Padme.extra(unpadded_body);
     for (flags, expected_len) in [
-        (&[][..], actual_trash::padme(unpadded_body)),
-        (&["--pad", "padme"], actual_trash::padme(unpadded_body)),
+        (&[][..], padme_body),
+        (&["--pad", "padme"], padme_body),
         (&["--pad", "none"], unpadded_body),
         (&["--pad", "0"], unpadded_body),
         (&["--pad", "100"], unpadded_body + 100),
@@ -1832,9 +1833,10 @@ fn encrypt_recipient_padding_options_and_validation() {
         true,
     )
     .stdout;
+    let unpadded_10 = header_len(10) + body.len() as u64;
     assert_eq!(
         both_default.len() as u64,
-        actual_trash::padme(header_len(10) + body.len() as u64)
+        unpadded_10 + actual_trash::PaddingPolicy::Padme.extra(unpadded_10)
     );
     let dec = run(
         dir,

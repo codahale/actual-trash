@@ -211,11 +211,13 @@ fn random_assignment_and_streaming_round_trip() {
     let recipients = receivers.each_ref().map(SecretKey::public_key);
     let mut frame = b"prefix".to_vec();
     let base = frame.len();
-    crate::encrypt_with_padding(
+    crate::encrypt(
         &sender,
         &recipients,
-        5,
-        |n| n + 17,
+        Padding {
+            recipients: crate::PaddingPolicy::Extra(3),
+            message: crate::PaddingPolicy::Extra(17),
+        },
         b"hello".as_slice(),
         &mut frame,
     )
@@ -269,11 +271,13 @@ fn every_recipient_opens_messages_across_batches_and_worker_counts() {
     for (writer, reader) in [(&one, &four), (&four, &one)] {
         let mut frame = Vec::new();
         writer.install(|| {
-            crate::encrypt_with_padding(
+            crate::encrypt(
                 &keys[0],
                 &public,
-                2 * BATCH + 3,
-                |n| n + 19,
+                Padding {
+                    recipients: crate::PaddingPolicy::Extra((2 * BATCH + 3 - public.len()) as u64),
+                    message: crate::PaddingPolicy::Extra(19),
+                },
                 b"body".as_slice(),
                 &mut frame,
             )
@@ -309,6 +313,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     crate::encrypt(
         &sender,
         &public,
+        Padding::none(),
         io::repeat(42).take((8 * RECIPIENT_ENTRY_SIZE) as u64),
         &mut frame,
     )
@@ -543,20 +548,26 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
 fn invalid_recipients_do_not_write_a_header() {
     let sender = SecretKey::generate().unwrap();
     let keys = [sender.public_key(), sender.public_key()];
-    for (recipients, padded_recipient_count) in [
-        (&keys[..0], 1),
-        (&keys[..1], 0),
-        (&keys[..], 1),
-        (&keys[..], 2),
-        (&keys[..1], MAX_RECIPIENTS + 1),
+    for (recipients, extra_recipients) in [
+        (&keys[..0], crate::PaddingPolicy::None),
+        (&keys[..0], crate::PaddingPolicy::Extra(1)),
+        (&keys[..], crate::PaddingPolicy::None),
+        (&keys[..], crate::PaddingPolicy::Extra(1)),
+        (
+            &keys[..1],
+            crate::PaddingPolicy::Extra(MAX_RECIPIENTS as u64),
+        ),
+        (&keys[..1], crate::PaddingPolicy::Extra(u64::MAX)),
     ] {
         let mut frame = Vec::new();
         assert!(matches!(
-            crate::encrypt_with_padding(
+            crate::encrypt(
                 &sender,
                 recipients,
-                padded_recipient_count,
-                |n| n,
+                Padding {
+                    recipients: extra_recipients,
+                    message: crate::PaddingPolicy::None,
+                },
                 io::empty(),
                 &mut frame,
             ),
@@ -577,7 +588,14 @@ fn recipient_assignment_and_opening_use_both_keys() {
     let senders = &[sender.public_key()];
     let encrypt = |recipients: &[PublicKey]| {
         let mut frame = Vec::new();
-        crate::encrypt(&sender, recipients, io::empty(), &mut frame).unwrap();
+        crate::encrypt(
+            &sender,
+            recipients,
+            Padding::none(),
+            io::empty(),
+            &mut frame,
+        )
+        .unwrap();
         frame
     };
     let both = encrypt(&[a.public_key(), mixed.clone()]);

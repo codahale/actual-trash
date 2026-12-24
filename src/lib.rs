@@ -12,14 +12,20 @@
 //! [`PublicKey`] over a trusted channel first.
 //!
 //! ```
-//! use actual_trash::{SecretKey, decrypt, encrypt};
+//! use actual_trash::{Padding, SecretKey, decrypt, encrypt};
 //!
 //! let alice = SecretKey::generate()?;
 //! let bob = SecretKey::generate()?;
 //! let recipients = [bob.public_key()];
 //! let senders = [alice.public_key()];
 //! let mut message = Vec::new();
-//! encrypt(&alice, &recipients, b"Hello, Bob.".as_slice(), &mut message)?;
+//! encrypt(
+//!     &alice,
+//!     &recipients,
+//!     Padding::default(),
+//!     b"Hello, Bob.".as_slice(),
+//!     &mut message,
+//! )?;
 //!
 //! let mut file = Vec::new();
 //! let matched = decrypt(&[bob], &senders, message.as_slice(), &mut file)?;
@@ -30,9 +36,9 @@
 //! ```
 //!
 //! Add more public keys to `recipients` to share the same encrypted file.
-//! Include Alice's own public key if she needs to decrypt it later. Use
-//! [`encrypt_with_padding`] (for example with [`padme`]) to disguise the
-//! recipient count or file size.
+//! Include Alice's own public key if she needs to decrypt it later. Configure
+//! [`Padding`] (with [`PaddingPolicy`]) to control dummy recipients and
+//! trailing message padding independently.
 //!
 //! [`encrypt`] and [`decrypt`] both run in a single pass from pipe to pipe
 //! without seeking. [`decrypt`] verifies each 16 MiB chunk before writing it,
@@ -122,18 +128,17 @@ mod signcryption;
 
 pub use error::Error;
 pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
-pub use layout::padme;
+pub use layout::{Padding, PaddingPolicy};
 pub use signature::{
     FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_range, verify_reader,
     verify_stream,
 };
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
-    encrypt_with_padding,
 };
 
 /// Maximum number of recipients, including any dummy recipients added by
-/// [`encrypt_with_padding`].
+/// [`encrypt`].
 pub const MAX_RECIPIENTS: usize = 1024;
 
 /// Largest file you can encrypt, in bytes (256 TiB).

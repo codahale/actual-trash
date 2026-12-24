@@ -95,11 +95,13 @@ fn reader_fixture() -> &'static ReaderFixture {
         let body = payload(29, ENC_END);
         let mut frame = Vec::new();
         // Include padding so SeekableState must validate p_i and skip trailing padding.
-        encrypt_with_padding(
+        encrypt(
             &keys[0],
             public,
-            2,
-            |n| n + 131,
+            Padding {
+                recipients: PaddingPolicy::Extra(1),
+                message: PaddingPolicy::Extra(131),
+            },
             body.as_slice(),
             &mut frame,
         )
@@ -280,11 +282,13 @@ fn range_fixtures() -> &'static RangeFixtures {
         let enc_bytes = payload(37, 2 * CHUNK + 17);
         let enc_frames = RANGE_ENC_SPECS.map(|(len, pad)| {
             let mut frame = Vec::new();
-            encrypt_with_padding(
+            encrypt(
                 &keys[0],
                 public,
-                2,
-                |n| n + pad as u64,
+                Padding {
+                    recipients: PaddingPolicy::Extra(1),
+                    message: PaddingPolicy::Extra(pad as u64),
+                },
                 &enc_bytes[..len],
                 &mut frame,
             )

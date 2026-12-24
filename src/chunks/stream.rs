@@ -12,11 +12,11 @@ use super::{
     seal_chunk_header_with_key, seal_trailer, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, SecretKey,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy, SecretKey,
     dem::Dem,
     header::{MANIFEST_SIZE, Opened},
     io_util::read_exact,
-    layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, padding_len},
+    layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, checked_padding_len},
     signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::FrameReader,
 };
@@ -97,7 +97,7 @@ impl EncryptParams<'_> {
 
 fn drive_encrypt_multi<'a, 'scope, F>(
     params: &'scope EncryptParams<'_>,
-    padded_len: impl FnOnce(u64) -> u64,
+    message_padding: &PaddingPolicy,
     mut body: impl Read,
     mut carry: u8,
     mut chunk_0: ChunkBuf,
@@ -133,8 +133,7 @@ where
             pipe.submit(cur, move || params.encrypt_subsequent(cur, false, 0, buf))?;
         } else {
             let minimum = params.header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
-            let total = padded_len(minimum);
-            let pad = padding_len(minimum, total)?;
+            let (pad, total) = checked_padding_len(minimum, message_padding)?;
             pipe.submit(cur, move || params.encrypt_subsequent(cur, true, pad, buf))?;
             let trailer = pipe.spawn_aux(move || {
                 let d_end = trailer_digest(params.cm, total, payload_len);
@@ -158,14 +157,14 @@ where
 /// Encrypt chunk 0 (and any subsequent chunks, padding and trailer) in a single pass (§6.1).
 pub(crate) fn encrypt_body(
     params: &EncryptParams<'_>,
-    padded_len: impl FnOnce(u64) -> u64,
+    message_padding: &PaddingPolicy,
     mut body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
     let mut chunk_0 = ChunkBuf::sensitive(Vec::new());
     let Some(carry) = read_chunk_with_lookahead(&mut body, None, &mut chunk_0)? else {
         let minimum = params.header_len + chunk_0.len() as u64;
-        let pad = padding_len(minimum, padded_len(minimum))?;
+        let (pad, _) = checked_padding_len(minimum, message_padding)?;
         let manifest = params.encrypt_chunk_0(true, pad, &mut chunk_0)?;
         params.write_chunk(&mut output, &EncryptedHeader::Manifest(manifest), &chunk_0)?;
         chunk_0.clear();
@@ -181,11 +180,11 @@ pub(crate) fn encrypt_body(
     };
     let (pad, trailer) = if workers == 1 {
         let mut pipe = Pipeline::sync(true, 1, &mut on_ready);
-        drive_encrypt_multi(params, padded_len, body, carry, chunk_0, &mut pipe)?
+        drive_encrypt_multi(params, message_padding, body, carry, chunk_0, &mut pipe)?
     } else {
         rayon::in_place_scope(|scope| {
             let mut pipe = Pipeline::parallel(scope, workers, true, 1, &mut on_ready);
-            drive_encrypt_multi(params, padded_len, body, carry, chunk_0, &mut pipe)
+            drive_encrypt_multi(params, message_padding, body, carry, chunk_0, &mut pipe)
         })?
     };
 
