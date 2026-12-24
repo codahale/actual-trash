@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{FLAT_SIGNATURE_SIZE, Flat, split};
 use crate::{
-    Error, SEGMENT_SIZE,
+    Error, LEAF_SIZE,
     digest::{self, Hash},
 };
 
@@ -69,7 +69,7 @@ pub(super) fn write(
         &mut scratch,
         &mut output,
         0,
-        length.div_ceil(SEGMENT_SIZE as u64),
+        length.div_ceil(LEAF_SIZE as u64),
     )?;
     output.flush()?;
     Ok(())
@@ -77,9 +77,11 @@ pub(super) fn write(
 
 /// Rebuild an indexed signature from a flat signature and the signed file.
 ///
-/// Reads the file once. As with [`crate::SecretKey::sign_indexed`], scratch
-/// storage is overwritten from offset zero. This preserves the signature
-/// without verifying it. Use [`crate::verify`] to check the result.
+/// Reads the file once and flushes `output` on success. As with
+/// [`crate::SecretKey::sign_indexed`], `scratch` is overwritten from offset
+/// zero (any existing bytes past the written records are ignored). This
+/// preserves the signature without verifying it; use [`crate::verify`] to
+/// check the result.
 ///
 /// # Errors
 /// Returns [`Error::Io`] on I/O failure or [`Error::InvalidLength`] for
@@ -95,8 +97,11 @@ pub fn index_signature(
     write(flat, length, &root, scratch, output)
 }
 
-/// Extract just the flat prefix. This does not verify the signature or
-/// inspect the index. Verification never strips an invalid index implicitly.
+/// Extract the [`FLAT_SIGNATURE_SIZE`]-byte flat prefix from a signature.
+///
+/// Reads exactly [`FLAT_SIGNATURE_SIZE`] bytes and leaves any remaining bytes
+/// in `signature` unread. This does not verify the signature or inspect the
+/// index. Verification never strips an invalid index implicitly.
 ///
 /// # Errors
 /// Returns [`Error::InvalidSignature`] for a short prefix or [`Error::Io`]

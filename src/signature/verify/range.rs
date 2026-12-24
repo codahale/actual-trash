@@ -3,12 +3,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::{Index, Opened, next_byte};
 use crate::{
-    Error, PublicKey, SEGMENT_SIZE,
+    Error, LEAF_SIZE, PublicKey,
     digest::{self, Hash},
     signature::index::{NODE_SIZE, left_count, read_field},
 };
 
-const S: u64 = SEGMENT_SIZE as u64;
+const S: u64 = LEAF_SIZE as u64;
 
 impl<R: Read + Seek> Index<'_, R> {
     fn path(&mut self, outboard: u64, mut i: u64, actual: Hash) -> Result<(), Error> {
@@ -64,12 +64,19 @@ fn copy_range<R: Read>(
     })
 }
 
-/// Verify a range of a signed file using an indexed signature, writing just the
-/// requested bytes. Each input starts at its current position and extends to
-/// EOF. An omitted length means through EOF.
+/// Verify a byte range of a signed file using an indexed signature, write only
+/// the requested bytes to `output`, and return the first matching key in
+/// `signers`.
 ///
-/// The returned key authenticates the requested range. Unvisited file bytes
-/// and subtrees are unchecked. A failure may follow a verified prefix.
+/// Each input starts at its current position and extends to EOF. `offset` must
+/// be at most the signed file length; an omitted `length` reads through EOF. A
+/// zero-length range (including at EOF) succeeds after checking the signature,
+/// file length, and index length without reading file data. `output` is flushed
+/// on success.
+///
+/// The returned key authenticates only the requested range and its tree path.
+/// Unvisited file bytes and subtrees are unchecked, and a failure may follow a
+/// verified prefix.
 ///
 /// # Errors
 /// Returns [`Error::InvalidLength`] for an out-of-bounds range, or the
@@ -117,11 +124,31 @@ pub fn verify_range(
     Ok(index.key)
 }
 
-/// Verify an indexed signature and copy authenticated leaves as they arrive.
+/// Verify an indexed signature, copy authenticated 1 MiB leaves to `output` as
+/// they arrive, and return the first matching key in `signers`.
 ///
 /// Flat signatures are rejected; use [`super::verify_reader`] to accept either
-/// encoding with staging. A later failure, including trailing data at EOF, can
-/// follow output of authenticated bytes.
+/// encoding with staging. `output` is flushed on success. A later failure,
+/// including trailing data at EOF, can follow output of authenticated bytes.
+///
+/// # Examples
+///
+/// ```
+/// use actual_trash::{SecretKey, verify_stream};
+/// use std::io::Cursor;
+///
+/// let key = SecretKey::generate()?;
+/// let signers = [key.public_key()];
+/// let file = b"release notes".as_slice();
+/// let mut indexed = Vec::new();
+/// key.sign_indexed(file, Cursor::new(Vec::new()), &mut indexed)?;
+///
+/// let mut verified = Vec::new();
+/// let signer = verify_stream(&signers, file, indexed.as_slice(), &mut verified)?;
+/// assert_eq!(signer, &signers[0]);
+/// assert_eq!(verified, b"release notes");
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
 ///
 /// # Errors
 /// Returns the errors described in [`super::verify_reader`], including

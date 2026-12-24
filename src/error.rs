@@ -1,24 +1,35 @@
+//! Error types for key, signature, and message operations.
 use std::{fmt, io};
 
 /// Errors returned by key, signature, and message operations.
+///
+/// Encrypted message operations ([`crate::decrypt`], [`crate::authenticate`],
+/// and [`crate::decrypt_reader`]) deliberately report all protocol and
+/// authentication rejections as the single opaque [`Self::InvalidMessage`]
+/// variant. Detached signature operations report empty signer lists as
+/// [`Self::InvalidKey`], invalid signatures or indexes as
+/// [`Self::InvalidSignature`], and out-of-bounds ranges as
+/// [`Self::InvalidLength`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// A key is malformed, a stored key could not be unlocked, or no signer was supplied.
+    /// A key is malformed, a stored key could not be unlocked, or no signer
+    /// was supplied to a detached verification function.
     InvalidKey,
     /// The encrypted message failed verification, the supplied keys didn't match,
     /// or an identity or sender list was empty.
     InvalidMessage,
-    /// The recipient list is empty, contains duplicate keys or exceeds the
-    /// limit. The padded count must include every real recipient and stay
-    /// within [`crate::MAX_RECIPIENTS`].
+    /// The recipient list is empty, contains duplicate keys, or real plus
+    /// dummy recipients exceed [`crate::MAX_RECIPIENTS`].
     InvalidRecipients,
     /// The passphrase starts with a byte-order mark, is empty, or exceeds
     /// [`crate::MAX_PASSPHRASE_LEN`] bytes.
     InvalidPassphrase,
     /// A setting is outside the range accepted by [`crate::Argon2Params::new`].
     InvalidArgon2Params,
-    /// The file size, encrypted message size or byte range is out of bounds.
+    /// The file size, encrypted message size, or detached verification range is
+    /// out of bounds. (Out-of-bounds seeks on [`crate::DecryptReader`] return
+    /// [`io::ErrorKind::InvalidInput`] instead.)
     InvalidLength,
     /// A detached signature or index is invalid, or no acceptable signer key matched.
     InvalidSignature,
@@ -36,18 +47,18 @@ impl fmt::Display for Error {
             Self::InvalidMessage => f.write_str("message rejected"),
             Self::InvalidRecipients => write!(
                 f,
-                "supply one or more unique recipient keys. The padded count must include all recipients and cannot exceed {}",
+                "supply one or more unique recipient keys; real plus dummy recipients cannot exceed {}",
                 crate::MAX_RECIPIENTS
             ),
             Self::InvalidKey => f.write_str("missing or invalid key, or incorrect passphrase"),
             Self::InvalidPassphrase => write!(
                 f,
-                "passphrase is empty, exceeds {} bytes or starts with a byte-order mark",
+                "passphrase is empty, exceeds {} bytes, or starts with a byte-order mark",
                 crate::MAX_PASSPHRASE_LEN
             ),
             Self::InvalidArgon2Params => write!(
                 f,
-                "Argon2id requires {} to {} KiB, {} to {} iterations and {} to {} lanes",
+                "Argon2id requires {} to {} KiB, {} to {} iterations, and {} to {} lanes",
                 crate::Argon2Params::MEMORY_KIB.start(),
                 crate::Argon2Params::MEMORY_KIB.end(),
                 crate::Argon2Params::ITERATIONS.start(),

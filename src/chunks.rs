@@ -1,4 +1,4 @@
-//! Flat 16 MiB signed chunks, deterministic padding and multi-chunk trailer (§§5.3–5.4, 6).
+//! Flat 16 MiB signed chunks, deterministic padding, and multi-chunk trailer (§§5.3–5.4, 6).
 mod pipeline;
 mod seek;
 mod stream;
@@ -244,7 +244,7 @@ fn next_buf_len(cap: usize, filled: usize, limit: usize) -> usize {
     }
 }
 
-/// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
+// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
 fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
     if buf.capacity() >= next_len {
         buf.resize(next_len, 0);
@@ -256,8 +256,8 @@ fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
     *buf = next;
 }
 
-/// Read up to `limit` bytes (retaining existing buffer capacity without redundant
-/// zero-fills on reuse). Returns `true` if `limit` bytes were read, `false` on EOF.
+// Read up to `limit` bytes (retaining existing buffer capacity without redundant
+// zero-fills on reuse). Returns `true` if `limit` bytes were read, `false` on EOF.
 fn read_up_to(
     input: &mut impl Read,
     carry: Option<u8>,

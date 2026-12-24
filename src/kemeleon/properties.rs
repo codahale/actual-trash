@@ -36,8 +36,8 @@ fn scalar_decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
 
 // Independent byte-wise big-integer reference for `encode_digits`:
 // evaluates x = sum_{j=0..255} a[j] * q^j and adds m * q^256 with exact
-// overflow retry past 2^3136 (392 bytes), completely independent of SIMD
-// `ENCODE_WEIGHTS` and limb accumulation.
+// overflow retry past 2^3136 (392 bytes), completely independent of
+// `ENCODE_WEIGHTS` and 64-bit limb accumulation.
 fn scalar_encode_digits(
     digits: &[u32; 128],
     byte: &mut impl FnMut() -> Result<u8, Error>,
@@ -115,7 +115,7 @@ fn scalar_encode_digits(
 enum Pattern {
     Sparse,
     LimbCarryRun,
-    SimdLaneEdge,
+    LimbBoundary,
     Raw,
 }
 
@@ -171,7 +171,7 @@ fn short_inputs_cover_kemeleon_patterns() {
     use crate::short_cases::short_cases;
     let cases = short_cases::<4, _>((produce::<Pattern>(), produce::<u8>(), produce::<u8>()));
     use Pattern::*;
-    for p in [Sparse, LimbCarryRun, SimdLaneEdge, Raw] {
+    for p in [Sparse, LimbCarryRun, LimbBoundary, Raw] {
         assert!(cases.iter().any(|&(pat, ..)| pat == p), "missing {p:?}");
     }
 }
@@ -193,7 +193,7 @@ fn ciphertext_decoding_matches_scalar_reference() {
                     check(&buf);
                 }
                 Pattern::LimbCarryRun => {
-                    // Alternating 0xff/0x00/byte runs to trigger multi-limb carries across SIMD lanes.
+                    // Alternating 0xff/0x00/byte runs to trigger multi-limb carries across 64-bit limbs.
                     let fill = if a & 1 == 0 { 0xff } else { *a };
                     let start = (usize::from(*b) * 4) % VECTOR_SIZE;
                     let len = (usize::from(*a) % 64) + 1;
@@ -204,8 +204,8 @@ fn ciphertext_decoding_matches_scalar_reference() {
                     }
                     check(&buf);
                 }
-                Pattern::SimdLaneEdge => {
-                    // Stress the 16-lane SIMD block boundaries (limbs 0, 16, 32, 48, 64, 80, 96).
+                Pattern::LimbBoundary => {
+                    // Stress 32-bit and 64-bit limb boundaries across the 392-byte vector.
                     let lane =
                         [0usize, 15, 16, 31, 32, 48, 64, 80, 95, 96, 97][usize::from(*a) % 11];
                     let word = u32::from_le_bytes([*b, !*b, 0xff, *a]);

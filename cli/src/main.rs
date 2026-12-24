@@ -28,7 +28,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nFor encrypt and decrypt (without --check), -o is required; use -o - for stdout.\nFor verify, -o requires a filename.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nExisting output files are never overwritten.\nFor encrypt and decrypt (without --check), -o is required; use -o - for stdout.\nFor verify, -o requires a filename; keygen, public-key, and sign default to stdout.\nRun actual-trash <COMMAND> --help for examples."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,9 +38,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Create a secret key protected by a passphrase.
+    ///
+    /// On Unix, writing to a file (-o FILE) creates an owner-only (0600) file.
     #[command(after_help = "Example\n  actual-trash keygen -o alice.key")]
     Keygen {
-        /// Total Argon2id memory in KiB (32768 to 524288).
+        /// Total Argon2id memory in KiB (32768 to 524288; default 64 MiB).
         #[arg(long, default_value_t = Argon2Params::default().memory_kib())]
         memory_kib: u32,
         /// Argon2id passes over memory (2 to 8).
@@ -76,12 +78,23 @@ enum Command {
         #[arg(long)]
         to_self: bool,
         /// Trailing padding to append: 'padme', 'none', or a number of bytes.
+        ///
+        /// 'padme' rounds the encrypted message size up with Padmé (under 12%
+        /// overhead). A non-negative integer appends that many additional
+        /// padding bytes, not a target total size.
         #[arg(long, default_value = "padme", value_parser = parse_padding, value_name = "MODE")]
         pad: PaddingPolicy,
         /// Dummy recipients to append: 'padme', 'none', or a number of dummy recipients.
+        ///
+        /// 'padme' rounds the recipient count up with Padmé (counts 1 to 7 are
+        /// unchanged and add no dummy recipients). A non-negative integer
+        /// appends that many additional dummy recipients, not a target total.
         #[arg(long, default_value = "padme", value_parser = parse_padding, value_name = "MODE")]
         pad_recipients: PaddingPolicy,
         /// Write to a new file or use -o - to stream to stdout. Required.
+        ///
+        /// Existing files are never replaced; file outputs are created only on
+        /// success.
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
         /// File to encrypt or - for stdin.
@@ -152,7 +165,7 @@ struct DecryptArgs {
     /// Public key of a sender you trust. Repeat to accept more senders.
     #[arg(short, long, required = true, value_name = "FILE")]
     sender: Vec<PathBuf>,
-    /// Suppress the matching key paths and file size on success.
+    /// Suppress success messages on stderr (matching key paths, and file size with --check).
     #[arg(short, long)]
     quiet: bool,
     /// Verify the whole message without extracting the file.
@@ -160,17 +173,20 @@ struct DecryptArgs {
     /// Report the matching key paths and the original file size on stderr.
     #[arg(long, conflicts_with_all = ["offset", "length"])]
     check: bool,
-    /// Skip this many bytes from the start of the original file (default 0).
+    /// Start decrypting at this byte offset in the original file (default 0).
     #[arg(long, value_name = "BYTES")]
     offset: Option<u64>,
-    /// Extract this many bytes (default through the end of the original file).
+    /// Decrypt this many bytes (default through the end of the original file).
     #[arg(long, value_name = "BYTES")]
     length: Option<u64>,
     #[command(flatten)]
     password: Password,
     /// Write to a new file or use -o - to stream to stdout. Required unless using --check.
     ///
-    /// Each chunk is verified before reaching stdout. A later check can still fail.
+    /// Existing files are never replaced. Writing to a file stages the output
+    /// and creates the file only after full verification succeeds. Streaming to
+    /// stdout (-o -) writes each verified 16 MiB chunk as it arrives; a later
+    /// check can still fail.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
     /// Encrypted file or - for stdin.
@@ -189,16 +205,19 @@ struct VerifyArgs {
     /// Flat or indexed signature file.
     #[arg(short = 'S', long, value_name = "FILE")]
     signature: PathBuf,
-    /// Start verifying at this byte offset (default 0).
+    /// Start verifying at this byte offset in the file (default 0).
     #[arg(long, value_name = "BYTES")]
     offset: Option<u64>,
     /// Verify this many bytes (default through the end of the file).
     #[arg(long, value_name = "BYTES")]
     length: Option<u64>,
-    /// Suppress successful verification messages.
+    /// Suppress success messages on stderr (matching signer key path).
     #[arg(short, long)]
     quiet: bool,
     /// Save a verified copy to a new file. Omit to check without saving. Cannot write to stdout.
+    ///
+    /// Existing files are never replaced; the copy is created only after
+    /// verification succeeds.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
     /// Signed file or - for stdin.
@@ -400,10 +419,12 @@ impl Output {
 
 #[derive(Args)]
 struct Password {
-    /// Read the passphrase from a file for all secret keys. Otherwise prompt for each key.
+    /// Read the passphrase from a file (or - for stdin) instead of prompting.
     ///
-    /// The file may contain up to 4 KiB of raw UTF-8, excluding one optional
-    /// trailing LF or CRLF. Embedded newlines are preserved; no Unicode
+    /// When -i is repeated (in decrypt), the same passphrase is used for every
+    /// secret key. The input must be 1 byte to 4 KiB of raw UTF-8, excluding
+    /// one optional trailing LF or CRLF. Embedded newlines and a lone trailing
+    /// CR are preserved; leading UTF-8 BOMs are rejected, and no Unicode
     /// normalization is performed.
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
@@ -658,7 +679,7 @@ fn open_stdout() -> io::Result<Box<dyn Write>> {
     Ok(Box::new(io::stdout().lock()))
 }
 
-/// Print a message, ignoring failure. The exit status reports the outcome.
+// Print a message, ignoring failure. The exit status reports the outcome.
 fn diagnostic(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }

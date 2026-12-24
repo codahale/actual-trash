@@ -621,7 +621,7 @@ fn signcryption_propagates_io_failures() {
                 assert_io_error(authenticate(keys, public, input));
             }
 
-            // Exercise OrderedPipeline `deferred_err` wire-order precedence on 3-chunk messages:
+            // Exercise `Pipeline` `deferred_err` wire-order precedence on 3-chunk messages:
             // corrupt chunk 1 and simultaneously fail the read inside chunk 2.
             if body.len() > 2 * CHUNK {
                 let mut bad = msg.clone();

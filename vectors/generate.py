@@ -448,12 +448,12 @@ def generate(output):
         return seed, pk, kem
 
     a, b = recipient(1), recipient(2)
-    # Keep only the prefix and real slot. The benchmark regenerates the filler.
+    # Keep only the prefix and real entry. The benchmark regenerates the dummy entries.
     discovery = bytearray()
     for i in (0, 511, 1023):
-        slots = [None] * 1024
-        slots[i] = a
-        _, _, frame = encrypt(f"slot-{i}", b"", public, private, slots, 0)
+        entries = [None] * 1024
+        entries[i] = a
+        _, _, frame = encrypt(f"slot-{i}", b"", public, private, entries, 0)
         start = PREFIX + i * ENTRY_SIZE
         discovery.extend(frame[:PREFIX] + frame[start:start + ENTRY_SIZE])
     if output:
@@ -462,9 +462,9 @@ def generate(output):
         raise SystemExit("discovery.bin differs from the reference")
 
     reject = dict(flat=wrong_flat)
-    # Fixed assignments exercise filler before, between and after real slots,
-    # Padmé padding, multi-segment padding, and single-chunk vs multi-chunk boundaries.
-    for n, slots, pad in [
+    # Fixed assignments exercise dummy entries before, between, and after real entries,
+    # Padmé padding, multi-segment padding, and single-chunk vs. multi-chunk boundaries.
+    for n, entries, pad in [
         (0, [a], 0),
         (0, [a], 214),
         (1, [a], 0),
@@ -476,7 +476,7 @@ def generate(output):
         (2 * C_SIZE + 1, [b, None, None, a], 0),
     ]:
         name = "0-padded" if n == 0 and pad else str(n)
-        fields, body_bytes, message = encrypt(name, contents(n), public, private, slots, pad)
+        fields, body_bytes, message = encrypt(name, contents(n), public, private, entries, pad)
         save(f"encrypt-{name}.txt", fields)
         if name == "0":
             # Correct messages, exchanged signature contexts, valid GCM tags.

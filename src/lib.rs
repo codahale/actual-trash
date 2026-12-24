@@ -1,8 +1,25 @@
-//! Sign, encrypt and verify files with Actual Trash.
+//! Sign, encrypt, and verify files with Actual Trash.
 //!
-//! This is an experimental post-quantum protocol. Neither the protocol nor
-//! this implementation has been independently reviewed. Use disposable
-//! keys and test data.
+//! This is an experimental post-quantum protocol combining ML-KEM-1024
+//! (with Kemeleon ciphertext encoding), ML-DSA-87, AES-256-GCM, AES-256-CTR,
+//! SHA-512, HKDF-SHA-512, and Argon2id. Neither the protocol nor this
+//! implementation has been independently reviewed or audited. Use disposable
+//! keys and test data. See `DESIGN.md` in the repository root for the wire
+//! format, threat model, and security arguments.
+//!
+//! # Operations at a glance
+//!
+//! | Goal | API |
+//! |---|---|
+//! | Generate, store, and reload keys | [`SecretKey`], [`PublicKey`], [`Passphrase`], [`Argon2Params`] |
+//! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
+//! | Verify and decrypt a whole message | [`decrypt`] |
+//! | Verify an encrypted message without decrypting | [`authenticate`] |
+//! | Seek and read part of an encrypted message | [`decrypt_reader`], [`DecryptReader`] |
+//! | Create a flat or indexed detached signature | [`SecretKey::sign`], [`SecretKey::sign_indexed`] |
+//! | Verify a detached signature (whole file or staged) | [`verify`], [`verify_reader`] |
+//! | Stream or range-verify an indexed signature | [`verify_stream`], [`verify_range`] |
+//! | Add or strip a detached signature index | [`index_signature`], [`strip_index`] |
 //!
 //! # Encrypt and decrypt
 //!
@@ -48,8 +65,6 @@
 //! Use [`authenticate`] to check the entire message without decrypting the
 //! file contents, or [`decrypt_reader`] to read part of a seekable file in
 //! `O(1)` seeks. Both require the same keys as [`decrypt`].
-//!
-//! [`DecryptReader`] caches one verified chunk of up to 16 MiB.
 //!
 //! # Sign and verify a file
 //!
@@ -112,6 +127,30 @@
 //! assert_eq!(restored.public_key(), PublicKey::decode(public.as_bytes())?);
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
+//!
+//! # Security notes
+//!
+//! - **Key ownership and compromise.** Confirm a peer's entire [`PublicKey`]
+//!   out of band. A single 64-byte seed determines both private keys; there is
+//!   no forward secrecy, key revocation, or replay protection.
+//! - **Small recipient counts under Padmé.** [`Padding::default`] uses
+//!   [`PaddingPolicy::Padme`], which leaves counts below 8 unchanged and adds
+//!   no dummy recipients for 1–7 real recipients unless you specify
+//!   [`PaddingPolicy::Extra`] or [`PaddingPolicy::Custom`].
+//! - **Detached signature disclosure.** Detached signatures begin with the
+//!   signer's public-key hash, and indexed signatures also publish the exact
+//!   file length and Merkle tree hashes (allowing offline guesses against
+//!   individual 1 MiB leaves).
+//!
+//! # Performance and memory
+//!
+//! Multi-chunk [`encrypt`], [`decrypt`], and [`authenticate`] run a bounded
+//! Rayon pipeline with up to four workers and at most five 16 MiB chunk
+//! buffers (80 MiB total), growing incrementally from 64 KiB on smaller
+//! inputs. [`DecryptReader`] caches one verified chunk of up to 16 MiB.
+//! Whole-file detached signing and verification buffer up to 8 MiB of 1 MiB
+//! leaves across Rayon workers; [`verify_stream`] and [`verify_range`] buffer
+//! one 1 MiB leaf at a time.
 #![forbid(unsafe_code)]
 
 mod chunks;
@@ -155,7 +194,7 @@ pub const MAX_PASSPHRASE_LEN: usize = 4096;
 pub const CHUNK_SIZE: usize = 1 << 24;
 
 /// Size of a detached signature Merkle tree leaf in bytes (1 MiB).
-const SEGMENT_SIZE: usize = 1 << 20;
+const LEAF_SIZE: usize = 1 << 20;
 
 #[cfg(test)]
 #[path = "../tests/support/short_cases.rs"]

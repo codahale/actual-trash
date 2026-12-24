@@ -1,4 +1,4 @@
-//! Message header, manifest and ordered recipient search (§§5.2, 5.4, 6).
+//! Message header, manifest, and ordered recipient search (§§5.2, 5.4, 6).
 use std::{
     collections::HashMap,
     io::{Read, Write},

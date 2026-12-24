@@ -11,7 +11,7 @@ pub(super) fn worker_budget() -> usize {
     rayon::current_num_threads().clamp(1, MAX_WORKERS)
 }
 
-/// Receive without deadlocking when the caller itself runs on a Rayon worker thread.
+// Receive without deadlocking when the caller itself runs on a Rayon worker thread.
 fn recv_item<T>(rx: &mpsc::Receiver<T>) -> T {
     if rayon::current_thread_index().is_none() {
         return rx.recv().expect("chunk worker exited");

@@ -15,7 +15,8 @@ pub use verify::{verify_range, verify_reader, verify_stream};
 
 pub(crate) const ML_DSA_SIGNATURE_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 
-/// The length of a flat detached signature in bytes (`pkh(pk) ‖ salt ‖ σ`).
+/// Length of a flat detached signature in bytes: a 64-byte public-key hash,
+/// 32-byte public salt, and 4,627-byte ML-DSA-87 signature (4,723 bytes total).
 pub const FLAT_SIGNATURE_SIZE: usize = 64 + 32 + ML_DSA_SIGNATURE_SIZE;
 
 const LABEL: &[u8] = b"actual-trash-v1 sig:detached";
@@ -78,9 +79,25 @@ impl SecretKey {
     ///
     /// Supply dedicated, seekable scratch storage (for example, a temporary
     /// file) opened for reading and writing. This overwrites it from offset
-    /// zero with pairs of child hashes, 128 bytes per internal node.
-    /// Both the input and output may be pipes. The index discloses the
-    /// file length and permits checking guesses about individual leaves.
+    /// zero with pairs of child hashes, 128 bytes per internal node; any bytes
+    /// already present in `scratch` past the newly written records are ignored.
+    /// Both `file` and `output` may be pipes, and `output` is flushed on
+    /// success. The index discloses the file length and permits checking
+    /// guesses about individual 1 MiB leaves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use actual_trash::{SecretKey, verify};
+    /// use std::io::Cursor;
+    ///
+    /// let key = SecretKey::generate()?;
+    /// let file = b"release notes".as_slice();
+    /// let mut indexed = Vec::new();
+    /// key.sign_indexed(file, Cursor::new(Vec::new()), &mut indexed)?;
+    /// verify(&[key.public_key()], file, &indexed)?;
+    /// # Ok::<(), actual_trash::Error>(())
+    /// ```
     ///
     /// # Errors
     /// As for [`Self::sign`]. Scratch and output failures return [`Error::Io`].

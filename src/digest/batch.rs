@@ -1,6 +1,7 @@
+//! Staged leaf-batching reader for parallel detached signature hashing.
 use std::io::{self, Read};
 
-use crate::{Error, SEGMENT_SIZE, io_util::next_byte};
+use crate::{Error, LEAF_SIZE, io_util::next_byte};
 
 pub(super) fn fill_batch(
     input: &mut impl Read,
@@ -9,8 +10,8 @@ pub(super) fn fill_batch(
 ) -> io::Result<()> {
     // Fill two leaves before reserving a whole batch. Further growth steps
     // would repeatedly copy the first batch on large inputs.
-    if capacity > 2 * SEGMENT_SIZE && buffer.capacity() < capacity {
-        let remaining = 2 * SEGMENT_SIZE - buffer.len();
+    if capacity > 2 * LEAF_SIZE && buffer.capacity() < capacity {
+        let remaining = 2 * LEAF_SIZE - buffer.len();
         buffer.reserve_exact(remaining);
         if input.take(remaining as u64).read_to_end(buffer)? < remaining {
             return Ok(());
@@ -45,9 +46,9 @@ pub(crate) fn batches(
     // Querying the worker count starts Rayon. First check for a second leaf.
     let probe = input
         .by_ref()
-        .take((SEGMENT_SIZE + 1) as u64)
+        .take((LEAF_SIZE + 1) as u64)
         .read_to_end(&mut buffer);
-    if buffer.len() < SEGMENT_SIZE || (buffer.len() == SEGMENT_SIZE && probe.is_ok()) {
+    if buffer.len() < LEAF_SIZE || (buffer.len() == LEAF_SIZE && probe.is_ok()) {
         probe?;
         if !buffer.is_empty() {
             submit(&buffer)?;
@@ -59,9 +60,9 @@ pub(crate) fn batches(
     let capacity = capacity();
     // With one worker the probe crossed a batch boundary. Deliver the complete
     // batch before reporting a read error or consuming the extra byte.
-    if capacity == SEGMENT_SIZE {
-        submit(&buffer[..SEGMENT_SIZE])?;
-        buffer.drain(..SEGMENT_SIZE);
+    if capacity == LEAF_SIZE {
+        submit(&buffer[..LEAF_SIZE])?;
+        buffer.drain(..LEAF_SIZE);
     }
     probe?;
     loop {

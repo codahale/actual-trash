@@ -1,3 +1,4 @@
+//! Local development task runner for Actual Trash (`cargo xtask`).
 #![forbid(unsafe_code)]
 
 use std::{
@@ -22,7 +23,7 @@ enum Task {
         /// Use the release profile.
         #[arg(long)]
         release: bool,
-        /// Override BOLERO_RANDOM_ITERATIONS.
+        /// Override BOLERO_RANDOM_ITERATIONS (default 64 per property).
         #[arg(long)]
         iterations: Option<usize>,
         /// Replay a specific BOLERO_RANDOM_SEED.

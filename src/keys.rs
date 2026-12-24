@@ -176,14 +176,28 @@ impl PublicKey {
 
 /// Settings that control the cost of trying a passphrase on a stored key.
 ///
-/// [`SecretKey::encrypt`] uses 64 MiB of memory, three passes and four lanes.
-/// Pass custom settings to [`SecretKey::encrypt_with_params`] when saving
-/// the key. [`SecretKey::decrypt`] reads them back automatically.
+/// [`SecretKey::encrypt`] uses the default of 65,536 KiB (64 MiB) of memory,
+/// 3 passes, and 4 lanes. Pass custom settings to
+/// [`SecretKey::encrypt_with_params`] when saving the key.
+/// [`SecretKey::decrypt`] reads them back automatically.
+///
+/// # Examples
+///
+/// ```
+/// use actual_trash::{Argon2Params, Passphrase, SecretKey};
+///
+/// let params = Argon2Params::new(32_768, 2, 1)?;
+/// let key = SecretKey::generate()?;
+/// let passphrase = Passphrase::new("example only")?;
+/// let stored = key.encrypt_with_params(&passphrase, params)?;
+/// assert_eq!(SecretKey::encrypted_params(stored.as_bytes())?, params);
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Argon2Params(argon2::Params);
 
 impl Argon2Params {
-    /// Accepted total memory cost range in KiB (`32_768..=524_288`).
+    /// Accepted total memory cost range in KiB (`32_768..=524_288`, or 32–512 MiB).
     pub const MEMORY_KIB: RangeInclusive<u32> = 32_768..=524_288;
     /// Accepted pass count range (`2..=8`).
     pub const ITERATIONS: RangeInclusive<u32> = 2..=8;
@@ -191,7 +205,7 @@ impl Argon2Params {
     pub const LANES: RangeInclusive<u32> = 1..=16;
 
     /// Choose the total memory in KiB, the number of passes over that
-    /// memory and the number of Argon2id lanes.
+    /// memory, and the number of Argon2id lanes.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgon2Params`] if `memory_kib` is outside
@@ -255,9 +269,12 @@ impl Default for Argon2Params {
 
 /// A secret key for signing files and decrypting messages sent to you.
 ///
-/// Create one with [`Self::generate`] and share its [`public key`](Self::public_key).
-/// Use [`Self::encrypt`] to protect it with a passphrase for storage.
-/// A single 64-byte seed determines both the signing and decryption keys.
+/// Create one with [`Self::generate`] and share its [`public key`](Self::public_key)
+/// (also accessible via [`AsRef<PublicKey>`]). Use [`Self::encrypt`] to protect
+/// it with a passphrase for storage. A single 64-byte seed determines both the
+/// signing and decryption keys.
+///
+/// The seed is zeroized on drop, and [`Debug`](fmt::Debug) output is redacted.
 pub struct SecretKey(Box<SecretKeyInner>);
 
 struct SecretKeyInner {
@@ -388,11 +405,11 @@ impl SecretKey {
     /// Validate a stored secret key's framing and return its Argon2id settings
     /// without unlocking it.
     ///
-    /// Checks canonical base64 encoding, length, format version and parameter
-    /// bounds. This does not verify the passphrase, key commitment or seed.
+    /// Checks canonical base64 encoding, length, format version, and parameter
+    /// bounds. This does not verify the passphrase, key commitment, or seed.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidKey`] if the encoding, version or Argon2id
+    /// Returns [`Error::InvalidKey`] if the encoding, version, or Argon2id
     /// parameters are invalid.
     pub fn encrypted_params(encoded: &[u8]) -> Result<Argon2Params, Error> {
         let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
@@ -405,8 +422,11 @@ impl SecretKey {
     /// optionally followed by a single `\n`. This function checks the version
     /// byte and stored settings before running Argon2id, compares the key
     /// commitment in constant time, and verifies the encrypted seed before
-    /// deriving either private key. Even an invalid key file can request up
-    /// to 512 MiB of memory and 8 passes.
+    /// deriving either private key.
+    ///
+    /// Even an invalid key file can request up to 512 MiB of memory and 8
+    /// passes. Call [`Self::encrypted_params`] first if you want to enforce
+    /// stricter cost limits before running Argon2id.
     ///
     /// # Errors
     /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
@@ -430,6 +450,9 @@ impl SecretKey {
 }
 
 /// A passphrase for protecting and unlocking a stored [`SecretKey`].
+///
+/// The passphrase buffer is zeroized on drop, [`PartialEq`] compares bytes in
+/// constant time, and [`Debug`](fmt::Debug) output is redacted.
 pub struct Passphrase(Zeroizing<String>);
 
 impl PartialEq for Passphrase {
@@ -448,7 +471,7 @@ impl fmt::Debug for Passphrase {
 
 impl Passphrase {
     /// Validate a passphrase using its raw UTF-8 bytes without Unicode
-    /// normalization, trimming or case folding.
+    /// normalization, trimming, or case folding.
     ///
     /// Because no normalization is performed, canonically equivalent forms
     /// such as NFC `"café"` and NFD `"cafe\u{301}"` derive different keys.

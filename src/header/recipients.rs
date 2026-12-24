@@ -1,4 +1,4 @@
-//! Recipient placement, wrapping and ordered discovery (§§5.2, 6.2).
+//! Recipient placement, wrapping, and ordered discovery (§§5.2, 6.2).
 use std::collections::HashMap;
 
 use subtle::ConstantTimeEq;

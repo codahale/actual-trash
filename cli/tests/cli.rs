@@ -1758,10 +1758,10 @@ fn encrypt_recipient_padding_options_and_validation() {
     let tmp = keypair_dir();
     let dir = tmp.path();
     let body = b"Hello, Bob.";
-    let header_len = |slots: usize| (PREFIX + slots * RECIPIENT_ENTRY_SIZE) as u64;
+    let header_len = |entries: usize| (PREFIX + entries * RECIPIENT_ENTRY_SIZE) as u64;
 
     // Explicit dummy count and `none` with one recipient.
-    for (flags, slots) in [
+    for (flags, entries) in [
         (&["--pad-recipients", "none", "--pad", "none"][..], 1usize),
         (&["--pad-recipients", "0", "--pad", "none"], 1),
         (&["--pad-recipients", "3", "--pad", "none"], 4),
@@ -1770,7 +1770,7 @@ fn encrypt_recipient_padding_options_and_validation() {
         let message = run(dir, &args, body, true).stdout;
         assert_eq!(
             message.len() as u64,
-            header_len(slots) + body.len() as u64,
+            header_len(entries) + body.len() as u64,
             "{flags:?}"
         );
         let dec = run(
@@ -1782,7 +1782,7 @@ fn encrypt_recipient_padding_options_and_validation() {
         assert_eq!(dec.stdout, body);
     }
 
-    // With 9 distinct recipients, Padmé (the default) rounds to 10 slots (1 dummy).
+    // With 9 distinct recipients, Padmé (the default) rounds to 10 entries (1 dummy).
     let mut nine_args: Vec<String> = vec![
         "encrypt".into(),
         "-i".into(),

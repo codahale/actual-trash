@@ -364,8 +364,8 @@ fn check_signed_range(
                         .collect();
                     let node = on_path[usize::from(node_choice) % on_path.len()];
                     let r = node_leaf_range(leaves, node);
-                    // Wait: every leaf in `r` traverses `node` EXCEPT note that a node verifies its two
-                    // children; corrupting a byte in `node` fails the FIRST requested leaf that visits `node`!
+                    // Every leaf in `r` traverses `node`, so corrupting a byte in `node` fails
+                    // on the first requested leaf in `r`.
                     let first_affected = r.start.max(start_leaf);
                     stop = (first_affected * SEGMENT).max(start as usize);
                     sig_flip = Some(OUTBOARD + node * NODE + usize::from(node_choice) % NODE);

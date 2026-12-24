@@ -1,4 +1,4 @@
-//! Streaming single-chunk and multi-chunk encryption, authentication and decryption (§6.1–6.2).
+//! Streaming single-chunk and multi-chunk encryption, authentication, and decryption (§§6.1–6.2).
 use std::io::{Read, Write};
 
 use zeroize::Zeroizing;
@@ -154,7 +154,7 @@ where
     Ok((pad, trailer_task.join()?))
 }
 
-/// Encrypt chunk 0 (and any subsequent chunks, padding and trailer) in a single pass (§6.1).
+/// Encrypt chunk 0 (and any subsequent chunks, padding, and trailer) in a single pass (§6.1).
 pub(crate) fn encrypt_body(
     params: &EncryptParams<'_>,
     message_padding: &PaddingPolicy,
@@ -343,7 +343,7 @@ where
     Ok((l_seen, n_seen, final_pad.unwrap()))
 }
 
-/// Verify chunks, padding, trailer (when multi-chunk) and exact frame EOF (§6.2).
+/// Verify chunks, padding, trailer (when multi-chunk), and exact frame EOF (§6.2).
 /// When `output` is `Some`, decrypts and writes each verified chunk; when `None`,
 /// skips AES-CTR payload decryption (§6.2.1).
 pub(crate) fn verify_body<R: Read>(

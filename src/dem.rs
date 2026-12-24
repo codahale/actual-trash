@@ -1,4 +1,4 @@
-//! Subkey derivation and AES-256-CTR transforms for chunks, padding and trailer (§5.3).
+//! Subkey derivation and AES-256-CTR transforms for chunks, padding, and trailer (§5.3).
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 

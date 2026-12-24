@@ -1,4 +1,4 @@
-//! cargo bench --bench protocol
+//! Protocol benchmarks (run with `cargo xtask bench` or `cargo bench --locked --bench protocol`).
 #![forbid(unsafe_code)]
 
 use std::{

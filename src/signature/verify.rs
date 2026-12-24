@@ -10,7 +10,7 @@ use super::{
     split, strip_index, transcript,
 };
 use crate::{
-    Error, PublicKey, SEGMENT_SIZE,
+    Error, LEAF_SIZE, PublicKey,
     digest::{self, Hash, Salt, Tree, batch},
     io_util::next_byte,
 };
@@ -54,7 +54,7 @@ impl<'a, R: Read> Opened<'a, R> {
             .map_err(|_| Error::InvalidSignature)?;
         let mut pending = Vec::new();
         if length != 0 {
-            pending.push((length.div_ceil(SEGMENT_SIZE as u64), root));
+            pending.push((length.div_ceil(LEAF_SIZE as u64), root));
         } else if root != digest::empty(salt) {
             return Err(Error::InvalidSignature);
         }
@@ -103,17 +103,37 @@ impl<R: Read> Index<'_, R> {
     }
 }
 
-/// Verify a flat or indexed signature from a reader and copy the checked file
-/// bytes to `staging` in one pass.
+/// Verify a flat or indexed signature from a reader, copy the checked file
+/// bytes to `staging` in one pass, and return the first matching key in
+/// `signers`.
 ///
-/// Keep `staging` private until this function succeeds and discard it on error.
-/// Pass [`io::sink`] to check without saving a copy. An invalid index is never
-/// retried as a flat signature.
+/// For flat signatures, bytes are written to `staging` before the signature can
+/// be checked at EOF; for indexed signatures, a later leaf or trailing byte can
+/// still fail verification. Keep `staging` private until this function succeeds
+/// (it flushes `staging` on success) and discard it on error. Pass [`io::sink`]
+/// to check without saving a copy. An invalid index is never retried as a flat
+/// signature.
+///
+/// # Examples
+///
+/// ```
+/// use actual_trash::{SecretKey, verify_reader};
+///
+/// let key = SecretKey::generate()?;
+/// let signers = [key.public_key()];
+/// let file = b"release notes".as_slice();
+/// let signature = key.sign(file)?;
+/// let mut verified = Vec::new();
+/// let signer = verify_reader(&signers, file, signature.as_slice(), &mut verified)?;
+/// assert_eq!(signer, &signers[0]);
+/// assert_eq!(verified, b"release notes");
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
 ///
 /// # Errors
 /// Returns [`Error::InvalidKey`] for an empty signer list,
 /// [`Error::InvalidSignature`] if the signature or index is invalid or no key
-/// matches, [`Error::Io`] on a read, write or flush failure, or
+/// matches, [`Error::Io`] on a read, write, or flush failure, or
 /// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn verify_reader(
     signers: &[PublicKey],

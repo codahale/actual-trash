@@ -81,12 +81,24 @@ pub enum PaddingPolicy {
     None,
     /// Add enough dummy recipients or trailing padding bytes to reach the
     /// Padmé size for the input (under 12% overhead).
+    ///
+    /// Because Padmé leaves values below 8 unchanged, applying this policy to
+    /// 1–7 real recipients adds zero dummy recipients. Use [`Self::Extra`] or
+    /// [`Self::Custom`] if you want dummy recipients for small groups.
     #[default]
     Padme,
     /// Add an exact number of dummy recipients or trailing padding bytes.
     Extra(u64),
     /// Compute the number of extra dummy recipients or trailing padding bytes
     /// from the actual count or unpadded message length.
+    ///
+    /// When passed to [`crate::encrypt`], the callback receives the real
+    /// recipient count (`1..=MAX_RECIPIENTS`) for [`Padding::recipients`], or
+    /// the unpadded message size in bytes (including header, chunk headers, and
+    /// any trailer) for [`Padding::message`]. Returning a value whose sum with
+    /// the input overflows or exceeds [`crate::MAX_RECIPIENTS`] or
+    /// [`crate::MAX_MESSAGE_LEN`] fails encryption with
+    /// [`Error::InvalidRecipients`] or [`Error::InvalidLength`].
     Custom(Arc<dyn Fn(u64) -> u64 + Send + Sync>),
 }
 
@@ -129,7 +141,25 @@ impl PaddingPolicy {
 
 /// Recipient and message-length padding policies for [`crate::encrypt`].
 ///
-/// Defaults to [`PaddingPolicy::Padme`] for both fields.
+/// Defaults to [`PaddingPolicy::Padme`] for both fields (also available as a
+/// `const fn` via [`Self::padme`]). Note that [`PaddingPolicy::Padme`] adds no
+/// dummy recipients when there are fewer than 8 real recipients.
+///
+/// # Examples
+///
+/// Add dummy recipients for a small group while keeping default Padmé message
+/// padding:
+///
+/// ```
+/// use actual_trash::{Padding, PaddingPolicy};
+///
+/// let padding = Padding {
+///     recipients: PaddingPolicy::Extra(3),
+///     ..Padding::default()
+/// };
+/// assert_eq!(padding.recipients.extra(1), 3);
+/// assert_eq!(padding.message.extra(6954), 214);
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Padding {
     /// Policy for adding dummy recipients to the header.

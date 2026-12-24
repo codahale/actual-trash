@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 
-use crate::{Error, SEGMENT_SIZE};
+use crate::{Error, LEAF_SIZE};
 
 pub(crate) mod batch;
 
@@ -16,7 +16,7 @@ const NODE_LABEL: &[u8] = b"actual-trash-v1 hash:detached:node";
 const EMPTY_LABEL: &[u8] = b"actual-trash-v1 hash:detached:empty";
 
 pub(crate) fn batch_size() -> usize {
-    rayon::current_num_threads().min(8) * SEGMENT_SIZE
+    rayon::current_num_threads().min(8) * LEAF_SIZE
 }
 
 pub(crate) fn leaf(salt: &Salt, i: u64, bytes: &[u8]) -> Hash {
@@ -53,7 +53,7 @@ pub(crate) struct Tree {
 }
 
 pub(crate) fn leaves(salt: &Salt, first: u64, bytes: &[u8], hashes: &mut Vec<Hash>) {
-    if bytes.len() <= SEGMENT_SIZE {
+    if bytes.len() <= LEAF_SIZE {
         hashes.clear();
         if !bytes.is_empty() {
             hashes.push(leaf(salt, first, bytes));
@@ -61,7 +61,7 @@ pub(crate) fn leaves(salt: &Salt, first: u64, bytes: &[u8], hashes: &mut Vec<Has
         return;
     }
     bytes
-        .par_chunks(SEGMENT_SIZE)
+        .par_chunks(LEAF_SIZE)
         .enumerate()
         .map(|(j, leaf_bytes)| leaf(salt, first + j as u64, leaf_bytes))
         .collect_into_vec(hashes);
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn single_leaf_inputs_skip_the_worker_query() {
-        for n in [0, 1024, SEGMENT_SIZE] {
+        for n in [0, 1024, LEAF_SIZE] {
             let mut calls = 0;
             let length = batch::batches(
                 || panic!("unexpected worker query"),
@@ -147,9 +147,9 @@ mod tests {
 
     #[test]
     fn staged_batch_reservation() {
-        let capacity = 8 * SEGMENT_SIZE;
-        let probe = SEGMENT_SIZE + 1;
-        let two = 2 * SEGMENT_SIZE;
+        let capacity = 8 * LEAF_SIZE;
+        let probe = LEAF_SIZE + 1;
+        let two = 2 * LEAF_SIZE;
         for (n, expected) in [
             (probe, two),
             (two, two),
@@ -170,7 +170,7 @@ mod tests {
             let file = vector.file();
             let salt = vector.bytes("salt");
             let mut tree = Tree::default();
-            for (i, leaf_bytes) in file.chunks(SEGMENT_SIZE).enumerate() {
+            for (i, leaf_bytes) in file.chunks(LEAF_SIZE).enumerate() {
                 assert_eq!(
                     leaf(&salt, i as u64, leaf_bytes),
                     vector.bytes(&format!("leaf_{i}"))
