@@ -1,12 +1,15 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, Identity, Padding, PaddingPolicy, Passphrase, PublicKeySet, Recipient, SecretKey,
-    authenticate, decrypt, decrypt_reader, encrypt, verify,
+    Error, Identity, Padding, PaddingPolicy, Passphrase, PublicKeySet, SecretKey, authenticate,
+    decrypt, decrypt_reader, encrypt, verify,
 };
 // cargo bolero instruments all integration binaries, even those without properties.
 use bolero as _;
 
+#[path = "support/keys.rs"]
+mod keys;
+use keys::{EXP, NOW, first_recipient, seeded_key};
 #[path = "support/layout.rs"]
 pub mod layout;
 use layout::{
@@ -16,20 +19,6 @@ use layout::{
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
-
-const NOW: u64 = 1_750_000_000;
-const EXP: u64 = NOW + 365 * 86_400;
-
-fn seeded_key(id: u8) -> SecretKey {
-    let mut key = SecretKey::from_slh_seed(&[id; 96]);
-    key.add_kem_seed(&[id.wrapping_add(1); 64], NOW, EXP)
-        .unwrap();
-    key
-}
-
-fn first_recipient(key: &SecretKey) -> Recipient {
-    key.active_recipients(NOW).unwrap().pop().unwrap()
-}
 
 #[test]
 fn generated_key_round_trip() {

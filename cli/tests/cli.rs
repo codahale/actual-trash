@@ -8,6 +8,9 @@ use std::{
     thread,
 };
 
+#[allow(dead_code)]
+#[path = "../../tests/support/layout.rs"]
+mod layout;
 #[path = "cli/properties.rs"]
 mod properties;
 
@@ -345,12 +348,7 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
     assert!(!dir.join("rejected").exists());
 }
 
-const PREFIX: usize = 30_143;
-const RECIPIENT_ENTRY_SIZE: usize = 2_104;
-const HEADER_1: usize = PREFIX + RECIPIENT_ENTRY_SIZE;
-const SUBTREE_CERT_SIZE: usize = 2_384;
-const CHUNK_HEADER_SIZE: usize = 2_397;
-const TRAILER_SIZE: usize = 2_176;
+const HEADER_1: usize = layout::header_len(1);
 
 #[test]
 fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
@@ -361,7 +359,7 @@ fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     encrypt(dir, &body);
     let mut message = fs::read(dir.join("message")).unwrap();
     // Corrupt the last byte of chunk 1 ciphertext.
-    let chunk1_end = HEADER_1 + chunk + 3 * SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + 17 - 1;
+    let chunk1_end = layout::body_end(1, body.len()) - 1;
     message[chunk1_end] ^= 1;
     fs::write(dir.join("message"), &message).unwrap();
     let files = fs::read_dir(dir).unwrap().count();
@@ -1190,7 +1188,7 @@ fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
         // The first three bytes pass before the next chunk/leaf fails.
         let mut bytes = fs::read(dir.join(path)).unwrap();
         let corrupt = if path == "message" {
-            HEADER_1 + chunk + 3 * SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + 7 - 1
+            layout::body_end(1, body.len()) - 1
         } else {
             bytes.len() - 1
         };
@@ -1226,12 +1224,7 @@ fn streaming_encryption_and_plaintext_output_across_multiple_chunks() {
         true,
     );
     let message = enc.stdout;
-    let unpadded = (HEADER_1
-        + actual_trash::CHUNK_SIZE
-        + 3 * SUBTREE_CERT_SIZE
-        + CHUNK_HEADER_SIZE
-        + 17
-        + TRAILER_SIZE) as u64;
+    let unpadded = layout::message_len(1, body.len()) as u64;
     assert_eq!(
         message.len() as u64,
         unpadded + actual_trash::PaddingPolicy::Padme.extra(unpadded)
@@ -1786,7 +1779,7 @@ fn encrypt_recipient_padding_options_and_validation() {
     let tmp = keypair_dir();
     let dir = tmp.path();
     let body = b"Hello, Bob.";
-    let header_len = |entries: usize| (PREFIX + entries * RECIPIENT_ENTRY_SIZE) as u64;
+    let header_len = |entries: usize| layout::header_len(entries) as u64;
 
     // Explicit dummy count and `none` with one recipient.
     for (flags, entries) in [

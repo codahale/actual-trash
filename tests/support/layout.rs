@@ -10,7 +10,7 @@ pub const SUBTREE_CERT: usize = 2_384;
 pub const CHUNK_HEADER: usize = 2_397;
 pub const TRAILER: usize = 2_176;
 
-pub fn header_len(entries: usize) -> usize {
+pub const fn header_len(entries: usize) -> usize {
     PREFIX + entries * ENTRY
 }
 

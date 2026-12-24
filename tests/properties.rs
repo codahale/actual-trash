@@ -19,6 +19,9 @@ use fail_read_after::FailReadAfter;
 #[path = "support/fault.rs"]
 mod fault;
 use fault::{Fail, Fault};
+#[path = "support/keys.rs"]
+mod keys;
+use keys::{first_recipient, seeded_key};
 #[path = "support/layout.rs"]
 mod layout;
 use layout::*;
@@ -28,16 +31,6 @@ use scheduled::Scheduled;
 #[path = "support/short_cases.rs"]
 mod short_cases;
 use short_cases::short_cases;
-
-const NOW: u64 = 1_750_000_000;
-const EXP: u64 = NOW + 365 * 86_400;
-
-fn seeded_key(id: u8) -> SecretKey {
-    let mut key = SecretKey::from_slh_seed(&[id; 96]);
-    key.add_kem_seed(&[id.wrapping_add(1); 64], NOW, EXP)
-        .unwrap();
-    key
-}
 
 fn lengths() -> impl ValueGenerator<Output = usize> {
     let boundary = (one_value_of([1u8, 1, 2, 4, 8]), 0u8..=2).map_gen(|(n, delta)| {
@@ -151,9 +144,7 @@ fn key_ring() -> &'static KeyRing {
     static RING: LazyLock<KeyRing> = LazyLock::new(|| {
         let secret = std::array::from_fn(|i| seeded_key(i as u8));
         let identities = secret.each_ref().map(SecretKey::identity);
-        let recipients = secret
-            .each_ref()
-            .map(|k| k.active_recipients(NOW).unwrap().pop().unwrap());
+        let recipients = secret.each_ref().map(first_recipient);
         let pub_sets = secret.each_ref().map(|k| k.public_key_set().unwrap());
         KeyRing {
             secret,

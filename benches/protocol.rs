@@ -22,22 +22,21 @@ use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
 #[allow(unused_imports)]
 #[path = "../src/kemeleon.rs"]
 mod kemeleon;
+#[path = "../tests/support/keys.rs"]
+mod keys;
+#[allow(dead_code)]
+#[path = "../tests/support/layout.rs"]
+mod layout;
 
 const MIB: u64 = 1 << 20;
 const CHUNK: u64 = CHUNK_SIZE as u64;
 const SLH_SEED: [u8; 96] = [42; 96];
 const KEM_SEED: [u8; 64] = [43; 64];
-const NOW: u64 = 1_750_000_000;
-const EXP: u64 = NOW + 365 * 86_400;
 const RANGE: usize = 4096;
 const LARGE: u64 = 64 * MIB;
 const DISCOVERY_ENTRIES: usize = 1024;
 
-fn seeded_key(slh_seed: &[u8; 96], kem_seed: &[u8; 64]) -> SecretKey {
-    let mut key = SecretKey::from_slh_seed(slh_seed);
-    key.add_kem_seed(kem_seed, NOW, EXP).unwrap();
-    key
-}
+use keys::{EXP, NOW, seeded_key_with_seeds as seeded_key};
 
 fn body(n: u64) -> impl Read {
     io::repeat(0).take(n)
@@ -107,8 +106,7 @@ fn recipient_work(op: &str, count: usize) {
 // Reconstruct the independent empty frames from vectors/generate.py. The
 // measured operation includes the full header read and signature check on hits.
 fn discovery(op: &str) {
-    const PREFIX: usize = 30_143;
-    const RECIPIENT_ENTRY_SIZE: usize = 2_104;
+    use layout::{ENTRY as RECIPIENT_ENTRY_SIZE, PREFIX};
     let (case, index) = match op {
         "first" | "miss" => (0, 0),
         "middle" => (1, 511),
