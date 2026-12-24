@@ -1864,7 +1864,7 @@ fn encrypt_recipient_padding_options_and_validation() {
     }
 
     // Exceeding MAX_RECIPIENTS fails before reading the passphrase or creating output.
-    for extra in ["1024", "18446744073709551615"] {
+    for extra in ["65535", "18446744073709551615"] {
         let bad = run(
             dir,
             &[
@@ -1885,14 +1885,14 @@ fn encrypt_recipient_padding_options_and_validation() {
         );
         assert_eq!(bad.status.code(), Some(1));
         assert!(
-            String::from_utf8_lossy(&bad.stderr).contains("1024"),
+            String::from_utf8_lossy(&bad.stderr).contains("65535"),
             "{}",
             String::from_utf8_lossy(&bad.stderr)
         );
         assert!(!dir.join("nope").exists());
     }
 
-    // Two real recipients plus 1023 dummies (1025 total) also fails before unlocking.
+    // Two real recipients plus 65534 dummies (65536 total) also fails before unlocking.
     let bad = run(
         dir,
         &[
@@ -1905,7 +1905,7 @@ fn encrypt_recipient_padding_options_and_validation() {
             "pub",
             "--to-self",
             "--pad-recipients",
-            "1023",
+            "65534",
             "-o",
             "nope",
         ],
@@ -1914,9 +1914,148 @@ fn encrypt_recipient_padding_options_and_validation() {
     );
     assert_eq!(bad.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&bad.stderr).contains("1024"),
+        String::from_utf8_lossy(&bad.stderr).contains("65535"),
         "{}",
         String::from_utf8_lossy(&bad.stderr)
     );
     assert!(!dir.join("nope").exists());
+
+    // --max-recipients rejects invalid values before unlocking, and enforces s <= max_recipients
+    // across decrypt, --check, and range reads.
+    for bad_max in ["0", "65536", "-1", "+1", "abc"] {
+        let bad = run(
+            dir,
+            &[
+                "decrypt",
+                "--check",
+                "-i",
+                "key",
+                "--passphrase-file",
+                "missing.pw",
+                "-s",
+                "pub",
+                "--max-recipients",
+                bad_max,
+                "padded-recips.at",
+            ],
+            b"",
+            false,
+        );
+        assert_eq!(bad.status.code(), Some(2), "{bad_max}");
+    }
+
+    run(
+        dir,
+        &[
+            "encrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "-r",
+            "pub",
+            "--pad-recipients",
+            "3",
+            "--pad",
+            "none",
+            "-o",
+            "four-recips.at",
+        ],
+        b"four slots",
+        true,
+    );
+
+    run(
+        dir,
+        &[
+            "decrypt",
+            "--check",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "-s",
+            "pub",
+            "--max-recipients",
+            "4",
+            "four-recips.at",
+        ],
+        b"",
+        true,
+    );
+
+    let ok_dec = run(
+        dir,
+        &[
+            "decrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "-s",
+            "pub",
+            "--max-recipients",
+            "4",
+            "-o",
+            "-",
+            "four-recips.at",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(ok_dec.stdout, b"four slots");
+
+    let ok_range = run(
+        dir,
+        &[
+            "decrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "-s",
+            "pub",
+            "--max-recipients",
+            "4",
+            "--offset",
+            "5",
+            "--length",
+            "5",
+            "-o",
+            "-",
+            "four-recips.at",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(ok_range.stdout, b"slots");
+
+    for extra_args in [
+        vec!["--check"],
+        vec!["-o", "rejected-max.txt"],
+        vec!["--offset", "0", "--length", "4", "-o", "rejected-range.txt"],
+    ] {
+        let mut args = vec![
+            "decrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "pw",
+            "-s",
+            "pub",
+            "--max-recipients",
+            "3",
+        ];
+        args.extend(extra_args);
+        args.push("four-recips.at");
+        let rejected = run(dir, &args, b"", false);
+        assert_eq!(rejected.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("message rejected"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+    }
+    assert!(!dir.join("rejected-max.txt").exists());
+    assert!(!dir.join("rejected-range.txt").exists());
 }

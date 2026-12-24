@@ -29,7 +29,7 @@ the `actual-trash` command line tool.
 
 ## What the experiment explores
 
-Alice wants to send the same file to Bob and up to 1,023 other recipients.
+Alice wants to send the same file to Bob and up to 65,534 other recipients.
 Bob should be able to verify that Alice sent it without learning who else
 received it. To an outside observer, the entire encrypted file should be
 indistinguishable from random bytes of the same length.
@@ -57,7 +57,7 @@ on seekable inputs.
 
 The frame starts with a fixed 4,850-byte prefix—a 64-byte message commitment
 `cm` and an AES-256-GCM sealed manifest—followed by `s` shuffled 2,104-byte
-recipient entries `R` (up to 1,024 total). Placing the manifest at byte 64
+recipient entries `R` (up to 65,535 total). Placing the manifest at byte 64
 lets Bob read it once before searching `R`, even though the frame carries no
 unencrypted recipient count.
 
@@ -73,7 +73,8 @@ Raw ML-KEM ciphertexts have compression structure that distinguishes them
 from uniform bytes. [Kemeleon](DESIGN.md#52-message-keys-and-recipient-entries)
 (`t = 140`, 392 bytes per polynomial) uses fresh secret randomness to encode
 each 1,568-byte ciphertext into 1,960 bytes with statistical distance
-`< 2^-141.2` per entry (`< 2^-131.2` across 1,024 recipients). Alice can
+`< 2^-141.2` per entry (`≤ 2^-128` up to 9,736 real recipients per frame,
+and `< 2^-125.2` at the 65,535 ceiling). Alice can
 also disguise the recipient count by mixing in dummy entries of 2,104 uniform
 random bytes; real and dummy entries are randomly permuted and share no
 distinguishing marker.
@@ -146,10 +147,11 @@ SHA-512 collision resistance, and AES-256 PRP):
   confidentiality (even with the sender's signing key disclosed), recipient
   anonymity, co-recipient privacy (even when colluding recipients know `Z`,
   `k`, and `a`), and sender anonymity (with both candidate signing keys
-  disclosed). Kemeleon's statistical loss stays below `2^-131.2` per frame
-  (clearing 128-bit concrete bounds); full-frame pseudorandomness at the
-  maximum `2^49`-byte frame size is bounded by AES-256's 128-bit block size
-  (`< 2^-64` switching loss).
+  disclosed). Kemeleon's statistical loss stays `≤ 2^-128` up to 2,434–9,736
+  real recipients depending on the game (`< 2^-125.2` per frame, `< 2^-123.2`
+  two-sided with `Bad` at the full 65,535 ceiling); full-frame pseudorandomness
+  at the maximum `2^49`-byte frame size is bounded by AES-256's 128-bit block
+  size (`< 2^-64` switching loss).
 - **Authenticity and binding:** Outsider and insider strong unforgeability
   (with the sender's decapsulation key disclosed), incremental authenticity
   for every released chunk or range, commitment-based key binding, and
@@ -262,7 +264,9 @@ cmp note.txt received.txt
 ```
 
 Repeat `-i` to try several of your secret keys. Repeat `-s` to accept a
-message from any of several trusted senders.
+message from any of several trusted senders. Use `--max-recipients COUNT`
+(1–65,535; default 65,535) to bound recipient discovery work and reject
+messages with more than `COUNT` padded recipients.
 
 ### Read part of an encrypted file
 
@@ -384,7 +388,8 @@ unpadded message size to the number of extra dummy recipients or padding
 bytes to add:
 
 - `PaddingPolicy::Padme` (both fields in `Padding::default()` and `Padding::padme()`):
-  adds `Padmé(n) - n` extra dummy recipients or padding bytes.
+  adds `Padmé(n) - n` extra dummy recipients or padding bytes (clamping
+  recipient counts to `MAX_RECIPIENTS` for 63,489–65,535 real recipients).
 - `PaddingPolicy::None` (both fields in `Padding::none()`): adds none.
 - `PaddingPolicy::Extra(n)`: adds an exact number of dummy recipients or
   padding bytes.
@@ -434,6 +439,11 @@ Supply your secret keys and the public keys of senders you trust.
 - **Read part of a file** with `decrypt_reader`. Seek to offsets in the
   original file in `O(1)` seeks. The reader verifies the chunks you read
   and skips the padding, even if you read to the end.
+
+Use `authenticate_with_options`, `decrypt_with_options`, or
+`decrypt_reader_with_options` with `DecryptOptions::new().with_max_recipients(n)?`
+to tighten the maximum padded recipient count accepted during discovery
+(defaulting to `MAX_RECIPIENTS`).
 
 ### Check signatures on an unencrypted file
 

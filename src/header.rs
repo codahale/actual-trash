@@ -234,8 +234,10 @@ pub(crate) fn read<R: Read>(
     input: &mut FrameReader<R>,
     receivers: &[SecretKey],
     senders: &[PublicKey],
+    max_recipients: usize,
 ) -> Result<Opened, Error> {
-    if receivers.is_empty() || senders.is_empty() {
+    if receivers.is_empty() || senders.is_empty() || !(1..=MAX_RECIPIENTS).contains(&max_recipients)
+    {
         return Err(Error::InvalidMessage);
     }
     let mut sender_map = HashMap::with_capacity(senders.len());
@@ -280,14 +282,14 @@ pub(crate) fn read<R: Read>(
             break (count + i, result?, updated);
         }
         count += candidates.len();
-        if count == MAX_RECIPIENTS {
+        if count == max_recipients {
             return Err(Error::InvalidMessage);
         }
         region = updated;
         partial = tail.len();
         batch.copy_within(n - partial..n, 0);
         let next = (batch.len() / RECIPIENT_ENTRY_SIZE * 4).clamp(8, BATCH);
-        batch.resize(next.min(MAX_RECIPIENTS - count) * RECIPIENT_ENTRY_SIZE, 0);
+        batch.resize(next.min(max_recipients - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
 
     let metadata_0 = &matched.metadata_0;
@@ -301,10 +303,10 @@ pub(crate) fn read<R: Read>(
     let p_0 = u64::from_be_bytes(metadata_0[71..79].try_into().unwrap());
     let h_0: [u8; 64] = metadata_0[79..143].try_into().unwrap();
 
-    let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
-    if index >= s {
+    if s > max_recipients || index >= s {
         return Err(Error::InvalidMessage);
     }
+    let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
     if is_final_0 {
         if len_0 as usize > CHUNK_SIZE {
             return Err(Error::InvalidMessage);

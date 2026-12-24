@@ -84,7 +84,9 @@ pub enum PaddingPolicy {
     ///
     /// Because Padmé leaves values below 8 unchanged, applying this policy to
     /// 1–7 real recipients adds zero dummy recipients. Use [`Self::Extra`] or
-    /// [`Self::Custom`] if you want dummy recipients for small groups.
+    /// [`Self::Custom`] if you want dummy recipients for small groups. For
+    /// recipient counts in `63_489..=MAX_RECIPIENTS`, Padmé clamps the padded
+    /// count to [`crate::MAX_RECIPIENTS`].
     #[default]
     Padme,
     /// Add an exact number of dummy recipients or trailing padding bytes.
@@ -203,6 +205,9 @@ pub(crate) fn padded_recipient_count(real: usize, policy: &PaddingPolicy) -> Res
     if real == 0 || real > MAX_RECIPIENTS {
         return Err(Error::InvalidRecipients);
     }
+    if matches!(policy, PaddingPolicy::Padme) {
+        return Ok(padme(real as u64).min(MAX_RECIPIENTS as u64) as usize);
+    }
     let extra = policy.extra(real as u64);
     usize::try_from(extra)
         .ok()
@@ -281,14 +286,14 @@ mod tests {
             (4, 67_108_864, 13266, 4, 67_122_832, 4659, 67_140_758, 1),
             (4, 67_108_865, 13266, 5, 67_127_489, 4659, 67_145_414, 0),
             (
-                1024,
+                65_535,
                 MAX_PAYLOAD_LEN,
-                2_159_346,
+                137_890_490,
                 16_777_216,
                 281_553_091_423_696,
                 4659,
                 MAX_MESSAGE_LEN,
-                281_396_859_833_611,
+                281_396_724_102_467,
             ),
         ];
         for (s, l, h, n, b, t, p, pad) in rows {
@@ -307,8 +312,8 @@ mod tests {
         assert!(chunk_size(0, 0).is_err());
         assert!(chunk_size(MAX_PAYLOAD_LEN, u64::MAX).is_err());
         assert!(header_len(0).is_err());
-        assert!(header_len(1025).is_err());
-        let min_max = minimum_message_len(1024, MAX_PAYLOAD_LEN).unwrap();
+        assert!(header_len(MAX_RECIPIENTS + 1).is_err());
+        let min_max = minimum_message_len(MAX_RECIPIENTS, MAX_PAYLOAD_LEN).unwrap();
         assert!(
             checked_padding_len(
                 min_max,
@@ -420,7 +425,8 @@ mod tests {
         assert!(total <= MAX_MESSAGE_LEN);
         assert_eq!(PaddingPolicy::Padme.extra(MAX_MESSAGE_LEN), 0);
 
-        // Every valid recipient count stays within MAX_RECIPIENTS under Padmé.
+        // Every valid recipient count stays within MAX_RECIPIENTS under Padmé,
+        // clamping the top Padmé bucket (63_489..=65_535) to MAX_RECIPIENTS.
         for r in 1..=MAX_RECIPIENTS {
             let s = padded_recipient_count(r, &PaddingPolicy::Padme).unwrap();
             assert!((r..=MAX_RECIPIENTS).contains(&s), "r={r}, s={s}");
@@ -435,21 +441,34 @@ mod tests {
             1024
         );
         assert_eq!(
+            padded_recipient_count(63_488, &PaddingPolicy::Padme).unwrap(),
+            63_488
+        );
+        assert_eq!(
+            padded_recipient_count(63_489, &PaddingPolicy::Padme).unwrap(),
+            MAX_RECIPIENTS
+        );
+        assert_eq!(
             padded_recipient_count(MAX_RECIPIENTS, &PaddingPolicy::Padme).unwrap(),
             MAX_RECIPIENTS
         );
+        // Raw Padmé on message bytes does not clamp at u16::MAX.
+        assert_eq!(PaddingPolicy::Padme.extra(63_489), 65_536 - 63_489);
         assert_eq!(
             padded_recipient_count(1, &PaddingPolicy::Extra(3)).unwrap(),
             4
         );
         assert_eq!(
-            padded_recipient_count(1, &PaddingPolicy::Extra(1023)).unwrap(),
-            1024
+            padded_recipient_count(1, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).unwrap(),
+            MAX_RECIPIENTS
         );
         assert!(padded_recipient_count(0, &PaddingPolicy::None).is_err());
-        assert!(padded_recipient_count(1025, &PaddingPolicy::None).is_err());
-        assert!(padded_recipient_count(1, &PaddingPolicy::Extra(1024)).is_err());
-        assert!(padded_recipient_count(2, &PaddingPolicy::Extra(1023)).is_err());
+        assert!(padded_recipient_count(MAX_RECIPIENTS + 1, &PaddingPolicy::None).is_err());
+        assert!(padded_recipient_count(MAX_RECIPIENTS + 1, &PaddingPolicy::Padme).is_err());
+        assert!(padded_recipient_count(1, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64)).is_err());
+        assert!(
+            padded_recipient_count(2, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).is_err()
+        );
         assert!(padded_recipient_count(1, &PaddingPolicy::Extra(u64::MAX)).is_err());
     }
 }

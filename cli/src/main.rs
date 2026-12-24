@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, MAX_MESSAGE_LEN, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS, Padding, PaddingPolicy,
-    Passphrase, PublicKey, SecretKey,
+    Argon2Params, DecryptOptions, MAX_MESSAGE_LEN, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS, Padding,
+    PaddingPolicy, Passphrase, PublicKey, SecretKey,
 };
 // cargo bolero instruments the CLI executable as well as its test harness.
 #[cfg(fuzzing)]
@@ -137,6 +137,16 @@ fn parse_padding(s: &str) -> std::result::Result<PaddingPolicy, String> {
     }
 }
 
+fn parse_max_recipients(s: &str) -> std::result::Result<usize, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("expected an integer from 1 to {MAX_RECIPIENTS}"));
+    }
+    match s.parse::<usize>() {
+        Ok(n) if (1..=MAX_RECIPIENTS).contains(&n) => Ok(n),
+        _ => Err(format!("expected an integer from 1 to {MAX_RECIPIENTS}")),
+    }
+}
+
 fn check_message_padding(pad: &PaddingPolicy) -> Result<()> {
     if matches!(pad, PaddingPolicy::Extra(extra) if *extra >= MAX_MESSAGE_LEN) {
         return Err(actual_trash::Error::InvalidLength.into());
@@ -145,6 +155,12 @@ fn check_message_padding(pad: &PaddingPolicy) -> Result<()> {
 }
 
 fn check_recipient_padding(real: usize, pad: &PaddingPolicy) -> Result<()> {
+    if real == 0 || real > MAX_RECIPIENTS {
+        return Err(actual_trash::Error::InvalidRecipients.into());
+    }
+    if matches!(pad, PaddingPolicy::Padme) {
+        return Ok(());
+    }
     let extra = pad.extra(real as u64);
     let total = usize::try_from(extra)
         .ok()
@@ -179,6 +195,14 @@ struct DecryptArgs {
     /// Decrypt this many bytes (default through the end of the original file).
     #[arg(long, value_name = "BYTES")]
     length: Option<u64>,
+    /// Maximum padded recipient count to scan and accept (1 to 65535; default 65535).
+    #[arg(
+        long,
+        default_value_t = MAX_RECIPIENTS,
+        value_parser = parse_max_recipients,
+        value_name = "COUNT"
+    )]
+    max_recipients: usize,
     #[command(flatten)]
     password: Password,
     /// Write to a new file or use -o - to stream to stdout. Required unless using --check.
@@ -766,12 +790,14 @@ impl DecryptArgs {
         if let Some(out) = &output {
             out.check()?;
         }
+        let options = DecryptOptions::new().with_max_recipients(self.max_recipients)?;
         let range = self.offset.is_some() || self.length.is_some();
         let (matched, original_size, senders, identity_paths, identities) = if range {
             let file = open_input_file(&self.input, true)?;
             let senders = read_public_keys(&self.sender)?;
             let (identity_paths, identities) = unlock_identities(&self.identity, &self.password)?;
-            let (matched, reader) = actual_trash::decrypt_reader(&identities, &senders, file)?;
+            let (matched, reader) =
+                actual_trash::decrypt_reader_with_options(&identities, &senders, options, file)?;
             Self::copy_range(
                 reader,
                 self.offset.unwrap_or(0),
@@ -785,7 +811,12 @@ impl DecryptArgs {
             let (identity_paths, identities) = unlock_identities(&self.identity, &self.password)?;
             match output {
                 None => {
-                    let result = actual_trash::authenticate(&identities, &senders, file)?;
+                    let result = actual_trash::authenticate_with_options(
+                        &identities,
+                        &senders,
+                        options,
+                        file,
+                    )?;
                     (
                         result.identities,
                         Some(result.payload_len),
@@ -798,7 +829,13 @@ impl DecryptArgs {
                     let staged = !is_stdio(&output.output);
                     let mut limited = file.take(actual_trash::MAX_MESSAGE_LEN + 1);
                     let matched = match output.write(|out| {
-                        actual_trash::decrypt(&identities, &senders, &mut limited, out)
+                        actual_trash::decrypt_with_options(
+                            &identities,
+                            &senders,
+                            options,
+                            &mut limited,
+                            out,
+                        )
                     }) {
                         Ok(matched) => matched,
                         Err(err) => {
@@ -1004,16 +1041,27 @@ fn padding_mode_parsing_and_bounds() {
     check_recipient_padding(9, &PaddingPolicy::None).unwrap();
     check_recipient_padding(1, &PaddingPolicy::Padme).unwrap();
     check_recipient_padding(9, &PaddingPolicy::Padme).unwrap();
-    check_recipient_padding(1023, &PaddingPolicy::Padme).unwrap();
-    check_recipient_padding(1024, &PaddingPolicy::Padme).unwrap();
+    check_recipient_padding(63_488, &PaddingPolicy::Padme).unwrap();
+    check_recipient_padding(63_489, &PaddingPolicy::Padme).unwrap();
+    check_recipient_padding(MAX_RECIPIENTS, &PaddingPolicy::Padme).unwrap();
     check_recipient_padding(1, &PaddingPolicy::Extra(0)).unwrap();
-    check_recipient_padding(1, &PaddingPolicy::Extra(1023)).unwrap();
+    check_recipient_padding(1, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).unwrap();
     assert!(check_recipient_padding(0, &PaddingPolicy::None).is_err());
-    assert!(check_recipient_padding(1025, &PaddingPolicy::None).is_err());
-    assert!(check_recipient_padding(1025, &PaddingPolicy::Padme).is_err());
-    assert!(check_recipient_padding(1, &PaddingPolicy::Extra(1024)).is_err());
-    assert!(check_recipient_padding(2, &PaddingPolicy::Extra(1023)).is_err());
+    assert!(check_recipient_padding(MAX_RECIPIENTS + 1, &PaddingPolicy::None).is_err());
+    assert!(check_recipient_padding(MAX_RECIPIENTS + 1, &PaddingPolicy::Padme).is_err());
+    assert!(check_recipient_padding(1, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64)).is_err());
+    assert!(check_recipient_padding(2, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).is_err());
     assert!(check_recipient_padding(1, &PaddingPolicy::Extra(u64::MAX)).is_err());
+
+    assert_eq!(parse_max_recipients("1").unwrap(), 1);
+    assert_eq!(parse_max_recipients("1024").unwrap(), 1024);
+    assert_eq!(
+        parse_max_recipients(&MAX_RECIPIENTS.to_string()).unwrap(),
+        MAX_RECIPIENTS
+    );
+    for bad in ["", "0", "+1", "-1", "65536", "18446744073709551616", "max"] {
+        assert!(parse_max_recipients(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

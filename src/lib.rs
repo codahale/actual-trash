@@ -13,9 +13,9 @@
 //! |---|---|
 //! | Generate, store, and reload keys | [`SecretKey`], [`PublicKey`], [`Passphrase`], [`Argon2Params`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
-//! | Verify and decrypt a whole message | [`decrypt`] |
-//! | Verify an encrypted message without decrypting | [`authenticate`] |
-//! | Seek and read part of an encrypted message | [`decrypt_reader`], [`DecryptReader`] |
+//! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
+//! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
+//! | Seek and read part of an encrypted message | [`decrypt_reader`], [`decrypt_reader_with_options`], [`DecryptReader`] |
 //! | Create a flat or indexed detached signature | [`SecretKey::sign`], [`SecretKey::sign_indexed`] |
 //! | Verify a detached signature (whole file or staged) | [`verify`], [`verify_reader`] |
 //! | Stream or range-verify an indexed signature | [`verify_stream`], [`verify_range`] |
@@ -64,7 +64,10 @@
 //!
 //! Use [`authenticate`] to check the entire message without decrypting the
 //! file contents, or [`decrypt_reader`] to read part of a seekable file in
-//! `O(1)` seeks. Both require the same keys as [`decrypt`].
+//! `O(1)` seeks. Both require the same keys as [`decrypt`]. Use
+//! [`DecryptOptions`] with [`decrypt_with_options`],
+//! [`authenticate_with_options`], or [`decrypt_reader_with_options`] to tighten
+//! the maximum padded recipient count accepted during discovery.
 //!
 //! # Sign and verify a file
 //!
@@ -173,12 +176,14 @@ pub use signature::{
     verify_stream,
 };
 pub use signcryption::{
-    Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
+    Authentication, DecryptOptions, DecryptReader, Identities, authenticate,
+    authenticate_with_options, decrypt, decrypt_reader, decrypt_reader_with_options,
+    decrypt_with_options, encrypt,
 };
 
-/// Maximum number of recipients, including any dummy recipients added by
-/// [`encrypt`].
-pub const MAX_RECIPIENTS: usize = 1024;
+/// Maximum number of recipients (`u16::MAX`), including any dummy recipients
+/// added by [`encrypt`].
+pub const MAX_RECIPIENTS: usize = u16::MAX as usize;
 
 /// Largest file you can encrypt, in bytes (256 TiB).
 /// Detached signatures support files up to `u64::MAX` bytes.

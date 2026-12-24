@@ -536,21 +536,135 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
 
 #[test]
 fn maximum_recipient_count_and_empty_body() {
-    assert_eq!(actual_trash::MAX_RECIPIENTS, 1024);
+    assert_eq!(actual_trash::MAX_RECIPIENTS, u16::MAX as usize);
     assert_eq!(actual_trash::MAX_PAYLOAD_LEN, 1 << 48);
+
+    // DecryptOptions validates 1..=MAX_RECIPIENTS.
+    assert_eq!(
+        actual_trash::DecryptOptions::default().max_recipients(),
+        actual_trash::MAX_RECIPIENTS
+    );
+    assert!(matches!(
+        actual_trash::DecryptOptions::new().with_max_recipients(0),
+        Err(Error::InvalidRecipients)
+    ));
+    assert!(matches!(
+        actual_trash::DecryptOptions::new().with_max_recipients(actual_trash::MAX_RECIPIENTS + 1),
+        Err(Error::InvalidRecipients)
+    ));
+
+    // Encrypting past the old 1024-recipient limit succeeds and round-trips;
+    // tightening max_recipients below s rejects opaquely across all receiver APIs.
     let key = SecretKey::generate().unwrap();
-    let mut recipients = vec![key.public_key()];
-    for _ in 1..actual_trash::MAX_RECIPIENTS {
-        recipients.push(SecretKey::generate().unwrap().public_key());
-    }
+    let senders = [key.public_key()];
     let mut msg = Vec::new();
-    encrypt(&key, &recipients, Padding::none(), io::empty(), &mut msg).unwrap();
-    assert_eq!(msg.len(), 2_159_346);
+    encrypt(
+        &key,
+        &senders,
+        Padding {
+            recipients: actual_trash::PaddingPolicy::Extra(1024),
+            message: actual_trash::PaddingPolicy::None,
+        },
+        b"beyond 1024".as_slice(),
+        &mut msg,
+    )
+    .unwrap();
+    assert_eq!(msg.len(), 4850 + 1025 * 2104 + 11);
+
     let mut output = Vec::new();
-    let matched = decrypt(&[key], &recipients[..1], msg.as_slice(), &mut output).unwrap();
-    assert_eq!(matched.sender, recipients[0]);
-    assert_eq!(matched.recipient, recipients[0]);
-    assert!(output.is_empty());
+    let matched = decrypt(
+        std::slice::from_ref(&key),
+        &senders,
+        msg.as_slice(),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(matched.sender, senders[0]);
+    assert_eq!(matched.recipient, senders[0]);
+    assert_eq!(output, b"beyond 1024");
+
+    let exact = actual_trash::DecryptOptions::new()
+        .with_max_recipients(1025)
+        .unwrap();
+    let auth = actual_trash::authenticate_with_options(
+        std::slice::from_ref(&key),
+        &senders,
+        exact,
+        msg.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(auth.payload_len, 11);
+    let (_, mut reader) = actual_trash::decrypt_reader_with_options(
+        std::slice::from_ref(&key),
+        &senders,
+        exact,
+        io::Cursor::new(msg.as_slice()),
+    )
+    .unwrap();
+    let mut range_out = Vec::new();
+    reader.read_to_end(&mut range_out).unwrap();
+    assert_eq!(range_out, b"beyond 1024");
+
+    let too_tight = actual_trash::DecryptOptions::new()
+        .with_max_recipients(1024)
+        .unwrap();
+    let mut drained = msg.as_slice();
+    assert!(matches!(
+        actual_trash::authenticate_with_options(
+            std::slice::from_ref(&key),
+            &senders,
+            too_tight,
+            &mut drained
+        ),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(drained.is_empty());
+    let mut rejected_out = Vec::new();
+    assert!(matches!(
+        actual_trash::decrypt_with_options(
+            std::slice::from_ref(&key),
+            &senders,
+            too_tight,
+            msg.as_slice(),
+            &mut rejected_out
+        ),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(rejected_out.is_empty());
+    assert!(matches!(
+        actual_trash::decrypt_reader_with_options(
+            std::slice::from_ref(&key),
+            &senders,
+            too_tight,
+            io::Cursor::new(msg.as_slice())
+        ),
+        Err(Error::InvalidMessage)
+    ));
+
+    // Encrypting at the full u16::MAX padded recipient ceiling produces the exact
+    // 137,890,490-byte empty header and is rejected when max_recipients < s.
+    let mut max_msg = Vec::new();
+    encrypt(
+        &key,
+        &senders,
+        Padding {
+            recipients: actual_trash::PaddingPolicy::Extra(actual_trash::MAX_RECIPIENTS as u64 - 1),
+            message: actual_trash::PaddingPolicy::None,
+        },
+        io::empty(),
+        &mut max_msg,
+    )
+    .unwrap();
+    assert_eq!(max_msg.len(), 137_890_490);
+    let limit_one = actual_trash::DecryptOptions::new()
+        .with_max_recipients(1)
+        .unwrap();
+    let mut input = max_msg.as_slice();
+    assert!(matches!(
+        actual_trash::authenticate_with_options(&[key], &senders, limit_one, &mut input),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(input.is_empty());
 }
 
 #[test]

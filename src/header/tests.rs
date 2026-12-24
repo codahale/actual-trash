@@ -235,6 +235,7 @@ fn random_assignment_and_streaming_round_trip() {
             &mut reader,
             std::slice::from_ref(receiver),
             &[recipients[0].clone(), sender.public_key()],
+            MAX_RECIPIENTS,
         )
         .unwrap();
         assert_eq!(opened.identities.recipient, receiver.public_key());
@@ -320,7 +321,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     .unwrap();
 
     let mut r1 = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
-    let first = read(&mut r1, &keys, &senders).unwrap();
+    let first = read(&mut r1, &keys, &senders, MAX_RECIPIENTS).unwrap();
     let second = if first.identities.recipient == public[0] {
         &keys[1..]
     } else {
@@ -328,7 +329,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     };
     let mut input = frame.as_slice();
     let mut r2 = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    let opened = read(&mut r2, second, &senders).unwrap();
+    let opened = read(&mut r2, second, &senders, MAX_RECIPIENTS).unwrap();
     let body = &frame[PREFIX + 2 * RECIPIENT_ENTRY_SIZE..];
     assert_eq!(opened.retained, &body[..7 * RECIPIENT_ENTRY_SIZE]);
     assert_eq!(input, &body[7 * RECIPIENT_ENTRY_SIZE..]);
@@ -355,7 +356,7 @@ fn wire_order_precedes_identity_order() {
     ] {
         let (first, rest) = header.split_at(split);
         let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
-        let opened = read(&mut reader, &receivers, &senders).unwrap();
+        let opened = read(&mut reader, &receivers, &senders, MAX_RECIPIENTS).unwrap();
         assert_eq!(opened.identities.recipient, receivers[1].public_key());
         assert!(opened.retained.is_empty());
     }
@@ -363,7 +364,7 @@ fn wire_order_precedes_identity_order() {
     // Without B's key, A's partial entry must carry over across fragmented reads.
     let (first, rest) = header.split_at(PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7);
     let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
-    let opened = read(&mut reader, &receivers[..1], &senders).unwrap();
+    let opened = read(&mut reader, &receivers[..1], &senders, MAX_RECIPIENTS).unwrap();
     assert_eq!(opened.identities.recipient, receivers[0].public_key());
 
     // A pipe may pause immediately after the signed opening msg[0..h].
@@ -374,7 +375,7 @@ fn wire_order_precedes_identity_order() {
         }
     }
     let mut reader = FrameReader::new(header.as_slice().chain(Paused), MAX_MESSAGE_LEN);
-    read(&mut reader, &receivers, &senders).unwrap();
+    read(&mut reader, &receivers, &senders, MAX_RECIPIENTS).unwrap();
 
     // Mutating the dummy entry in R must fail signature verification.
     header[PREFIX + RECIPIENT_ENTRY_SIZE] ^= 1;
@@ -393,34 +394,76 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let senders = [sender.public_key()];
     let receivers = [SecretKey::from_seed(&v.bytes("recipient_0")).unwrap()];
     let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+    let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
+    let h_0 = chunks::empty_chunk_hash();
 
-    // Move the reference entry after 1023 dummy entries and sign the new region.
-    let total = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
+    // Match the last entry at a receiver-configured max_recipients limit, then
+    // verify discovery stops at the limit when the match moves one slot past it.
+    let limit = 1024;
+    let total = PREFIX + limit * RECIPIENT_ENTRY_SIZE;
     let mut frame = vec![0; total];
     frame[..64].copy_from_slice(&keys.cm);
-    frame[total - RECIPIENT_ENTRY_SIZE..]
-        .copy_from_slice(&v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX));
-    let h_0 = chunks::empty_chunk_hash();
-    let fields = build_metadata_0(sender.as_ref().hash(), MAX_RECIPIENTS, 0, true, 0, &h_0);
+    frame[total - RECIPIENT_ENTRY_SIZE..].copy_from_slice(&entry);
+    let fields = build_metadata_0(sender.as_ref().hash(), limit, 0, true, 0, &h_0);
     let mut reg = region_hasher();
     reg.update(&frame[PREFIX..]);
     let d_0 = header_digest(&keys.cm, &reg.finalize(), &fields);
     let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
     frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
-    let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
+    let opts = crate::DecryptOptions::new()
+        .with_max_recipients(limit)
+        .unwrap();
+    let opened =
+        crate::authenticate_with_options(&receivers, &senders, opts, frame.as_slice()).unwrap();
     assert_eq!(opened.identities.recipient, receivers[0].public_key());
 
-    // Put the only match one entry beyond the limit. Observe discovery before
-    // draining.
+    // Put the only match one entry beyond `limit`. Observe discovery before draining.
     frame.extend_from_within(total - RECIPIENT_ENTRY_SIZE..);
     frame[total - RECIPIENT_ENTRY_SIZE..total].fill(0);
     let mut input = frame.as_slice();
     let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
     assert!(matches!(
-        read(&mut reader, &receivers, &senders),
+        read(&mut reader, &receivers, &senders, limit),
         Err(Error::InvalidMessage)
     ));
     assert_eq!(input, &frame[total..]);
+
+    // A full MAX_RECIPIENTS (u16::MAX) header succeeds by default and rejects
+    // immediately after opening metadata_0 when s > max_recipients.
+    let max_total = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
+    let mut max_frame = vec![0; max_total];
+    max_frame[..64].copy_from_slice(&keys.cm);
+    max_frame[PREFIX..PREFIX + RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
+    let max_fields = build_metadata_0(sender.as_ref().hash(), MAX_RECIPIENTS, 0, true, 0, &h_0);
+    let mut reg = region_hasher();
+    reg.update(&max_frame[PREFIX..]);
+    let d_0 = header_digest(&keys.cm, &reg.finalize(), &max_fields);
+    let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
+    max_frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &max_fields, &sig));
+
+    let opened = crate::authenticate(&receivers, &senders, max_frame.as_slice()).unwrap();
+    assert_eq!(opened.identities.recipient, receivers[0].public_key());
+
+    // Even though the matching entry is at index 0, s > max_recipients must reject
+    // before reading the rest of R.
+    let mut input = max_frame.as_slice();
+    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
+    assert!(matches!(
+        read(&mut reader, &receivers, &senders, MAX_RECIPIENTS - 1),
+        Err(Error::InvalidMessage)
+    ));
+    assert_eq!(input, &max_frame[PREFIX + RECIPIENT_ENTRY_SIZE..]);
+
+    // And the public API drains the full frame before returning the opaque error.
+    let mut input = max_frame.as_slice();
+    let tighter = crate::DecryptOptions::new()
+        .with_max_recipients(MAX_RECIPIENTS - 1)
+        .unwrap();
+    assert!(matches!(
+        crate::authenticate_with_options(&receivers, &senders, tighter, &mut input),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(input.is_empty());
 }
 
 #[test]
@@ -458,7 +501,6 @@ fn rejected_openings_consume_the_supplied_frame() {
     let h1 = header_len(1).unwrap();
     for (s, len_0, is_final_0, p_0, digest_0) in [
         (0, 0, true, 0, h_0),
-        (MAX_RECIPIENTS + 1, 0, true, 0, h_0),
         (1, CHUNK_SIZE as u32 + 1, true, 0, h_0),
         (1, 0, true, MAX_MESSAGE_LEN - h1 + 1, h_0),
         (1, 0, true, 0, bad_h_0),
@@ -532,7 +574,13 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
         let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
         frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
         let mut reader = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
-        let opened = read(&mut reader, std::slice::from_ref(&receiver), &senders).unwrap();
+        let opened = read(
+            &mut reader,
+            std::slice::from_ref(&receiver),
+            &senders,
+            MAX_RECIPIENTS,
+        )
+        .unwrap();
         assert_eq!(
             opened.len_0,
             u32::from_be_bytes(fields[66..70].try_into().unwrap())

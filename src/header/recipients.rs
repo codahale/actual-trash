@@ -43,7 +43,7 @@ pub(super) fn assign(
     recipient_entries.resize(padded_recipient_count, None);
     // Shuffle real and dummy recipients together. Reject out-of-range draws to
     // give each remaining position exactly the same probability. Each draw
-    // needs at most 10 bits (MAX_RECIPIENTS == 1024), so buffer 256 bytes per
+    // needs at most 16 bits (MAX_RECIPIENTS == 65535), so buffer 256 bytes per
     // OS entropy call.
     const { assert!(crate::MAX_RECIPIENTS <= 1 << 16) };
     let mut rng = Zeroizing::new([0u8; 256]);

@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, CHUNK_SIZE, Error, FLAT_SIGNATURE_SIZE, MAX_RECIPIENTS, Padding, Passphrase,
-    PublicKey, SecretKey, authenticate, decrypt, decrypt_reader, encrypt, verify,
+    Argon2Params, CHUNK_SIZE, Error, FLAT_SIGNATURE_SIZE, Padding, Passphrase, PublicKey,
+    SecretKey, authenticate, decrypt, decrypt_reader, encrypt, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
@@ -28,6 +28,7 @@ const CHUNK: u64 = CHUNK_SIZE as u64;
 const SEED: [u8; 64] = [42; 64];
 const RANGE: usize = 4096;
 const LARGE: u64 = 64 * MIB;
+const DISCOVERY_ENTRIES: usize = 1024;
 
 fn body(n: u64) -> impl Read {
     io::repeat(0).take(n)
@@ -110,7 +111,7 @@ fn discovery(op: &str) {
         .nth(case)
         .unwrap();
     let mut frame = fixture[..PREFIX].to_vec();
-    frame.resize(PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE, 0);
+    frame.resize(PREFIX + DISCOVERY_ENTRIES * RECIPIENT_ENTRY_SIZE, 0);
     // Match the fixture label used by vectors/generate.py.
     let name = format!("slot-{index}");
     for (i, recipient_entry) in frame[PREFIX..]
@@ -330,12 +331,12 @@ fn main() {
         report(op, 0, 1, dir, 1);
     }
     for threads in [1, 4] {
-        for batch_size in [8, 32, MAX_RECIPIENTS] {
+        for batch_size in [8, 32, DISCOVERY_ENTRIES] {
             report("encap+encode", 0, threads, dir, batch_size);
             report("decode+decap", 0, threads, dir, batch_size);
         }
         for op in ["first", "middle", "last", "miss"] {
-            report(op, 0, threads, dir, MAX_RECIPIENTS);
+            report(op, 0, threads, dir, DISCOVERY_ENTRIES);
         }
     }
     // Compare exact chunk and leaf boundaries with partial final chunks.

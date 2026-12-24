@@ -38,7 +38,9 @@ impl Read for Bounded<'_> {
     }
 }
 
-fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
+const PROP_MAX_RECIPIENTS: usize = 1024;
+
+fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool) {
     let v = &ENCRYPTION[0];
     let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
     let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
@@ -49,7 +51,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
     let mut bogus_h0 = empty_h0;
     bogus_h0[0] ^= 1;
 
-    move |len_0, is_final_byte, p_0, count, good_h0| {
+    move |len_0, is_final_byte, p_0, count, max_recipients, good_h0| {
         let mut region = vec![0; count.max(1) * RECIPIENT_ENTRY_SIZE];
         region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
         let h_0 = if good_h0 { empty_h0 } else { bogus_h0 };
@@ -62,9 +64,9 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
             chunk: usize::MAX,
         };
         let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-        let result = read(&mut reader, &receivers, &senders);
+        let result = read(&mut reader, &receivers, &senders, max_recipients);
 
-        let valid_count = (1..=MAX_RECIPIENTS).contains(&count);
+        let valid_count = (1..=max_recipients).contains(&count);
         let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
         let valid = valid_count
             && match is_final_byte {
@@ -96,7 +98,11 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, bool) {
         }
 
         let mut out = Vec::new();
-        let dec = crate::decrypt(&receivers, &senders, frame.as_slice(), &mut out);
+        let options = crate::DecryptOptions::new()
+            .with_max_recipients(max_recipients)
+            .unwrap();
+        let dec =
+            crate::decrypt_with_options(&receivers, &senders, options, frame.as_slice(), &mut out);
         if valid && is_final_byte == 1 && len_0 == 0 && p_0 == 0 {
             let matched = dec.unwrap();
             assert_eq!(matched.sender, senders[0]);
@@ -114,31 +120,71 @@ fn signed_fields_are_checked_before_reading_the_body() {
     let c = CHUNK_SIZE as u32;
     let h1 = (PREFIX + RECIPIENT_ENTRY_SIZE) as u64;
     for delta in -2..=2i64 {
-        check(0, 1, 0u64.saturating_add_signed(delta), 1, true);
-        check(0, 1, 0, 1, false);
-        check(c.saturating_add_signed(delta as i32), 1, 0, 1, true);
-        check(c.saturating_add_signed(delta as i32), 0, 0, 1, true);
-        check(c, 0, 0u64.saturating_add_signed(delta), 1, true);
+        check(
+            0,
+            1,
+            0u64.saturating_add_signed(delta),
+            1,
+            PROP_MAX_RECIPIENTS,
+            true,
+        );
+        check(0, 1, 0, 1, PROP_MAX_RECIPIENTS, false);
+        check(
+            c.saturating_add_signed(delta as i32),
+            1,
+            0,
+            1,
+            PROP_MAX_RECIPIENTS,
+            true,
+        );
+        check(
+            c.saturating_add_signed(delta as i32),
+            0,
+            0,
+            1,
+            PROP_MAX_RECIPIENTS,
+            true,
+        );
+        check(
+            c,
+            0,
+            0u64.saturating_add_signed(delta),
+            1,
+            PROP_MAX_RECIPIENTS,
+            true,
+        );
         check(
             0,
             1,
             (MAX_MESSAGE_LEN - h1).saturating_add_signed(delta),
             1,
+            PROP_MAX_RECIPIENTS,
             true,
         );
-        check(0, 2, 0, 1, true);
-        check(0, 1, 0, 1usize.saturating_add_signed(delta as isize), true);
+        check(0, 2, 0, 1, PROP_MAX_RECIPIENTS, true);
         check(
             0,
             1,
             0,
-            MAX_RECIPIENTS.saturating_add_signed(delta as isize),
+            1usize.saturating_add_signed(delta as isize),
+            PROP_MAX_RECIPIENTS,
+            true,
+        );
+        check(
+            0,
+            1,
+            0,
+            PROP_MAX_RECIPIENTS.saturating_add_signed(delta as isize),
+            PROP_MAX_RECIPIENTS,
             true,
         );
     }
+    // Also exercise the exact u16::MAX protocol ceiling.
+    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS, true);
+    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true);
 }
 
-fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, bool)> {
+fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, usize, bool)> {
     let c = CHUNK_SIZE as u32;
     let lens = one_of((
         one_value_of([0, 1, c - 1, c, c + 1]),
@@ -146,27 +192,30 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, bool)> {
         0..=c + 4,
     ));
     let flags = one_value_of([0u8, 1, 2, 255]);
+    let limits = one_value_of([1u16, 2, 16, PROP_MAX_RECIPIENTS as u16]);
     let counts = one_of((
         one_value_of([
             1u16,
             0,
             2,
-            (MAX_RECIPIENTS - 1) as u16,
-            MAX_RECIPIENTS as u16,
-            (MAX_RECIPIENTS + 1) as u16,
+            (PROP_MAX_RECIPIENTS - 1) as u16,
+            PROP_MAX_RECIPIENTS as u16,
+            (PROP_MAX_RECIPIENTS + 1) as u16,
         ]),
-        1u16..=MAX_RECIPIENTS as u16,
+        1u16..=(PROP_MAX_RECIPIENTS as u16 + 1),
     ));
     (
         lens,
         flags,
         counts,
+        limits,
         0u8..=3,
         one_value_of([0i8, -1, 1]),
         produce::<bool>(),
     )
-        .map_gen(|(len_0, flag, count, pad_mode, delta, good_h0)| {
+        .map_gen(|(len_0, flag, count, limit, pad_mode, delta, good_h0)| {
             let count = usize::from(count);
+            let limit = usize::from(limit);
             let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
             let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
             let p_0 = match pad_mode {
@@ -176,19 +225,20 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, bool)> {
                 _ => u64::MAX,
             }
             .saturating_add_signed(i64::from(delta));
-            (len_0, flag, p_0, count, good_h0)
+            (len_0, flag, p_0, count, limit, good_h0)
         })
 }
 
 #[test]
 fn short_inputs_cover_signed_field_boundaries() {
-    let cases = short_cases::<6, _>(field_inputs());
+    let cases = short_cases::<7, _>(field_inputs());
     let c = CHUNK_SIZE as u32;
-    assert!(
-        cases
-            .iter()
-            .any(|&(l, f, p, n, g)| l == 0 && f == 1 && p == 0 && n == 1 && g)
-    );
+    assert!(cases.iter().any(|&(l, f, p, n, m, g)| l == 0
+        && f == 1
+        && p == 0
+        && n == 1
+        && n <= m
+        && g));
     for len in [0, c, c + 1] {
         assert!(cases.iter().any(|&(l, ..)| l == len), "missing len {len}");
     }
@@ -198,12 +248,13 @@ fn short_inputs_cover_signed_field_boundaries() {
             "missing flag {flag}"
         );
     }
-    for count in [0, 1, MAX_RECIPIENTS, MAX_RECIPIENTS + 1] {
+    for count in [0, 1, PROP_MAX_RECIPIENTS, PROP_MAX_RECIPIENTS + 1] {
         assert!(
-            cases.iter().any(|&(_, _, _, n, _)| n == count),
+            cases.iter().any(|&(_, _, _, n, ..)| n == count),
             "missing count {count}"
         );
     }
+    assert!(cases.iter().any(|&(_, _, _, n, m, _)| n > m));
 }
 
 #[test]
@@ -213,7 +264,9 @@ fn signed_field_combinations() {
         .with_iterations(64)
         .with_generator(field_inputs())
         .cloned()
-        .for_each(|(len_0, flag, p_0, count, good_h0)| check(len_0, flag, p_0, count, good_h0));
+        .for_each(|(len_0, flag, p_0, count, limit, good_h0)| {
+            check(len_0, flag, p_0, count, limit, good_h0);
+        });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
@@ -222,6 +275,7 @@ enum DiscoveryScenario {
     MultipleSenders,
     SkipDecoyWithWrongSender,
     TruncatedRegion,
+    ExceedsMaxRecipients,
 }
 
 struct DiscoveryFixture {
@@ -297,10 +351,15 @@ fn check_discovery(
     scenario: DiscoveryScenario,
 ) {
     let f = discovery_fixture();
-    let count = if position < MAX_RECIPIENTS {
+    let count = if position < PROP_MAX_RECIPIENTS {
         position + 1
     } else {
         position
+    };
+    let max_recipients = if scenario == DiscoveryScenario::ExceedsMaxRecipients {
+        position.min(PROP_MAX_RECIPIENTS)
+    } else {
+        PROP_MAX_RECIPIENTS
     };
     let mut region = vec![0; count * RECIPIENT_ENTRY_SIZE];
     if scenario == DiscoveryScenario::SkipDecoyWithWrongSender && position > 1 {
@@ -341,17 +400,28 @@ fn check_discovery(
         &discovery_pools().0
     };
     let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    let result = pool.install(|| read(&mut reader, &f.receivers[usize::from(reverse)], &senders));
+    let result = pool.install(|| {
+        read(
+            &mut reader,
+            &f.receivers[usize::from(reverse)],
+            &senders,
+            max_recipients,
+        )
+    });
     if scenario == DiscoveryScenario::TruncatedRegion {
         assert!(matches!(result, Err(Error::InvalidMessage)));
         return;
     }
-    if position > MAX_RECIPIENTS {
+    if position > max_recipients {
         assert!(matches!(result, Err(Error::InvalidMessage)));
         assert_eq!(
             frame.len() - input.bytes.len(),
-            PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE
+            PREFIX + max_recipients * RECIPIENT_ENTRY_SIZE
         );
+        return;
+    }
+    if count > max_recipients {
+        assert!(matches!(result, Err(Error::InvalidMessage)));
         return;
     }
     let opened = result.unwrap();
@@ -374,7 +444,7 @@ fn discovery_inputs() -> impl ValueGenerator<Output = (usize, usize, bool, bool,
 {
     let pos = one_of((
         one_value_of(DISCOVERY_POSITIONS),
-        1u16..=(MAX_RECIPIENTS as u16 + 1),
+        1u16..=(PROP_MAX_RECIPIENTS as u16 + 1),
     ));
     let chunk = one_of((
         one_value_of([
@@ -415,6 +485,7 @@ fn short_inputs_cover_discovery_options() {
         MultipleSenders,
         SkipDecoyWithWrongSender,
         TruncatedRegion,
+        ExceedsMaxRecipients,
     ] {
         assert!(
             cases.iter().any(|&(.., s)| s == scenario),
@@ -463,6 +534,13 @@ fn discovery_wire_order_boundaries() {
         false,
         true,
         DiscoveryScenario::TruncatedRegion,
+    );
+    check_discovery(
+        10,
+        RECIPIENT_ENTRY_SIZE,
+        true,
+        true,
+        DiscoveryScenario::ExceedsMaxRecipients,
     );
 }
 
