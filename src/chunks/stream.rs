@@ -18,13 +18,13 @@ use crate::{
     dem::Dem,
     header::{MANIFEST_SIZE, Opened, Region},
     hypertree::{
-        HT_AUTH_SIZE, HypertreeSigner, Subtree, WOTS_N, WOTS_SIG_SIZE,
+        HT_AUTH_SIZE, HypertreeSigner, Subtree, WOTS_N, WOTS_SIG_SIZE, WotsAddr,
         open_and_verify_subtree_cert, pub_seed_of, verify_subtree_proof, wots_sign,
     },
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, checked_padding_len,
-        total_certs,
+        CHUNK_HEADER_SIZE, LAYER_STRIDES, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len,
+        checked_padding_len, total_certs,
     },
     signcryption::FrameReader,
 };
@@ -92,11 +92,9 @@ impl EncryptParams<'_> {
         Dem::apply_chunk_with_key(&body_key, &mut data);
         let meta = chunk_meta(data.len() as u32, is_final, pad);
         let d_i = chunk_digest(self.cm, index, &salt_i, &meta, &data);
-        let j = index - 1;
-        let t_3 = (j / 64) as u32;
-        let leaf = (j % 64) as u8;
-        let wots_sig = wots_sign(&tree_seed, pub_seed_of(self.cm), 3, t_3, leaf, &d_i);
-        let auth_path = sub3.auth_path(leaf);
+        let addr = WotsAddr::chunk(index);
+        let wots_sig = wots_sign(&tree_seed, pub_seed_of(self.cm), addr, &d_i);
+        let auth_path = sub3.auth_path(addr.leaf);
         let hdr = Box::new(seal_chunk_header_with_key(
             &hdr_key, self.cm, index, &meta, &salt_i, &wots_sig, &auth_path,
         ));
@@ -285,14 +283,9 @@ pub(super) fn verify_chunk(
                 .try_into()
                 .unwrap();
             let d_i = chunk_digest(&opened.cm, index, salt, meta, data);
-            let j = index - 1;
-            let t_3 = (j / 64) as u32;
-            let leaf = (j % 64) as u8;
             verify_subtree_proof(
                 &opened.cm,
-                3,
-                t_3,
-                leaf,
+                WotsAddr::chunk(index),
                 &d_i,
                 wots_sig,
                 auth_path,
@@ -320,7 +313,7 @@ pub(super) fn read_subsequent_chunk<R: Read>(
 ) -> Result<(u32, bool, u64, VerifyKind), Error> {
     let j = i - 1;
     let mut cert_buf = Zeroizing::new([0u8; SUBTREE_CERT_SIZE]);
-    for (layer, stride) in [(1u8, 262_144u64), (2, 4_096), (3, 64)] {
+    for (layer, stride) in LAYER_STRIDES {
         if j.is_multiple_of(stride) {
             let t_l = (j / stride) as u32;
             read_exact(stream, &mut *cert_buf)?;

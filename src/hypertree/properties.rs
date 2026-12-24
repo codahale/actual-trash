@@ -1,6 +1,7 @@
 use super::*;
 use crate::layout::{
-    cert_offset, certs_at, certs_before, chunk_hdr_offset, chunk_record_offset, total_certs,
+    L1_STRIDE, L2_STRIDE, L3_STRIDE, cert_offset, certs_at, certs_before, chunk_hdr_offset,
+    chunk_record_offset, total_certs,
 };
 use crate::short_cases::short_cases;
 use bolero::{ValueGenerator, one_of, one_value_of, produce};
@@ -89,11 +90,10 @@ fn wots_and_hypertree_proofs_and_layout() {
             );
 
             // 2. WOTS+ and subtree auth path verification & tamper rejection.
-            let sig = wots_sign(tree_seed, pub_seed, 3, 7, leaf, &digest);
+            let addr = WotsAddr::new(3, 7, leaf);
+            let sig = wots_sign(tree_seed, pub_seed, addr, &digest);
             let path = sub.auth_path(leaf);
-            assert!(verify_subtree_proof(
-                cm, 3, 7, leaf, &digest, &sig, &path, root
-            ));
+            assert!(verify_subtree_proof(cm, addr, &digest, &sig, &path, root));
 
             match mode {
                 0 => {
@@ -101,9 +101,7 @@ fn wots_and_hypertree_proofs_and_layout() {
                     bad_digest[usize::from(byte_sel)] ^= mask;
                     assert!(!verify_subtree_proof(
                         cm,
-                        3,
-                        7,
-                        leaf,
+                        addr,
                         &bad_digest,
                         &sig,
                         &path,
@@ -115,7 +113,7 @@ fn wots_and_hypertree_proofs_and_layout() {
                     let idx = (usize::from(byte_sel) * 67) % WOTS_SIG_SIZE;
                     bad_sig[idx] ^= mask;
                     assert!(!verify_subtree_proof(
-                        cm, 3, 7, leaf, &digest, &bad_sig, &path, root
+                        cm, addr, &digest, &bad_sig, &path, root
                     ));
                 }
                 2 => {
@@ -123,16 +121,26 @@ fn wots_and_hypertree_proofs_and_layout() {
                     let idx = (usize::from(byte_sel) * 5) % HT_AUTH_SIZE;
                     bad_path[idx] ^= mask;
                     assert!(!verify_subtree_proof(
-                        cm, 3, 7, leaf, &digest, &sig, &bad_path, root
+                        cm, addr, &digest, &sig, &bad_path, root
                     ));
                 }
                 _ => {
                     let other_leaf = leaf ^ 1;
                     assert!(!verify_subtree_proof(
-                        cm, 3, 7, other_leaf, &digest, &sig, &path, root
+                        cm,
+                        WotsAddr::new(3, 7, other_leaf),
+                        &digest,
+                        &sig,
+                        &path,
+                        root
                     ));
                     assert!(!verify_subtree_proof(
-                        cm, 3, 8, leaf, &digest, &sig, &path, root
+                        cm,
+                        WotsAddr::new(3, 8, leaf),
+                        &digest,
+                        &sig,
+                        &path,
+                        root
                     ));
                 }
             }
@@ -145,9 +153,9 @@ fn wots_and_hypertree_proofs_and_layout() {
             let rec = chunk_record_offset(h, i);
             let hdr = chunk_hdr_offset(h, i);
             assert_eq!(hdr, rec + certs_at(j) * SUBTREE_CERT_SIZE as u64);
-            let t1 = (j / 262_144) as u32;
-            let t2 = (j / 4_096) as u32;
-            let t3 = (j / 64) as u32;
+            let t1 = (j / L1_STRIDE) as u32;
+            let t2 = (j / L2_STRIDE) as u32;
+            let t3 = (j / L3_STRIDE) as u32;
             assert!(cert_offset(h, 1, t1) < cert_offset(h, 2, t2));
             assert!(cert_offset(h, 2, t2) < cert_offset(h, 3, t3));
             assert!(cert_offset(h, 3, t3) + SUBTREE_CERT_SIZE as u64 <= hdr);

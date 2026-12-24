@@ -79,7 +79,7 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
         cur_roots[0] = ht_root;
         for i in 1..chunk_n {
             let j = i - 1;
-            for (layer, stride) in [(1u8, 262_144u64), (2, 4_096), (3, 64)] {
+            for (layer, stride) in crate::layout::LAYER_STRIDES {
                 if j.is_multiple_of(stride) {
                     let t_l = (j / stride) as u32;
                     let mut cert = v.bytes::<SUBTREE_CERT_SIZE>(&format!("cert_{layer}_{t_l}"));
@@ -823,7 +823,7 @@ fn signing_only_receiver_key_cannot_decrypt() {
 fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
     // Exercise j = 64 (chunk 65, L = 65 * C_SIZE + 1) layer-3 subtree certificate rollover
     // via a virtual sparse seekable stream without allocating 1 GiB in memory.
-    use crate::hypertree::{HypertreeSigner, pub_seed_of, wots_sign};
+    use crate::hypertree::{HypertreeSigner, WotsAddr, pub_seed_of, wots_sign};
     use crate::layout::{body_len, cert_offset};
 
     let v = &ENCRYPTION[6];
@@ -846,7 +846,7 @@ fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
     let salt_65 = [0x55; 32];
     let meta_65 = chunks::chunk_meta(ct_65.len() as u32, true, 0);
     let d_65 = chunks::chunk_digest(&cm, 65, &salt_65, &meta_65, &ct_65);
-    let sig_65 = wots_sign(ht.tree_seed(), pub_seed_of(&cm), 3, 1, 0, &d_65);
+    let sig_65 = wots_sign(ht.tree_seed(), pub_seed_of(&cm), WotsAddr::chunk(65), &d_65);
     let path_65 = sub_3_1.auth_path(0);
     let hdr_65 = chunks::seal_chunk_header(&dem, &cm, 65, &meta_65, &salt_65, &sig_65, &path_65);
     let mut chunk_65_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_65.len());

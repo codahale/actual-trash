@@ -18,7 +18,7 @@ use crate::{
     dem::Dem,
     header::{open_gcm, seal_gcm},
     hypertree::{
-        HT_AUTH_SIZE, TRAILER_LAYER, WOTS_N, WOTS_SIG_SIZE, truncate_sha512, verify_standalone,
+        HT_AUTH_SIZE, WOTS_N, WOTS_SIG_SIZE, WotsAddr, truncate_sha512, verify_standalone,
     },
     io_util::{next_byte, read_exact},
     layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE},
@@ -204,7 +204,7 @@ fn read_and_verify_trailer(
     let l_trailer = u64::from_be_bytes(plain[8..16].try_into().unwrap());
     let sig_end: &[u8; WOTS_SIG_SIZE] = plain[16..].try_into().unwrap();
     let d_end = trailer_digest(cm, p_trailer, l_trailer);
-    if !verify_standalone(cm, TRAILER_LAYER, 0, 0, &d_end, sig_end, trailer_pk) {
+    if !verify_standalone(cm, WotsAddr::trailer(), &d_end, sig_end, trailer_pk) {
         return Err(Error::InvalidMessage);
     }
     Ok((p_trailer, l_trailer))

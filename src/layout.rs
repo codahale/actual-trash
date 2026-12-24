@@ -9,9 +9,10 @@ pub(crate) const SUBTREE_CERT_SIZE: usize = 2_384;
 pub(crate) const CHUNK_HEADER_SIZE: usize = 2_397;
 pub(crate) const TRAILER_SIZE: usize = 2_176;
 const C: u64 = CHUNK_SIZE as u64;
-const L1_STRIDE: u64 = 64 * 64 * 64;
-const L2_STRIDE: u64 = 64 * 64;
-const L3_STRIDE: u64 = 64;
+pub(crate) const L1_STRIDE: u64 = 64 * 64 * 64;
+pub(crate) const L2_STRIDE: u64 = 64 * 64;
+pub(crate) const L3_STRIDE: u64 = 64;
+pub(crate) const LAYER_STRIDES: [(u8, u64); 3] = [(1, L1_STRIDE), (2, L2_STRIDE), (3, L3_STRIDE)];
 
 const _: () = assert!(RECIPIENT_ENTRY_SIZE == 2_104);
 const _: () = assert!(L1_STRIDE == 262_144);
@@ -442,17 +443,11 @@ mod tests {
             assert_eq!(certs_before(j + 1), total_certs(j + 2));
             let i = j + 1;
             let mut cursor = chunk_record_offset(h, i);
-            if j.is_multiple_of(L1_STRIDE) {
-                assert_eq!(cert_offset(h, 1, (j / L1_STRIDE) as u32), cursor);
-                cursor += SUBTREE_CERT_SIZE as u64;
-            }
-            if j.is_multiple_of(L2_STRIDE) {
-                assert_eq!(cert_offset(h, 2, (j / L2_STRIDE) as u32), cursor);
-                cursor += SUBTREE_CERT_SIZE as u64;
-            }
-            if j.is_multiple_of(L3_STRIDE) {
-                assert_eq!(cert_offset(h, 3, (j / L3_STRIDE) as u32), cursor);
-                cursor += SUBTREE_CERT_SIZE as u64;
+            for (layer, stride) in LAYER_STRIDES {
+                if j.is_multiple_of(stride) {
+                    assert_eq!(cert_offset(h, layer, (j / stride) as u32), cursor);
+                    cursor += SUBTREE_CERT_SIZE as u64;
+                }
             }
             assert_eq!(cursor, chunk_hdr_offset(h, i));
         }

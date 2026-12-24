@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Identity, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, Recipient, SecretKey,
     header::Opened,
-    hypertree::{HypertreeSigner, Subtree, WOTS_N, pub_seed_of, wots_sign},
+    hypertree::{HypertreeSigner, Subtree, WOTS_N, WotsAddr, pub_seed_of, wots_sign},
     layout::{
         PREFIX, RECIPIENT_ENTRY_SIZE, SUBTREE_CERT_SIZE, body_len, cert_offset, chunk_hdr_offset,
         min_multi_chunk_frame_len, total_certs,
@@ -108,12 +108,10 @@ impl ChunkTestFixture {
         meta[4] = is_final_byte;
         let salt = [0x33; CHUNK_SALT_SIZE];
         let d_i = chunk_digest(&self.cm, i, &salt, &meta, ct_i);
-        let j = i - 1;
-        let t_3 = (j / 64) as u32;
-        let leaf = (j % 64) as u8;
-        let sig_i = wots_sign(&self.tree_seed, pub_seed_of(&self.cm), 3, t_3, leaf, &d_i);
-        let path_i = if t_3 == 0 {
-            self.sub_3_0.auth_path(leaf)
+        let addr = WotsAddr::chunk(i);
+        let sig_i = wots_sign(&self.tree_seed, pub_seed_of(&self.cm), addr, &d_i);
+        let path_i = if addr.tree == 0 {
+            self.sub_3_0.auth_path(addr.leaf)
         } else {
             [0u8; HT_AUTH_SIZE]
         };
@@ -133,9 +131,7 @@ impl ChunkTestFixture {
         let sig_end = wots_sign(
             &self.tree_seed,
             pub_seed_of(&self.cm),
-            TRAILER_LAYER,
-            0,
-            0,
+            WotsAddr::trailer(),
             &d_end,
         );
         seal_trailer(

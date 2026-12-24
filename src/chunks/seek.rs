@@ -11,11 +11,11 @@ use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN,
     dem::Dem,
     header::Opened,
-    hypertree::{WOTS_N, open_and_verify_subtree_cert, verify_subtree_proof},
+    hypertree::{WOTS_N, WotsAddr, open_and_verify_subtree_cert, verify_subtree_proof},
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, cert_offset, chunk_count,
-        chunk_hdr_offset, chunk_size, min_multi_chunk_frame_len,
+        CHUNK_HEADER_SIZE, LAYER_STRIDES, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, cert_offset,
+        chunk_count, chunk_hdr_offset, chunk_size, min_multi_chunk_frame_len,
     },
 };
 
@@ -88,11 +88,10 @@ impl SeekableState {
         input: &mut R,
         j: u64,
     ) -> Result<[u8; WOTS_N], Error> {
-        let targets = [(j / 262_144) as u32, (j / 4_096) as u32, (j / 64) as u32];
         let mut parent = self.ht_root;
         let mut cert_buf = Zeroizing::new([0u8; SUBTREE_CERT_SIZE]);
-        for (idx, &t_l) in targets.iter().enumerate() {
-            let layer = (idx + 1) as u8;
+        for (idx, &(layer, stride)) in LAYER_STRIDES.iter().enumerate() {
+            let t_l = (j / stride) as u32;
             if let Some((cached_t, cached_root)) = self.cached_roots[idx]
                 && cached_t == t_l
             {
@@ -160,13 +159,9 @@ impl SeekableState {
         }
         read_exact_growing(input, expected_len, out)?;
         let d_i = chunk_digest(&self.cm, i, salt, meta_bytes, out);
-        let t_3 = (j / 64) as u32;
-        let leaf = (j % 64) as u8;
         if !verify_subtree_proof(
             &self.cm,
-            3,
-            t_3,
-            leaf,
+            WotsAddr::chunk(i),
             &d_i,
             wots_sig,
             auth_path,
