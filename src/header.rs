@@ -202,7 +202,7 @@ pub(crate) fn encrypt_stream(
         }
         .encode();
         let msg = header_sign_message(&keys.cm, &metadata_0);
-        let sig_0 = Zeroizing::new(sender.sign_bytes(&msg, HEADER_SIG_CTX)?);
+        let sig_0 = sender.sign_bytes(&msg, HEADER_SIG_CTX)?;
         Ok(seal_manifest(&keys, &metadata_0, &sig_0))
     };
 

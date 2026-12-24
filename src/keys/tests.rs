@@ -225,7 +225,7 @@ fn public_key_set_rejects_unsorted_duplicate_and_invalid_windows() {
     let (first, second) = unsorted[66..].split_at_mut(PUB_ENTRY_SIZE);
     first.swap_with_slice(second);
     let sig = sk.sign_bytes_with_rnd(&unsorted, PUB_SIG_CTX, &[7; 32]);
-    unsorted.extend_from_slice(&sig);
+    unsorted.extend_from_slice(&*sig);
     assert!(matches!(
         PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&unsorted).as_bytes()),
         Err(Error::InvalidKey)
@@ -236,7 +236,7 @@ fn public_key_set_rejects_unsorted_duplicate_and_invalid_windows() {
     let entry0 = dup[66..66 + PUB_ENTRY_SIZE].to_vec();
     dup[66 + PUB_ENTRY_SIZE..].copy_from_slice(&entry0);
     let sig = sk.sign_bytes_with_rnd(&dup, PUB_SIG_CTX, &[8; 32]);
-    dup.extend_from_slice(&sig);
+    dup.extend_from_slice(&*sig);
     assert!(matches!(
         PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&dup).as_bytes()),
         Err(Error::InvalidKey)
@@ -247,7 +247,7 @@ fn public_key_set_rejects_unsorted_duplicate_and_invalid_windows() {
     let nb = bad_win[66 + EncapsulationKey1024::SIZE..66 + EncapsulationKey1024::SIZE + 8].to_vec();
     bad_win[66 + EncapsulationKey1024::SIZE + 8..66 + PUB_ENTRY_SIZE].copy_from_slice(&nb);
     let sig = sk.sign_bytes_with_rnd(&bad_win, PUB_SIG_CTX, &[9; 32]);
-    bad_win.extend_from_slice(&sig);
+    bad_win.extend_from_slice(&*sig);
     assert!(matches!(
         PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&bad_win).as_bytes()),
         Err(Error::InvalidKey)

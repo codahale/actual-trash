@@ -281,14 +281,15 @@ impl SecretKey {
         }
 
         let sig = match test_rnd {
-            Some(rnd) => self
-                .0
-                .sk
-                .sign_with_randomness(&raw, PUB_SIG_CTX, rnd)
-                .map_err(|_| Error::Cryptography)?,
+            Some(rnd) => Box::new(Zeroizing::new(
+                self.0
+                    .sk
+                    .sign_with_randomness(&raw, PUB_SIG_CTX, rnd)
+                    .map_err(|_| Error::Cryptography)?,
+            )),
             None => self.sign_bytes(&raw, PUB_SIG_CTX)?,
         };
-        raw.extend_from_slice(&sig);
+        raw.extend_from_slice(sig.as_slice());
 
         Ok(PublicKeySet::from_verified_parts(
             self.0.identity,
@@ -312,12 +313,16 @@ impl SecretKey {
         &self,
         message: &[u8],
         context: &[u8],
-    ) -> Result<[u8; SLH_SIGNATURE_SIZE], Error> {
+    ) -> Result<Box<Zeroizing<[u8; SLH_SIGNATURE_SIZE]>>, Error> {
         debug_assert!(context.len() <= u8::MAX as usize);
-        self.0.sk.sign(message, context).map_err(|err| match err {
-            SlhDsaError::Randomness => Error::Randomness,
-            SlhDsaError::ContextTooLong => Error::Cryptography,
-        })
+        self.0
+            .sk
+            .sign(message, context)
+            .map(|sig| Box::new(Zeroizing::new(sig)))
+            .map_err(|err| match err {
+                SlhDsaError::Randomness => Error::Randomness,
+                SlhDsaError::ContextTooLong => Error::Cryptography,
+            })
     }
 
     #[cfg(test)]
@@ -326,11 +331,13 @@ impl SecretKey {
         message: &[u8],
         context: &[u8],
         rnd: &[u8; 32],
-    ) -> [u8; SLH_SIGNATURE_SIZE] {
-        self.0
-            .sk
-            .sign_with_randomness(message, context, rnd)
-            .unwrap()
+    ) -> Box<[u8; SLH_SIGNATURE_SIZE]> {
+        Box::new(
+            self.0
+                .sk
+                .sign_with_randomness(message, context, rnd)
+                .unwrap(),
+        )
     }
 
     /// Return a passphrase-protected copy of this secret key set as text (§4.3).

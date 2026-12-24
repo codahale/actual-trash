@@ -105,7 +105,7 @@ impl Vector {
         key: &crate::SecretKey,
         ctx: &[u8],
         message: &[u8],
-    ) -> [u8; crate::keys::SLH_SIGNATURE_SIZE] {
+    ) -> Box<[u8; crate::keys::SLH_SIGNATURE_SIZE]> {
         key.sign_bytes_with_rnd(message, ctx, &self.bytes("rnd"))
     }
 
@@ -126,7 +126,7 @@ fn message_primitive_vectors() {
         header_msg.extend_from_slice(&v.bytes::<64>("cm"));
         header_msg.extend_from_slice(&v.bytes::<271>("metadata_0"));
         let signature = v.sign(&sender, b"actual-trash-v1 sig:header", &header_msg);
-        assert_eq!(signature, v.bytes("signature_0"));
+        assert_eq!(*signature, v.bytes("signature_0"));
         for i in v.recipient_indices() {
             let receiver = v.recipient_secret(i);
             let entries = receiver.receiver_entries().unwrap();

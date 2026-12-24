@@ -17,7 +17,7 @@ fn signed_frame(
             .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
             .unwrap()
     } else {
-        [0u8; SLH_SIGNATURE_SIZE]
+        Box::new(Zeroizing::new([0u8; SLH_SIGNATURE_SIZE]))
     };
     [
         &keys.cm[..],

@@ -91,60 +91,72 @@ impl WotsAddr {
     }
 }
 
-fn prf_sk(
-    tree_seed: &[u8; WOTS_N],
-    pub_seed: &[u8; WOTS_N],
-    addr: WotsAddr,
-    chain: u8,
-) -> [u8; WOTS_N] {
-    let mut buf = Zeroizing::new([0u8; 99]);
-    let mut off = 0;
-    buf[off..off + WOTS_SK_LABEL.len()].copy_from_slice(WOTS_SK_LABEL);
-    off += WOTS_SK_LABEL.len();
-    buf[off..off + WOTS_N].copy_from_slice(pub_seed);
-    off += WOTS_N;
-    buf[off..off + WOTS_N].copy_from_slice(tree_seed);
-    off += WOTS_N;
-    buf[off] = addr.layer;
-    off += 1;
-    buf[off..off + 4].copy_from_slice(&addr.tree.to_be_bytes());
-    off += 4;
-    buf[off] = addr.leaf;
-    buf[off + 1] = chain;
-    sha512_256t(&*buf)
-}
+struct WotsSkBuf(Zeroizing<[u8; 99]>);
 
-fn chain_step(
-    start_val: [u8; WOTS_N],
-    start: u8,
-    steps: u8,
-    pub_seed: &[u8; WOTS_N],
-    addr: WotsAddr,
-    chain: u8,
-) -> [u8; WOTS_N] {
-    let mut buf = [0u8; 99];
-    let mut off = 0;
-    buf[off..off + WOTS_F_LABEL.len()].copy_from_slice(WOTS_F_LABEL);
-    off += WOTS_F_LABEL.len();
-    buf[off..off + WOTS_N].copy_from_slice(pub_seed);
-    off += WOTS_N;
-    buf[off] = addr.layer;
-    off += 1;
-    buf[off..off + 4].copy_from_slice(&addr.tree.to_be_bytes());
-    off += 4;
-    buf[off] = addr.leaf;
-    buf[off + 1] = chain;
-    let step_idx = off + 2;
-    let val_idx = off + 3;
+impl WotsSkBuf {
+    const CHAIN_IDX: usize = WOTS_SK_LABEL.len() + WOTS_N + WOTS_N + 1 + 4 + 1;
 
-    let mut y = start_val;
-    for r in 0..steps {
-        buf[step_idx] = start + r;
-        buf[val_idx..val_idx + WOTS_N].copy_from_slice(&y);
-        y = sha512_256t(&buf);
+    fn new(tree_seed: &[u8; WOTS_N], pub_seed: &[u8; WOTS_N], addr: WotsAddr) -> Self {
+        let mut buf = Zeroizing::new([0u8; 99]);
+        let mut off = 0;
+        buf[off..off + WOTS_SK_LABEL.len()].copy_from_slice(WOTS_SK_LABEL);
+        off += WOTS_SK_LABEL.len();
+        buf[off..off + WOTS_N].copy_from_slice(pub_seed);
+        off += WOTS_N;
+        buf[off..off + WOTS_N].copy_from_slice(tree_seed);
+        off += WOTS_N;
+        buf[off] = addr.layer;
+        off += 1;
+        buf[off..off + 4].copy_from_slice(&addr.tree.to_be_bytes());
+        off += 4;
+        buf[off] = addr.leaf;
+        Self(buf)
     }
-    y
+
+    #[inline]
+    fn eval(&mut self, chain: u8) -> [u8; WOTS_N] {
+        self.0[Self::CHAIN_IDX] = chain;
+        sha512_256t(&*self.0)
+    }
 }
+
+struct WotsChainBuf([u8; 99]);
+
+impl WotsChainBuf {
+    const CHAIN_IDX: usize = WOTS_F_LABEL.len() + WOTS_N + 1 + 4 + 1;
+    const STEP_IDX: usize = Self::CHAIN_IDX + 1;
+    const VAL_IDX: usize = Self::STEP_IDX + 1;
+
+    fn new(pub_seed: &[u8; WOTS_N], addr: WotsAddr) -> Self {
+        let mut buf = [0u8; 99];
+        let mut off = 0;
+        buf[off..off + WOTS_F_LABEL.len()].copy_from_slice(WOTS_F_LABEL);
+        off += WOTS_F_LABEL.len();
+        buf[off..off + WOTS_N].copy_from_slice(pub_seed);
+        off += WOTS_N;
+        buf[off] = addr.layer;
+        off += 1;
+        buf[off..off + 4].copy_from_slice(&addr.tree.to_be_bytes());
+        off += 4;
+        buf[off] = addr.leaf;
+        Self(buf)
+    }
+
+    #[inline]
+    fn step(&mut self, chain: u8, start_val: [u8; WOTS_N], start: u8, steps: u8) -> [u8; WOTS_N] {
+        self.0[Self::CHAIN_IDX] = chain;
+        let mut y = start_val;
+        for r in 0..steps {
+            self.0[Self::STEP_IDX] = start + r;
+            self.0[Self::VAL_IDX..].copy_from_slice(&y);
+            y = sha512_256t(&self.0);
+        }
+        y
+    }
+}
+
+const _: () = assert!(WotsSkBuf::CHAIN_IDX + 1 == 99);
+const _: () = assert!(WotsChainBuf::VAL_IDX + WOTS_N == 99);
 
 fn compress_wots_pk(
     pub_seed: &[u8; WOTS_N],
@@ -182,10 +194,12 @@ pub(crate) fn wots_pk(
     pub_seed: &[u8; WOTS_N],
     addr: WotsAddr,
 ) -> [u8; WOTS_N] {
+    let mut sk = WotsSkBuf::new(tree_seed, pub_seed, addr);
+    let mut chain = WotsChainBuf::new(pub_seed, addr);
     let mut tips = [[0u8; WOTS_N]; WOTS_LEN];
     for (c, tip) in tips.iter_mut().enumerate() {
-        let sk_c = prf_sk(tree_seed, pub_seed, addr, c as u8);
-        *tip = chain_step(sk_c, 0, 15, pub_seed, addr, c as u8);
+        let sk_c = sk.eval(c as u8);
+        *tip = chain.step(c as u8, sk_c, 0, 15);
     }
     compress_wots_pk(pub_seed, addr, &tips)
 }
@@ -197,13 +211,14 @@ pub(crate) fn wots_sign(
     msg: &[u8; WOTS_N],
 ) -> [u8; WOTS_SIG_SIZE] {
     let nibbles = encode_nibbles(msg);
-    let mut sig = [[0u8; WOTS_N]; WOTS_LEN];
-    for (c, (&steps, slot)) in nibbles.iter().zip(&mut sig).enumerate() {
-        let sk_c = prf_sk(tree_seed, pub_seed, addr, c as u8);
-        *slot = chain_step(sk_c, 0, steps, pub_seed, addr, c as u8);
-    }
+    let mut sk = WotsSkBuf::new(tree_seed, pub_seed, addr);
+    let mut chain = WotsChainBuf::new(pub_seed, addr);
     let mut out = [0u8; WOTS_SIG_SIZE];
-    out.copy_from_slice(sig.as_flattened());
+    let (slots, _) = out.as_chunks_mut::<WOTS_N>();
+    for (c, (&steps, slot)) in nibbles.iter().zip(slots).enumerate() {
+        let sk_c = sk.eval(c as u8);
+        *slot = chain.step(c as u8, sk_c, 0, steps);
+    }
     out
 }
 
@@ -214,10 +229,11 @@ fn wots_recover_pk(
     sig: &[u8; WOTS_SIG_SIZE],
 ) -> [u8; WOTS_N] {
     let nibbles = encode_nibbles(msg);
+    let mut chain = WotsChainBuf::new(pub_seed, addr);
     let (sig_chunks, _) = sig.as_chunks::<WOTS_N>();
     let mut tips = [[0u8; WOTS_N]; WOTS_LEN];
     for (c, ((&start, sig_c), tip)) in nibbles.iter().zip(sig_chunks).zip(&mut tips).enumerate() {
-        *tip = chain_step(*sig_c, start, 15 - start, pub_seed, addr, c as u8);
+        *tip = chain.step(c as u8, *sig_c, start, 15 - start);
     }
     compress_wots_pk(pub_seed, addr, &tips)
 }
@@ -508,10 +524,10 @@ mod tests {
         assert_eq!(encode_nibbles(&d_seq), HYPERTREE.bytes("nibbles_seq"));
 
         let origin = WotsAddr::new(0, 0, 0);
-        let sk0 = prf_sk(&tree_seed, pub_seed, origin, 0);
+        let sk0 = WotsSkBuf::new(&tree_seed, pub_seed, origin).eval(0);
         assert_eq!(sk0, HYPERTREE.bytes("prf_sk_0_0_0_0"));
         assert_eq!(
-            chain_step(sk0, 0, 1, pub_seed, origin, 0),
+            WotsChainBuf::new(pub_seed, origin).step(0, sk0, 0, 1),
             HYPERTREE.bytes("f_0_0_0_0_0")
         );
         assert_eq!(

@@ -113,7 +113,7 @@ impl SecretKey {
         flat[0] = TAG_FLAT;
         flat[1..65].copy_from_slice(self.identity().as_bytes());
         flat[65..97].copy_from_slice(&salt);
-        flat[97..].copy_from_slice(&self.sign_bytes(&message, DETACHED_SIG_CTX)?);
+        flat[97..].copy_from_slice(self.sign_bytes(&message, DETACHED_SIG_CTX)?.as_slice());
         Ok((flat, length, root))
     }
 }
@@ -157,7 +157,7 @@ mod tests {
             assert_eq!(vk, id);
             assert_eq!(salt, &vector.bytes("salt"));
             let message = transcript(salt, vector.u64("length"), vector.bytes("root"));
-            assert_eq!(&vector.sign(&key, DETACHED_SIG_CTX, &message), raw);
+            assert_eq!(&*vector.sign(&key, DETACHED_SIG_CTX, &message), raw);
             let file = vector.file();
             let matched = verify(&signers, file.as_slice(), &sig).unwrap();
             assert!(std::ptr::eq(matched, &signers[1]));
@@ -200,8 +200,9 @@ mod tests {
         let salt = *split(&sig).2;
         let message = transcript(&salt, file.len() as u64, digest::leaf(&salt, 0, file));
         sig[97..].copy_from_slice(
-            &key.sign_bytes(&message, b"actual-trash-v1 sig:header")
-                .unwrap(),
+            key.sign_bytes(&message, b"actual-trash-v1 sig:header")
+                .unwrap()
+                .as_slice(),
         );
         assert!(matches!(
             verify(&[id], file, &sig),
