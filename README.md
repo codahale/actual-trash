@@ -100,8 +100,11 @@ signature can rebuild the index without Alice's secret key.
   which limits the possible original sizes and recipient counts. Recipients
   learn the exact original size and the total number of real and dummy
   recipients combined. Knowing how the sender chooses that total can
-  narrow down the real count. The CLI adds no dummy recipients or extra
-  bytes at the end, so its recipients can determine the exact count.
+  narrow down the real count. The CLI defaults to Padmé for both `--pad`
+  and `--pad-recipients`. Because Padmé leaves counts below 8 unchanged,
+  messages with 1–7 recipients carry no dummy recipients unless you pass
+  `--pad-recipients COUNT`, so recipients can determine the exact count
+  and short messages still reflect it in their header size.
 - **Traffic analysis.** The format can't hide who connects to whom.
   Recipient discovery stops at the first matching entry, so timing and
   responses to replayed messages can reveal which keys a recipient holds,
@@ -159,6 +162,11 @@ If Alice wants to decrypt the file later, she can include herself with
 ```sh
 actual-trash encrypt -i alice.key -r bob.pub --to-self -o shared.at note.txt
 ```
+
+By default, `encrypt` uses Padmé for both trailing message padding
+(`--pad padme`) and recipient-count padding (`--pad-recipients padme`).
+For either option, pass `none` to omit padding or a non-negative integer
+to append that many extra padding bytes or dummy recipients.
 
 ### Check or decrypt a file from Alice
 
@@ -288,18 +296,19 @@ cover key storage, encryption, decryption and detached signatures. Run
 
 ### Disguise the recipient count and file size
 
-`encrypt` signs and encrypts a file without padding, just like the CLI.
+`encrypt` signs and encrypts a file without padding.
 With `encrypt_with_padding` you can make two independent choices.
 
 1. **Pad the recipient count.** Supply only the real recipients' public
-   keys. Choose a total between the number of keys and 1,024. The library
-   adds dummy recipients to reach that total. Pass the number of real
-   recipients to skip this step.
+   keys. Choose a total between the number of keys and 1,024 (for example,
+   `padme(recipients.len() as u64) as usize`). The library adds dummy
+   recipients to reach that total. Pass the number of real recipients to
+   skip this step.
 2. **Pad the encrypted file.** After reading the input, the library calls
    your function with the encrypted size in bytes, including any dummy
-   recipients. Return that size unchanged or a larger size up to
-   `MAX_MESSAGE_LEN`. The library appends enough padding to reach the
-   size you choose.
+   recipients. Pass `padme` to round up with Padmé, or return that size
+   unchanged or a larger size up to `MAX_MESSAGE_LEN`. The library appends
+   enough padding to reach the size you choose.
 
 Here Alice sends a file to Bob and pads the recipient count to four.
 The library adds three dummy recipients, then rounds the encrypted size

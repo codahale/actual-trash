@@ -9,10 +9,12 @@ use std::{
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    str::FromStr,
 };
 
 use actual_trash::{
-    Argon2Params, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS, Passphrase, PublicKey, SecretKey,
+    Argon2Params, MAX_MESSAGE_LEN, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS, Passphrase, PublicKey,
+    SecretKey,
 };
 // cargo bolero instruments the CLI executable as well as its test harness.
 #[cfg(fuzzing)]
@@ -74,6 +76,12 @@ enum Command {
         /// Include yourself so you can decrypt the file later. Can be used without -r.
         #[arg(long)]
         to_self: bool,
+        /// Trailing padding to append: 'padme', 'none', or a number of bytes.
+        #[arg(long, default_value_t = Padding::Padme, value_name = "MODE")]
+        pad: Padding,
+        /// Dummy recipients to append: 'padme', 'none', or a number of dummy recipients.
+        #[arg(long, default_value_t = Padding::Padme, value_name = "MODE")]
+        pad_recipients: Padding,
         /// Write to a new file or use -o - to stream to stdout. Required.
         #[arg(short, long, value_name = "FILE")]
         output: PathBuf,
@@ -103,6 +111,73 @@ enum Command {
     /// Check a detached signature on a file.
     #[command(after_help = "Example\n  actual-trash verify -s alice.pub -S note.sig note.txt")]
     Verify(VerifyArgs),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Padding {
+    None,
+    #[default]
+    Padme,
+    Count(u64),
+}
+
+impl Padding {
+    fn apply_bytes(self, minimum: u64) -> u64 {
+        match self {
+            Self::None => minimum,
+            Self::Padme => actual_trash::padme(minimum),
+            Self::Count(extra) => minimum.saturating_add(extra),
+        }
+    }
+
+    fn check_bytes(self) -> Result<()> {
+        if let Self::Count(extra) = self
+            && extra >= MAX_MESSAGE_LEN
+        {
+            return Err(actual_trash::Error::InvalidLength.into());
+        }
+        Ok(())
+    }
+
+    fn apply_recipients(self, count: usize) -> Result<usize> {
+        let total = match self {
+            Self::None => count,
+            Self::Padme => actual_trash::padme(count as u64) as usize,
+            Self::Count(extra) => usize::try_from(extra)
+                .ok()
+                .and_then(|n| count.checked_add(n))
+                .unwrap_or(usize::MAX),
+        };
+        if total == 0 || total > MAX_RECIPIENTS {
+            return Err(actual_trash::Error::InvalidRecipients.into());
+        }
+        Ok(total)
+    }
+}
+
+impl Display for Padding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Padme => f.write_str("padme"),
+            Self::Count(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for Padding {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "padme" => Ok(Self::Padme),
+            _ if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<u64>().map(Self::Count).map_err(|e| e.to_string())
+            }
+            _ => Err("expected 'none', 'padme', or a non-negative integer".into()),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -847,10 +922,15 @@ fn run(command: Command) -> Result<()> {
             signer,
             recipient,
             to_self,
+            pad,
+            pad_recipients,
             output,
             input,
         } => {
             check_stdin(signer.inputs().chain(&recipient).chain([&input]))?;
+            pad.check_bytes()?;
+            let padded_recipients =
+                pad_recipients.apply_recipients(recipient.len() + usize::from(to_self))?;
             let output = Output { output };
             output.check()?;
             let mut recipients = read_recipients(&recipient, to_self)?;
@@ -866,7 +946,16 @@ fn run(command: Command) -> Result<()> {
                 }
                 recipients.push(sk.public_key());
             }
-            output.write(|out| actual_trash::encrypt(&sk, &recipients, body, out))
+            output.write(|out| {
+                actual_trash::encrypt_with_padding(
+                    &sk,
+                    &recipients,
+                    padded_recipients,
+                    |len| pad.apply_bytes(len),
+                    body,
+                    out,
+                )
+            })
         }
         Command::Decrypt(args) => args.run(),
         Command::Sign {
@@ -899,6 +988,63 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn padding_mode_parsing_and_bounds() {
+    assert_eq!("none".parse::<Padding>(), Ok(Padding::None));
+    assert_eq!("padme".parse::<Padding>(), Ok(Padding::Padme));
+    assert_eq!("0".parse::<Padding>(), Ok(Padding::Count(0)));
+    assert_eq!("4096".parse::<Padding>(), Ok(Padding::Count(4096)));
+    assert_eq!(
+        u64::MAX.to_string().parse::<Padding>(),
+        Ok(Padding::Count(u64::MAX))
+    );
+    assert_eq!(Padding::None.to_string(), "none");
+    assert_eq!(Padding::Padme.to_string(), "padme");
+    assert_eq!(Padding::Count(123).to_string(), "123");
+
+    for bad in [
+        "",
+        "NONE",
+        "Padme",
+        "-1",
+        "+1",
+        "10k",
+        "18446744073709551616",
+    ] {
+        assert!(bad.parse::<Padding>().is_err(), "{bad:?}");
+    }
+
+    assert_eq!(Padding::None.apply_bytes(6954), 6954);
+    assert_eq!(Padding::Padme.apply_bytes(6954), 7168);
+    assert_eq!(Padding::Count(0).apply_bytes(6954), 6954);
+    assert_eq!(Padding::Count(100).apply_bytes(6954), 7054);
+    assert_eq!(Padding::Count(u64::MAX).apply_bytes(6954), u64::MAX);
+
+    Padding::None.check_bytes().unwrap();
+    Padding::Padme.check_bytes().unwrap();
+    Padding::Count(0).check_bytes().unwrap();
+    Padding::Count(MAX_MESSAGE_LEN - 1).check_bytes().unwrap();
+    assert!(Padding::Count(MAX_MESSAGE_LEN).check_bytes().is_err());
+    assert!(Padding::Count(u64::MAX).check_bytes().is_err());
+
+    assert_eq!(Padding::None.apply_recipients(9).unwrap(), 9);
+    assert_eq!(Padding::Padme.apply_recipients(1).unwrap(), 1);
+    assert_eq!(Padding::Padme.apply_recipients(7).unwrap(), 7);
+    assert_eq!(Padding::Padme.apply_recipients(8).unwrap(), 8);
+    assert_eq!(Padding::Padme.apply_recipients(9).unwrap(), 10);
+    assert_eq!(Padding::Padme.apply_recipients(1023).unwrap(), 1024);
+    assert_eq!(Padding::Padme.apply_recipients(1024).unwrap(), 1024);
+    assert_eq!(Padding::Count(0).apply_recipients(1).unwrap(), 1);
+    assert_eq!(Padding::Count(3).apply_recipients(1).unwrap(), 4);
+    assert_eq!(Padding::Count(1023).apply_recipients(1).unwrap(), 1024);
+    assert!(Padding::None.apply_recipients(0).is_err());
+    assert!(Padding::None.apply_recipients(1025).is_err());
+    assert!(Padding::Padme.apply_recipients(1025).is_err());
+    assert!(Padding::Count(1024).apply_recipients(1).is_err());
+    assert!(Padding::Count(1023).apply_recipients(2).is_err());
+    assert!(Padding::Count(u64::MAX).apply_recipients(1).is_err());
 }
 
 #[test]

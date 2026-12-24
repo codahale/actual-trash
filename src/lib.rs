@@ -31,7 +31,8 @@
 //!
 //! Add more public keys to `recipients` to share the same encrypted file.
 //! Include Alice's own public key if she needs to decrypt it later. Use
-//! [`encrypt_with_padding`] to disguise the recipient count or file size.
+//! [`encrypt_with_padding`] (for example with [`padme`]) to disguise the
+//! recipient count or file size.
 //!
 //! [`encrypt`] and [`decrypt`] both run in a single pass from pipe to pipe
 //! without seeking. [`decrypt`] verifies each 16 MiB chunk before writing it,
@@ -121,6 +122,7 @@ mod signcryption;
 
 pub use error::Error;
 pub use keys::{Argon2Params, Passphrase, PublicKey, SecretKey};
+pub use layout::padme;
 pub use signature::{
     FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_range, verify_reader,
     verify_stream,

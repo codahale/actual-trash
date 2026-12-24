@@ -49,12 +49,15 @@ pub fn encrypt(
 ///
 /// Supply only the real recipients' public keys. Set `padded_recipient_count`
 /// to the total number of real and dummy recipients. The library adds dummy
-/// recipients to reach that total. Pass `recipients.len()` to omit them.
+/// recipients to reach that total. Pass `recipients.len()` to omit them, or
+/// `padme(recipients.len() as u64) as usize` (see [`crate::padme`]) to round
+/// the count with Padmé.
 ///
 /// At the end of `body`, the library calls `padded_len` with the unpadded
 /// message size in bytes (including header, chunk headers and any trailer).
-/// Return the desired total size, including padding. Use `|bytes| bytes` to
-/// leave the size unchanged. Both input and output can be pipes.
+/// Return the desired total size, including padding. Pass [`crate::padme`] for
+/// Padmé padding or `|bytes| bytes` to leave the size unchanged. Both input
+/// and output can be pipes.
 ///
 /// # Examples
 ///

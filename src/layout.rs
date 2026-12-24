@@ -61,6 +61,57 @@ pub(crate) fn padding_len(minimum: u64, total: u64) -> Result<u64, Error> {
     Ok(total - minimum)
 }
 
+/// Round a count or byte length up with Padmé to limit size leakage with under
+/// 12% overhead.
+///
+/// Pass this function directly to [`crate::encrypt_with_padding`] as `padded_len`
+/// to pad the encrypted message size, or apply it to a recipient count
+/// (`padme(recipients.len() as u64) as usize`). Because [`crate::MAX_RECIPIENTS`]
+/// is a power of two, any valid recipient count `1..=MAX_RECIPIENTS` rounds
+/// within `MAX_RECIPIENTS`.
+///
+/// For `len < 8`, returns `len` unchanged. Otherwise, with `e = floor(log2 len)`,
+/// `b = floor(log2 e) + 1`, and `q = 2^(e - b)`, returns `ceil(len / q) * q`.
+/// Inputs above `0xfe00_0000_0000_0000`, whose rounded value would exceed
+/// `u64::MAX`, saturate to `u64::MAX`. Every valid unpadded message size up to
+/// [`crate::MAX_PAYLOAD_LEN`] rounds within [`crate::MAX_MESSAGE_LEN`].
+///
+/// # Examples
+///
+/// ```
+/// use actual_trash::{SecretKey, encrypt_with_padding, padme};
+///
+/// assert_eq!(padme(9), 10);
+/// assert_eq!(padme(6954), 7168);
+///
+/// let alice = SecretKey::generate()?;
+/// let bob = SecretKey::generate()?;
+/// let recipients = [bob.public_key()];
+/// let mut message = Vec::new();
+/// encrypt_with_padding(
+///     &alice,
+///     &recipients,
+///     padme(recipients.len() as u64) as usize,
+///     padme,
+///     b"".as_slice(),
+///     &mut message,
+/// )?;
+/// assert_eq!(message.len(), 7168);
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
+pub const fn padme(len: u64) -> u64 {
+    if len < 8 {
+        return len;
+    }
+    let e = len.ilog2();
+    let b = e.ilog2() + 1;
+    let mask = (1u64 << (e - b)) - 1;
+    match len.checked_add(mask) {
+        Some(rounded) => rounded & !mask,
+        None => u64::MAX,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +196,93 @@ mod tests {
         let min_max = minimum_message_len(1024, MAX_PAYLOAD_LEN).unwrap();
         assert!(padding_len(min_max, MAX_MESSAGE_LEN + 1).is_err());
         assert!(padding_len(min_max, min_max - 1).is_err());
+    }
+
+    #[test]
+    fn padme_matches_definition_and_boundaries() {
+        let reference = |len: u64| -> u128 {
+            if len < 2 {
+                return u128::from(len);
+            }
+            let e = len.ilog2();
+            let b = e.ilog2() + 1;
+            let q = 1u128 << (e - b);
+            u128::from(len).div_ceil(q) * q
+        };
+
+        // Check every small length through 1024.
+        let mut prev = 0;
+        for len in 0..=1024 {
+            let got = padme(len);
+            assert_eq!(u128::from(got), reference(len), "len={len}");
+            assert!(got >= len && got >= prev, "len={len}");
+            assert_eq!(padme(got), got, "not idempotent at len={len}");
+            if len > 0 {
+                assert!(u128::from(got - len) * 100 < u128::from(len) * 12);
+            }
+            prev = got;
+        }
+
+        // Reference example in DESIGN.md §5.1 and vectors/encrypt-0-padded.txt.
+        let v = &ENCRYPTION[1];
+        assert_eq!(v.u64("length"), 0);
+        let m = minimum_message_len(v.padded_recipient_count(), 0).unwrap();
+        assert_eq!(m, 6954);
+        assert_eq!(padme(m), 7168);
+        assert_eq!(padme(m), v.message_len());
+        assert_eq!(padding_len(m, padme(m)).unwrap(), v.u64("padding_length"));
+
+        // Check every power-of-two bucket across the full u64 range.
+        for e in 3u32..64 {
+            let base = 1u64 << e;
+            let b = e.ilog2() + 1;
+            let q = 1u64 << (e - b);
+            let top = if e == 63 {
+                u64::MAX
+            } else {
+                (1u64 << (e + 1)) - 1
+            };
+            for len in [
+                base - 1,
+                base,
+                base + 1,
+                base + q - 1,
+                base + q,
+                top - q,
+                top - q + 1,
+                top - 1,
+                top,
+            ] {
+                let expected = reference(len).min(u128::from(u64::MAX)) as u64;
+                let got = padme(len);
+                assert_eq!(got, expected, "e={e}, len={len:#x}");
+                assert!(got >= len, "e={e}, len={len:#x}");
+                assert_eq!(padme(got), got, "not idempotent at e={e}, len={len:#x}");
+            }
+        }
+
+        // Exact saturation boundary near u64::MAX.
+        let max_exact = 0xfe00_0000_0000_0000u64;
+        assert_eq!(padme(max_exact - 1), max_exact);
+        assert_eq!(padme(max_exact), max_exact);
+        assert_eq!(padme(max_exact + 1), u64::MAX);
+        assert_eq!(padme(u64::MAX), u64::MAX);
+
+        // Largest possible unpadded message still fits within MAX_MESSAGE_LEN.
+        let min_max = minimum_message_len(MAX_RECIPIENTS, MAX_PAYLOAD_LEN).unwrap();
+        let padded_max = padme(min_max);
+        assert!(padded_max <= MAX_MESSAGE_LEN);
+        assert!(padding_len(min_max, padded_max).is_ok());
+        assert_eq!(padme(MAX_MESSAGE_LEN), MAX_MESSAGE_LEN);
+
+        // Every valid recipient count stays within MAX_RECIPIENTS under Padmé.
+        for r in 1..=MAX_RECIPIENTS {
+            let s = padme(r as u64) as usize;
+            assert!((r..=MAX_RECIPIENTS).contains(&s), "r={r}, s={s}");
+            assert!(header_len(s).is_ok(), "r={r}, s={s}");
+        }
+        assert_eq!(padme(9), 10);
+        assert_eq!(padme(1023), 1024);
+        assert_eq!(padme(MAX_RECIPIENTS as u64), MAX_RECIPIENTS as u64);
     }
 }

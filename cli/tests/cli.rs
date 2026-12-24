@@ -300,7 +300,7 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
     let decrypt = [DECRYPT.as_slice(), &["message"]].concat();
     encrypt(dir, b"contents");
     let mut invalid = fs::read(dir.join("message")).unwrap();
-    *invalid.last_mut().unwrap() ^= 1;
+    invalid[HEADER_1] ^= 1;
     fs::write(dir.join("message"), invalid).unwrap();
     for flags in [
         ["-o", "-"].as_slice(),
@@ -317,6 +317,10 @@ fn rejected_messages_produce_no_output_even_in_quiet_mode() {
     assert!(!dir.join("rejected").exists());
 }
 
+const PREFIX: usize = 4850;
+const RECIPIENT_ENTRY_SIZE: usize = 2104;
+const HEADER_1: usize = PREFIX + RECIPIENT_ENTRY_SIZE;
+const CHUNK_HEADER_SIZE: usize = 4656;
 const TRAILER_SIZE: usize = 4659;
 
 #[test]
@@ -327,8 +331,8 @@ fn late_rejection_releases_only_the_verified_prefix_to_stdout() {
     let body: Vec<_> = (0..=250u8).cycle().take(chunk + 17).collect();
     encrypt(dir, &body);
     let mut message = fs::read(dir.join("message")).unwrap();
-    // Corrupt the last byte of chunk 1 (immediately before the trailer).
-    let chunk1_end = message.len() - TRAILER_SIZE - 1;
+    // Corrupt the last byte of chunk 1 ciphertext.
+    let chunk1_end = HEADER_1 + chunk + CHUNK_HEADER_SIZE + 17 - 1;
     message[chunk1_end] ^= 1;
     fs::write(dir.join("message"), &message).unwrap();
     let files = fs::read_dir(dir).unwrap().count();
@@ -1021,7 +1025,7 @@ fn ranges_are_exact_and_require_authentication_of_the_requested_chunk() {
         assert_eq!(rejected.status.code(), Some(2));
         assert!(rejected.stdout.is_empty());
     }
-    *msg.last_mut().unwrap() ^= 1;
+    msg[HEADER_1 + body.len() - 1] ^= 1;
     fs::write(dir.join("message"), &msg).unwrap();
     let rejected = run(
         dir,
@@ -1162,7 +1166,7 @@ fn range_commands_publish_only_after_the_last_requested_unit_verifies() {
         // The first three bytes pass before the next chunk/leaf fails.
         let mut bytes = fs::read(dir.join(path)).unwrap();
         let corrupt = if path == "message" {
-            bytes.len() - TRAILER_SIZE - 1
+            HEADER_1 + chunk + CHUNK_HEADER_SIZE + 7 - 1
         } else {
             bytes.len() - 1
         };
@@ -1198,6 +1202,12 @@ fn streaming_encryption_and_plaintext_output_across_multiple_chunks() {
         true,
     );
     let message = enc.stdout;
+    assert_eq!(
+        message.len() as u64,
+        actual_trash::padme(
+            (HEADER_1 + actual_trash::CHUNK_SIZE + CHUNK_HEADER_SIZE + 17 + TRAILER_SIZE) as u64
+        )
+    );
     let dec = run(
         dir,
         &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
@@ -1591,4 +1601,320 @@ fn output_permissions_follow_umask_except_keygen() {
         ],
     );
     assert_eq!(mode("verified.txt"), 0o644);
+}
+
+#[test]
+fn encrypt_padding_options_and_validation() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let body = b"Hello, Bob.";
+    let unpadded_empty = HEADER_1 as u64;
+    let unpadded_body = (HEADER_1 + body.len()) as u64;
+
+    // Default uses Padmé (7168 bytes for empty 1-recipient message).
+    let default_empty = run(dir, &[ENCRYPT.as_slice(), &["-o", "-"]].concat(), b"", true).stdout;
+    assert_eq!(default_empty.len() as u64, 7168);
+    assert_eq!(
+        default_empty.len() as u64,
+        actual_trash::padme(unpadded_empty)
+    );
+
+    for (flags, expected_len) in [
+        (&[][..], actual_trash::padme(unpadded_body)),
+        (&["--pad", "padme"], actual_trash::padme(unpadded_body)),
+        (&["--pad", "none"], unpadded_body),
+        (&["--pad", "0"], unpadded_body),
+        (&["--pad", "100"], unpadded_body + 100),
+    ] {
+        let args = [ENCRYPT.as_slice(), flags, &["-o", "-"]].concat();
+        let message = run(dir, &args, body, true).stdout;
+        assert_eq!(message.len() as u64, expected_len, "{flags:?}");
+
+        let dec = run(
+            dir,
+            &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
+            &message,
+            true,
+        );
+        assert_eq!(dec.stdout, body);
+
+        let check = run(
+            dir,
+            &[DECRYPT.as_slice(), &["--check"]].concat(),
+            &message,
+            true,
+        );
+        assert_eq!(
+            check.stderr,
+            b"Verified message from \"pub\" for \"key\"\nOriginal file size: 11 bytes\n"
+        );
+    }
+
+    // Corrupting a trailing Padmé padding byte fails full verification/decryption
+    // while range decryption skips padding.
+    let mut padded = run(
+        dir,
+        &[ENCRYPT.as_slice(), &["-o", "-"]].concat(),
+        body,
+        true,
+    )
+    .stdout;
+    assert!(padded.len() as u64 > unpadded_body);
+    *padded.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("bad_pad"), &padded).unwrap();
+    let check = run(
+        dir,
+        &[DECRYPT.as_slice(), &["--check", "bad_pad"]].concat(),
+        b"",
+        false,
+    );
+    assert_eq!(check.stderr, b"actual-trash: message rejected\n");
+    let staged = run(
+        dir,
+        &[DECRYPT.as_slice(), &["-o", "out", "bad_pad"]].concat(),
+        b"",
+        false,
+    );
+    assert!(staged.stdout.is_empty());
+    assert!(!dir.join("out").exists());
+    let streamed = run(
+        dir,
+        &[DECRYPT.as_slice(), &["-o", "-", "bad_pad"]].concat(),
+        b"",
+        false,
+    );
+    assert_eq!(streamed.stdout, body);
+    let range = run(
+        dir,
+        &[
+            DECRYPT.as_slice(),
+            &["--offset", "7", "--length", "3", "-o", "-", "bad_pad"],
+        ]
+        .concat(),
+        b"",
+        true,
+    );
+    assert_eq!(range.stdout, b"Bob");
+
+    // Invalid --pad syntax fails at argument parsing (exit code 2).
+    for bad in ["invalid", "--pad=-1", "+5", "18446744073709551616"] {
+        let flags: Vec<&str> = if bad.starts_with("--") {
+            vec![bad, "-o", "nope"]
+        } else {
+            vec!["--pad", bad, "-o", "nope"]
+        };
+        let result = run(dir, &[ENCRYPT.as_slice(), &flags].concat(), b"", false);
+        assert_eq!(result.status.code(), Some(2), "{bad}");
+        assert!(!dir.join("nope").exists());
+    }
+
+    // Out-of-bounds byte counts fail before reading the passphrase or creating output.
+    let too_big = actual_trash::MAX_MESSAGE_LEN.to_string();
+    let bad = run(
+        dir,
+        &[
+            "encrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "missing.pw",
+            "-r",
+            "pub",
+            "--pad",
+            &too_big,
+            "-o",
+            "nope",
+        ],
+        b"",
+        false,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: file size, encrypted message size or byte range out of bounds\n"
+    );
+    assert!(!dir.join("nope").exists());
+
+    // Borderline count (below MAX_MESSAGE_LEN alone, but M + extra > MAX_MESSAGE_LEN)
+    // fails cleanly without publishing output.
+    let borderline = (actual_trash::MAX_MESSAGE_LEN - 1).to_string();
+    let bad = run(
+        dir,
+        &[ENCRYPT.as_slice(), &["--pad", &borderline, "-o", "nope"]].concat(),
+        b"",
+        false,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(
+        bad.stderr,
+        b"actual-trash: file size, encrypted message size or byte range out of bounds\n"
+    );
+    assert!(!dir.join("nope").exists());
+}
+
+#[test]
+fn encrypt_recipient_padding_options_and_validation() {
+    let tmp = keypair_dir();
+    let dir = tmp.path();
+    let body = b"Hello, Bob.";
+    let header_len = |slots: usize| (PREFIX + slots * RECIPIENT_ENTRY_SIZE) as u64;
+
+    // Explicit dummy count and `none` with one recipient.
+    for (flags, slots) in [
+        (&["--pad-recipients", "none", "--pad", "none"][..], 1usize),
+        (&["--pad-recipients", "0", "--pad", "none"], 1),
+        (&["--pad-recipients", "3", "--pad", "none"], 4),
+    ] {
+        let args = [ENCRYPT.as_slice(), flags, &["-o", "-"]].concat();
+        let message = run(dir, &args, body, true).stdout;
+        assert_eq!(
+            message.len() as u64,
+            header_len(slots) + body.len() as u64,
+            "{flags:?}"
+        );
+        let dec = run(
+            dir,
+            &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
+            &message,
+            true,
+        );
+        assert_eq!(dec.stdout, body);
+    }
+
+    // With 9 distinct recipients, Padmé (the default) rounds to 10 slots (1 dummy).
+    let mut nine_args: Vec<String> = vec![
+        "encrypt".into(),
+        "-i".into(),
+        "key".into(),
+        "--passphrase-file".into(),
+        "pw".into(),
+        "-r".into(),
+        "pub".into(),
+    ];
+    for i in 1..9u8 {
+        let pk = actual_trash::SecretKey::from_seed(&[i; 64])
+            .unwrap()
+            .public_key()
+            .encode();
+        let name = format!("r{i}.pub");
+        fs::write(dir.join(&name), pk).unwrap();
+        nine_args.push("-r".into());
+        nine_args.push(name);
+    }
+    let nine_refs: Vec<&str> = nine_args.iter().map(String::as_str).collect();
+
+    let padme_recip = run(
+        dir,
+        &[nine_refs.as_slice(), &["--pad", "none", "-o", "-"]].concat(),
+        body,
+        true,
+    )
+    .stdout;
+    assert_eq!(padme_recip.len() as u64, header_len(10) + body.len() as u64);
+
+    let no_pad_recip = run(
+        dir,
+        &[
+            nine_refs.as_slice(),
+            &["--pad-recipients", "none", "--pad", "none", "-o", "-"],
+        ]
+        .concat(),
+        body,
+        true,
+    )
+    .stdout;
+    assert_eq!(no_pad_recip.len() as u64, header_len(9) + body.len() as u64);
+
+    let both_default = run(
+        dir,
+        &[nine_refs.as_slice(), &["-o", "-"]].concat(),
+        body,
+        true,
+    )
+    .stdout;
+    assert_eq!(
+        both_default.len() as u64,
+        actual_trash::padme(header_len(10) + body.len() as u64)
+    );
+    let dec = run(
+        dir,
+        &[DECRYPT.as_slice(), &["-o", "-"]].concat(),
+        &both_default,
+        true,
+    );
+    assert_eq!(dec.stdout, body);
+
+    // Invalid --pad-recipients syntax fails at argument parsing (exit code 2).
+    for bad in [
+        "invalid",
+        "--pad-recipients=-1",
+        "+2",
+        "18446744073709551616",
+    ] {
+        let flags: Vec<&str> = if bad.starts_with("--") {
+            vec![bad, "-o", "nope"]
+        } else {
+            vec!["--pad-recipients", bad, "-o", "nope"]
+        };
+        let result = run(dir, &[ENCRYPT.as_slice(), &flags].concat(), b"", false);
+        assert_eq!(result.status.code(), Some(2), "{bad}");
+        assert!(!dir.join("nope").exists());
+    }
+
+    // Exceeding MAX_RECIPIENTS fails before reading the passphrase or creating output.
+    for extra in ["1024", "18446744073709551615"] {
+        let bad = run(
+            dir,
+            &[
+                "encrypt",
+                "-i",
+                "key",
+                "--passphrase-file",
+                "missing.pw",
+                "-r",
+                "pub",
+                "--pad-recipients",
+                extra,
+                "-o",
+                "nope",
+            ],
+            b"",
+            false,
+        );
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("1024"),
+            "{}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert!(!dir.join("nope").exists());
+    }
+
+    // Two real recipients plus 1023 dummies (1025 total) also fails before unlocking.
+    let bad = run(
+        dir,
+        &[
+            "encrypt",
+            "-i",
+            "key",
+            "--passphrase-file",
+            "missing.pw",
+            "-r",
+            "pub",
+            "--to-self",
+            "--pad-recipients",
+            "1023",
+            "-o",
+            "nope",
+        ],
+        b"",
+        false,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("1024"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(!dir.join("nope").exists());
 }
