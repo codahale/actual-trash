@@ -2,6 +2,7 @@
 
 pub const KEYS: Vector = Vector(include_str!("../vectors/keys.txt"));
 pub const DEM: Vector = Vector(include_str!("../vectors/dem.txt"));
+pub const HYPERTREE: Vector = Vector(include_str!("../vectors/hypertree.txt"));
 pub const REJECT: Vector = Vector(include_str!("../vectors/reject.txt"));
 pub const SIGNATURES: [Vector; 7] = [
     Vector(include_str!("../vectors/sign-0.txt")),
@@ -46,6 +47,15 @@ impl Vector {
         decode_hex(self.field(name))
     }
 
+    pub fn bytes_vec(&self, name: &str) -> Vec<u8> {
+        let hex = self.field(name);
+        assert!(hex.len().is_multiple_of(2));
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
     pub fn bytes_at<const N: usize>(&self, name: &str, start: usize) -> [u8; N] {
         decode_hex(&self.field(name)[start * 2..(start + N) * 2])
     }
@@ -64,7 +74,7 @@ impl Vector {
 
     pub fn recipient_indices(&self) -> impl Iterator<Item = usize> {
         (0..self.padded_recipient_count()).filter(|i| {
-            let target = format!("recipient_{i}");
+            let target = format!("recipient_kem_seed_{i}");
             self.0
                 .lines()
                 .filter_map(|line| line.split_once(" = "))
@@ -72,35 +82,31 @@ impl Vector {
         })
     }
 
-    // FIPS 204 Algorithms 2 and 7. Only the test path supplies rnd.
+    pub fn recipient_secret(&self, i: usize) -> crate::SecretKey {
+        let vk = self.bytes::<64>(&format!("recipient_vk_{i}"));
+        let seed_byte = if vk
+            == *crate::SecretKey::from_slh_seed(&[1; 96])
+                .identity()
+                .as_bytes()
+        {
+            1
+        } else {
+            2
+        };
+        let mut key = crate::SecretKey::from_slh_seed(&[seed_byte; 96]);
+        assert_eq!(key.identity().as_bytes(), &vk);
+        key.add_kem_seed(&self.bytes(&format!("recipient_kem_seed_{i}")), 0, 1)
+            .unwrap();
+        key
+    }
+
     pub fn sign(
         &self,
         key: &crate::SecretKey,
         ctx: &[u8],
         message: &[u8],
-    ) -> [u8; crate::signature::ML_DSA_SIGNATURE_SIZE] {
-        self.sign_with_rnd(key, ctx, message, "rnd")
-    }
-
-    pub fn sign_with_rnd(
-        &self,
-        key: &crate::SecretKey,
-        ctx: &[u8],
-        message: &[u8],
-        rnd_field: &str,
-    ) -> [u8; crate::signature::ML_DSA_SIGNATURE_SIZE] {
-        use verified_garbage::hashes::sha3::Shake256;
-        let mut tr = [0; 64];
-        Shake256::digest(key.sk().verifying_key().as_bytes(), &mut tr);
-        let mut h = Shake256::new();
-        h.update(&tr);
-        let ctx_len = u8::try_from(ctx.len()).unwrap();
-        h.update(&[0, ctx_len]);
-        h.update(ctx);
-        h.update(message);
-        let mut mu = [0; 64];
-        h.finalize(&mut mu);
-        key.sk().sign_mu(&mu, &self.bytes(rnd_field)).unwrap()
+    ) -> [u8; crate::keys::SLH_SIGNATURE_SIZE] {
+        key.sign_bytes_with_rnd(message, ctx, &self.bytes("rnd"))
     }
 
     pub fn file(&self) -> Vec<u8> {
@@ -115,37 +121,17 @@ pub fn contents(n: usize) -> Vec<u8> {
 #[test]
 fn message_primitive_vectors() {
     for v in ENCRYPTION {
-        let sender = crate::SecretKey::from_seed(&v.bytes("sender")).unwrap();
-        let signature = v.sign(
-            &sender,
-            b"actual-trash-v1 sig:header",
-            &v.bytes::<64>("d_0"),
-        );
+        let sender = crate::SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+        let mut header_msg = Vec::with_capacity(64 + 271);
+        header_msg.extend_from_slice(&v.bytes::<64>("cm"));
+        header_msg.extend_from_slice(&v.bytes::<271>("metadata_0"));
+        let signature = v.sign(&sender, b"actual-trash-v1 sig:header", &header_msg);
         assert_eq!(signature, v.bytes("signature_0"));
-        let chunks = v.u64("chunks");
-        if chunks > 1 {
-            for i in 1..chunks {
-                let sig = v.sign_with_rnd(
-                    &sender,
-                    b"actual-trash-v1 sig:chunk",
-                    &v.bytes::<64>(&format!("chunk_d_{i}")),
-                    &format!("chunk_rnd_{i}"),
-                );
-                assert_eq!(sig, v.bytes(&format!("chunk_sig_{i}")));
-            }
-            let sig = v.sign_with_rnd(
-                &sender,
-                b"actual-trash-v1 sig:trailer",
-                &v.bytes::<64>("trailer_d"),
-                "trailer_rnd",
-            );
-            assert_eq!(sig, v.bytes("trailer_sig"));
-        }
         for i in v.recipient_indices() {
-            let receiver =
-                crate::SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
-            let (ss, ct) = receiver
-                .as_ref()
+            let receiver = v.recipient_secret(i);
+            let entries = receiver.receiver_entries().unwrap();
+            let (ss, ct) = entries[0]
+                .1
                 .ek()
                 .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                 .unwrap();

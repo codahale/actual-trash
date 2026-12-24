@@ -1,4 +1,5 @@
-//! Flat 16 MiB signed chunks, deterministic padding, and multi-chunk trailer (§§5.3–5.4, 6).
+//! 16 MiB chunks authenticated by ephemeral WOTS+ hypertrees, deterministic padding,
+//! and multi-chunk trailer (§§5.3–5.4, 6).
 mod pipeline;
 mod seek;
 mod stream;
@@ -13,12 +14,14 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    CHUNK_SIZE, Error, PublicKey,
+    CHUNK_SIZE, Error,
     dem::Dem,
     header::{open_gcm, seal_gcm},
+    hypertree::{
+        HT_AUTH_SIZE, TRAILER_LAYER, WOTS_N, WOTS_SIG_SIZE, truncate_sha512, verify_standalone,
+    },
     io_util::{next_byte, read_exact},
     layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE},
-    signature::ML_DSA_SIGNATURE_SIZE,
 };
 
 pub(crate) use seek::SeekableState;
@@ -27,17 +30,18 @@ pub(crate) use stream::{EncryptParams, encrypt_body, verify_body};
 const FIRST_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:first";
 const NEXT_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:next";
 const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
-const CHUNK_SIG_CTX: &[u8] = b"actual-trash-v1 sig:chunk";
-const TRAILER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:trailer";
 
 pub(crate) const CHUNK_META_SIZE: usize = 4 + 1 + 8;
-const CHUNK_HEADER_PLAIN: usize = CHUNK_META_SIZE + ML_DSA_SIGNATURE_SIZE;
-const TRAILER_PLAIN: usize = 8 + 8 + ML_DSA_SIGNATURE_SIZE;
+pub(crate) const CHUNK_SALT_SIZE: usize = 32;
+const CHUNK_HEADER_PLAIN: usize = CHUNK_META_SIZE + CHUNK_SALT_SIZE + WOTS_SIG_SIZE + HT_AUTH_SIZE;
+const TRAILER_PLAIN: usize = 8 + 8 + WOTS_SIG_SIZE;
 const PAD_BUF_SIZE: usize = 64 * 1024;
 const READ_STEP: usize = 64 * 1024;
 const MID_STEP: usize = 1024 * 1024;
 
+const _: () = assert!(CHUNK_HEADER_PLAIN == 2_381);
 const _: () = assert!(CHUNK_HEADER_PLAIN + AesGcm::TAG_SIZE == CHUNK_HEADER_SIZE);
+const _: () = assert!(TRAILER_PLAIN == 2_160);
 const _: () = assert!(TRAILER_PLAIN + AesGcm::TAG_SIZE == TRAILER_SIZE);
 const _: () = assert!(CHUNK_SIZE.is_multiple_of(PAD_BUF_SIZE));
 const _: () = assert!(PAD_BUF_SIZE.is_multiple_of(16));
@@ -75,16 +79,18 @@ fn parse_chunk_meta(bytes: &[u8; CHUNK_META_SIZE]) -> Result<(u32, bool, u64), E
 pub(crate) fn chunk_digest(
     cm: &[u8; 64],
     i: u64,
+    salt: &[u8; CHUNK_SALT_SIZE],
     meta: &[u8; CHUNK_META_SIZE],
     ct_i: &[u8],
-) -> [u8; 64] {
+) -> [u8; WOTS_N] {
     let mut h = Sha512::default();
     h.update(NEXT_CHUNK_HASH_LABEL);
     h.update(cm);
     h.update(&i.to_be_bytes());
+    h.update(salt);
     h.update(meta);
     h.update(ct_i);
-    h.finalize()
+    truncate_sha512(h.finalize())
 }
 
 fn chunk_aad(cm: &[u8; 64], i: u64) -> [u8; 72] {
@@ -99,11 +105,19 @@ fn seal_chunk_header_with_key(
     cm: &[u8; 64],
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
-    sig: &[u8; ML_DSA_SIGNATURE_SIZE],
+    salt: &[u8; CHUNK_SALT_SIZE],
+    wots_sig: &[u8; WOTS_SIG_SIZE],
+    auth_path: &[u8; HT_AUTH_SIZE],
 ) -> [u8; CHUNK_HEADER_SIZE] {
     let mut bytes = [0; CHUNK_HEADER_SIZE];
-    bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
-    bytes[CHUNK_META_SIZE..CHUNK_HEADER_PLAIN].copy_from_slice(sig);
+    let mut off = 0;
+    bytes[off..off + CHUNK_META_SIZE].copy_from_slice(meta);
+    off += CHUNK_META_SIZE;
+    bytes[off..off + CHUNK_SALT_SIZE].copy_from_slice(salt);
+    off += CHUNK_SALT_SIZE;
+    bytes[off..off + WOTS_SIG_SIZE].copy_from_slice(wots_sig);
+    off += WOTS_SIG_SIZE;
+    bytes[off..off + HT_AUTH_SIZE].copy_from_slice(auth_path);
     seal_gcm(hdr_key, &chunk_aad(cm, i), &mut bytes);
     bytes
 }
@@ -114,15 +128,19 @@ pub(crate) fn seal_chunk_header(
     cm: &[u8; 64],
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
-    sig: &[u8; ML_DSA_SIGNATURE_SIZE],
+    salt: &[u8; CHUNK_SALT_SIZE],
+    wots_sig: &[u8; WOTS_SIG_SIZE],
+    auth_path: &[u8; HT_AUTH_SIZE],
 ) -> [u8; CHUNK_HEADER_SIZE] {
     let (hdr_key, _) = dem.chunk_keys(i);
-    seal_chunk_header_with_key(&hdr_key, cm, i, meta, sig)
+    seal_chunk_header_with_key(&hdr_key, cm, i, meta, salt, wots_sig, auth_path)
 }
 
 struct OpenedChunkHeader<'a> {
     meta: &'a [u8; CHUNK_META_SIZE],
-    sig: &'a [u8; ML_DSA_SIGNATURE_SIZE],
+    salt: &'a [u8; CHUNK_SALT_SIZE],
+    wots_sig: &'a [u8; WOTS_SIG_SIZE],
+    auth_path: &'a [u8; HT_AUTH_SIZE],
     body_key: Zeroizing<[u8; 32]>,
 }
 
@@ -134,21 +152,26 @@ fn open_chunk_header<'a>(
 ) -> Result<OpenedChunkHeader<'a>, Error> {
     let (hdr_key, body_key) = dem.chunk_keys(i);
     let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), bytes)?;
-    let (meta, sig) = plain.split_first_chunk::<CHUNK_META_SIZE>().unwrap();
+    let (meta, rest) = plain.split_first_chunk::<CHUNK_META_SIZE>().unwrap();
+    let (salt, rest) = rest.split_first_chunk::<CHUNK_SALT_SIZE>().unwrap();
+    let (wots_sig, rest) = rest.split_first_chunk::<WOTS_SIG_SIZE>().unwrap();
+    let auth_path: &[u8; HT_AUTH_SIZE] = rest.try_into().unwrap();
     Ok(OpenedChunkHeader {
         meta,
-        sig: sig.try_into().unwrap(),
+        salt,
+        wots_sig,
+        auth_path,
         body_key,
     })
 }
 
-pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8; 64] {
+pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8; WOTS_N] {
     let mut h = Sha512::default();
     h.update(TRAILER_HASH_LABEL);
     h.update(cm);
     h.update(&total.to_be_bytes());
     h.update(&payload_len.to_be_bytes());
-    h.finalize()
+    truncate_sha512(h.finalize())
 }
 
 pub(crate) fn seal_trailer(
@@ -156,13 +179,13 @@ pub(crate) fn seal_trailer(
     cm: &[u8; 64],
     total: u64,
     payload_len: u64,
-    sig: &[u8; ML_DSA_SIGNATURE_SIZE],
+    wots_sig: &[u8; WOTS_SIG_SIZE],
 ) -> [u8; TRAILER_SIZE] {
     let key = dem.trailer_key();
     let mut bytes = [0; TRAILER_SIZE];
     bytes[..8].copy_from_slice(&total.to_be_bytes());
     bytes[8..16].copy_from_slice(&payload_len.to_be_bytes());
-    bytes[16..TRAILER_PLAIN].copy_from_slice(sig);
+    bytes[16..TRAILER_PLAIN].copy_from_slice(wots_sig);
     seal_gcm(&key, cm, &mut bytes);
     bytes
 }
@@ -170,7 +193,7 @@ pub(crate) fn seal_trailer(
 fn read_and_verify_trailer(
     dem: &Dem,
     cm: &[u8; 64],
-    sender: &PublicKey,
+    trailer_pk: &[u8; WOTS_N],
     input: &mut impl Read,
 ) -> Result<(u64, u64), Error> {
     let mut trailer_bytes = Zeroizing::new([0u8; TRAILER_SIZE]);
@@ -179,12 +202,11 @@ fn read_and_verify_trailer(
     let plain = open_gcm(&key, cm, &mut *trailer_bytes)?;
     let p_trailer = u64::from_be_bytes(plain[..8].try_into().unwrap());
     let l_trailer = u64::from_be_bytes(plain[8..16].try_into().unwrap());
-    let sig_end: &[u8; ML_DSA_SIGNATURE_SIZE] = plain[16..].try_into().unwrap();
+    let sig_end: &[u8; WOTS_SIG_SIZE] = plain[16..].try_into().unwrap();
     let d_end = trailer_digest(cm, p_trailer, l_trailer);
-    sender
-        .vk()
-        .verify(&d_end, TRAILER_SIG_CTX, sig_end)
-        .map_err(|_| Error::InvalidMessage)?;
+    if !verify_standalone(cm, TRAILER_LAYER, 0, 0, &d_end, sig_end, trailer_pk) {
+        return Err(Error::InvalidMessage);
+    }
     Ok((p_trailer, l_trailer))
 }
 
@@ -222,16 +244,12 @@ impl DerefMut for ChunkBuf {
 impl Drop for ChunkBuf {
     fn drop(&mut self) {
         if self.sensitive {
-            // Clearing first moves the whole allocation into spare capacity,
-            // where `Vec::zeroize` wipes it with a single bulk `write_bytes`.
             self.bytes.clear();
             self.bytes.zeroize();
         }
     }
 }
 
-// Grow in three steps (64 KiB -> 1 MiB -> target) to keep small/truncated reads
-// tiny while avoiding the ~16 MiB peak-RSS and copy overhead of 2x doubling.
 fn next_buf_len(cap: usize, filled: usize, limit: usize) -> usize {
     if cap > filled {
         cap.min(limit)
@@ -244,7 +262,6 @@ fn next_buf_len(cap: usize, filled: usize, limit: usize) -> usize {
     }
 }
 
-// Grow `buf` to `next_len` bytes, zeroizing the old heap allocation on reallocation.
 fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
     if buf.capacity() >= next_len {
         buf.resize(next_len, 0);
@@ -256,8 +273,6 @@ fn grow_zeroizing(buf: &mut ChunkBuf, filled: usize, next_len: usize) {
     *buf = next;
 }
 
-// Read up to `limit` bytes (retaining existing buffer capacity without redundant
-// zero-fills on reuse). Returns `true` if `limit` bytes were read, `false` on EOF.
 fn read_up_to(
     input: &mut impl Read,
     carry: Option<u8>,

@@ -35,17 +35,18 @@ received it. To an outside observer, the entire encrypted file should be
 indistinguishable from random bytes of the same length.
 
 Actual Trash combines signing and encryption in one operation called
-*signcryption* using a fixed post-quantum suite—**ML-KEM-1024** with
-**Kemeleon** (`t = 140`), **hedged ML-DSA-87**, **AES-256-GCM**,
-**AES-256-CTR**, **SHA-512**, **HKDF-SHA-512**, and **Argon2id**—with
-no unencrypted headers, version bytes, or key IDs on the wire:
+*signcryption* using a fixed post-quantum suite—**hedged SLH-DSA-SHAKE-256s**
+identities, rotating timed **ML-KEM-1024** confidentiality keys with
+**Kemeleon** (`t = 140`), ephemeral **4-layer WOTS+ hypertrees** for multi-chunk
+bodies, **AES-256-GCM**, **AES-256-CTR**, **SHA-512**, **HKDF-SHA-512**, and
+**Argon2id**—with no unencrypted headers, version bytes, or key IDs on the wire:
 
 ```text
 Single-chunk (0 ≤ L ≤ 16 MiB):
-  cm (64 B) ‖ manifest (4,786 B) ‖ R (s × 2,104 B) ‖ ct_0 ‖ padding
+  cm (64 B) ‖ manifest (30,079 B) ‖ R (s × 2,104 B) ‖ ct_0 ‖ padding
 
 Multi-chunk (L > 16 MiB):
-  cm (64 B) ‖ manifest (4,786 B) ‖ R (s × 2,104 B) ‖ ct_0 ‖ chunk_1 … chunk_{n−1} ‖ padding ‖ trailer (4,659 B)
+  cm (64 B) ‖ manifest (30,079 B) ‖ R (s × 2,104 B) ‖ ct_0 ‖ [certs] ‖ chunk_1 … chunk_{n−1} ‖ padding ‖ trailer (2,176 B)
 ```
 
 The [v1 format](DESIGN.md#5-encrypted-message-format) runs single-pass from
@@ -55,7 +56,7 @@ on seekable inputs.
 
 ### Hiding the sender and recipients
 
-The frame starts with a fixed 4,850-byte prefix—a 64-byte message commitment
+The frame starts with a fixed 30,143-byte prefix—a 64-byte message commitment
 `cm` and an AES-256-GCM sealed manifest—followed by `s` shuffled 2,104-byte
 recipient entries `R` (up to 65,535 total). Placing the manifest at byte 64
 lets Bob read it once before searching `R`, even though the frame carries no
@@ -63,11 +64,12 @@ unencrypted recipient count.
 
 Alice generates a fresh 64-byte master secret `Z` and derives `cm`, a stream
 key `k`, and a manifest key `a` with HKDF-SHA-512. Because `cm` is a full
-64-byte HKDF output bound to `(Z, pkh(pk_S))`, it commits to both the master
-secret and the sender's complete public key without relying on AES-GCM key
-commitment. For each real recipient, Alice runs ML-KEM-1024 encapsulation,
-derives a 64-byte recipient commitment `rcm_i` and wrap key `w_i` bound to
-`(ss_i, cm, pkh(pk_R))`, and wraps `Z` with AES-256-GCM.
+64-byte HKDF output bound to `(Z, vk_S)`, it commits to both the master secret
+and the sender's 64-byte `SLH-DSA-SHAKE-256s` identity without relying on
+AES-GCM key commitment. For each real recipient target `(vk_R, ek_R)`, Alice
+runs ML-KEM-1024 encapsulation, derives a 64-byte recipient commitment `rcm_i`
+and wrap key `w_i` bound to `(ss_i, cm, vk_R, pkh_kem(ek_R))`, and wraps `Z`
+with AES-256-GCM.
 
 Raw ML-KEM ciphertexts have compression structure that distinguishes them
 from uniform bytes. [Kemeleon](DESIGN.md#52-message-keys-and-recipient-entries)
@@ -81,67 +83,75 @@ distinguishing marker.
 
 Without key IDs, Bob decodes and decapsulates entries in wire order (batched
 in parallel) until one matches `rcm_i`, unwraps `Z`, opens the manifest under
-`a`, recomputes `cm` against the sender's `pkh(pk_S)` in the manifest, and
-matches a trusted sender key. Opening the manifest alone cannot authenticate
-Alice because every co-recipient knows `a`; Bob accepts the header only after
-verifying Alice's ML-DSA-87 signature `σ_0` over `cm`, all wire bytes of `R`
-(including dummy entries), the padded count `s`, and chunk 0's metadata and
-hash `H_0`.
+`a`, recomputes `cm` against the sender's `vk_S` in the manifest, and matches
+a trusted sender identity. Opening the manifest alone cannot authenticate
+Alice because every co-recipient knows `a`; Bob verifies Alice's
+`SLH-DSA-SHAKE-256s` signature `σ_0` over `cm ‖ metadata_0` (which commits to
+the sender identity `vk_S`, padded count `s`, chunk 0 metadata and hash `H_0`,
+recipient digest `H_R`, and ephemeral hypertree/trailer public keys) before
+reading the rest of `R`, then confirms `H_R` against all wire bytes of `R`.
 
 ### Streaming chunks, deterministic padding, and random access
 
 To support single-pass streaming without knowing the plaintext length in
 advance—while still letting Bob verify chunks as they arrive or seek to a
-range in `O(1)`—the [signed chunks](DESIGN.md#53-signed-chunks-padding-and-trailer)
+range in `O(1)`—the [signed chunks](DESIGN.md#53-ephemeral-wots-hypertree-signed-chunks-padding-and-trailer)
 format splits payloads larger than 16 MiB into independent 16 MiB chunks:
 
 - **Chunk 0** (0–16 MiB) is encrypted with AES-256-CTR under its own
   HKDF-derived key and authenticated by its SHA-512 ciphertext hash `H_0`
-  inside the signed manifest. Files up to 16 MiB need no chunk headers and no
-  trailer.
-- **Chunks `i ≥ 1`** are each preceded by a 4,656-byte AES-256-GCM sealed
-  chunk header carrying the chunk's length, finality flag, padding length
-  (on the final chunk), and an ML-DSA-87 signature over the chunk ciphertext
-  and metadata. Encrypt-then-sign under per-chunk HKDF subkeys lets Bob
-  verify each 16 MiB chunk before decrypting it and jump directly to any
-  chunk in `O(1)` seeks, while sealing each chunk header hides the signatures
-  and metadata from outside observers.
+  inside the signed manifest. Files up to 16 MiB need no hypertree
+  certificates, no chunk headers, and no trailer.
+- **Chunks `i ≥ 1`** are authenticated by an ephemeral 4-layer, height-6
+  WOTS+ hypertree (`n = 32`, `w = 16`, `len = 67`, `SHA-512_256t`) anchored
+  at `ht_root` in the signed manifest. Each chunk `i ≥ 1` is preceded by any
+  2,384-byte sealed subtree boundary certificates needed for leaf `j = i − 1`
+  (three certificates before chunk 1, then one every 64 chunks, plus upper-layer
+  rollovers every 4,096 and 262,144 chunks) and a 2,397-byte sealed chunk
+  header carrying the chunk's length, finality flag, padding length (on the
+  final chunk), a fresh 32-byte per-chunk salt, a WOTS+ signature, and a
+  6-node authentication path. Encrypt-then-sign under per-chunk HKDF subkeys
+  lets Bob verify each 16 MiB chunk before decrypting it and jump directly to
+  any chunk in `O(1)` seeks, while sealing each certificate and chunk header
+  hides the structure and metadata from outside observers.
 - **Deterministic padding** of `p` bytes (chosen after reading the plaintext)
   is generated as AES-256-CTR keystream over zeroes, rekeyed every 16 MiB
   from `k`. Full decryption and authentication regenerate and check every
   padding byte in constant time, preventing padding malleability.
-- **A 4,659-byte sealed trailer** ends multi-chunk frames, carrying an
-  ML-DSA-87 signature over `cm`, the total frame length `P`, and the
-  plaintext length `L`. A seekable range reader checks only the header,
-  trailer, and requested chunks, skipping unrelated chunks and padding.
+- **A 2,176-byte sealed trailer** ends multi-chunk frames, carrying the total
+  frame length `P`, plaintext length `L`, and a one-time WOTS+ signature under
+  the manifest's dedicated `trailer_pk`. A seekable range reader checks only
+  the header, trailer, required subtree certificates, and requested chunks,
+  skipping unrelated chunks and padding.
 
 Every AES-GCM seal and AES-CTR segment uses a fresh HKDF subkey and a fixed
 zero nonce/counter, so no keystream or GCM nonce is ever reused.
 
 ### Signing without encryption
 
-Alice can use the same key pair to produce separate *detached signatures*
-under a distinct ML-DSA signing context that includes `pkh(pk)` (binding both
-her KEM and DSA public keys).
+Alice can use the same `SLH-DSA-SHAKE-256s` identity key (even with zero
+`ML-KEM-1024` confidentiality keys) to produce separate *detached signatures*
+under a distinct signing context (`actual-trash-v1 sig:detached`).
 
 Alice hashes the file into a salted SHA-512 compact Merkle tree (RFC 9162
 shape, 1 MiB leaves, with domain-separated leaf, internal-node, and
-empty-file prefixes) and signs `salt ‖ L ‖ root`. A 4,723-byte **flat**
-signature carries `pkh(pk) ‖ salt ‖ σ`. Appending `L`, `root`, and a
-Bao-style preorder outboard of 128-byte child-hash pairs produces an
-**indexed** signature (`4,795 + 128·max(n − 1, 0)` bytes) that supports
-streaming leaf verification and authenticated range reads. Anyone with the
-file and flat signature can rebuild or strip the index without Alice's secret
-key; verifiers reject malformed indexes rather than falling back to flat
-verification.
+empty-file prefixes) and signs `salt ‖ L ‖ root`. A 29,889-byte **flat**
+signature carries `u8(0) ‖ vk ‖ salt ‖ σ`. Changing the leading tag to `1`
+and appending `L`, `root`, and a Bao-style preorder outboard of 128-byte
+child-hash pairs produces an **indexed** signature
+(`29,961 + 128·max(n − 1, 0)` bytes) that supports streaming leaf verification
+and authenticated range reads. Anyone with the file and flat signature can
+rebuild or strip the index without Alice's secret key; verifiers reject
+malformed or truncated indexes rather than falling back to flat verification.
 
 ## Security targets and limits
 
 [DESIGN.md §2](DESIGN.md#2-threat-model-and-security-targets) and
 [Appendices B–H](DESIGN.md#appendix-b-supporting-security-arguments) state
 the threat model, formal target games, and informal reduction sketches (in the
-QROM for ML-KEM/HKDF, assuming ML-KEM-1024 SPR-CCA, hedged ML-DSA-87 SUF-CMA,
-SHA-512 collision resistance, and AES-256 PRP):
+QROM for ML-KEM/HKDF, assuming ML-KEM-1024 SPR-CCA, hedged
+SLH-DSA-SHAKE-256s SUF-CMA, SHA-512 collision resistance and WOTS+/hypertree
+target-collision/one-wayness properties, and AES-256 PRP):
 
 - **Privacy:** Full-frame ciphertext pseudorandomness, outsider and insider
   confidentiality (even with the sender's signing key disclosed), recipient
@@ -153,40 +163,45 @@ SHA-512 collision resistance, and AES-256 PRP):
   at the maximum `2^49`-byte frame size is bounded by AES-256's 128-bit block
   size (`< 2^-64` switching loss).
 - **Authenticity and binding:** Outsider and insider strong unforgeability
-  (with the sender's decapsulation key disclosed), incremental authenticity
+  (with the sender's decapsulation keys disclosed), incremental authenticity
   for every released chunk or range, commitment-based key binding, and
   multi-recipient consistency even against malicious senders.
 
 ### Known limits
 
-- **Key ownership.** Before using Bob's public key, confirm over a trusted
-  channel that the entire 4,160-byte key (`ek ‖ vk`) is his. Actual Trash has
-  no mechanism for key distribution, expiration, or revocation.
-- **No forward secrecy or deniability.** A single 64-byte seed determines
-  both private keys. Compromising Alice's seed exposes all past messages sent
-  to her and lets an attacker sign as her. Because messages carry standard
-  ML-DSA-87 signatures, recipients can prove to third parties that Alice
-  signed a message.
+- **Key ownership.** Each participant has a stable 64-byte `SLH-DSA-SHAKE-256s`
+  identity (`vk`) and `0..=255` rotating, timed `ML-KEM-1024` confidentiality
+  keys published in a self-signed `.pub` public key set. Before using Bob's
+  `.pub` file, confirm his 64-byte identity out of band. Actual Trash has no
+  key distribution or revocation protocol.
+- **No per-message forward secrecy or deniability.** Confidentiality keys
+  carry `[not_before, not_after)` validity windows and can be rotated and
+  pruned without changing identities, limiting exposure once an old ML-KEM
+  seed is retired and erased. While a confidentiality key is still retained,
+  compromising it exposes messages encrypted to that key, and compromising the
+  `SLH-DSA` identity key lets an attacker sign as its owner. Because messages
+  carry standard `SLH-DSA-SHAKE-256s` signatures, recipients can prove to third
+  parties that Alice signed a message.
 - **Length and recipient-count leakage.** Observers see the total frame size
   `P`, which bounds `L` and `s`. Recipients learn exact `L` and `s`. Omitting
-  padding (`P = M`) exposes the 9,315-byte single-to-multi-chunk jump at
-  `16 MiB + 1` and 4,656-byte jumps at each subsequent 16 MiB boundary. Both
-  the CLI (`--pad` and `--pad-recipients`) and the Rust library
-  (`Padding::default()` / `Padding::padme()`) default to Padmé for both
-  policies. Because Padmé leaves counts below 8 unchanged, messages with 1–7
-  recipients carry no dummy recipients unless you specify them explicitly
-  (for example, `--pad-recipients COUNT` or `PaddingPolicy::Extra(count)`),
-  so recipients learn the exact count and short frames reflect it in their
-  header size.
-- **Timing, traffic analysis, and observable I/O.** All pre-release message
-  rejections return a single opaque error and drain unread input to the frame
-  boundary (up to `2^49 + 1` bytes on unframed streams) to prevent early
-  stream-cutoff leaks, and commitments/tags are compared in constant time.
-  However, recipient search stops at the first match—and valid headers do
-  chunk/padding/trailer work before failing on a bad suffix—so online timing
-  or replay responses can reveal key ownership, header position, or trusted
-  senders. Observing streaming write sizes or remote range-read access
-  patterns also reveals chunk and header boundaries.
+  padding (`P = M`) exposes the 11,725-byte single-to-multi-chunk jump at
+  `16 MiB + 1` (three subtree certificates, chunk 1 header, and trailer) and
+  2,397-byte jumps at each subsequent 16 MiB boundary (plus 2,384 bytes per
+  subtree rollover every 64 chunks). Both the CLI (`--pad` and
+  `--pad-recipients`) and the Rust library (`Padding::default()` /
+  `Padding::padme()`) default to Padmé for both policies. Because Padmé leaves
+  counts below 8 unchanged, messages with 1–7 recipients carry no dummy
+  recipients unless you specify them explicitly (for example,
+  `--pad-recipients COUNT` or `PaddingPolicy::Extra(count)`), so recipients
+  learn the exact count and short frames reflect it in their header size.
+- **Offline file threat model and observable I/O.** Actual Trash targets
+  offline file encryption and signing rather than interactive online
+  protocols. All message rejections return a single opaque error, and
+  commitments/tags are compared in constant time, but recipient search stops
+  at the first match and rejections return immediately without draining unread
+  streams. Online timing, replay responses, streaming write sizes, or remote
+  range-read access patterns can reveal key ownership, header position,
+  trusted senders, or chunk boundaries.
 - **Replay, reflection, and missing context.** Both encrypted messages and
   detached signatures remain valid indefinitely and carry no associated data,
   filename, intended channel/audience, version, or timestamp binding. A
@@ -194,7 +209,7 @@ SHA-512 collision resistance, and AES-256 PRP):
   reflect a self-addressed message back to the sender. Applications needing
   context or rollback protection should bind it inside the signed plaintext.
 - **Detached signature and index disclosure.** Both flat and indexed
-  signatures start with `pkh(pk)`, making signatures from the same key
+  signatures start with `tag ‖ vk`, making signatures from the same key
   linkable and allowing offline signer-key guesses without the file. An
   indexed signature also publishes `L` and the Merkle tree hashes, allowing
   offline guesses against individual 1 MiB leaves (salted and indexed per
@@ -237,7 +252,7 @@ actual-trash encrypt -i alice.key -r bob.pub -o note.at note.txt
 
 Bob is the only recipient. Repeat `-r` for each additional recipient.
 If Alice wants to decrypt the file later, she can include herself with
-`--to-self`. Each public key can appear only once, including Alice's.
+`--to-self`. Each recipient encryption key can appear only once, including Alice's.
 
 ```sh
 actual-trash encrypt -i alice.key -r bob.pub --to-self -o shared.at note.txt
@@ -279,9 +294,9 @@ actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 -o - note.at
 
 The encrypted input must support seeking, so a pipe won't work here.
 The requested bytes must fit within the original file. The CLI checks
-the header and trailer signatures, the encrypted file size, and the chunks
-containing those bytes. It skips unrelated chunks and padding. Use `--check`
-to verify the whole file.
+the header, required subtree certificates, trailer signature, encrypted file
+size, and the chunks containing those bytes. It skips unrelated chunks and
+padding. Use `--check` to verify the whole file.
 
 ### Sign a file that anyone can read
 
@@ -294,9 +309,9 @@ actual-trash verify -s alice.pub -S note.sig note.txt
 actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
 ```
 
-`sign` writes a 4,723-byte flat signature by default. Use `--indexed`
+`sign` writes a 29,889-byte flat signature by default. Use `--indexed`
 to append the file length, root, and pairs of child hashes. The indexed
-signature takes 4,795 bytes plus 128 bytes for each 1 MiB leaf after the
+signature takes 29,961 bytes plus 128 bytes for each 1 MiB leaf after the
 first. For either encoding, `sign` can read from stdin and write to stdout.
 
 Repeat `-s` to accept a signature from any of several trusted signers.
@@ -355,9 +370,10 @@ UTF-8, excluding one optional trailing LF or CRLF. Embedded newlines and a
 lone trailing CR are preserved; leading UTF-8 BOMs and empty passphrases are
 rejected, and no Unicode normalization is performed.
 
-`keygen` uses Argon2id to derive key material from the passphrase, expands a
-64-byte key commitment and 32-byte wrap key with HKDF-SHA-512, and encrypts
-the seed with AES-256-GCM. The settings below control how much work it takes
+`keygen` generates an `SLH-DSA-SHAKE-256s` identity key together with an
+initial 1-year `ML-KEM-1024` confidentiality key, uses Argon2id to derive key
+material from the passphrase, expands a 64-byte key commitment and 32-byte
+wrap key with HKDF-SHA-512, and encrypts the secret key set with AES-256-GCM. The settings below control how much work it takes
 to try a passphrase. The CLI saves them in the `.key` file and reads them
 automatically when you unlock it.
 
@@ -404,12 +420,15 @@ real recipients.
 use actual_trash::{Padding, PaddingPolicy, SecretKey, encrypt};
 
 fn main() -> Result<(), actual_trash::Error> {
-    let alice = SecretKey::generate()?;
-    let bob = SecretKey::generate()?;
+    let now = 1_750_000_000;
+    let alice = SecretKey::generate(now, now + 86_400)?;
+    let bob = SecretKey::generate(now, now + 86_400)?;
+    let bob_pub = bob.public_key_set()?;
+    let recipients = bob_pub.active_recipients(now);
     let mut message = Vec::new();
     encrypt(
         &alice,
-        &[bob.public_key()],
+        &recipients,
         Padding {
             recipients: PaddingPolicy::Extra(3),
             message: PaddingPolicy::custom(|bytes| bytes.next_power_of_two() - bytes),
@@ -448,11 +467,11 @@ to tighten the maximum padded recipient count accepted during discovery
 ### Check signatures on an unencrypted file
 
 Use `SecretKey::sign` for a flat signature or `SecretKey::sign_indexed`
-to include the index. Use `strip_index` to extract the flat prefix and
-`index_signature` to rebuild the index from the prefix and file. Neither
-conversion verifies the signature. Building an index needs dedicated
-seekable scratch storage, such as a temporary file opened for reading and
-writing.
+to include the index. Use `strip_index` to convert a flat or indexed signature
+to its flat encoding and `index_signature` to rebuild an indexed signature from
+a flat signature and the file. Neither conversion verifies the signature.
+Building an index needs dedicated seekable scratch storage, such as a temporary
+file opened for reading and writing.
 
 - `verify` returns the first acceptable key that verifies a flat or
   indexed signature.
@@ -513,7 +532,7 @@ actual-trash verify -s alice.pub -S dist.mtree.sig -o verified.mtree dist.mtree 
 
 The workspace uses `#![forbid(unsafe_code)]`, cross-checks all wire formats
 against independent Python + OpenSSL 4.1.0 reference vectors, and exercises
-parsers, chunk/tree boundaries, and I/O fault schedules with 27 Bolero
+parsers, chunk/tree boundaries, and I/O fault schedules with 28 Bolero
 property/fuzz targets. Run `cargo xtask --help` for the local development
 commands:
 
@@ -635,8 +654,9 @@ The benchmarks compare one and four Rayon workers. The library uses
 Rayon to hash files for detached signatures, prepare and search recipient
 entries, and process 16 MiB chunks in parallel on multi-chunk messages.
 
-When encrypting for many recipients, Rayon generates the recipient entries
-in parallel before hashing them and writing the header. When looking for a
+When encrypting for many recipients, Rayon generates the real recipient entries
+in parallel while dummy entries are regenerated from an ephemeral CSPRNG seed in
+`O(r)` memory when hashing `H_R` and writing the header. When looking for a
 matching key, the reader tries one entry first. If it misses, it reads
 ahead by up to 8, then 32, then 128 entries. It can hash the entries while
 Rayon checks them. A pipe only needs to supply one complete entry at a time.
@@ -648,7 +668,8 @@ processing, plus a 64 KiB padding buffer.
 Single-chunk messages (up to 16 MiB) and single-worker runs allocate only
 one chunk buffer; each chunk buffer grows incrementally from 64 KiB
 for smaller inputs. Additional buffers are allocated only as more chunks
-arrive. `DecryptReader` caches one verified chunk of up to 16 MiB.
+arrive. `DecryptReader` caches one verified chunk of up to 16 MiB and up to
+three verified hypertree subtree roots.
 
 Detached signing and whole-file verification buffer up to 8 MiB of file
 data across 1 MiB leaves. When building an index, the CLI stages 128 bytes

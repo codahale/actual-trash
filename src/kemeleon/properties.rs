@@ -124,7 +124,7 @@ fn ciphertext_decoding_boundaries() {
     let check = |encoded: &[u8; ENCODED_SIZE]| assert_eq!(decode(encoded), scalar_decode(encoded));
     for v in crate::vectors::ENCRYPTION {
         for i in v.recipient_indices() {
-            let encoded = v.bytes_at("header", 4850 + i * 2104);
+            let encoded = v.bytes_at("header", crate::layout::PREFIX + i * 2104);
             assert_eq!(scalar_decode(&encoded), v.bytes(&format!("ct_{i}")));
         }
     }

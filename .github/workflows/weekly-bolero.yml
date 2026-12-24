@@ -30,6 +30,7 @@ jobs:
           - {package: actual-trash, test: "signatures::damaged_signatures_release_only_verified_leaves", seconds: 180}
           - {package: actual-trash, test: "digest::properties::batches_preserve_bytes_and_error_boundaries", seconds: 120}
           - {package: actual-trash, test: "header::tests::properties::discovery_preserves_wire_order_and_body", seconds: 120}
+          - {package: actual-trash, test: "hypertree::properties::wots_and_hypertree_proofs_and_layout", seconds: 120}
           - {package: actual-trash, test: "index_io::conversion_and_staging_preserve_io_errors_and_exact_prefixes", seconds: 120}
           - {package: actual-trash, test: "index_io::indexed_io_failures_preserve_the_error_and_written_prefix", seconds: 120}
           - {package: actual-trash, test: "kemeleon::properties::ciphertext_decoding_matches_scalar_reference", seconds: 120}
@@ -37,7 +38,7 @@ jobs:
           - {package: actual-trash, test: "parsers::arbitrary_frames_and_signatures_fail_opaquely", seconds: 120}
           - {package: actual-trash, test: "parsers::arbitrary_key_and_passphrase_text", seconds: 120}
           - {package: actual-trash, test: "signatures_survive_short_and_interrupted_io", seconds: 120}
-          - {package: actual-trash, test: "signcryption::properties::frame_reader_bounds_and_draining", seconds: 120}
+          - {package: actual-trash, test: "signcryption::properties::frame_reader_bounds", seconds: 120}
           - {package: actual-trash, test: "signcryption_propagates_io_failures", seconds: 120}
           - {package: actual-trash, test: "first_acceptable_signer", seconds: 60}
           - {package: actual-trash, test: "header::tests::properties::signed_field_combinations", seconds: 60}

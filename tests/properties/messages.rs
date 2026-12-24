@@ -111,17 +111,21 @@ struct MessageFixture {
 
 fn message_fixtures() -> &'static [MessageFixture; 10] {
     static BUILT: LazyLock<[MessageFixture; 10]> = LazyLock::new(|| {
-        let (ring_sec, ring_pub) = key_ring();
-        let keys = &ring_sec[1..2];
-        let recipients = &ring_pub[1..2];
-        let sender = &ring_sec[2];
-        let senders = &ring_pub[2..3];
+        let ring = key_ring();
+        let keys = &ring.secret[1..2];
+        let recipients = &ring.recipients[1..2];
+        let sender = &ring.secret[2];
+        let senders = &ring.identities[2..3];
         let bytes = payload(17, 2 * CHUNK + 17);
         FIXTURES.map(|(len, padding)| {
             let body = bytes[..len].to_vec();
             let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(2)];
             for (i, chunk) in ciphertext_chunks(2, len).enumerate() {
                 if i > 0 {
+                    let certs = certs_at(i) * SUBTREE_CERT;
+                    if certs > 0 {
+                        boundaries.push(chunk.start - CHUNK_HEADER - certs);
+                    }
                     boundaries.push(chunk.start - CHUNK_HEADER);
                 }
                 boundaries.extend([chunk.start, chunk.end]);
@@ -173,10 +177,10 @@ fn check_damaged_message(
     parallel: bool,
     check_reader: bool,
 ) {
-    let (ring_sec, ring_pub) = key_ring();
-    let keys = &ring_sec[1..2];
-    let recipients = &ring_pub[1..2];
-    let senders = &ring_pub[2..3];
+    let ring = key_ring();
+    let keys = &ring.secret[1..2];
+    let recipients = &ring.recipients[1..2];
+    let senders = &ring.identities[2..3];
     let fixture = &message_fixtures()[case];
     let body = fixture.body.as_slice();
     let frame = fixture.frame.as_slice();
@@ -209,12 +213,6 @@ fn check_damaged_message(
                 out == expected,
                 "case {case}, edits {edits:?}, mask {mask}, received {received}"
             );
-            // §6.2.1: authenticate MUST always drain the full frame on rejection.
-            assert_eq!(auth_in.pos, received);
-            // §6.2: decrypt MUST drain the full frame if no plaintext was released.
-            if expected.is_empty() {
-                assert_eq!(dec_in.pos, received);
-            }
         }
 
         if !check_reader {
@@ -240,15 +238,19 @@ fn check_damaged_message(
             // Check every chunk that contains an edit (must fail InvalidData) plus one
             // undamaged chunk (must decrypt cleanly), avoiding redundant 32 MiB reads.
             let mut checked_clean = false;
+            let certs_start = hdr_end + CHUNK;
+            let certs_end = certs_start + 3 * SUBTREE_CERT;
+            let certs_damaged = edits.iter().any(|&at| at >= certs_start && at < certs_end);
             for (i, ct_range) in ciphertext_chunks(2, body.len()).enumerate() {
                 let wire_start = if i == 0 {
                     ct_range.start
                 } else {
                     ct_range.start - CHUNK_HEADER
                 };
-                let chunk_damaged = edits
-                    .iter()
-                    .any(|&at| at >= wire_start && at < ct_range.end);
+                let chunk_damaged = (i > 0 && certs_damaged)
+                    || edits
+                        .iter()
+                        .any(|&at| at >= wire_start && at < ct_range.end);
                 if !chunk_damaged && checked_clean {
                     continue;
                 }

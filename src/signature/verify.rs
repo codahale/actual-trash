@@ -5,18 +5,18 @@ pub use range::{verify_range, verify_stream};
 use std::io::{self, Read, Write};
 
 use super::{
-    Flat, context, find_signer,
+    DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, find_signer,
     index::{left_count, read_field},
-    split, strip_index, transcript,
+    split, transcript,
 };
 use crate::{
-    Error, LEAF_SIZE, PublicKey,
+    Error, Identity, LEAF_SIZE,
     digest::{self, Hash, Salt, Tree, batch},
     io_util::next_byte,
 };
 
-struct Index<'a, R> {
-    key: &'a PublicKey,
+struct Index<'a, S, R> {
+    key: &'a S,
     salt: Salt,
     length: u64,
     input: R,
@@ -24,51 +24,56 @@ struct Index<'a, R> {
     pending: Vec<(u64, Hash)>,
 }
 
-enum Opened<'a, R> {
-    Flat { key: &'a PublicKey, flat: Box<Flat> },
-    Indexed(Index<'a, R>),
+enum Opened<'a, S, R> {
+    Flat { key: &'a S, flat: Box<Flat> },
+    Indexed(Index<'a, S, R>),
 }
 
-impl<'a, R: Read> Opened<'a, R> {
-    fn read(signers: &'a [PublicKey], mut input: R) -> Result<Self, Error> {
+impl<'a, S: AsRef<Identity>, R: Read> Opened<'a, S, R> {
+    fn read(signers: &'a [S], mut input: R) -> Result<Self, Error> {
         if signers.is_empty() {
             return Err(Error::InvalidKey);
         }
-        let flat = strip_index(&mut input)?;
-        let (pkh, salt, sig) = split(&flat);
-        let key = find_signer(signers, pkh)?;
-        let Some(first) = next_byte(&mut input)? else {
-            return Ok(Self::Flat {
-                key,
-                flat: Box::new(flat),
-            });
-        };
-        let mut bytes = [0; 8];
-        bytes[0] = first;
-        read_field(&mut input, &mut bytes[1..])?;
-        let length = u64::from_be_bytes(bytes);
-        let mut root = [0; 64];
-        read_field(&mut input, &mut root)?;
-        key.vk()
-            .verify(&transcript(salt, length, root), &context(key), sig)
-            .map_err(|_| Error::InvalidSignature)?;
-        let mut pending = Vec::new();
-        if length != 0 {
-            pending.push((length.div_ceil(LEAF_SIZE as u64), root));
-        } else if root != digest::empty(salt) {
-            return Err(Error::InvalidSignature);
+        let mut flat = Box::new([0; FLAT_SIGNATURE_SIZE]);
+        read_field(&mut input, &mut *flat)?;
+        let (tag, vk, salt, sig) = split(&flat);
+        match tag {
+            TAG_FLAT => {
+                let key = find_signer(signers, vk)?;
+                if next_byte(&mut input)?.is_some() {
+                    return Err(Error::InvalidSignature);
+                }
+                Ok(Self::Flat { key, flat })
+            }
+            TAG_INDEXED => {
+                let key = find_signer(signers, vk)?;
+                let mut bytes = [0; 8];
+                read_field(&mut input, &mut bytes)?;
+                let length = u64::from_be_bytes(bytes);
+                let mut root = [0; 64];
+                read_field(&mut input, &mut root)?;
+                key.as_ref()
+                    .verify(&transcript(salt, length, root), DETACHED_SIG_CTX, sig)?;
+                let mut pending = Vec::new();
+                if length != 0 {
+                    pending.push((length.div_ceil(LEAF_SIZE as u64), root));
+                } else if root != digest::empty(salt) {
+                    return Err(Error::InvalidSignature);
+                }
+                Ok(Self::Indexed(Index {
+                    key,
+                    salt: *salt,
+                    length,
+                    input,
+                    pending,
+                }))
+            }
+            _ => Err(Error::InvalidSignature),
         }
-        Ok(Self::Indexed(Index {
-            key,
-            salt: *salt,
-            length,
-            input,
-            pending,
-        }))
     }
 }
 
-impl<R: Read> Index<'_, R> {
+impl<S, R: Read> Index<'_, S, R> {
     fn children(&mut self, expected: Hash) -> Result<[Hash; 2], Error> {
         let mut pair = [[0; 64]; 2];
         read_field(&mut self.input, pair.as_flattened_mut())?;
@@ -104,47 +109,47 @@ impl<R: Read> Index<'_, R> {
 }
 
 /// Verify a flat or indexed signature from a reader, copy the checked file
-/// bytes to `staging` in one pass, and return the first matching key in
-/// `signers`.
+/// bytes to `staging` in one pass, and return the first matching signer in
+/// `signers` (§6.4).
 ///
 /// For flat signatures, bytes are written to `staging` before the signature can
 /// be checked at EOF; for indexed signatures, a later leaf or trailing byte can
 /// still fail verification. Keep `staging` private until this function succeeds
 /// (it flushes `staging` on success) and discard it on error. Pass [`io::sink`]
-/// to check without saving a copy. An invalid index is never retried as a flat
-/// signature.
+/// to check without saving a copy. An indexed signature (`tag == 1`) never
+/// falls back to flat verification.
 ///
 /// # Examples
 ///
 /// ```
 /// use actual_trash::{SecretKey, verify_reader};
 ///
-/// let key = SecretKey::generate()?;
-/// let signers = [key.public_key()];
+/// let key = SecretKey::generate_signing_only()?;
+/// let signers = [key.identity()];
 /// let file = b"release notes".as_slice();
 /// let signature = key.sign(file)?;
 /// let mut verified = Vec::new();
 /// let signer = verify_reader(&signers, file, signature.as_slice(), &mut verified)?;
-/// assert_eq!(signer, &signers[0]);
+/// assert_eq!(*signer, signers[0]);
 /// assert_eq!(verified, b"release notes");
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
 /// # Errors
 /// Returns [`Error::InvalidKey`] for an empty signer list,
-/// [`Error::InvalidSignature`] if the signature or index is invalid or no key
-/// matches, [`Error::Io`] on a read, write, or flush failure, or
+/// [`Error::InvalidSignature`] if the signature or index is invalid or no
+/// identity matches, [`Error::Io`] on a read, write, or flush failure, or
 /// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
-pub fn verify_reader(
-    signers: &[PublicKey],
+pub fn verify_reader<S: AsRef<Identity>>(
+    signers: &[S],
     mut file: impl Read,
     signature: impl Read,
     mut staging: impl Write,
-) -> Result<&PublicKey, Error> {
+) -> Result<&S, Error> {
     let opened = Opened::read(signers, signature)?;
     match opened {
         Opened::Flat { key, flat } => {
-            let (_, salt, sig) = split(&flat);
+            let (_, _, salt, sig) = split(&flat);
             let mut tree = Tree::default();
             let mut hashes = Vec::new();
             let mut first = 0u64;
@@ -156,9 +161,8 @@ pub fn verify_reader(
                 Ok(())
             })?;
             let root = tree.root(salt, &mut io::sink())?;
-            key.vk()
-                .verify(&transcript(salt, length, root), &context(key), sig)
-                .map_err(|_| Error::InvalidSignature)?;
+            key.as_ref()
+                .verify(&transcript(salt, length, root), DETACHED_SIG_CTX, sig)?;
             staging.flush()?;
             Ok(key)
         }
@@ -192,9 +196,9 @@ mod tests {
 
     #[test]
     fn first_duplicate_signer_pointer_is_preserved() {
-        let key = SecretKey::from_seed(&[1; 64]).unwrap();
-        let pk = key.public_key();
-        let signers = [pk.clone(), pk];
+        let key = SecretKey::from_slh_seed(&[1; 96]);
+        let id = key.identity();
+        let signers = [id, id];
         let sig = key.sign(b"hello".as_slice()).unwrap();
         let matched =
             verify_reader(&signers, b"hello".as_slice(), sig.as_slice(), io::sink()).unwrap();

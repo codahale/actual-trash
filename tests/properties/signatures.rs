@@ -30,10 +30,10 @@ struct SigFixtures {
 
 fn sig_fixtures() -> &'static SigFixtures {
     static FIXTURES: LazyLock<SigFixtures> = LazyLock::new(|| {
-        let (ring_sec, _) = key_ring();
+        let ring = key_ring();
         let bytes = payload(23, 9 * SEGMENT + 1);
         let sigs = SIG_LENGTHS.map(|len| {
-            let sig = indexed(&ring_sec[1], &bytes[..len]);
+            let sig = indexed(&ring.secret[1], &bytes[..len]);
             assert_eq!(sig.len(), indexed_len(len));
             assert_eq!(&sig[FLAT..INDEX_ROOT], &(len as u64).to_be_bytes());
             sig
@@ -54,8 +54,8 @@ enum SigMutation {
 }
 
 fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
-    let (_, ring_pub) = key_ring();
-    let public = &ring_pub[1..3];
+    let ring = key_ring();
+    let senders = &ring.identities[1..3];
     let fixtures = sig_fixtures();
     let len = SIG_LENGTHS[case];
     let leaves = len.div_ceil(SEGMENT);
@@ -98,19 +98,22 @@ fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     let intact = matches!(mutation, SigMutation::Intact)
         || (matches!(mutation, SigMutation::SigTruncate) && at >= size)
         || (matches!(mutation, SigMutation::FileTruncate) && at >= len);
-    let flat = matches!(mutation, SigMutation::SigTruncate) && at == FLAT;
 
+    // Truncating an indexed signature at FLAT leaves leading tag 1, so it is rejected.
     let mut out = Vec::new();
-    let reader_res = verify_reader(public, file, sig, &mut out);
-    if intact || flat {
-        assert!(std::ptr::eq(reader_res.unwrap(), &public[0]));
+    let reader_res = verify_reader(senders, file, sig, &mut out);
+    if intact {
+        assert!(std::ptr::eq(reader_res.unwrap(), &senders[0]));
         assert!(out == base_file);
-        assert!(std::ptr::eq(verify(public, file, sig).unwrap(), &public[0]));
+        assert!(std::ptr::eq(
+            verify(senders, file, sig).unwrap(),
+            &senders[0]
+        ));
     } else {
         assert!(matches!(reader_res, Err(Error::InvalidSignature)));
         assert!(file.starts_with(&out));
         assert!(matches!(
-            verify(public, file, sig),
+            verify(senders, file, sig),
             Err(Error::InvalidSignature)
         ));
     }
@@ -158,9 +161,9 @@ fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     };
 
     out.clear();
-    let stream_res = verify_stream(public, file, sig, &mut out);
+    let stream_res = verify_stream(senders, file, sig, &mut out);
     if intact {
-        assert!(std::ptr::eq(stream_res.unwrap(), &public[0]));
+        assert!(std::ptr::eq(stream_res.unwrap(), &senders[0]));
     } else {
         assert!(matches!(stream_res, Err(Error::InvalidSignature)));
     }
@@ -171,7 +174,7 @@ fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
 
     out.clear();
     let range_res = verify_range(
-        public,
+        senders,
         Cursor::new(file),
         Cursor::new(sig),
         0,
@@ -179,7 +182,7 @@ fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
         &mut out,
     );
     if intact {
-        assert!(std::ptr::eq(range_res.unwrap(), &public[0]));
+        assert!(std::ptr::eq(range_res.unwrap(), &senders[0]));
     } else {
         assert!(matches!(range_res, Err(Error::InvalidSignature)));
     }
@@ -193,7 +196,7 @@ fn sig_inputs() -> impl ValueGenerator<Output = (u8, SigMutation, u8, usize)> {
     (
         0u8..SIG_LENGTHS.len() as u8,
         produce::<SigMutation>(),
-        0u8..7,
+        0u8..8,
         positions(),
     )
 }
@@ -215,7 +218,7 @@ fn short_inputs_cover_damaged_signatures() {
             "short inputs missed {m:?}"
         );
     }
-    for region in 0u8..7 {
+    for region in 0u8..8 {
         assert!(
             cases.iter().any(|&(_, _, r, _)| r == region),
             "short inputs missed region {region}"
@@ -233,8 +236,9 @@ fn damaged_signatures_boundaries() {
     let size = indexed_len(len);
     for at in [
         0,
-        PKH,
-        PKH + SALT,
+        TAG,
+        TAG + VK,
+        TAG + VK + SALT,
         FLAT - 1,
         FLAT,
         INDEX_ROOT,
@@ -269,8 +273,9 @@ fn damaged_signatures_release_only_verified_leaves() {
             SigMutation::SigTruncate | SigMutation::SigFlip => {
                 let fields = [
                     0,
-                    PKH,
-                    PKH + SALT,
+                    TAG,
+                    TAG + VK,
+                    TAG + VK + SALT,
                     FLAT,
                     INDEX_ROOT,
                     OUTBOARD,

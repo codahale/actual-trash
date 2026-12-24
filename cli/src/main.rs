@@ -9,11 +9,12 @@ use std::{
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use actual_trash::{
-    Argon2Params, DecryptOptions, MAX_MESSAGE_LEN, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS, Padding,
-    PaddingPolicy, Passphrase, PublicKey, SecretKey,
+    Argon2Params, DecryptOptions, Identity, MAX_MESSAGE_LEN, MAX_PASSPHRASE_LEN, MAX_RECIPIENTS,
+    Padding, PaddingPolicy, Passphrase, PublicKeySet, Recipient, SecretKey,
 };
 // cargo bolero instruments the CLI executable as well as its test harness.
 #[cfg(fuzzing)]
@@ -22,6 +23,15 @@ use clap::{Args, Parser, Subcommand};
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const ONE_YEAR_SECS: u64 = 365 * 24 * 60 * 60;
+
+fn current_unix_secs() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock is before the Unix epoch")?
+        .as_secs())
+}
 
 #[derive(Parser)]
 #[command(
@@ -56,7 +66,7 @@ enum Command {
         #[command(flatten)]
         output: Output,
     },
-    /// Export the public key you can share with others.
+    /// Export the signed public key set you can share with others.
     #[command(after_help = "Example\n  actual-trash public-key -i alice.key -o alice.pub")]
     PublicKey {
         #[command(flatten)]
@@ -254,7 +264,6 @@ struct VerifyArgs {
 }
 
 fn is_stdio(path: &Path) -> bool {
-    // Path equality also treats "-/" and "-/." as "-".
     path.as_os_str() == "-"
 }
 
@@ -293,7 +302,6 @@ fn file_error(path: &Path, source: io::Error) -> io::Error {
     )
 }
 
-// Keep the filename attached to I/O failures inside streaming operations.
 struct WithPath<'a, T>(&'a Path, T);
 
 impl<T: Read> Read for WithPath<'_, T> {
@@ -352,8 +360,6 @@ impl Output {
             .unwrap_or(Path::new("."))
     }
 
-    // Fail before prompting for a passphrase or processing input. Publication
-    // still uses persist_noclobber in case the path appears after this check.
     fn check(&self) -> io::Result<()> {
         let path = &self.output;
         if is_stdio(path) {
@@ -420,7 +426,6 @@ impl Output {
             use std::os::unix::fs::PermissionsExt;
             let mut builder = tempfile::Builder::new();
             if !private {
-                // open(2) masks 0o666 with the process umask; private files keep tempfile's 0o600.
                 builder.permissions(std::fs::Permissions::from_mode(0o666));
             }
             builder.tempfile_in(self.parent_dir())
@@ -433,7 +438,6 @@ impl Output {
         }
         .map_err(|e| file_error(path, e))?;
         let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
-        // Surface deferred write errors before publishing the file.
         tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
         tmp.persist_noclobber(path)
             .map_err(|e| file_error(path, e.error))?;
@@ -489,7 +493,6 @@ impl Password {
             return Ok(None);
         };
         let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_LEN + 3));
-        // Read up to MAX_PASSPHRASE_LEN + 2 (for trailing CRLF) plus 1 sentinel byte.
         open_input(path)?
             .take((MAX_PASSPHRASE_LEN + 3) as u64)
             .read_to_end(&mut bytes)?;
@@ -574,7 +577,6 @@ fn open_input_file(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
     if !range {
         return Ok(WithPath(path, file));
     }
-    // On Windows, querying the current position can succeed on a pipe.
     #[cfg(windows)]
     let is_pipe = winapi_util::file::typ(&file)
         .map_err(|e| file_error(path, e))?
@@ -592,39 +594,49 @@ fn open_input_file(path: &Path, range: bool) -> Result<WithPath<'_, File>> {
 fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     // Read one extra byte so oversized inputs fail decoding.
     let max_read = limit + 1;
-    let mut buf = Vec::with_capacity(max_read);
+    let mut buf = Vec::with_capacity(max_read.min(64 * 1024));
     open_input(path)?
         .take(max_read as u64)
         .read_to_end(&mut buf)?;
     Ok(buf)
 }
 
-fn read_public_keys(paths: &[PathBuf]) -> Result<Vec<PublicKey>> {
+fn read_public_key_sets(paths: &[PathBuf]) -> Result<Vec<PublicKeySet>> {
     paths
         .iter()
         .map(|path| {
-            let encoded = read_bytes(path, PublicKey::ENCODED_LEN + 1)?;
-            PublicKey::decode(&encoded).map_err(|_| format!("{path:?}: invalid public key").into())
+            let encoded = read_bytes(path, PublicKeySet::MAX_ENCODED_LEN + 1)?;
+            PublicKeySet::decode(&encoded)
+                .map_err(|_| format!("{path:?}: invalid public key").into())
         })
         .collect()
 }
 
-fn read_recipients(paths: &[PathBuf], to_self: bool) -> Result<Vec<PublicKey>> {
-    if paths.len() + usize::from(to_self) > MAX_RECIPIENTS {
-        return Err(format!("at most {MAX_RECIPIENTS} recipients are allowed").into());
-    }
-    let keys = read_public_keys(paths)?;
-    let mut seen = HashMap::new();
-    for (key, path) in keys.iter().zip(paths) {
-        if let Some(first) = seen.insert(key, path) {
-            return Err(format!("{path:?} and {first:?} contain the same recipient key").into());
+type RecipientMap<'a> = HashMap<[u8; 64], &'a Path>;
+
+fn read_recipients(paths: &[PathBuf], now: u64) -> Result<(Vec<Recipient>, RecipientMap<'_>)> {
+    let key_sets = read_public_key_sets(paths)?;
+    let mut recipients = Vec::with_capacity(key_sets.len());
+    let mut seen: HashMap<[u8; 64], &Path> = HashMap::new();
+    for (set, path) in key_sets.iter().zip(paths) {
+        let active = set.active_recipients(now);
+        if active.is_empty() {
+            return Err(format!("{path:?}: public key set has no active encryption keys").into());
+        }
+        for target in active {
+            if let Some(first) = seen.insert(*target.kem_key_hash(), path.as_path()) {
+                return Err(
+                    format!("{path:?} and {first:?} contain the same recipient key").into(),
+                );
+            }
+            recipients.push(target);
         }
     }
-    Ok(keys)
+    Ok((recipients, seen))
 }
 
 fn read_encrypted_key(path: &Path) -> Result<Vec<u8>> {
-    let mut encoded = read_bytes(path, SecretKey::ENCRYPTED_LEN + 1)?;
+    let mut encoded = read_bytes(path, SecretKey::MAX_ENCRYPTED_LEN + 1)?;
     SecretKey::encrypted_params(&encoded).map_err(|_| {
         format!("{path:?}: could not unlock secret key. Check the key file and passphrase")
     })?;
@@ -659,24 +671,18 @@ fn unlock_identities<'a>(
     let shared = password.read_file()?;
     let mut kept_paths = Vec::with_capacity(unique_encoded.len());
     let mut keys = Vec::with_capacity(unique_encoded.len());
-    let mut seen_public = HashSet::with_capacity(unique_encoded.len());
     for (path, key) in unique_encoded {
         let pw = match &shared {
             Some(pw) => pw,
             None => &Password::prompt(&format!("Passphrase for {path:?}: "))?,
         };
         let unlocked = unlock_key(path, &key, pw)?;
-        if seen_public.insert(unlocked.public_key()) {
-            kept_paths.push(path);
-            keys.push(unlocked);
-        }
+        kept_paths.push(path);
+        keys.push(unlocked);
     }
     Ok((kept_paths, keys))
 }
 
-// File reports bad descriptors that stdio treats as EOF or successful writes.
-// Duplicating a stream also preserves its offset. Keep Rust's UTF-16 handling
-// for Windows consoles.
 #[cfg(unix)]
 fn duplicate(stream: impl std::os::fd::AsFd) -> io::Result<File> {
     stream.as_fd().try_clone_to_owned().map(File::from)
@@ -703,20 +709,19 @@ fn open_stdout() -> io::Result<Box<dyn Write>> {
     Ok(Box::new(io::stdout().lock()))
 }
 
-// Print a message, ignoring failure. The exit status reports the outcome.
 fn diagnostic(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
-fn key_path<'a, 'k>(
+fn identity_path<'a, K: AsRef<Identity> + 'a>(
     paths: impl IntoIterator<Item = &'a Path>,
-    keys: impl IntoIterator<Item = &'k PublicKey>,
-    matched: &PublicKey,
+    keys: impl IntoIterator<Item = &'a K>,
+    matched: Identity,
 ) -> &'a Path {
     paths
         .into_iter()
         .zip(keys)
-        .find_map(|(path, key)| (key == matched).then_some(path))
+        .find_map(|(path, key)| (*key.as_ref() == matched).then_some(path))
         .unwrap()
 }
 
@@ -742,7 +747,7 @@ impl VerifyArgs {
             }
             out.check()?;
         }
-        let signers = read_public_keys(&self.signer)?;
+        let signers = read_public_key_sets(&self.signer)?;
         let range = self.offset.is_some() || self.length.is_some();
         let matched = if range {
             let signature = open_input_file(&self.signature, true)?;
@@ -767,7 +772,11 @@ impl VerifyArgs {
         if self.quiet {
             return Ok(());
         }
-        let path = key_path(self.signer.iter().map(PathBuf::as_path), &signers, matched);
+        let path = identity_path(
+            self.signer.iter().map(PathBuf::as_path),
+            &signers,
+            matched.identity(),
+        );
         if range {
             diagnostic(format_args!("Verified requested range with {path:?}"));
         } else {
@@ -794,7 +803,7 @@ impl DecryptArgs {
         let range = self.offset.is_some() || self.length.is_some();
         let (matched, original_size, senders, identity_paths, identities) = if range {
             let file = open_input_file(&self.input, true)?;
-            let senders = read_public_keys(&self.sender)?;
+            let senders = read_public_key_sets(&self.sender)?;
             let (identity_paths, identities) = unlock_identities(&self.identity, &self.password)?;
             let (matched, reader) =
                 actual_trash::decrypt_reader_with_options(&identities, &senders, options, file)?;
@@ -807,7 +816,7 @@ impl DecryptArgs {
             (matched, None, senders, identity_paths, identities)
         } else {
             let file = open_input(&self.input)?;
-            let senders = read_public_keys(&self.sender)?;
+            let senders = read_public_key_sets(&self.sender)?;
             let (identity_paths, identities) = unlock_identities(&self.identity, &self.password)?;
             match output {
                 None => {
@@ -826,31 +835,15 @@ impl DecryptArgs {
                     )
                 }
                 Some(output) => {
-                    let staged = !is_stdio(&output.output);
-                    let mut limited = file.take(actual_trash::MAX_MESSAGE_LEN + 1);
-                    let matched = match output.write(|out| {
+                    let matched = output.write(|out| {
                         actual_trash::decrypt_with_options(
                             &identities,
                             &senders,
                             options,
-                            &mut limited,
+                            file,
                             out,
                         )
-                    }) {
-                        Ok(matched) => matched,
-                        Err(err) => {
-                            // Staged decryption releases nothing on error, so drain any unread
-                            // tail up to MAX_MESSAGE_LEN + 1 before reporting rejection (§6.2).
-                            if staged
-                                && err.downcast_ref::<actual_trash::Error>().is_some_and(|e| {
-                                    matches!(e, actual_trash::Error::InvalidMessage)
-                                })
-                            {
-                                io::copy(&mut limited, &mut io::sink())?;
-                            }
-                            return Err(err);
-                        }
-                    };
+                    })?;
                     (matched, None, senders, identity_paths, identities)
                 }
             }
@@ -858,16 +851,12 @@ impl DecryptArgs {
         if self.quiet {
             return Ok(());
         }
-        let from = key_path(
+        let from = identity_path(
             self.sender.iter().map(PathBuf::as_path),
             &senders,
-            &matched.sender,
+            matched.sender,
         );
-        let to = key_path(
-            identity_paths,
-            identities.iter().map(AsRef::as_ref),
-            &matched.recipient,
-        );
+        let to = identity_path(identity_paths, &identities, matched.recipient.identity());
         let verified = if range { "requested range" } else { "message" };
         diagnostic(format_args!("Verified {verified} from {from:?} for {to:?}"));
         if let Some(size) = original_size {
@@ -884,10 +873,10 @@ impl DecryptArgs {
     ) -> std::result::Result<u64, actual_trash::Error> {
         let remaining = file_size
             .checked_sub(offset)
-            .ok_or(actual_trash::Error::InvalidMessage)?;
+            .ok_or(actual_trash::Error::InvalidLength)?;
         let length = length.unwrap_or(remaining);
         if length > remaining {
-            return Err(actual_trash::Error::InvalidMessage);
+            return Err(actual_trash::Error::InvalidLength);
         }
         Ok(length)
     }
@@ -930,13 +919,15 @@ fn run(command: Command) -> Result<()> {
             let params = Argon2Params::new(memory_kib, iterations, lanes)?;
             output.check()?;
             let pw = password.read_new()?;
-            let key = SecretKey::generate()?.encrypt_with_params(&pw, params)?;
+            let now = current_unix_secs()?;
+            let key = SecretKey::generate(now, now.saturating_add(ONE_YEAR_SECS))?
+                .encrypt_with_params(&pw, params)?;
             output.write_private(|out| writeln!(out, "{key}"))
         }
         Command::PublicKey { signer, output } => {
             check_stdin(signer.inputs())?;
             output.check()?;
-            let pk = signer.unlock()?.public_key();
+            let pk = signer.unlock()?.public_key_set()?;
             output.write(|out| writeln!(out, "{pk}"))
         }
         Command::Encrypt {
@@ -953,19 +944,27 @@ fn run(command: Command) -> Result<()> {
             check_recipient_padding(recipient.len() + usize::from(to_self), &pad_recipients)?;
             let output = Output { output };
             output.check()?;
-            let mut recipients = read_recipients(&recipient, to_self)?;
+            let now = current_unix_secs()?;
+            let (mut recipients, seen) = read_recipients(&recipient, now)?;
+            check_recipient_padding(recipients.len() + usize::from(to_self), &pad_recipients)?;
             let body = open_input(&input)?;
             let sk = signer.unlock()?;
             if to_self {
-                if let Some(i) = recipients.iter().position(|pk| pk == sk.as_ref()) {
-                    return Err(format!(
-                        "--to-self already includes the recipient key in {:?}",
-                        recipient[i]
-                    )
-                    .into());
+                let self_targets = sk.active_recipients(now)?;
+                if self_targets.is_empty() {
+                    return Err("secret key has no active encryption keys for --to-self".into());
                 }
-                recipients.push(sk.public_key());
+                for target in self_targets {
+                    if let Some(first) = seen.get(target.kem_key_hash()) {
+                        return Err(format!(
+                            "--to-self already includes the recipient key in {first:?}"
+                        )
+                        .into());
+                    }
+                    recipients.push(target);
+                }
             }
+            check_recipient_padding(recipients.len(), &pad_recipients)?;
             let padding = Padding {
                 recipients: pad_recipients,
                 message: pad,
@@ -1138,37 +1137,34 @@ fn prompt_error_mentions_passphrase_file() {
 }
 
 #[test]
-fn unlock_identities_deduplicates_duplicate_keys() {
+fn unlock_identities_deduplicates_duplicate_encoded_keys() {
     let dir = tempfile::tempdir().unwrap();
     let pw_path = dir.path().join("pw");
     std::fs::write(&pw_path, "secret\n").unwrap();
     let pw = Passphrase::new("secret").unwrap();
     let params = Argon2Params::new(32768, 2, 1).unwrap();
 
-    let key_a = SecretKey::from_seed(&[1; 64]).unwrap();
-    let key_b = SecretKey::from_seed(&[2; 64]).unwrap();
+    let key_a = SecretKey::from_slh_seed(&[1; 96]);
+    let key_b = SecretKey::from_slh_seed(&[2; 96]);
     let stored_a1 = key_a.encrypt_with_params(&pw, params).unwrap();
-    let stored_a2 = key_a.encrypt_with_params(&pw, params).unwrap();
     let stored_b = key_b.encrypt_with_params(&pw, params).unwrap();
 
     let path_a1 = dir.path().join("a1.key");
     let path_a1_nl = dir.path().join("a1_nl.key");
-    let path_a2 = dir.path().join("a2.key");
     let path_b = dir.path().join("b.key");
     std::fs::write(&path_a1, &stored_a1).unwrap();
     std::fs::write(&path_a1_nl, format!("{stored_a1}\n")).unwrap();
-    std::fs::write(&path_a2, &stored_a2).unwrap();
     std::fs::write(&path_b, &stored_b).unwrap();
 
     let password = Password {
         passphrase_file: Some(pw_path),
     };
-    let paths = [path_a1.clone(), path_a1_nl, path_a2, path_b.clone()];
+    let paths = [path_a1.clone(), path_a1_nl, path_b.clone()];
     let (kept_paths, keys) = unlock_identities(&paths, &password).unwrap();
     assert_eq!(kept_paths, vec![path_a1.as_path(), path_b.as_path()]);
     assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0].public_key(), key_a.public_key());
-    assert_eq!(keys[1].public_key(), key_b.public_key());
+    assert_eq!(keys[0].identity(), key_a.identity());
+    assert_eq!(keys[1].identity(), key_b.identity());
 }
 
 #[cfg(test)]
@@ -1257,7 +1253,6 @@ mod properties {
             .cloned()
             .for_each(
                 |(mode, suffix_i, path_mask, file_size, offset, length, raw)| {
-                    // 1. Passphrase file parsing rules (raw UTF-8, BOM, CRLF/LF stripping, 4 KiB cap).
                     let suffix = SUFFIXES[usize::from(suffix_i)];
                     let candidate: Vec<u8> = match mode {
                         0 => raw.clone(),
@@ -1290,7 +1285,6 @@ mod properties {
                     };
                     check_passphrase_model(&candidate);
 
-                    // 2. Single-stdin conflict detection: only literal "-" counts as stdin.
                     let paths: Vec<PathBuf> = (0..4)
                         .map(|i| {
                             let idx = usize::from((path_mask >> (i * 2)) & 3);
@@ -1305,7 +1299,7 @@ mod properties {
                     let dash_count = paths.iter().filter(|p| p.as_os_str() == "-").count();
                     assert_eq!(check_stdin(paths.iter()).is_ok(), dash_count <= 1);
 
-                    // 3. Decrypt range bounds validation (overflow-safe, opaque rejection).
+                    // Decrypt range bounds validation (overflow-safe, distinct out-of-range error §6.2.2).
                     let res = DecryptArgs::validate_range_bounds(file_size, offset, length);
                     let expected = file_size.checked_sub(offset).and_then(|rem| {
                         let len = length.unwrap_or(rem);
@@ -1313,7 +1307,7 @@ mod properties {
                     });
                     match (res, expected) {
                         (Ok(got), Some(want)) => assert_eq!(got, want),
-                        (Err(actual_trash::Error::InvalidMessage), None) => {}
+                        (Err(actual_trash::Error::InvalidLength), None) => {}
                         (got, want) => panic!("mismatch: got={got:?}, want={want:?}"),
                     }
                 },

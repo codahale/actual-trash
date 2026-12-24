@@ -1,6 +1,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use actual_trash::{Error, SecretKey, verify, verify_range, verify_reader, verify_stream};
+use actual_trash::{
+    Error, SecretKey, strip_index, verify, verify_range, verify_reader, verify_stream,
+};
 // cargo bolero instruments all integration binaries, even those without properties.
 use bolero as _;
 
@@ -13,7 +15,7 @@ use fail_read_after::FailReadAfter;
 
 #[path = "support/layout.rs"]
 pub mod layout;
-use layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, PKH, SALT, SEGMENT as S};
+use layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S, TAG, VK};
 
 fn indexed(key: &SecretKey, file: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -24,8 +26,8 @@ fn indexed(key: &SecretKey, file: &[u8]) -> Vec<u8> {
 
 #[test]
 fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
-    let [a, b] = [1, 2].map(|x| SecretKey::from_seed(&[x; 64]).unwrap());
-    let signers = [a.public_key(), b.public_key(), b.public_key()];
+    let [a, b] = [1, 2].map(|x| SecretKey::from_slh_seed(&[x; 96]));
+    let signers = [a.identity(), b.identity(), b.identity()];
     let file = vec![5; 4 * S + 1];
     let idx = indexed(&b, &file);
     let flat = a.sign(file.as_slice()).unwrap();
@@ -45,42 +47,53 @@ fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
     }
 
     assert!(matches!(
-        verify_reader(&[], file.as_slice(), flat.as_slice(), io::sink()),
+        verify_reader::<actual_trash::Identity>(&[], file.as_slice(), flat.as_slice(), io::sink()),
         Err(Error::InvalidKey)
     ));
 }
 
 #[test]
 fn an_invalid_index_never_counts_as_its_prefix() {
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
-    let signers = [key.public_key()];
+    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let signers = [key.identity()];
     for length in [0, 1, 2 * S + 13] {
         let file = vec![42; length];
         let mut sig = indexed(&key, &file);
         let check = |s: &[u8]| verify(&signers, file.as_slice(), s).is_ok();
+        // Truncating an indexed signature to FLAT leaves leading tag 1, so it is rejected.
         for at in [0, FLAT - 1, FLAT, FLAT + 1, OUTBOARD - 1, sig.len() - 1] {
-            assert_eq!(check(&sig[..at]), at == FLAT);
+            assert!(!check(&sig[..at]), "unexpected accept at len {at}");
         }
-        for at in [0, PKH, PKH + SALT, FLAT, INDEX_ROOT, sig.len() - 1] {
+        // Explicitly stripping the index rewrites tag 1 -> 0 and verifies as a flat signature.
+        let stripped = strip_index(sig.as_slice()).unwrap();
+        assert!(check(&stripped));
+        for at in [
+            0,
+            TAG,
+            TAG + VK,
+            TAG + VK + SALT,
+            FLAT,
+            INDEX_ROOT,
+            sig.len() - 1,
+        ] {
             sig[at] ^= 1;
             assert!(!check(&sig));
             sig[at] ^= 1;
         }
         sig.push(0);
         assert!(!check(&sig));
-        assert!(verify(&signers, file.as_slice(), &sig[..FLAT]).is_ok());
     }
 }
 
 #[test]
 fn a_signature_read_error_fails_the_whole_operation() {
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
+    let key = SecretKey::from_slh_seed(&[1; 96]);
     let file = vec![0; S + 1];
     let sig = indexed(&key, &file);
     for at in [0, FLAT, OUTBOARD, sig.len()] {
         let reader = FailReadAfter::new(&sig, at);
         assert!(matches!(
-            verify_reader(&[key.public_key()], file.as_slice(), reader, io::sink()),
+            verify_reader(&[key.identity()], file.as_slice(), reader, io::sink()),
             Err(Error::Io(_))
         ));
     }
@@ -88,8 +101,8 @@ fn a_signature_read_error_fails_the_whole_operation() {
 
 #[test]
 fn release_precedes_later_read_and_end_checks() {
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
-    let keys = [key.public_key()];
+    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let keys = [key.identity()];
     let data = vec![7; S + 3];
     let sig = indexed(&key, &data);
     let mut out = Vec::new();
@@ -119,16 +132,18 @@ fn release_precedes_later_read_and_end_checks() {
 
 #[test]
 fn empty_reads_check_signature_and_length() {
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
-    let keys = [key.public_key()];
+    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let keys = [key.identity()];
     for data in [b"".as_slice(), b"x"] {
         let good = indexed(&key, data);
+        let flat = strip_index(good.as_slice()).unwrap();
         let other = indexed(&key, b"wrong length");
         let mut extra = good.clone();
         extra.push(0);
         for (sig, ok) in [
             (good.as_slice(), true),
             (&good[..FLAT], false),
+            (flat.as_slice(), false),
             (&other, false),
             (&extra, false),
         ] {
@@ -164,8 +179,8 @@ fn empty_reads_check_signature_and_length() {
 
 #[test]
 fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
-    let keys = [key.public_key()];
+    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let keys = [key.identity()];
     let mut file: Vec<u8> = (0u8..=250).cycle().take(6 * S + 37).collect();
     let mut sig = indexed(&key, &file);
     for (x, n) in [
@@ -217,7 +232,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
 
 #[test]
 fn range_offsets_are_relative_to_the_current_positions() {
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
+    let key = SecretKey::from_slh_seed(&[1; 96]);
     let file = vec![42; 2 * S + 1];
     let sig = indexed(&key, &file[3..]);
     let mut data = Cursor::new(file);
@@ -226,7 +241,7 @@ fn range_offsets_are_relative_to_the_current_positions() {
     input.seek(SeekFrom::Start(7)).unwrap();
     let mut out = Vec::new();
     verify_range(
-        &[key.public_key()],
+        &[key.identity()],
         &mut data,
         input,
         S as u64,
@@ -254,11 +269,11 @@ fn range_paths_seek_only_to_roots_and_right_subtrees() {
         }
     }
 
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
+    let key = SecretKey::from_slh_seed(&[1; 96]);
     let file = vec![17; 3 * S + 1];
     let mut index = Tracked(Cursor::new(indexed(&key, &file)), Vec::new());
     verify_range(
-        &[key.public_key()],
+        &[key.identity()],
         Cursor::new(file),
         &mut index,
         0,
@@ -289,13 +304,13 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
             Ok(n)
         }
     }
-    let key = SecretKey::from_seed(&[1; 64]).unwrap();
+    let key = SecretKey::from_slh_seed(&[1; 96]);
     let data = vec![17; S + 1];
     let mut index = Changed(Cursor::new(indexed(&key, &data)));
     let mut out = Vec::new();
     assert!(matches!(
         verify_range(
-            &[key.public_key()],
+            &[key.identity()],
             Cursor::new(&data),
             &mut index,
             (S - 1) as u64,

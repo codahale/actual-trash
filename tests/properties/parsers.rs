@@ -4,11 +4,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 #[test]
 fn arbitrary_key_and_passphrase_text() {
-    let (_, public) = keys();
+    let ring = key_ring();
     let password = Passphrase::new("test").unwrap();
-    let valid_pk = public[0].encode().into_bytes();
+    let valid_pk = ring.pub_sets[1].encode().into_bytes();
 
-    // Fuzz raw bytes plus length-extended inputs crossing 4096 and 5547 bytes.
+    // Fuzz raw bytes plus length-extended inputs crossing 4096, MIN_ENCRYPTED_LEN, and encoded .pub length.
     let inputs = (0u8..4, produce_with::<Vec<u8>>().len(0..=512));
     property!(inputs).for_each(|(mode, raw)| {
         let candidate: Vec<u8> = match mode {
@@ -20,7 +20,7 @@ fn arbitrary_key_and_passphrase_text() {
                 v
             }
             2 => {
-                // Start near PublicKey::ENCODED_LEN (5547) and splice raw bytes into the tail/head.
+                // Start near a valid encoded PublicKeySet and splice raw bytes into the head.
                 let mut v = valid_pk.clone();
                 for (dst, &b) in v.iter_mut().zip(&raw) {
                     *dst ^= b;
@@ -33,8 +33,8 @@ fn arbitrary_key_and_passphrase_text() {
                 v
             }
             _ => {
-                // Build a 231-byte candidate near SecretKey::ENCRYPTED_LEN.
-                let mut v = vec![b'A'; SecretKey::ENCRYPTED_LEN];
+                // Build a candidate near SecretKey::MIN_ENCRYPTED_LEN (318 chars -> 238 raw bytes).
+                let mut v = vec![b'A'; SecretKey::MIN_ENCRYPTED_LEN];
                 for (dst, &b) in v.iter_mut().zip(&raw) {
                     *dst = b;
                 }
@@ -55,15 +55,15 @@ fn arbitrary_key_and_passphrase_text() {
             }
         }
 
-        // 2. PublicKey::decode & FromStr canonical round-trip invariant.
-        let pk_res = PublicKey::decode(&candidate);
+        // 2. PublicKeySet::decode & FromStr canonical round-trip invariant.
+        let pk_res = PublicKeySet::decode(&candidate);
         if let Ok(text) = std::str::from_utf8(&candidate) {
-            assert_eq!(text.parse::<PublicKey>().is_ok(), pk_res.is_ok());
+            assert_eq!(text.parse::<PublicKeySet>().is_ok(), pk_res.is_ok());
         }
         if let Ok(pk) = pk_res {
             let stripped = candidate.strip_suffix(b"\n").unwrap_or(&candidate);
             assert_eq!(pk.encode().as_bytes(), stripped);
-            assert_eq!(PublicKey::decode(pk.encode().as_bytes()).unwrap(), pk);
+            assert_eq!(PublicKeySet::decode(pk.encode().as_bytes()).unwrap(), pk);
         } else {
             assert!(matches!(pk_res, Err(Error::InvalidKey)));
         }
@@ -72,9 +72,10 @@ fn arbitrary_key_and_passphrase_text() {
         // accidentally running a 512 MiB Argon2id derivation if the fuzzer synthesizes
         // valid version + large cost parameters).
         let stripped = candidate.strip_suffix(b"\n").unwrap_or(&candidate);
-        let expensive_valid_header = stripped.len() == SecretKey::ENCRYPTED_LEN
+        let expensive_valid_header = (SecretKey::MIN_ENCRYPTED_LEN..=SecretKey::MAX_ENCRYPTED_LEN)
+            .contains(&stripped.len())
             && URL_SAFE_NO_PAD.decode(stripped).is_ok_and(|raw| {
-                raw.len() == 173 && raw[0] == 1 && {
+                raw.len() >= 238 && (raw.len() - 238).is_multiple_of(80) && raw[0] == 1 && {
                     let m = u32::from_be_bytes(raw[1..5].try_into().unwrap());
                     let t = u32::from_be_bytes(raw[5..9].try_into().unwrap());
                     let p = u32::from_be_bytes(raw[9..13].try_into().unwrap());
@@ -92,7 +93,7 @@ fn arbitrary_key_and_passphrase_text() {
 
 #[test]
 fn arbitrary_frames_and_signatures_fail_opaquely() {
-    let (keys, public) = keys();
+    let (keys, senders, _) = keys();
     let inputs = (
         produce_with::<Vec<u8>>().len(0..=4096),
         produce::<u16>(),
@@ -101,41 +102,41 @@ fn arbitrary_frames_and_signatures_fail_opaquely() {
     property!(inputs).for_each(|(bytes, off, len)| {
         // Encrypted message entrypoints: panic-free, zero leaked plaintext, opaque rejection.
         assert!(matches!(
-            authenticate(keys, public, bytes.as_slice()),
+            authenticate(keys, senders, bytes.as_slice()),
             Err(Error::InvalidMessage)
         ));
         let mut out = Vec::new();
         assert!(matches!(
-            decrypt(keys, public, bytes.as_slice(), &mut out),
+            decrypt(keys, senders, bytes.as_slice(), &mut out),
             Err(Error::InvalidMessage)
         ));
         assert!(out.is_empty());
         assert!(matches!(
-            decrypt_reader(keys, public, Cursor::new(bytes.as_slice())),
+            decrypt_reader(keys, senders, Cursor::new(bytes.as_slice())),
             Err(Error::InvalidMessage)
         ));
 
         // Detached signature entrypoints: panic-free, zero leaked bytes, opaque rejection.
         assert!(matches!(
-            verify(public, bytes.as_slice(), &bytes),
+            verify(senders, bytes.as_slice(), &bytes),
             Err(Error::InvalidSignature)
         ));
         out.clear();
         assert!(matches!(
-            verify_reader(public, bytes.as_slice(), bytes.as_slice(), &mut out),
+            verify_reader(senders, bytes.as_slice(), bytes.as_slice(), &mut out),
             Err(Error::InvalidSignature)
         ));
         assert!(out.is_empty());
         out.clear();
         assert!(matches!(
-            verify_stream(public, bytes.as_slice(), bytes.as_slice(), &mut out),
+            verify_stream(senders, bytes.as_slice(), bytes.as_slice(), &mut out),
             Err(Error::InvalidSignature)
         ));
         assert!(out.is_empty());
         out.clear();
         assert!(matches!(
             verify_range(
-                public,
+                senders,
                 Cursor::new(bytes.as_slice()),
                 Cursor::new(bytes.as_slice()),
                 u64::from(off),

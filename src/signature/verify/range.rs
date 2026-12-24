@@ -3,14 +3,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::{Index, Opened, next_byte};
 use crate::{
-    Error, LEAF_SIZE, PublicKey,
+    Error, Identity, LEAF_SIZE,
     digest::{self, Hash},
     signature::index::{NODE_SIZE, left_count, read_field},
 };
 
 const S: u64 = LEAF_SIZE as u64;
 
-impl<R: Read + Seek> Index<'_, R> {
+impl<S, R: Read + Seek> Index<'_, S, R> {
     fn path(&mut self, outboard: u64, mut i: u64, actual: Hash) -> Result<(), Error> {
         let (mut leaves, mut expected) = self.pending[0];
         let mut pos = outboard;
@@ -21,7 +21,6 @@ impl<R: Read + Seek> Index<'_, R> {
             let [left, right] = self.children(expected)?;
             let k = left_count(leaves);
             if i < k {
-                // In preorder the left subtree immediately follows its parent.
                 expected = left;
                 leaves = k;
                 pos += NODE_SIZE;
@@ -42,13 +41,13 @@ impl<R: Read + Seek> Index<'_, R> {
     }
 }
 
-fn copy_range<R: Read>(
-    index: &mut Index<'_, R>,
+fn copy_range<S, R: Read>(
+    index: &mut Index<'_, S, R>,
     file: &mut impl Read,
     size: u64,
     range: std::ops::Range<u64>,
     output: &mut impl Write,
-    mut check: impl FnMut(&mut Index<'_, R>, u64, Hash) -> Result<(), Error>,
+    mut check: impl FnMut(&mut Index<'_, S, R>, u64, Hash) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut buffer = vec![0; size.min(S) as usize];
     (range.start / S..range.end.div_ceil(S)).try_for_each(|i| {
@@ -65,8 +64,8 @@ fn copy_range<R: Read>(
 }
 
 /// Verify a byte range of a signed file using an indexed signature, write only
-/// the requested bytes to `output`, and return the first matching key in
-/// `signers`.
+/// the requested bytes to `output`, and return the first matching signer in
+/// `signers` (§6.4.1).
 ///
 /// Each input starts at its current position and extends to EOF. `offset` must
 /// be at most the signed file length; an omitted `length` reads through EOF. A
@@ -74,21 +73,17 @@ fn copy_range<R: Read>(
 /// file length, and index length without reading file data. `output` is flushed
 /// on success.
 ///
-/// The returned key authenticates only the requested range and its tree path.
-/// Unvisited file bytes and subtrees are unchecked, and a failure may follow a
-/// verified prefix.
-///
 /// # Errors
 /// Returns [`Error::InvalidLength`] for an out-of-bounds range, or the
 /// verification and I/O errors described in [`super::verify_reader`].
-pub fn verify_range(
-    signers: &[PublicKey],
+pub fn verify_range<S: AsRef<Identity>>(
+    signers: &[S],
     mut file: impl Read + Seek,
     signature: impl Read + Seek,
     offset: u64,
     length: Option<u64>,
     mut output: impl Write,
-) -> Result<&PublicKey, Error> {
+) -> Result<&S, Error> {
     let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
         return Err(Error::InvalidSignature);
     };
@@ -125,7 +120,7 @@ pub fn verify_range(
 }
 
 /// Verify an indexed signature, copy authenticated 1 MiB leaves to `output` as
-/// they arrive, and return the first matching key in `signers`.
+/// they arrive, and return the first matching signer in `signers` (§6.4).
 ///
 /// Flat signatures are rejected; use [`super::verify_reader`] to accept either
 /// encoding with staging. `output` is flushed on success. A later failure,
@@ -137,15 +132,15 @@ pub fn verify_range(
 /// use actual_trash::{SecretKey, verify_stream};
 /// use std::io::Cursor;
 ///
-/// let key = SecretKey::generate()?;
-/// let signers = [key.public_key()];
+/// let key = SecretKey::generate_signing_only()?;
+/// let signers = [key.identity()];
 /// let file = b"release notes".as_slice();
 /// let mut indexed = Vec::new();
 /// key.sign_indexed(file, Cursor::new(Vec::new()), &mut indexed)?;
 ///
 /// let mut verified = Vec::new();
 /// let signer = verify_stream(&signers, file, indexed.as_slice(), &mut verified)?;
-/// assert_eq!(signer, &signers[0]);
+/// assert_eq!(*signer, signers[0]);
 /// assert_eq!(verified, b"release notes");
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
@@ -153,12 +148,12 @@ pub fn verify_range(
 /// # Errors
 /// Returns the errors described in [`super::verify_reader`], including
 /// [`Error::InvalidSignature`] if the signature is flat or invalid.
-pub fn verify_stream(
-    signers: &[PublicKey],
+pub fn verify_stream<S: AsRef<Identity>>(
+    signers: &[S],
     mut file: impl Read,
     signature: impl Read,
     mut output: impl Write,
-) -> Result<&PublicKey, Error> {
+) -> Result<&S, Error> {
     let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
         return Err(Error::InvalidSignature);
     };

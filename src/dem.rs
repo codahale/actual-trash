@@ -1,4 +1,4 @@
-//! Subkey derivation and AES-256-CTR transforms for chunks, padding, and trailer (§5.3).
+//! Subkey derivation and AES-256-CTR transforms for subtree certs, chunks, padding, and trailer (§5.3).
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
@@ -6,6 +6,7 @@ use crate::{CHUNK_SIZE, keys::hkdf_expand};
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
+const SUBTREE_LABEL: &[u8] = b"actual-trash-v1 kdf:subtree";
 const CHUNK_LABEL: &[u8] = b"actual-trash-v1 kdf:chunk";
 const PADDING_LABEL: &[u8] = b"actual-trash-v1 kdf:padding";
 const TRAILER_LABEL: &[u8] = b"actual-trash-v1 kdf:trailer";
@@ -13,6 +14,14 @@ const TRAILER_LABEL: &[u8] = b"actual-trash-v1 kdf:trailer";
 impl Dem {
     pub(crate) fn new(key: &[u8; 32]) -> Self {
         Self(Hkdf::new(None, key))
+    }
+
+    pub(crate) fn subtree_cert_key(&self, layer: u8, tree: u32) -> Zeroizing<[u8; 32]> {
+        let mut info = [0; SUBTREE_LABEL.len() + 1 + 4];
+        info[..SUBTREE_LABEL.len()].copy_from_slice(SUBTREE_LABEL);
+        info[SUBTREE_LABEL.len()] = layer;
+        info[SUBTREE_LABEL.len() + 1..].copy_from_slice(&tree.to_be_bytes());
+        hkdf_expand(&self.0, &info)
     }
 
     pub(crate) fn chunk_keys(&self, i: u64) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
@@ -70,6 +79,21 @@ mod tests {
     fn independent_streams() {
         let dem = Dem::new(&DEM.bytes("k"));
         let last_counter = ((CHUNK_SIZE - 128) / 16) as u128;
+
+        for (layer, tree) in [
+            (1u8, 0u32),
+            (1, 63),
+            (2, 0),
+            (2, 4_095),
+            (3, 0),
+            (3, 1),
+            (3, 262_143),
+        ] {
+            assert_eq!(
+                *dem.subtree_cert_key(layer, tree),
+                DEM.bytes(&format!("subtree_{layer}_{tree}_key"))
+            );
+        }
 
         for i in [0u64, 1, (1 << 24) - 1] {
             let (hdr_key, body_key) = dem.chunk_keys(i);

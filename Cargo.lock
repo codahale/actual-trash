@@ -623,7 +623,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -661,8 +661,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 [[package]]
 name = "verified-garbage"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37f79767880be64aa4b218ed4cec01a4724ba1ee0f9a957ecc90dd1b1b92af5b"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "getrandom 0.4.4",
  "verified-garbage-asm-aarch64",
@@ -677,8 +676,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-asm-aarch64"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "318040d8f445a454ebf715023011eba4607b0d0497303f034cea442e96b70948"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "verified-garbage-cpu",
 ]
@@ -686,8 +684,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-asm-arm"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ef6c18822654f21a1e4dfb30339d02e9fc37c47e94a6ce248bb871a84d6eec7"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "verified-garbage-cpu",
 ]
@@ -695,8 +692,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-asm-powerpc64le"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac2f656ff83c4c7d0706c84ade20008b9dc9b67ecc6db0c7041c720f2d0e9474"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "verified-garbage-cpu",
 ]
@@ -704,8 +700,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-asm-riscv64"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ba677005ca648dada1346669a9bd897534f81dbcfa9e3382cadde1014e809b2"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "verified-garbage-cpu",
 ]
@@ -713,8 +708,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-asm-x86"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1288492fa962d0ebb2a9e34fc1c759a3b8f2414d7d130542fb61ba26afdef3d"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "verified-garbage-cpu",
 ]
@@ -722,8 +716,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-asm-x86_64"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2795216cd8192c7693536815c962b8d9c1df407266333be691064fddc38dd05f"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 dependencies = [
  "verified-garbage-cpu",
 ]
@@ -731,8 +724,7 @@ dependencies = [
 [[package]]
 name = "verified-garbage-cpu"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c525878f891679d9038e88335468580e580b34638ea9042389993e013b45abe"
+source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
 
 [[package]]
 name = "wasip2"

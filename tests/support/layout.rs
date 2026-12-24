@@ -4,10 +4,11 @@ pub const SEGMENT: usize = 1 << 20;
 pub const NODE: usize = 128;
 
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 4850;
-pub const ENTRY: usize = 2104;
-pub const CHUNK_HEADER: usize = 4656;
-pub const TRAILER: usize = 4659;
+pub const PREFIX: usize = 30_143;
+pub const ENTRY: usize = 2_104;
+pub const SUBTREE_CERT: usize = 2_384;
+pub const CHUNK_HEADER: usize = 2_397;
+pub const TRAILER: usize = 2_176;
 
 pub fn header_len(entries: usize) -> usize {
     PREFIX + entries * ENTRY
@@ -17,8 +18,26 @@ pub fn trailer_len(payload: usize) -> usize {
     if payload > CHUNK { TRAILER } else { 0 }
 }
 
-// Chunk 0 immediately follows the header; chunks i >= 1 are each preceded by a
-// 4656-byte chunk header.
+pub fn certs_at(chunk_index: usize) -> usize {
+    if chunk_index == 0 {
+        return 0;
+    }
+    let j = chunk_index - 1;
+    usize::from(j.is_multiple_of(64))
+        + usize::from(j.is_multiple_of(4_096))
+        + usize::from(j.is_multiple_of(262_144))
+}
+
+pub fn certs_before(chunk_index: usize) -> usize {
+    if chunk_index == 0 {
+        return 0;
+    }
+    let j = chunk_index - 1;
+    3 + j / 64 + j / 4_096 + j / 262_144
+}
+
+// Chunk 0 immediately follows the header; chunks i >= 1 are preceded by any
+// subtree boundary certificates for leaf j = i - 1 and a 2,397-byte chunk header.
 pub fn ciphertext_chunks(
     entries: usize,
     payload: usize,
@@ -31,7 +50,11 @@ pub fn ciphertext_chunks(
             let first = if i == 0 {
                 header
             } else {
-                header + CHUNK + (i - 1) * (CHUNK_HEADER + CHUNK) + CHUNK_HEADER
+                header
+                    + CHUNK
+                    + (i - 1) * (CHUNK_HEADER + CHUNK)
+                    + certs_before(i) * SUBTREE_CERT
+                    + CHUNK_HEADER
             };
             let end = first + CHUNK.min(payload - start);
             first..end
@@ -57,9 +80,10 @@ pub fn verified_prefix(body: &[u8], entries: usize, at: usize) -> &[u8] {
     &body[..bytes]
 }
 
-pub const PKH: usize = 64;
+pub const TAG: usize = 1;
+pub const VK: usize = 64;
 pub const SALT: usize = 32;
-pub const FLAT: usize = 4723;
+pub const FLAT: usize = 29_889;
 pub const INDEX_ROOT: usize = FLAT + 8;
 pub const OUTBOARD: usize = INDEX_ROOT + 64;
 

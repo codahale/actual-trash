@@ -620,7 +620,7 @@ mod tests {
         for v in crate::vectors::ENCRYPTION {
             for i in v.recipient_indices() {
                 let ct = v.bytes(&format!("ct_{i}"));
-                let expected = v.bytes_at("header", 4850 + i * 2104);
+                let expected = v.bytes_at("header", crate::layout::PREFIX + i * 2104);
                 assert_eq!(decode(&expected), ct);
 
                 let draws = v.bytes::<{ 5 * (256 + MULTIPLIER_BYTES) }>(&format!("draws_{i}"));

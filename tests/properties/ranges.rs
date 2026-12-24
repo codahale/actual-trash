@@ -91,13 +91,13 @@ struct ReaderFixture {
 
 fn reader_fixture() -> &'static ReaderFixture {
     static FIXTURE: LazyLock<ReaderFixture> = LazyLock::new(|| {
-        let (keys, public) = keys();
+        let (keys, _, recipients) = keys();
         let body = payload(29, ENC_END);
         let mut frame = Vec::new();
         // Include padding so SeekableState must validate p_i and skip trailing padding.
         encrypt(
             &keys[0],
-            public,
+            recipients,
             Padding {
                 recipients: PaddingPolicy::Extra(1),
                 message: PaddingPolicy::Extra(131),
@@ -113,11 +113,11 @@ fn reader_fixture() -> &'static ReaderFixture {
 
 fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
     use ReaderOp::*;
-    let (keys, public) = keys();
+    let (keys, senders, _) = keys();
     let fixture = reader_fixture();
     let body = fixture.body.as_slice();
     let (source, arm) = FailReadAfter::controlled(&fixture.frame);
-    let (_, mut reader) = decrypt_reader(keys, public, source).unwrap();
+    let (_, mut reader) = decrypt_reader(keys, senders, source).unwrap();
     let mut plain = Cursor::new(body);
     let num_chunks = ENC_END.div_ceil(CHUNK);
 
@@ -176,7 +176,7 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 let len = (ENC_END - start).min(CHUNK);
                 reader.fill_buf().unwrap();
                 reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                // Chunks i >= 1 have a 4656-byte chunk header before the ciphertext.
+                // Chunks i >= 1 have a 2,397-byte chunk header before the ciphertext.
                 let prefix = if next_chunk == 0 { 0 } else { CHUNK_HEADER };
                 arm(prefix + n % len);
                 let mut byte = [0x55];
@@ -276,7 +276,7 @@ struct RangeFixtures {
 
 fn range_fixtures() -> &'static RangeFixtures {
     static FIXTURES: LazyLock<RangeFixtures> = LazyLock::new(|| {
-        let (keys, public) = keys();
+        let (keys, _, recipients) = keys();
         let sig_bytes = payload(31, 8 * SEGMENT + 1);
         let sigs = RANGE_SIG_LENGTHS.map(|len| indexed(&keys[0], &sig_bytes[..len]));
         let enc_bytes = payload(37, 2 * CHUNK + 17);
@@ -284,7 +284,7 @@ fn range_fixtures() -> &'static RangeFixtures {
             let mut frame = Vec::new();
             encrypt(
                 &keys[0],
-                public,
+                recipients,
                 Padding {
                     recipients: PaddingPolicy::Extra(1),
                     message: PaddingPolicy::Extra(pad as u64),
@@ -322,7 +322,7 @@ fn check_signed_range(
     base_offset: bool,
     node_choice: u8,
 ) {
-    let (_, public) = keys();
+    let (_, senders, _) = keys();
     let f = range_fixtures();
     let size = RANGE_SIG_LENGTHS[case];
     let body = &f.sig_bytes[..size];
@@ -395,7 +395,7 @@ fn check_signed_range(
 
     let mut out = Vec::new();
     let result = verify_range(
-        public,
+        senders,
         Patched::new(body, file_base, file_flip),
         Patched::new(sig, sig_base, sig_flip),
         start,
@@ -409,7 +409,7 @@ fn check_signed_range(
         assert!(matches!(result, Err(Error::InvalidSignature)));
         assert!(out == body[start as usize..stop]);
     } else {
-        assert!(std::ptr::eq(result.unwrap(), &public[0]));
+        assert!(std::ptr::eq(result.unwrap(), &senders[0]));
         assert!(out == body[start as usize..stop]);
     }
 }
@@ -421,7 +421,7 @@ fn check_encrypted_range(
     damage: RangeDamage,
     base_offset: bool,
 ) {
-    let (keys, public) = keys();
+    let (keys, senders, _) = keys();
     let f = range_fixtures();
     let (size, pad) = RANGE_ENC_SPECS[case];
     let body = &f.enc_bytes[..size];
@@ -466,7 +466,7 @@ fn check_encrypted_range(
         }
     }
 
-    let (_, mut reader) = decrypt_reader(keys, public, Patched::new(frame, base, flip)).unwrap();
+    let (_, mut reader) = decrypt_reader(keys, senders, Patched::new(frame, base, flip)).unwrap();
     let seek = reader.seek(SeekFrom::Start(start));
     if start > size as u64 {
         assert_eq!(seek.unwrap_err().kind(), io::ErrorKind::InvalidInput);

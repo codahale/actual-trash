@@ -4,30 +4,32 @@ use std::io::{Read, Seek, SeekFrom};
 use zeroize::Zeroizing;
 
 use super::{
-    CHUNK_SIG_CTX, ChunkBuf, OpenedChunkHeader, chunk_digest, first_chunk_hash, open_chunk_header,
+    ChunkBuf, OpenedChunkHeader, chunk_digest, first_chunk_hash, open_chunk_header,
     parse_chunk_meta, read_and_verify_trailer, read_exact_growing,
 };
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PublicKey,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN,
     dem::Dem,
     header::Opened,
+    hypertree::{WOTS_N, open_and_verify_subtree_cert, verify_subtree_proof},
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, chunk_count, chunk_offset, chunk_size,
-        min_multi_chunk_frame_len,
+        CHUNK_HEADER_SIZE, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, cert_offset, chunk_count,
+        chunk_hdr_offset, chunk_size, min_multi_chunk_frame_len,
     },
 };
 
 /// Verified metadata needed for `O(1)` seekable chunk reads (§6.2.2).
 pub(crate) struct SeekableState {
-    pub(crate) cm: [u8; 64],
-    pub(crate) dem: Dem,
-    pub(crate) sender: PublicKey,
-    pub(crate) base: u64,
-    pub(crate) header_len: u64,
+    cm: [u8; 64],
+    dem: Dem,
+    base: u64,
+    header_len: u64,
     pub(crate) payload_len: u64,
-    pub(crate) padding_len: u64,
-    pub(crate) h_0: [u8; 64],
+    pub(super) padding_len: u64,
+    h_0: [u8; 64],
+    ht_root: [u8; WOTS_N],
+    cached_roots: [Option<(u32, [u8; WOTS_N])>; 3],
 }
 
 impl SeekableState {
@@ -53,7 +55,7 @@ impl SeekableState {
             }
             input.seek(SeekFrom::Start(base + frame_len - TRAILER_SIZE as u64))?;
             let (p_trailer, l_trailer) =
-                read_and_verify_trailer(&opened.dem, &opened.cm, &opened.identities.sender, input)?;
+                read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, input)?;
             if l_trailer <= CHUNK_SIZE as u64 || l_trailer > MAX_PAYLOAD_LEN {
                 return Err(Error::InvalidMessage);
             }
@@ -67,12 +69,13 @@ impl SeekableState {
         Ok(Self {
             cm: opened.cm,
             dem: opened.dem,
-            sender: opened.identities.sender,
             base,
             header_len: opened.header_len,
             payload_len,
             padding_len: pad,
             h_0: opened.h_0,
+            ht_root: opened.ht_root,
+            cached_roots: [None; 3],
         })
     }
 
@@ -80,16 +83,52 @@ impl SeekableState {
         chunk_size(self.payload_len, i)
     }
 
+    fn ensure_subtree_root<R: Read + Seek>(
+        &mut self,
+        input: &mut R,
+        j: u64,
+    ) -> Result<[u8; WOTS_N], Error> {
+        let targets = [(j / 262_144) as u32, (j / 4_096) as u32, (j / 64) as u32];
+        let mut parent = self.ht_root;
+        let mut cert_buf = Zeroizing::new([0u8; SUBTREE_CERT_SIZE]);
+        for (idx, &t_l) in targets.iter().enumerate() {
+            let layer = (idx + 1) as u8;
+            if let Some((cached_t, cached_root)) = self.cached_roots[idx]
+                && cached_t == t_l
+            {
+                parent = cached_root;
+                continue;
+            }
+            // Invalidate deeper layers when switching to a different subtree.
+            for slot in &mut self.cached_roots[idx..] {
+                *slot = None;
+            }
+            let offset = self.base + cert_offset(self.header_len, layer, t_l);
+            input.seek(SeekFrom::Start(offset))?;
+            read_exact(input, &mut *cert_buf)?;
+            let root_l = open_and_verify_subtree_cert(
+                &self.dem,
+                &self.cm,
+                layer,
+                t_l,
+                &parent,
+                &mut cert_buf,
+            )?;
+            self.cached_roots[idx] = Some((t_l, root_l));
+            parent = root_l;
+        }
+        Ok(parent)
+    }
+
     pub(crate) fn read_chunk<R: Read + Seek>(
-        &self,
+        &mut self,
         input: &mut R,
         i: u64,
         out: &mut ChunkBuf,
     ) -> Result<(), Error> {
         let expected_len = self.chunk_len(i)?;
-        let offset = self.base + chunk_offset(self.header_len, i);
-        input.seek(SeekFrom::Start(offset))?;
         if i == 0 {
+            input.seek(SeekFrom::Start(self.base + self.header_len))?;
             read_exact_growing(input, expected_len, out)?;
             if first_chunk_hash(out) != self.h_0 {
                 return Err(Error::InvalidMessage);
@@ -98,12 +137,19 @@ impl SeekableState {
             return Ok(());
         }
 
+        let j = i - 1;
+        let expected_root = self.ensure_subtree_root(input, j)?;
+
         let n = chunk_count(self.payload_len);
+        let offset = self.base + chunk_hdr_offset(self.header_len, i);
+        input.seek(SeekFrom::Start(offset))?;
         let mut hdr_bytes = Zeroizing::new([0u8; CHUNK_HEADER_SIZE]);
         read_exact(input, &mut *hdr_bytes)?;
         let OpenedChunkHeader {
             meta: meta_bytes,
-            sig: sig_i,
+            salt,
+            wots_sig,
+            auth_path,
             body_key,
         } = open_chunk_header(&self.dem, &self.cm, i, &mut hdr_bytes)?;
         let (len_i, is_final_i, p_i) = parse_chunk_meta(meta_bytes)?;
@@ -113,11 +159,21 @@ impl SeekableState {
             return Err(Error::InvalidMessage);
         }
         read_exact_growing(input, expected_len, out)?;
-        let d_i = chunk_digest(&self.cm, i, meta_bytes, out);
-        self.sender
-            .vk()
-            .verify(&d_i, CHUNK_SIG_CTX, sig_i)
-            .map_err(|_| Error::InvalidMessage)?;
+        let d_i = chunk_digest(&self.cm, i, salt, meta_bytes, out);
+        let t_3 = (j / 64) as u32;
+        let leaf = (j % 64) as u8;
+        if !verify_subtree_proof(
+            &self.cm,
+            3,
+            t_3,
+            leaf,
+            &d_i,
+            wots_sig,
+            auth_path,
+            &expected_root,
+        ) {
+            return Err(Error::InvalidMessage);
+        }
         Dem::apply_chunk_with_key(&body_key, out);
         Ok(())
     }

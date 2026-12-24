@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CHUNK_SIZE, chunks};
+use crate::{CHUNK_SIZE, chunks, hypertree::WOTS_N};
 use bolero::{ValueGenerator, one_of, one_value_of, produce};
 
 use crate::short_cases::short_cases;
@@ -10,14 +10,18 @@ fn signed_frame(
     fields: [u8; METADATA_SIZE],
     region: &[u8],
     body: &[u8],
+    sign_real: bool,
 ) -> Vec<u8> {
-    let mut reg = region_hasher();
-    reg.update(region);
-    let d_0 = header_digest(&keys.cm, &reg.finalize(), &fields);
-    let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
+    let sig = if sign_real {
+        sender
+            .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
+            .unwrap()
+    } else {
+        [0u8; SLH_SIGNATURE_SIZE]
+    };
     [
         &keys.cm[..],
-        &seal_manifest(keys, &fields, &sig),
+        &*seal_manifest(keys, &fields, &sig),
         region,
         body,
     ]
@@ -40,24 +44,61 @@ impl Read for Bounded<'_> {
 
 const PROP_MAX_RECIPIENTS: usize = 1024;
 
-fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool) {
+fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool, bool) {
     let v = &ENCRYPTION[0];
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
-    let receivers = [SecretKey::from_seed(&v.bytes("recipient_0")).unwrap()];
-    let senders = [sender.public_key()];
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
+    let receiver = v.recipient_secret(0);
+    let expected_rec = receiver.receiver_entries().unwrap()[0].1.clone();
+    let receivers = [receiver];
+    let senders = [sender.identity()];
     let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
     let empty_h0 = chunks::empty_chunk_hash();
     let mut bogus_h0 = empty_h0;
     bogus_h0[0] ^= 1;
 
-    move |len_0, is_final_byte, p_0, count, max_recipients, good_h0| {
+    move |len_0, is_final_byte, p_0, count, max_recipients, good_h0, zero_ht| {
         let mut region = vec![0; count.max(1) * RECIPIENT_ENTRY_SIZE];
         region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
+        let mut reg = region_hasher();
+        reg.update(&region);
+        let h_r = reg.finalize();
         let h_0 = if good_h0 { empty_h0 } else { bogus_h0 };
-        let mut fields = build_metadata_0(sender.as_ref().hash(), count, len_0, false, p_0, &h_0);
+        let ht = if zero_ht {
+            [0u8; WOTS_N]
+        } else {
+            [1u8; WOTS_N]
+        };
+        let mut fields = build_metadata_0(
+            sender.identity(),
+            count,
+            len_0,
+            false,
+            p_0,
+            &h_r,
+            &h_0,
+            &ht,
+            &ht,
+        );
         fields[70] = is_final_byte;
-        let frame = signed_frame(&sender, &keys, fields, &region, &[]);
+
+        let valid_count = (1..=max_recipients).contains(&count);
+        let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
+        let valid = valid_count
+            && match is_final_byte {
+                1 => {
+                    len_0 as usize <= CHUNK_SIZE
+                        && zero_ht
+                        && p_0 <= MAX_MESSAGE_LEN - (h + u64::from(len_0))
+                        && (len_0 != 0 || good_h0)
+                }
+                0 => len_0 as usize == CHUNK_SIZE && p_0 == 0,
+                _ => false,
+            };
+
+        // Metadata bounds reject before verifying σ_0; only sign valid combinations
+        // so fuzzing throughput is not bottlenecked by SLH-DSA signing on invalid headers.
+        let frame = signed_frame(&sender, &keys, fields, &region, &[], valid);
         let mut input = Bounded {
             bytes: &frame,
             max_request: 64 * 1024,
@@ -66,23 +107,10 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool) {
         let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
         let result = read(&mut reader, &receivers, &senders, max_recipients);
 
-        let valid_count = (1..=max_recipients).contains(&count);
-        let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
-        let valid = valid_count
-            && match is_final_byte {
-                1 => {
-                    len_0 as usize <= CHUNK_SIZE
-                        && p_0 <= MAX_MESSAGE_LEN - (h + u64::from(len_0))
-                        && (len_0 != 0 || good_h0)
-                }
-                0 => len_0 as usize == CHUNK_SIZE && p_0 == 0,
-                _ => false,
-            };
-
         if valid {
             let opened = result.unwrap();
             assert_eq!(opened.identities.sender, senders[0]);
-            assert_eq!(opened.identities.recipient, receivers[0].public_key());
+            assert_eq!(opened.identities.recipient, expected_rec);
             assert_eq!(opened.len_0, len_0);
             assert_eq!(opened.is_final_0, is_final_byte == 1);
             assert_eq!(opened.p_0, p_0);
@@ -106,7 +134,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool) {
         if valid && is_final_byte == 1 && len_0 == 0 && p_0 == 0 {
             let matched = dec.unwrap();
             assert_eq!(matched.sender, senders[0]);
-            assert_eq!(matched.recipient, receivers[0].public_key());
+            assert_eq!(matched.recipient, expected_rec);
         } else {
             assert!(matches!(dec, Err(Error::InvalidMessage)));
         }
@@ -127,14 +155,17 @@ fn signed_fields_are_checked_before_reading_the_body() {
             1,
             PROP_MAX_RECIPIENTS,
             true,
+            true,
         );
-        check(0, 1, 0, 1, PROP_MAX_RECIPIENTS, false);
+        check(0, 1, 0, 1, PROP_MAX_RECIPIENTS, false, true);
+        check(0, 1, 0, 1, PROP_MAX_RECIPIENTS, true, false);
         check(
             c.saturating_add_signed(delta as i32),
             1,
             0,
             1,
             PROP_MAX_RECIPIENTS,
+            true,
             true,
         );
         check(
@@ -144,6 +175,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             1,
             PROP_MAX_RECIPIENTS,
             true,
+            false,
         );
         check(
             c,
@@ -152,6 +184,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             1,
             PROP_MAX_RECIPIENTS,
             true,
+            false,
         );
         check(
             0,
@@ -160,14 +193,16 @@ fn signed_fields_are_checked_before_reading_the_body() {
             1,
             PROP_MAX_RECIPIENTS,
             true,
+            true,
         );
-        check(0, 2, 0, 1, PROP_MAX_RECIPIENTS, true);
+        check(0, 2, 0, 1, PROP_MAX_RECIPIENTS, true, true);
         check(
             0,
             1,
             0,
             1usize.saturating_add_signed(delta as isize),
             PROP_MAX_RECIPIENTS,
+            true,
             true,
         );
         check(
@@ -177,14 +212,14 @@ fn signed_fields_are_checked_before_reading_the_body() {
             PROP_MAX_RECIPIENTS.saturating_add_signed(delta as isize),
             PROP_MAX_RECIPIENTS,
             true,
+            true,
         );
     }
-    // Also exercise the exact u16::MAX protocol ceiling.
-    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS, true);
-    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true);
+    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS, true, true);
+    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true, true);
 }
 
-fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, usize, bool)> {
+fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, usize, bool, bool)> {
     let c = CHUNK_SIZE as u32;
     let lens = one_of((
         one_value_of([0, 1, c - 1, c, c + 1]),
@@ -212,33 +247,37 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, usize, b
         0u8..=3,
         one_value_of([0i8, -1, 1]),
         produce::<bool>(),
+        produce::<bool>(),
     )
-        .map_gen(|(len_0, flag, count, limit, pad_mode, delta, good_h0)| {
-            let count = usize::from(count);
-            let limit = usize::from(limit);
-            let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
-            let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
-            let p_0 = match pad_mode {
-                0 => 0,
-                1 => max_pad,
-                2 => 214,
-                _ => u64::MAX,
-            }
-            .saturating_add_signed(i64::from(delta));
-            (len_0, flag, p_0, count, limit, good_h0)
-        })
+        .map_gen(
+            |(len_0, flag, count, limit, pad_mode, delta, good_h0, zero_ht)| {
+                let count = usize::from(count);
+                let limit = usize::from(limit);
+                let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
+                let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
+                let p_0 = match pad_mode {
+                    0 => 0,
+                    1 => max_pad,
+                    2 => 521,
+                    _ => u64::MAX,
+                }
+                .saturating_add_signed(i64::from(delta));
+                (len_0, flag, p_0, count, limit, good_h0, zero_ht)
+            },
+        )
 }
 
 #[test]
 fn short_inputs_cover_signed_field_boundaries() {
-    let cases = short_cases::<7, _>(field_inputs());
+    let cases = short_cases::<8, _>(field_inputs());
     let c = CHUNK_SIZE as u32;
-    assert!(cases.iter().any(|&(l, f, p, n, m, g)| l == 0
+    assert!(cases.iter().any(|&(l, f, p, n, m, g, z)| l == 0
         && f == 1
         && p == 0
         && n == 1
         && n <= m
-        && g));
+        && g
+        && z));
     for len in [0, c, c + 1] {
         assert!(cases.iter().any(|&(l, ..)| l == len), "missing len {len}");
     }
@@ -254,7 +293,7 @@ fn short_inputs_cover_signed_field_boundaries() {
             "missing count {count}"
         );
     }
-    assert!(cases.iter().any(|&(_, _, _, n, m, _)| n > m));
+    assert!(cases.iter().any(|&(_, _, _, n, m, ..)| n > m));
 }
 
 #[test]
@@ -264,8 +303,8 @@ fn signed_field_combinations() {
         .with_iterations(64)
         .with_generator(field_inputs())
         .cloned()
-        .for_each(|(len_0, flag, p_0, count, limit, good_h0)| {
-            check(len_0, flag, p_0, count, limit, good_h0);
+        .for_each(|(len_0, flag, p_0, count, limit, good_h0, zero_ht)| {
+            check(len_0, flag, p_0, count, limit, good_h0, zero_ht);
         });
 }
 
@@ -280,11 +319,11 @@ enum DiscoveryScenario {
 
 struct DiscoveryFixture {
     sender: SecretKey,
-    decoy_sender: PublicKey,
+    decoy_sender: Identity,
     keys: MessageKeys,
     decoy_entry: [u8; RECIPIENT_ENTRY_SIZE],
     receivers: [[SecretKey; 2]; 2],
-    first: PublicKey,
+    first: Recipient,
     entries: [u8; 2 * RECIPIENT_ENTRY_SIZE],
     plain: Vec<u8>,
     body: Vec<u8>,
@@ -294,12 +333,13 @@ struct DiscoveryFixture {
 fn discovery_fixture() -> &'static DiscoveryFixture {
     static FIXTURE: std::sync::LazyLock<DiscoveryFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[7]; // [-, A, B, -]
-        let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-        let decoy_sender = SecretKey::from_seed(&[9; 64]).unwrap().public_key();
-        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
-        let receiver = |i| SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
-        let receivers = [[receiver(1), receiver(2)], [receiver(2), receiver(1)]];
-        let first = receivers[0][0].public_key();
+        let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+        let decoy_sender = SecretKey::from_slh_seed(&[9; 96]).identity();
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
+        let r1 = v.recipient_secret(1);
+        let r2 = v.recipient_secret(2);
+        let first = r1.receiver_entries().unwrap()[0].1.clone();
+        let receivers = [[r1, r2], [v.recipient_secret(2), v.recipient_secret(1)]];
         let entries =
             v.bytes_at::<{ 2 * RECIPIENT_ENTRY_SIZE }>("header", PREFIX + RECIPIENT_ENTRY_SIZE);
         let plain = crate::vectors::contents(8 * RECIPIENT_ENTRY_SIZE);
@@ -307,11 +347,9 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
         Dem::new(&keys.stream).apply_chunk(0, &mut body);
         let h_0 = chunks::first_chunk_hash(&body);
 
-        // Build an entry that unwraps to a different master secret Z' for receiver A
-        // (valid rcm and wrap, but its manifest open fails, so discovery must skip it).
         let mut wrong_z = v.bytes::<64>("z");
         wrong_z[0] ^= 0x80;
-        let decoy_entry = recipients::generate(Some(&first), &keys.cm, &wrong_z).unwrap();
+        let decoy_entry = recipients::generate_real(&first, &keys.cm, &wrong_z).unwrap();
 
         DiscoveryFixture {
             sender,
@@ -367,25 +405,31 @@ fn check_discovery(
     }
     let tail = &mut region[(position - 1) * RECIPIENT_ENTRY_SIZE..];
     tail.copy_from_slice(&f.entries[..tail.len()]);
+    let mut reg = region_hasher();
+    reg.update(&region);
+    let zero = [0u8; WOTS_N];
     let fields = build_metadata_0(
-        f.sender.as_ref().hash(),
+        f.sender.identity(),
         count,
         f.body.len() as u32,
         true,
         0,
+        &reg.finalize(),
         &f.h_0,
+        &zero,
+        &zero,
     );
-    let mut frame = signed_frame(&f.sender, &f.keys, fields, &region, &f.body);
-    let senders: Vec<PublicKey> = match scenario {
-        DiscoveryScenario::MultipleSenders => vec![
-            f.decoy_sender.clone(),
-            f.sender.public_key(),
-            f.sender.public_key(),
-        ],
-        _ => vec![f.sender.public_key()],
+    let will_verify = scenario != DiscoveryScenario::TruncatedRegion
+        && position <= max_recipients
+        && count <= max_recipients;
+    let mut frame = signed_frame(&f.sender, &f.keys, fields, &region, &f.body, will_verify);
+    let senders: Vec<Identity> = match scenario {
+        DiscoveryScenario::MultipleSenders => {
+            vec![f.decoy_sender, f.sender.identity(), f.sender.identity()]
+        }
+        _ => vec![f.sender.identity()],
     };
     if scenario == DiscoveryScenario::TruncatedRegion {
-        // Truncate inside the region before the matching entry completes.
         let cut = PREFIX + (position - 1) * RECIPIENT_ENTRY_SIZE + (chunk % RECIPIENT_ENTRY_SIZE);
         frame.truncate(cut.min(frame.len() - 1));
     }
@@ -426,7 +470,7 @@ fn check_discovery(
     }
     let opened = result.unwrap();
     assert_eq!(opened.identities.recipient, f.first);
-    assert_eq!(opened.identities.sender, f.sender.public_key());
+    assert_eq!(opened.identities.sender, f.sender.identity());
     assert_eq!(opened.retained, f.body[..opened.retained.len()]);
     assert_eq!(reader.inner().bytes, &f.body[opened.retained.len()..]);
     let retained = opened.retained.clone();
@@ -457,7 +501,6 @@ fn discovery_inputs() -> impl ValueGenerator<Output = (usize, usize, bool, bool,
         ]),
         1u32..=(128 * RECIPIENT_ENTRY_SIZE) as u32,
     ));
-    // Place booleans and scenario before the 4-byte chunk size so short inputs reach all modes.
     (
         produce::<DiscoveryScenario>(),
         produce::<bool>(),

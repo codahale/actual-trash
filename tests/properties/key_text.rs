@@ -3,30 +3,42 @@ use actual_trash::{Argon2Params, Passphrase};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 fn key_text_fixture() -> (
-    &'static PublicKey,
+    &'static PublicKeySet,
     &'static Passphrase,
     &'static str,
     &'static str,
+    &'static str,
 ) {
-    static FIXTURE: std::sync::LazyLock<(Passphrase, String, String)> =
+    static FIXTURE: std::sync::LazyLock<(Passphrase, String, String, String)> =
         std::sync::LazyLock::new(|| {
-            let (keys, public) = keys();
+            let ring = key_ring();
             let password = Passphrase::new("test").unwrap();
-            let stored = keys[0]
-                .encrypt_with_params(&password, Argon2Params::new(32_768, 2, 1).unwrap())
+            let params = Argon2Params::new(32_768, 2, 1).unwrap();
+            let stored = ring.secret[1]
+                .encrypt_with_params(&password, params)
                 .unwrap();
-            let encoded = public[0].encode();
-            assert_eq!(encoded.len(), PublicKey::ENCODED_LEN);
-            assert_eq!(stored.len(), SecretKey::ENCRYPTED_LEN);
-            (password, encoded, stored)
+            let signing_only = SecretKey::from_slh_seed(&[9; 96])
+                .encrypt_with_params(&password, params)
+                .unwrap();
+            let encoded = ring.pub_sets[1].encode();
+            assert_eq!(encoded.len(), 41_923);
+            assert_eq!(stored.len(), 424);
+            assert_eq!(signing_only.len(), SecretKey::MIN_ENCRYPTED_LEN);
+            (password, encoded, stored, signing_only)
         });
-    let (_, public) = keys();
-    let (password, encoded, stored) = &*FIXTURE;
-    (&public[0], password, encoded.as_str(), stored.as_str())
+    let ring = key_ring();
+    let (password, encoded, stored, signing_only) = &*FIXTURE;
+    (
+        &ring.pub_sets[1],
+        password,
+        encoded.as_str(),
+        stored.as_str(),
+        signing_only.as_str(),
+    )
 }
 
 fn check_key_text(drop: usize, suffix: &[u8], replace: Option<(usize, u8)>) {
-    let (public, password, encoded, stored) = key_text_fixture();
+    let (public, password, encoded, stored, _) = key_text_fixture();
     let edit = |text: &str| {
         let mut bytes = text.as_bytes()[..text.len().saturating_sub(drop)].to_vec();
         if let Some((position, byte)) = replace
@@ -40,7 +52,7 @@ fn check_key_text(drop: usize, suffix: &[u8], replace: Option<(usize, u8)>) {
     };
     let pk_bytes = edit(encoded);
     let sk_bytes = edit(stored);
-    let pk = PublicKey::decode(&pk_bytes);
+    let pk = PublicKeySet::decode(&pk_bytes);
     let sk = SecretKey::decrypt(&sk_bytes, password);
     let unchanged_pk = pk_bytes == encoded.as_bytes()
         || (pk_bytes.len() == encoded.len() + 1
@@ -53,14 +65,11 @@ fn check_key_text(drop: usize, suffix: &[u8], replace: Option<(usize, u8)>) {
 
     if unchanged_pk {
         assert_eq!(pk.unwrap(), *public);
-    } else if let Ok(decoded) = pk {
-        // A valid base64 replacement inside pk can produce a distinct valid public key,
-        // which must still round-trip canonically.
-        assert_eq!(decoded.encode().as_bytes(), pk_bytes.as_slice());
-        assert_ne!(decoded, *public);
+    } else {
+        assert!(matches!(pk, Err(Error::InvalidKey)));
     }
     if unchanged_sk {
-        assert_eq!(sk.unwrap().public_key(), *public);
+        assert_eq!(sk.unwrap().identity(), public.identity());
     } else {
         assert!(matches!(sk, Err(Error::InvalidKey)));
     }
@@ -98,7 +107,7 @@ fn short_inputs_cover_key_text_edits() {
 
 #[test]
 fn key_text_canonical_boundaries() {
-    let (_, password, encoded, stored) = key_text_fixture();
+    let (_, password, encoded, _, signing_only) = key_text_fixture();
     for suffix in [
         b"".as_slice(),
         b"\n",
@@ -113,22 +122,23 @@ fn key_text_canonical_boundaries() {
     }
     check_key_text(1, b"", None);
     check_key_text(usize::MAX, b"", None);
-    // Set an unused low bit in the last base64 digit of each encoding.
+    // Flip an unused low bit in the last base64 digit of encodings whose raw length is not 0 mod 3:
+    // PublicKeySet (c=1 -> 31,442 B, 2 mod 3) and signing-only SecretKey (c=0 -> 238 B, 1 mod 3).
     let noncanonical = |text: &str| {
         let alphabet = base64::alphabet::URL_SAFE.as_str().as_bytes();
         let mut bytes = text.as_bytes().to_vec();
         let last = bytes.last_mut().unwrap();
         let digit = alphabet.iter().position(|c| c == last).unwrap();
-        *last = alphabet[digit | 1];
+        *last = alphabet[digit ^ 1];
         assert_ne!(bytes, text.as_bytes());
         bytes
     };
     assert!(matches!(
-        PublicKey::decode(&noncanonical(encoded)),
+        PublicKeySet::decode(&noncanonical(encoded)),
         Err(Error::InvalidKey)
     ));
     assert!(matches!(
-        SecretKey::decrypt(&noncanonical(stored), password),
+        SecretKey::decrypt(&noncanonical(signing_only), password),
         Err(Error::InvalidKey)
     ));
 }
@@ -143,13 +153,13 @@ fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
         }
         KeyTextEdit::ReplaceAny => {
             // Avoid accidentally triggering an expensive Argon2id derivation with
-            // valid header parameters by checking only PublicKey when mutating inside
+            // valid header parameters by checking only PublicKeySet when mutating inside
             // valid base64url bytes, or check both when the byte is invalid base64.
-            let (_, password, encoded, stored) = key_text_fixture();
+            let (_, password, encoded, stored, _) = key_text_fixture();
             let mut pk_bytes = encoded.as_bytes().to_vec();
             let at = index(position, pk_bytes.len());
             pk_bytes[at] = byte;
-            if let Ok(decoded) = PublicKey::decode(&pk_bytes) {
+            if let Ok(decoded) = PublicKeySet::decode(&pk_bytes) {
                 assert_eq!(decoded.encode().as_bytes(), pk_bytes.as_slice());
             } else {
                 assert_ne!(pk_bytes.as_slice(), encoded.as_bytes());
@@ -250,9 +260,9 @@ fn short_inputs_cover_stored_parameter_bounds() {
 
 #[test]
 fn stored_parameters_and_field_authentication_boundaries() {
-    let (_, password, _, stored) = key_text_fixture();
+    let (_, password, _, stored, _) = key_text_fixture();
     let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
-    assert_eq!(raw.len(), 173);
+    assert_eq!(raw.len(), 318);
     assert_eq!(raw[0], 1);
     for bad_version in [0u8, 2, 255] {
         check_stored_params(&raw, password, bad_version, 32_768, 2, 1);
@@ -275,9 +285,11 @@ fn stored_parameters_and_field_authentication_boundaries() {
     for p in [0, 1, 2, 15, 16, 17, u32::MAX] {
         check_stored_params(&raw, password, 1, 32_768, 2, p);
     }
-    // Check authentication rejection across every field of the 173-byte stored key
-    // (version, salt, kcm, encrypted seed, and GCM tag) at low cost.
-    for at in [0, 13, 20, 28, 29, 60, 92, 93, 124, 156, 157, 164, 172] {
+    // Check authentication rejection across every field of the 318-byte stored key
+    // (version, salt, kcm, encrypted sk/count/kem record, and GCM tag) at low cost.
+    for at in [
+        0, 13, 20, 28, 29, 60, 92, 93, 150, 220, 221, 222, 301, 302, 310, 317,
+    ] {
         let mut bytes = raw.clone();
         bytes[at] ^= 1;
         let text = URL_SAFE_NO_PAD.encode(bytes);
@@ -290,7 +302,7 @@ fn stored_parameters_and_field_authentication_boundaries() {
 
 #[test]
 fn stored_parameters_are_checked_before_derivation() {
-    let (_, password, _, stored) = key_text_fixture();
+    let (_, password, _, stored, _) = key_text_fixture();
     let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
     property!(param_inputs())
         .for_each(|(v, m, t, p)| check_stored_params(&raw, password, v, m, t, p));

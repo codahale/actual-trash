@@ -8,8 +8,8 @@ const INDEXED_FILE_LEN: usize = SEGMENT + 7;
 const INDEXED_FILE_EDGES: [usize; 6] = [0, 1, SEGMENT - 1, SEGMENT, SEGMENT + 1, INDEXED_FILE_LEN];
 const INDEXED_SIG_EDGES: [usize; 7] = [
     0,
-    PKH,
-    PKH + SALT,
+    TAG + VK,
+    TAG + VK + SALT,
     FLAT,
     INDEX_ROOT,
     OUTBOARD,
@@ -18,7 +18,7 @@ const INDEXED_SIG_EDGES: [usize; 7] = [
 
 fn indexed_io_fixture() -> (&'static [u8], &'static [u8]) {
     static FIXTURE: std::sync::LazyLock<(Vec<u8>, Vec<u8>)> = std::sync::LazyLock::new(|| {
-        let (keys, _) = keys();
+        let (keys, ..) = keys();
         let body = payload(42, INDEXED_FILE_LEN);
         let signature = indexed(&keys[0], &body);
         (body, signature)
@@ -28,13 +28,13 @@ fn indexed_io_fixture() -> (&'static [u8], &'static [u8]) {
 }
 
 fn check_indexed_io(at: usize, field: usize) {
-    let (keys, public) = keys();
+    let (keys, senders, _) = keys();
     let (file, sig) = indexed_io_fixture();
     let input = || FailReadAfter::new(file, at);
     let scratch = || Cursor::new(Vec::new());
     assert_io_error(keys[0].sign_indexed(input(), scratch(), io::sink()));
     let mut out = Vec::new();
-    assert_io_error(verify_stream(public, input(), sig, &mut out));
+    assert_io_error(verify_stream(senders, input(), sig, &mut out));
     let released = if at == file.len() {
         at
     } else {
@@ -42,7 +42,7 @@ fn check_indexed_io(at: usize, field: usize) {
     };
     assert!(out == file[..released]);
     let reader = FailReadAfter::new(sig, field);
-    assert_io_error(verify_stream(public, file, reader, io::sink()));
+    assert_io_error(verify_stream(senders, file, reader, io::sink()));
     if field < sig.len() {
         let mut output = Fail::new(scratch(), Fault::Write(field));
         assert_io_error(keys[0].sign_indexed(file, scratch(), &mut output));
@@ -51,7 +51,7 @@ fn check_indexed_io(at: usize, field: usize) {
     if at < file.len() {
         let mut output = Fail::new(scratch(), Fault::Write(at));
         assert_io_error(verify_range(
-            public,
+            senders,
             Cursor::new(file),
             Cursor::new(sig),
             0,
@@ -93,8 +93,9 @@ fn indexed_io_failure_boundaries() {
     let (file, sig) = indexed_io_fixture();
     for (at, field) in [
         (0, 0),
-        (1, PKH),
-        (1, PKH + SALT),
+        (1, TAG),
+        (1, TAG + VK),
+        (1, TAG + VK + SALT),
         (SEGMENT - 1, FLAT),
         (SEGMENT, INDEX_ROOT),
         (SEGMENT + 1, OUTBOARD),
@@ -112,7 +113,7 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
 
 #[test]
 fn indexed_scratch_seeks_and_flushes_propagate_errors() {
-    let (keys, public) = keys();
+    let (keys, senders, _) = keys();
     let body = payload(7, SEGMENT + 1);
     let file = body.as_slice();
     let sig = indexed(&keys[0], file);
@@ -128,9 +129,9 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
     }
     let output = || Fail::new(io::sink(), Fault::Flush);
     assert_io_error(keys[0].sign_indexed(file, scratch(), output()));
-    assert_io_error(verify_stream(public, file, sig.as_slice(), output()));
+    assert_io_error(verify_stream(senders, file, sig.as_slice(), output()));
     assert_io_error(verify_range(
-        public,
+        senders,
         Cursor::new(file),
         Cursor::new(&sig),
         0,
@@ -140,7 +141,7 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
     // Query the current position, measure the input, then seek to the requested leaf or pair.
     for skip in 0..=2 {
         assert_io_error(verify_range(
-            public,
+            senders,
             Fail::new(Cursor::new(file), Fault::Seek(skip)),
             Cursor::new(&sig),
             SEGMENT as u64,
@@ -148,7 +149,7 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
             io::sink(),
         ));
         assert_io_error(verify_range(
-            public,
+            senders,
             Cursor::new(file),
             Fail::new(Cursor::new(&sig), Fault::Seek(skip)),
             SEGMENT as u64,
@@ -171,10 +172,11 @@ const STAGING_FILE_EDGES: [usize; 10] = [
     STAGING_FILE_LEN - 1,
     STAGING_FILE_LEN,
 ];
-const STAGING_SIG_EDGES: [usize; 10] = [
+const STAGING_SIG_EDGES: [usize; 11] = [
     0,
-    PKH,
-    PKH + SALT,
+    TAG,
+    TAG + VK,
+    TAG + VK + SALT,
     FLAT,
     INDEX_ROOT,
     OUTBOARD,
@@ -186,7 +188,7 @@ const STAGING_SIG_EDGES: [usize; 10] = [
 
 fn staging_fixture() -> (&'static [u8], &'static [u8]) {
     static FIXTURE: std::sync::LazyLock<(Vec<u8>, Vec<u8>)> = std::sync::LazyLock::new(|| {
-        let (keys, _) = keys();
+        let (keys, ..) = keys();
         let body = payload(53, STAGING_FILE_LEN);
         let signature = indexed(&keys[0], &body);
         (body, signature)
@@ -196,9 +198,9 @@ fn staging_fixture() -> (&'static [u8], &'static [u8]) {
 }
 
 fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, parallel: bool) {
-    let (_, public) = keys();
+    let (_, senders, _) = keys();
     let (file, sig) = staging_fixture();
-    let flat = sig.first_chunk::<FLAT>().unwrap();
+    let flat = strip_index(sig).unwrap();
     let scratch = || Cursor::new(Vec::new());
     let pool = if parallel { &pools().1 } else { &pools().0 };
 
@@ -207,9 +209,9 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
         let input = || file[..at].chain(failure());
         let reader = || sig[..field].chain(failure());
         let mut out = Vec::new();
-        assert_io_kind(index_signature(flat, input(), scratch(), &mut out), kind);
+        assert_io_kind(index_signature(&flat, input(), scratch(), &mut out), kind);
         assert!(out.is_empty());
-        assert_io_kind(verify_reader(public, input(), sig, &mut out), kind);
+        assert_io_kind(verify_reader(senders, input(), sig, &mut out), kind);
         if !parallel {
             // With one worker a complete leaf is staged before the next read.
             assert!(out == file[..at / SEGMENT * SEGMENT]);
@@ -227,10 +229,10 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
             ));
         } else {
             // A failure immediately after the flat prefix must stay unobserved.
-            assert_eq!(&strip_index(reader()).unwrap(), flat);
+            assert_eq!(strip_index(reader()).unwrap(), flat);
         }
         out.clear();
-        assert_io_kind(verify_reader(public, file, reader(), &mut out), kind);
+        assert_io_kind(verify_reader(senders, file, reader(), &mut out), kind);
         if !parallel {
             // The first leaf needs the root and left pair. The right pair
             // is needed at leaf three. The EOF probe follows the entire file.
@@ -248,12 +250,12 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
 
         if field < sig.len() {
             let mut output = Fail::new(scratch(), Fault::Write(field));
-            assert_io_error(index_signature(flat, file, scratch(), &mut output));
+            assert_io_error(index_signature(&flat, file, scratch(), &mut output));
             assert_eq!(output.inner.get_ref(), &sig[..field]);
         }
         if at < file.len() {
             let mut output = Fail::new(scratch(), Fault::Write(at));
-            assert_io_error(verify_reader(public, file, sig, &mut output));
+            assert_io_error(verify_reader(senders, file, sig, &mut output));
             assert!(output.inner.get_ref() == &file[..at]);
         }
     });
@@ -288,8 +290,9 @@ fn conversion_and_staging_boundaries() {
     let (file, sig) = staging_fixture();
     for (at, field) in [
         (0, 0),
-        (1, PKH),
-        (1, PKH + SALT),
+        (1, TAG),
+        (1, TAG + VK),
+        (1, TAG + VK + SALT),
         (SEGMENT - 1, FLAT - 1),
         (SEGMENT, FLAT),
         (SEGMENT + 1, INDEX_ROOT),
@@ -319,11 +322,11 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
 
 #[test]
 fn conversion_scratch_and_final_flush_failures_preserve_output() {
-    let (keys, public) = keys();
+    let (keys, senders, _) = keys();
     let body = payload(59, 2 * SEGMENT + 7);
     let file = body.as_slice();
     let sig = indexed(&keys[0], file);
-    let flat = sig.first_chunk::<FLAT>().unwrap();
+    let flat = strip_index(sig.as_slice()).unwrap();
     let scratch = || Cursor::new(Vec::new());
     // Rewind, build and flush scratch, then seek to each pair in preorder.
     for (fault, written) in [
@@ -337,28 +340,28 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
     ] {
         let kind = if let Fault::Read(k) = fault { k } else { Other };
         let mut out = Vec::new();
-        let result = index_signature(flat, file, Fail::new(scratch(), fault), &mut out);
+        let result = index_signature(&flat, file, Fail::new(scratch(), fault), &mut out);
         assert_io_kind(result, kind);
         assert_eq!(out, sig[..written]);
     }
     let mut output = Fail::new(Vec::new(), Fault::Flush);
-    assert_io_error(index_signature(flat, file, scratch(), &mut output));
+    assert_io_error(index_signature(&flat, file, scratch(), &mut output));
     assert_eq!(output.inner, sig);
     output.inner.clear();
-    assert_io_error(verify_reader(public, file, sig.as_slice(), &mut output));
+    assert_io_error(verify_reader(senders, file, sig.as_slice(), &mut output));
     assert!(output.inner == file);
 }
 
 #[test]
 fn message_size_limits_do_not_require_large_outputs() {
-    let (keys, public) = keys();
+    let (keys, _, recipients) = keys();
     let max_pad = MAX_MESSAGE_LEN - header_len(1) as u64;
     for pad in (max_pad - 32..=max_pad + 32).chain([MAX_MESSAGE_LEN, u64::MAX]) {
         // Allow the header to be written, then fail the first padding write.
         let output = Fail::new(Vec::new(), Fault::Write(header_len(1)));
         let result = encrypt(
             &keys[0],
-            public,
+            recipients,
             Padding {
                 recipients: PaddingPolicy::None,
                 message: PaddingPolicy::Extra(pad),

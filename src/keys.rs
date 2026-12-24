@@ -1,29 +1,39 @@
-//! Key generation, public-key text encoding, and passphrase-protected key storage (§§4.1–4.3).
+//! Identity keys, timed ML-KEM confidentiality keys, signed public key sets, and
+//! passphrase-protected secret key sets (§§4.1–4.4).
 use std::{
+    collections::HashSet,
     fmt,
     ops::{Range, RangeInclusive},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use subtle::ConstantTimeEq;
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
-    error::PasswordHashError,
+    error::{PasswordHashError, SlhDsaError},
     hashes::sha512::Sha512,
     kdf::{argon2, hkdf::Hkdf},
-    mldsa87::{SigningKey87, VerifyingKey87},
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
+    slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
 };
 use zeroize::Zeroizing;
 
-use crate::{Error, MAX_PASSPHRASE_LEN};
+use crate::{Error, MAX_KEM_KEYS, MAX_PASSPHRASE_LEN};
 
-const PUBLIC_KEY_SIZE: usize = EncapsulationKey1024::SIZE + VerifyingKey87::SIZE;
-const SEED_SIZE: usize = 64;
+pub(crate) const SLH_SIGNATURE_SIZE: usize = VerifyingKey256s::SIGNATURE_SIZE;
+pub(crate) const SLH_PUBLIC_KEY_SIZE: usize = VerifyingKey256s::SIZE;
+pub(crate) const SLH_SECRET_KEY_SIZE: usize = SigningKey256s::SIZE;
+pub(crate) const SLH_SEED_SIZE: usize = SigningKey256s::SEED_SIZE;
+pub(crate) const KEM_SEED_SIZE: usize = 64;
+
+const PUB_VERSION: u8 = 1;
+const PUB_ENTRY_SIZE: usize = EncapsulationKey1024::SIZE + 8 + 8;
+const PUB_MIN_SIZE: usize = 1 + SLH_PUBLIC_KEY_SIZE + 1 + SLH_SIGNATURE_SIZE;
+const PUB_MAX_SIZE: usize = PUB_MIN_SIZE + MAX_KEM_KEYS * PUB_ENTRY_SIZE;
+
 const STORED_KEY_VERSION: u8 = 1;
-
 const VERSION: usize = 0;
 const MEMORY_KIB: Range<usize> = 1..5;
 const ITERATIONS: Range<usize> = MEMORY_KIB.end..MEMORY_KIB.end + 4;
@@ -32,13 +42,25 @@ const SALT: Range<usize> = LANES.end..LANES.end + 16;
 const HEADER: Range<usize> = 0..SALT.end;
 const KEY_COMMITMENT: Range<usize> = HEADER.end..HEADER.end + 64;
 const AD: Range<usize> = 0..KEY_COMMITMENT.end;
-const ENCRYPTED_SEED: Range<usize> = KEY_COMMITMENT.end..KEY_COMMITMENT.end + SEED_SIZE;
-const SEED_TAG: Range<usize> = ENCRYPTED_SEED.end..ENCRYPTED_SEED.end + AesGcm::TAG_SIZE;
-const STORED_KEY_SIZE: usize = SEED_TAG.end;
+const KEM_RECORD_SIZE: usize = KEM_SEED_SIZE + 8 + 8;
+const STORED_MIN_PLAIN: usize = SLH_SECRET_KEY_SIZE + 1;
+const STORED_MIN_SIZE: usize = AD.end + STORED_MIN_PLAIN + AesGcm::TAG_SIZE;
+const STORED_MAX_SIZE: usize = STORED_MIN_SIZE + MAX_KEM_KEYS * KEM_RECORD_SIZE;
 
+const _: () = assert!(SLH_PUBLIC_KEY_SIZE == 64);
+const _: () = assert!(SLH_SECRET_KEY_SIZE == 128);
+const _: () = assert!(SLH_SEED_SIZE == 96);
+const _: () = assert!(SLH_SIGNATURE_SIZE == 29_792);
+const _: () = assert!(PUB_ENTRY_SIZE == 1_584);
+const _: () = assert!(PUB_MIN_SIZE == 29_858);
+const _: () = assert!(PUB_MAX_SIZE == 433_778);
 const _: () = assert!(HEADER.end == 29);
-const _: () = assert!(STORED_KEY_SIZE == 173);
+const _: () = assert!(KEM_RECORD_SIZE == 80);
+const _: () = assert!(STORED_MIN_SIZE == 238);
+const _: () = assert!(STORED_MAX_SIZE == 20_638);
 
+const KEM_HASH_LABEL: &[u8] = b"actual-trash hash:kem-key";
+const PUB_SIG_CTX: &[u8] = b"actual-trash sig:public-key";
 const STORED_KEY_LABEL: &[u8] = b"actual-trash kdf:stored-key";
 
 pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Zeroizing<[u8; N]> {
@@ -48,56 +70,233 @@ pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Z
     material
 }
 
-fn decode<const N: usize>(encoded: &[u8]) -> Result<[u8; N], Error> {
+pub(crate) fn pkh_kem(ek: &EncapsulationKey1024) -> [u8; 64] {
+    let mut h = Sha512::default();
+    h.update(KEM_HASH_LABEL);
+    h.update(ek.as_bytes());
+    h.finalize()
+}
+
+fn decode_base64_variable(
+    encoded: &[u8],
+    min_raw: usize,
+    max_raw: usize,
+) -> Result<Vec<u8>, Error> {
     let encoded = encoded.strip_suffix(b"\n").unwrap_or(encoded);
-    if encoded.len() != base64::encoded_len(N, false).unwrap() {
+    let min_enc = base64::encoded_len(min_raw, false).unwrap();
+    let max_enc = base64::encoded_len(max_raw, false).unwrap();
+    if !(min_enc..=max_enc).contains(&encoded.len()) {
         return Err(Error::InvalidKey);
     }
-    let mut bytes = [0; N];
-    if URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes) != Ok(N) {
+    let decoded = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| Error::InvalidKey)?;
+    if !(min_raw..=max_raw).contains(&decoded.len()) {
         return Err(Error::InvalidKey);
     }
-    Ok(bytes)
+    Ok(decoded)
 }
 
-/// A public key for encrypting files to someone and verifying their signatures.
+/// A 64-byte `SLH-DSA-SHAKE-256s` participant identity (`vk`, §4.1).
 ///
-/// Confirm the entire encoded key with its owner over a trusted channel.
-/// It contains both an ML-KEM encapsulation key and an ML-DSA verification
-/// key. Decoding a key tells you nothing about who owns it.
-///
-/// Clones share the key data and cached hash. [`Display`](fmt::Display)
-/// produces the same text as [`Self::encode`]. [`FromStr`] accepts the same
-/// input as [`Self::decode`].
-#[derive(Clone)]
-pub struct PublicKey(Arc<PublicKeyInner>);
+/// Confirm a participant's complete 64-byte identity out of band; a verified
+/// [`PublicKeySet`] binds all of its rotating ML-KEM encapsulation keys to
+/// this identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Identity([u8; SLH_PUBLIC_KEY_SIZE]);
 
-struct PublicKeyInner {
-    ek: EncapsulationKey1024,
-    vk: VerifyingKey87,
-    hash: [u8; 64],
-}
-
-impl PartialEq for PublicKey {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.hash == other.0.hash && self.ek() == other.ek() && self.vk() == other.vk())
-    }
-}
-
-impl Eq for PublicKey {}
-
-impl fmt::Debug for PublicKey {
+impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PublicKey(")?;
-        for byte in &self.hash()[..8] {
+        f.write_str("Identity(")?;
+        for byte in &self.0[..8] {
             write!(f, "{byte:02x}")?;
         }
         f.write_str("…)")
     }
 }
 
-impl FromStr for PublicKey {
+impl AsRef<Identity> for Identity {
+    fn as_ref(&self) -> &Identity {
+        self
+    }
+}
+
+impl Identity {
+    /// Length of an identity verification key in bytes (`64`).
+    pub const SIZE: usize = SLH_PUBLIC_KEY_SIZE;
+
+    /// Construct an identity from its raw 64-byte `SLH-DSA-SHAKE-256s`
+    /// verification key (`PK.seed ‖ PK.root`).
+    pub const fn from_bytes(bytes: [u8; Self::SIZE]) -> Self {
+        Self(bytes)
+    }
+
+    /// Return the raw 64-byte `SLH-DSA-SHAKE-256s` verification key.
+    pub const fn as_bytes(&self) -> &[u8; Self::SIZE] {
+        &self.0
+    }
+
+    pub(crate) fn verify(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &[u8; SLH_SIGNATURE_SIZE],
+    ) -> Result<(), Error> {
+        VerifyingKey256s::from_bytes(&self.0)
+            .verify(msg, ctx, sig)
+            .map_err(|_| Error::InvalidSignature)
+    }
+}
+
+/// A recipient target `(vk_R, ek_R)` for encrypted messages (§§2.1, 6.1).
+///
+/// Obtain recipient targets from a validated [`PublicKeySet`] (via
+/// [`PublicKeySet::active_recipients`] or [`KemPublicKey::recipient`]) or from
+/// your own [`SecretKey::active_recipients`]. Clones share the underlying
+/// encapsulation key and cached `pkh_kem(ek_R)` digest.
+#[derive(Clone)]
+pub struct Recipient(Arc<RecipientInner>);
+
+struct RecipientInner {
+    identity: Identity,
+    ek: EncapsulationKey1024,
+    pkh_kem: [u8; 64],
+}
+
+impl PartialEq for Recipient {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.identity == other.0.identity
+                && self.0.pkh_kem == other.0.pkh_kem
+                && self.0.ek == other.0.ek)
+    }
+}
+
+impl Eq for Recipient {}
+
+impl std::hash::Hash for Recipient {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.identity.hash(state);
+        state.write(&self.0.pkh_kem);
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recipient")
+            .field("identity", &self.0.identity)
+            .field("kem_hash_prefix", &&self.0.pkh_kem[..8])
+            .finish()
+    }
+}
+
+impl Recipient {
+    pub(crate) fn from_parts(identity: Identity, ek: EncapsulationKey1024) -> Self {
+        let pkh = pkh_kem(&ek);
+        Self(Arc::new(RecipientInner {
+            identity,
+            ek,
+            pkh_kem: pkh,
+        }))
+    }
+
+    /// Return the recipient's 64-byte identity `vk_R`.
+    pub fn identity(&self) -> Identity {
+        self.0.identity
+    }
+
+    /// Return `pkh_kem(ek_R) = SHA-512("actual-trash hash:kem-key" ‖ ek_R)`.
+    pub fn kem_key_hash(&self) -> &[u8; 64] {
+        &self.0.pkh_kem
+    }
+
+    pub(crate) fn ek(&self) -> &EncapsulationKey1024 {
+        &self.0.ek
+    }
+}
+
+/// A timed `ML-KEM-1024` encapsulation key inside a [`PublicKeySet`] (§4.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KemPublicKey {
+    recipient: Recipient,
+    not_before: u64,
+    not_after: u64,
+}
+
+impl KemPublicKey {
+    /// Inclusive start of the validity window (Unix timestamp, seconds).
+    pub const fn not_before(&self) -> u64 {
+        self.not_before
+    }
+
+    /// Exclusive end of the validity window (Unix timestamp, seconds).
+    pub const fn not_after(&self) -> u64 {
+        self.not_after
+    }
+
+    /// Return `true` if `not_before <= now < not_after` (§4.2).
+    pub const fn is_active_at(&self, now: u64) -> bool {
+        self.not_before <= now && now < self.not_after
+    }
+
+    /// Return `pkh_kem(ek) = SHA-512("actual-trash hash:kem-key" ‖ ek)`.
+    pub fn kem_key_hash(&self) -> &[u8; 64] {
+        self.recipient.kem_key_hash()
+    }
+
+    /// Return the [`Recipient`] target `(vk, ek)` for [`crate::encrypt`].
+    pub fn recipient(&self) -> Recipient {
+        self.recipient.clone()
+    }
+}
+
+/// A signed public key set (`.pub`) binding an [`Identity`] to `0..=255` timed
+/// `ML-KEM-1024` confidentiality keys (§4.2).
+///
+/// Decoding checks canonical unpadded URL-safe base64 framing, FIPS 203
+/// encapsulation-key validity, `not_before < not_after`, strict ascending byte
+/// order of `ek_j`, and the `SLH-DSA-SHAKE-256s` self-signature. Confirm the
+/// 64-byte [`Self::identity`] out of band; verifying the signature authenticates
+/// every encapsulation key and validity window in the set.
+#[derive(Clone)]
+pub struct PublicKeySet(Arc<PublicKeySetInner>);
+
+struct PublicKeySetInner {
+    identity: Identity,
+    kem_keys: Vec<KemPublicKey>,
+    raw: Vec<u8>,
+}
+
+impl PartialEq for PublicKeySet {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.raw == other.0.raw
+    }
+}
+
+impl Eq for PublicKeySet {}
+
+impl std::hash::Hash for PublicKeySet {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.raw.hash(state);
+    }
+}
+
+impl fmt::Debug for PublicKeySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicKeySet")
+            .field("identity", &self.0.identity)
+            .field("kem_keys", &self.0.kem_keys.len())
+            .finish()
+    }
+}
+
+impl AsRef<Identity> for PublicKeySet {
+    fn as_ref(&self) -> &Identity {
+        &self.0.identity
+    }
+}
+
+impl FromStr for PublicKeySet {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Error> {
@@ -105,72 +304,114 @@ impl FromStr for PublicKey {
     }
 }
 
-impl fmt::Display for PublicKey {
+impl fmt::Display for PublicKeySet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.encode())
     }
 }
 
-impl std::hash::Hash for PublicKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // The cached digest covers exactly the two components used by Eq.
-        state.write(self.hash());
-    }
-}
+impl PublicKeySet {
+    /// Minimum encoded length in bytes (`c = 0` signing-only key set, excluding optional LF).
+    pub const MIN_ENCODED_LEN: usize = base64::encoded_len(PUB_MIN_SIZE, false).unwrap();
+    /// Maximum encoded length in bytes (`c = 255` KEM keys, excluding optional LF).
+    pub const MAX_ENCODED_LEN: usize = base64::encoded_len(PUB_MAX_SIZE, false).unwrap();
 
-impl PublicKey {
-    /// Length in bytes of the encoded public key, excluding the optional LF.
-    pub const ENCODED_LEN: usize = base64::encoded_len(PUBLIC_KEY_SIZE, false).unwrap();
-
-    pub(crate) fn from_parts(ek: EncapsulationKey1024, vk: VerifyingKey87) -> Self {
-        let mut h = Sha512::default();
-        h.update(b"actual-trash hash:public-key");
-        h.update(ek.as_bytes());
-        h.update(vk.as_bytes());
-        Self(Arc::new(PublicKeyInner {
-            ek,
-            vk,
-            hash: h.finalize(),
-        }))
-    }
-
-    /// Read a public key from the bytes produced by [`Self::encode`].
+    /// Decode and verify a signed public key set from unpadded URL-safe base64.
     ///
-    /// A single trailing newline (`\n`) is optional. Other whitespace,
-    /// including `\r\n`, is invalid.
+    /// A single trailing `\n` is optional. Other whitespace, including `\r\n`,
+    /// is invalid.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidKey`] if the encoding is noncanonical or the
-    /// encapsulation key is invalid.
+    /// Returns [`Error::InvalidKey`] if framing, version, entry sorting,
+    /// validity windows, encapsulation keys, or the self-signature fail
+    /// validation.
     pub fn decode(encoded: &[u8]) -> Result<Self, Error> {
-        let bytes = decode::<PUBLIC_KEY_SIZE>(encoded)?;
-        let (ek, vk) = bytes
-            .split_first_chunk::<{ EncapsulationKey1024::SIZE }>()
-            .unwrap();
-        let ek = EncapsulationKey1024::from_bytes(ek).map_err(|_| Error::InvalidKey)?;
-        let vk = VerifyingKey87::from_bytes(vk.try_into().unwrap());
-        Ok(Self::from_parts(ek, vk))
+        let raw = decode_base64_variable(encoded, PUB_MIN_SIZE, PUB_MAX_SIZE)?;
+        Self::from_raw(raw)
     }
 
-    /// Return the complete public key as unpadded URL-safe base64 without
-    /// a trailing newline.
+    fn from_raw(raw: Vec<u8>) -> Result<Self, Error> {
+        if raw.len() < PUB_MIN_SIZE || raw[0] != PUB_VERSION {
+            return Err(Error::InvalidKey);
+        }
+        let identity = Identity::from_bytes(raw[1..65].try_into().unwrap());
+        let count = usize::from(raw[65]);
+        let expected_len = PUB_MIN_SIZE + count * PUB_ENTRY_SIZE;
+        if raw.len() != expected_len {
+            return Err(Error::InvalidKey);
+        }
+        let body_len = 66 + count * PUB_ENTRY_SIZE;
+        let (body, sig_bytes) = raw.split_at(body_len);
+        let sig: &[u8; SLH_SIGNATURE_SIZE] = sig_bytes.try_into().unwrap();
+
+        let mut kem_keys = Vec::with_capacity(count);
+        let mut prev_ek: Option<&[u8; EncapsulationKey1024::SIZE]> = None;
+        let entries = &body[66..];
+        for entry in entries.as_chunks::<PUB_ENTRY_SIZE>().0 {
+            let ek_bytes: &[u8; EncapsulationKey1024::SIZE] =
+                entry[..EncapsulationKey1024::SIZE].try_into().unwrap();
+            if let Some(prev) = prev_ek
+                && prev >= ek_bytes
+            {
+                return Err(Error::InvalidKey);
+            }
+            let not_before = u64::from_be_bytes(
+                entry[EncapsulationKey1024::SIZE..EncapsulationKey1024::SIZE + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let not_after =
+                u64::from_be_bytes(entry[EncapsulationKey1024::SIZE + 8..].try_into().unwrap());
+            if not_before >= not_after {
+                return Err(Error::InvalidKey);
+            }
+            let ek = EncapsulationKey1024::from_bytes(ek_bytes).map_err(|_| Error::InvalidKey)?;
+            prev_ek = Some(ek_bytes);
+            kem_keys.push(KemPublicKey {
+                recipient: Recipient::from_parts(identity, ek),
+                not_before,
+                not_after,
+            });
+        }
+
+        identity
+            .verify(body, PUB_SIG_CTX, sig)
+            .map_err(|_| Error::InvalidKey)?;
+
+        Ok(Self(Arc::new(PublicKeySetInner {
+            identity,
+            kem_keys,
+            raw,
+        })))
+    }
+
+    /// Encode this signed public key set as canonical unpadded URL-safe base64
+    /// without a trailing newline.
     pub fn encode(&self) -> String {
-        let mut bytes = [0; PUBLIC_KEY_SIZE];
-        bytes[..EncapsulationKey1024::SIZE].copy_from_slice(self.ek().as_bytes());
-        bytes[EncapsulationKey1024::SIZE..].copy_from_slice(self.vk().as_bytes());
-        URL_SAFE_NO_PAD.encode(bytes)
+        URL_SAFE_NO_PAD.encode(&self.0.raw)
     }
 
-    pub(crate) fn ek(&self) -> &EncapsulationKey1024 {
-        &self.0.ek
+    /// Return the 64-byte `SLH-DSA-SHAKE-256s` identity `vk`.
+    pub fn identity(&self) -> Identity {
+        self.0.identity
     }
 
-    pub(crate) fn vk(&self) -> &VerifyingKey87 {
-        &self.0.vk
+    /// Return all timed `ML-KEM-1024` confidentiality keys in ascending `ek` order.
+    pub fn kem_keys(&self) -> &[KemPublicKey] {
+        &self.0.kem_keys
     }
 
-    pub(crate) fn hash(&self) -> &[u8; 64] {
-        &self.0.hash
+    /// Return all confidentiality keys active at Unix timestamp `now`
+    /// (`not_before <= now < not_after`).
+    pub fn active_kem_keys(&self, now: u64) -> impl Iterator<Item = &KemPublicKey> {
+        self.0.kem_keys.iter().filter(move |k| k.is_active_at(now))
+    }
+
+    /// Return [`Recipient`] targets for every confidentiality key active at `now`.
+    pub fn active_recipients(&self, now: u64) -> Vec<Recipient> {
+        self.active_kem_keys(now)
+            .map(KemPublicKey::recipient)
+            .collect()
     }
 }
 
@@ -187,7 +428,7 @@ impl PublicKey {
 /// use actual_trash::{Argon2Params, Passphrase, SecretKey};
 ///
 /// let params = Argon2Params::new(32_768, 2, 1)?;
-/// let key = SecretKey::generate()?;
+/// let key = SecretKey::generate_signing_only()?;
 /// let passphrase = Passphrase::new("example only")?;
 /// let stored = key.encrypt_with_params(&passphrase, params)?;
 /// assert_eq!(SecretKey::encrypted_params(stored.as_bytes())?, params);
@@ -267,21 +508,46 @@ impl Default for Argon2Params {
     }
 }
 
-/// A secret key for signing files and decrypting messages sent to you.
+struct SecretKemKey {
+    seed: Zeroizing<[u8; KEM_SEED_SIZE]>,
+    not_before: u64,
+    not_after: u64,
+    expanded: OnceLock<(DecapsulationKey1024, Recipient)>,
+}
+
+impl SecretKemKey {
+    fn new(seed: Zeroizing<[u8; KEM_SEED_SIZE]>, not_before: u64, not_after: u64) -> Self {
+        Self {
+            seed,
+            not_before,
+            not_after,
+            expanded: OnceLock::new(),
+        }
+    }
+
+    fn expand(&self, identity: Identity) -> Result<&(DecapsulationKey1024, Recipient), Error> {
+        if let Some(pair) = self.expanded.get() {
+            return Ok(pair);
+        }
+        let dk = DecapsulationKey1024::from_seed(&self.seed).map_err(|_| Error::Cryptography)?;
+        let recipient = Recipient::from_parts(identity, dk.encapsulation_key().clone());
+        Ok(self.expanded.get_or_init(|| (dk, recipient)))
+    }
+}
+
+/// A participant's secret key set (`.key`): one `SLH-DSA-SHAKE-256s` identity
+/// signing key and `0..=255` independent, timed `ML-KEM-1024` confidentiality
+/// keys (§§4.1, 4.3).
 ///
-/// Create one with [`Self::generate`] and share its [`public key`](Self::public_key)
-/// (also accessible via [`AsRef<PublicKey>`]). Use [`Self::encrypt`] to protect
-/// it with a passphrase for storage. A single 64-byte seed determines both the
-/// signing and decryption keys.
-///
-/// The seed is zeroized on drop, and [`Debug`](fmt::Debug) output is redacted.
+/// ML-KEM seeds are expanded lazily on demand so signing operations never pay
+/// for ML-KEM key generation. Secret material is zeroized on drop, and
+/// [`Debug`](fmt::Debug) output is redacted.
 pub struct SecretKey(Box<SecretKeyInner>);
 
 struct SecretKeyInner {
-    seed: Zeroizing<[u8; SEED_SIZE]>,
-    dk: DecapsulationKey1024,
-    sk: SigningKey87,
-    public: PublicKey,
+    sk: SigningKey256s,
+    identity: Identity,
+    kem_keys: Vec<SecretKemKey>,
 }
 
 impl fmt::Debug for SecretKey {
@@ -290,73 +556,272 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-impl AsRef<PublicKey> for SecretKey {
-    fn as_ref(&self) -> &PublicKey {
-        &self.0.public
+impl AsRef<Identity> for SecretKey {
+    fn as_ref(&self) -> &Identity {
+        &self.0.identity
     }
 }
 
+fn decode_stored_bytes(encoded: &[u8]) -> Result<Vec<u8>, Error> {
+    let bytes = decode_base64_variable(encoded, STORED_MIN_SIZE, STORED_MAX_SIZE)?;
+    if !(bytes.len() - STORED_MIN_SIZE).is_multiple_of(KEM_RECORD_SIZE) {
+        return Err(Error::InvalidKey);
+    }
+    Ok(bytes)
+}
+
 impl SecretKey {
-    /// Length in bytes of the encrypted key encoding, excluding the optional LF.
-    pub const ENCRYPTED_LEN: usize = base64::encoded_len(STORED_KEY_SIZE, false).unwrap();
+    /// Minimum encrypted key encoding length in bytes (`c = 0`, excluding optional LF).
+    pub const MIN_ENCRYPTED_LEN: usize = base64::encoded_len(STORED_MIN_SIZE, false).unwrap();
+    /// Maximum encrypted key encoding length in bytes (`c = 255`, excluding optional LF).
+    pub const MAX_ENCRYPTED_LEN: usize = base64::encoded_len(STORED_MAX_SIZE, false).unwrap();
 
-    /// Generate a new key from operating system randomness.
+    /// Generate a new signing-only identity key (`c = 0` confidentiality keys)
+    /// using operating system randomness (§4.1).
     ///
     /// # Errors
-    /// Returns [`Error::Randomness`] if the seed cannot be generated or
-    /// [`Error::Cryptography`] if key derivation fails.
-    pub fn generate() -> Result<Self, Error> {
-        let mut seed = Zeroizing::new([0; SEED_SIZE]);
-        getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
-        Self::expand(seed)
+    /// Returns [`Error::Randomness`] if operating system randomness fails.
+    pub fn generate_signing_only() -> Result<Self, Error> {
+        let sk = SigningKey256s::generate().map_err(|_| Error::Randomness)?;
+        Ok(Self::from_signing_key(sk, Vec::new()))
     }
 
-    /// Derive the same signing and decryption keys from the same 64-byte seed.
-    ///
-    /// Use a uniformly random seed and keep it private. Anyone with the
-    /// seed can recreate the key without a passphrase. To create a new key
-    /// using operating system randomness, use [`Self::generate`].
+    /// Generate a new identity key together with one initial `ML-KEM-1024`
+    /// confidentiality key valid for `[not_before, not_after)` (§4.1).
     ///
     /// # Errors
-    /// Returns [`Error::Cryptography`] if key derivation fails.
-    pub fn from_seed(seed: &[u8; SEED_SIZE]) -> Result<Self, Error> {
-        Self::expand(Zeroizing::new(*seed))
+    /// Returns [`Error::InvalidKey`] if `not_before >= not_after`,
+    /// [`Error::Randomness`] if OS randomness fails, or [`Error::Cryptography`]
+    /// if key generation fails.
+    pub fn generate(not_before: u64, not_after: u64) -> Result<Self, Error> {
+        if not_before >= not_after {
+            return Err(Error::InvalidKey);
+        }
+        let mut key = Self::generate_signing_only()?;
+        key.add_kem_key(not_before, not_after)?;
+        Ok(key)
     }
 
-    fn expand(seed: Zeroizing<[u8; SEED_SIZE]>) -> Result<Self, Error> {
-        let hkdf = Hkdf::<Sha512>::new(None, &*seed);
-        let kem = hkdf_expand(&hkdf, b"actual-trash kdf:ml-kem-1024");
-        let dsa = hkdf_expand(&hkdf, b"actual-trash kdf:ml-dsa-87");
-        let dk = DecapsulationKey1024::from_seed(&kem).map_err(|_| Error::Cryptography)?;
-        let sk = SigningKey87::from_seed(&dsa).map_err(|_| Error::Cryptography)?;
-        let public =
-            PublicKey::from_parts(dk.encapsulation_key().clone(), sk.verifying_key().clone());
-        Ok(Self(Box::new(SecretKeyInner {
-            seed,
-            dk,
+    /// Derive a signing-only identity key from a 96-byte FIPS 205 seed
+    /// (`SK.seed ‖ SK.prf ‖ PK.seed`).
+    pub fn from_slh_seed(seed: &[u8; SLH_SEED_SIZE]) -> Self {
+        let sk = SigningKey256s::from_seed(seed);
+        Self::from_signing_key(sk, Vec::new())
+    }
+
+    /// Import a raw 128-byte FIPS 205 `SLH-DSA-SHAKE-256s` secret key
+    /// (`SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`), verifying that `PK.root` is
+    /// consistent with `(SK.seed, PK.seed)` (§4.3).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if `PK.root` does not match the key
+    /// derived from `sk[0..96]`.
+    pub fn from_raw_slh_key(sk_bytes: &[u8; SLH_SECRET_KEY_SIZE]) -> Result<Self, Error> {
+        let seed: &[u8; SLH_SEED_SIZE] = sk_bytes[..SLH_SEED_SIZE].try_into().unwrap();
+        let derived = SigningKey256s::from_seed(seed);
+        if !bool::from(derived.as_bytes().ct_eq(sk_bytes)) {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self::from_signing_key(derived, Vec::new()))
+    }
+
+    fn from_signing_key(sk: SigningKey256s, kem_keys: Vec<SecretKemKey>) -> Self {
+        let identity = Identity::from_bytes(*sk.verifying_key().as_bytes());
+        Self(Box::new(SecretKeyInner {
             sk,
-            public,
+            identity,
+            kem_keys,
+        }))
+    }
+
+    /// Return the 64-byte `SLH-DSA-SHAKE-256s` identity `vk`.
+    pub fn identity(&self) -> Identity {
+        self.0.identity
+    }
+
+    /// Return the number of stored `ML-KEM-1024` confidentiality keys (`0..=255`).
+    pub fn kem_key_count(&self) -> usize {
+        self.0.kem_keys.len()
+    }
+
+    /// Generate and add a fresh `ML-KEM-1024` confidentiality key with validity
+    /// window `[not_before, not_after)`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if `not_before >= not_after` or the key
+    /// set already holds [`crate::MAX_KEM_KEYS`] keys, [`Error::Randomness`] if
+    /// OS randomness fails, or [`Error::Cryptography`] if ML-KEM key generation
+    /// fails.
+    pub fn add_kem_key(&mut self, not_before: u64, not_after: u64) -> Result<KemPublicKey, Error> {
+        let mut seed = Zeroizing::new([0u8; KEM_SEED_SIZE]);
+        getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
+        self.add_kem_seed(&seed, not_before, not_after)
+    }
+
+    /// Add an `ML-KEM-1024` confidentiality key from a 64-byte FIPS 203 seed
+    /// `d ‖ z` with validity window `[not_before, not_after)`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if `not_before >= not_after`, the key set
+    /// already holds [`crate::MAX_KEM_KEYS`] keys, or another stored key uses
+    /// the same 32-byte `d` seed (`seed[0..32]`).
+    pub fn add_kem_seed(
+        &mut self,
+        seed: &[u8; KEM_SEED_SIZE],
+        not_before: u64,
+        not_after: u64,
+    ) -> Result<KemPublicKey, Error> {
+        if not_before >= not_after || self.0.kem_keys.len() >= MAX_KEM_KEYS {
+            return Err(Error::InvalidKey);
+        }
+        let d = &seed[..32];
+        if self.0.kem_keys.iter().any(|k| &k.seed[..32] == d) {
+            return Err(Error::InvalidKey);
+        }
+        let record = SecretKemKey::new(Zeroizing::new(*seed), not_before, not_after);
+        let (_, recipient) = record.expand(self.0.identity)?;
+        let pub_key = KemPublicKey {
+            recipient: recipient.clone(),
+            not_before,
+            not_after,
+        };
+        self.0.kem_keys.push(record);
+        Ok(pub_key)
+    }
+
+    /// Remove the confidentiality key matching `kem_key_hash` (`pkh_kem(ek)`).
+    /// Returns `true` if a key was removed.
+    pub fn remove_kem_key(&mut self, kem_key_hash: &[u8; 64]) -> Result<bool, Error> {
+        let identity = self.0.identity;
+        for i in 0..self.0.kem_keys.len() {
+            let (_, recipient) = self.0.kem_keys[i].expand(identity)?;
+            if recipient.kem_key_hash() == kem_key_hash {
+                self.0.kem_keys.remove(i);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Remove all stored confidentiality keys that have expired at `now`
+    /// (`now >= not_after`), returning the number removed.
+    pub fn prune_expired(&mut self, now: u64) -> usize {
+        let before = self.0.kem_keys.len();
+        self.0.kem_keys.retain(|k| now < k.not_after);
+        before - self.0.kem_keys.len()
+    }
+
+    /// Return [`Recipient`] targets for every stored confidentiality key active
+    /// at Unix timestamp `now` (`not_before <= now < not_after`).
+    pub fn active_recipients(&self, now: u64) -> Result<Vec<Recipient>, Error> {
+        let mut out = Vec::new();
+        for record in &self.0.kem_keys {
+            if record.not_before <= now && now < record.not_after {
+                let (_, recipient) = record.expand(self.0.identity)?;
+                out.push(recipient.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build and sign this participant's [`PublicKeySet`] (`.pub`, §4.2).
+    ///
+    /// Entries are sorted canonically in ascending lexicographical `ek` byte
+    /// order and signed with hedged `SLH-DSA-SHAKE-256s` under context
+    /// `"actual-trash sig:public-key"`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Randomness`] if signing randomness fails or
+    /// [`Error::Cryptography`] if key expansion or signing fails.
+    pub fn public_key_set(&self) -> Result<PublicKeySet, Error> {
+        self.build_public_key_set(None)
+    }
+
+    fn build_public_key_set(&self, test_rnd: Option<&[u8; 32]>) -> Result<PublicKeySet, Error> {
+        let mut entries: Vec<(Recipient, u64, u64)> = Vec::with_capacity(self.0.kem_keys.len());
+        for record in &self.0.kem_keys {
+            let (_, recipient) = record.expand(self.0.identity)?;
+            entries.push((recipient.clone(), record.not_before, record.not_after));
+        }
+        entries.sort_unstable_by(|a, b| a.0.ek().as_bytes().cmp(b.0.ek().as_bytes()));
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].0.ek().as_bytes() == pair[1].0.ek().as_bytes())
+        {
+            return Err(Error::InvalidKey);
+        }
+
+        let body_len = 66 + entries.len() * PUB_ENTRY_SIZE;
+        let mut raw = Vec::with_capacity(body_len + SLH_SIGNATURE_SIZE);
+        raw.push(PUB_VERSION);
+        raw.extend_from_slice(self.0.identity.as_bytes());
+        raw.push(entries.len() as u8);
+        let mut kem_keys = Vec::with_capacity(entries.len());
+        for (recipient, not_before, not_after) in entries {
+            raw.extend_from_slice(recipient.ek().as_bytes());
+            raw.extend_from_slice(&not_before.to_be_bytes());
+            raw.extend_from_slice(&not_after.to_be_bytes());
+            kem_keys.push(KemPublicKey {
+                recipient,
+                not_before,
+                not_after,
+            });
+        }
+
+        let sig = match test_rnd {
+            Some(rnd) => self
+                .0
+                .sk
+                .sign_with_randomness(&raw, PUB_SIG_CTX, rnd)
+                .map_err(|_| Error::Cryptography)?,
+            None => self.sign_bytes(&raw, PUB_SIG_CTX)?,
+        };
+        raw.extend_from_slice(&sig);
+
+        Ok(PublicKeySet(Arc::new(PublicKeySetInner {
+            identity: self.0.identity,
+            kem_keys,
+            raw,
         })))
     }
 
-    /// Return the public key for encryption and verification.
-    pub fn public_key(&self) -> PublicKey {
-        self.0.public.clone()
+    pub(crate) fn receiver_entries(
+        &self,
+    ) -> Result<Vec<(&DecapsulationKey1024, &Recipient)>, Error> {
+        let mut out = Vec::with_capacity(self.0.kem_keys.len());
+        for record in &self.0.kem_keys {
+            let (dk, recipient) = record.expand(self.0.identity)?;
+            out.push((dk, recipient));
+        }
+        Ok(out)
     }
 
-    pub(crate) fn dk(&self) -> &DecapsulationKey1024 {
-        &self.0.dk
+    pub(crate) fn sign_bytes(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<[u8; SLH_SIGNATURE_SIZE], Error> {
+        debug_assert!(context.len() <= u8::MAX as usize);
+        self.0.sk.sign(message, context).map_err(|err| match err {
+            SlhDsaError::Randomness => Error::Randomness,
+            SlhDsaError::ContextTooLong => Error::Cryptography,
+        })
     }
 
-    pub(crate) fn sk(&self) -> &SigningKey87 {
-        &self.0.sk
+    #[cfg(test)]
+    pub(crate) fn sign_bytes_with_rnd(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        rnd: &[u8; 32],
+    ) -> [u8; SLH_SIGNATURE_SIZE] {
+        self.0
+            .sk
+            .sign_with_randomness(message, context, rnd)
+            .unwrap()
     }
 
-    /// Return a passphrase-protected copy of this secret key as text.
-    ///
-    /// Save the returned string and use [`Self::decrypt`] to unlock it.
-    /// Each call uses the default [`Argon2Params`] and a fresh salt, so
-    /// saving the same key twice produces different encodings.
+    /// Return a passphrase-protected copy of this secret key set as text (§4.3).
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if salt generation fails or
@@ -365,10 +830,7 @@ impl SecretKey {
         self.encrypt_with_params(passphrase, Argon2Params::default())
     }
 
-    /// Protect this secret key with a passphrase and custom Argon2id settings.
-    ///
-    /// As with [`Self::encrypt`], the returned text includes a fresh salt
-    /// and the settings [`Self::decrypt`] needs to unlock the key.
+    /// Protect this secret key set with a passphrase and custom Argon2id settings.
     ///
     /// # Errors
     /// Returns [`Error::Randomness`] if salt generation fails or
@@ -389,63 +851,99 @@ impl SecretKey {
         params: Argon2Params,
         salt: &[u8; 16],
     ) -> Result<String, Error> {
-        let mut bytes = Zeroizing::new([0; STORED_KEY_SIZE]);
+        let count = self.0.kem_keys.len();
+        let plain_len = STORED_MIN_PLAIN + count * KEM_RECORD_SIZE;
+        let total_len = AD.end + plain_len + AesGcm::TAG_SIZE;
+        let mut bytes = Zeroizing::new(vec![0u8; total_len]);
         params.write_to(&mut bytes[HEADER]);
         bytes[SALT].copy_from_slice(salt);
         let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
         bytes[KEY_COMMITMENT].copy_from_slice(&*kcm);
         let (ad, body) = bytes.split_at_mut(AD.end);
-        let (seed, tag_bytes) = body.split_at_mut(SEED_SIZE);
-        seed.copy_from_slice(&*self.0.seed);
-        let tag = cipher.encrypt_in_place(&[0; 12], ad, seed).unwrap();
+        let (plain, tag_bytes) = body.split_at_mut(plain_len);
+        plain[..SLH_SECRET_KEY_SIZE].copy_from_slice(self.0.sk.as_bytes());
+        plain[SLH_SECRET_KEY_SIZE] = count as u8;
+        let mut off = STORED_MIN_PLAIN;
+        for record in &self.0.kem_keys {
+            plain[off..off + KEM_SEED_SIZE].copy_from_slice(&*record.seed);
+            plain[off + KEM_SEED_SIZE..off + KEM_SEED_SIZE + 8]
+                .copy_from_slice(&record.not_before.to_be_bytes());
+            plain[off + KEM_SEED_SIZE + 8..off + KEM_RECORD_SIZE]
+                .copy_from_slice(&record.not_after.to_be_bytes());
+            off += KEM_RECORD_SIZE;
+        }
+        let tag = cipher.encrypt_in_place(&[0; 12], ad, plain).unwrap();
         tag_bytes.copy_from_slice(&tag);
-        Ok(URL_SAFE_NO_PAD.encode(&bytes[..]))
+        Ok(URL_SAFE_NO_PAD.encode(&*bytes))
     }
 
-    /// Validate a stored secret key's framing and return its Argon2id settings
-    /// without unlocking it.
+    /// Validate a stored secret key set's framing and return its Argon2id
+    /// settings without unlocking it.
     ///
-    /// Checks canonical base64 encoding, length, format version, and parameter
-    /// bounds. This does not verify the passphrase, key commitment, or seed.
+    /// Checks canonical base64 encoding, length divisibility
+    /// (`238 + 80·c` for `0 <= c <= 255`), format version, and parameter bounds.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidKey`] if the encoding, version, or Argon2id
-    /// parameters are invalid.
+    /// Returns [`Error::InvalidKey`] if the encoding, length, version, or
+    /// Argon2id parameters are invalid.
     pub fn encrypted_params(encoded: &[u8]) -> Result<Argon2Params, Error> {
-        let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
+        let bytes = decode_stored_bytes(encoded)?;
         Argon2Params::read_from(&bytes[HEADER])
     }
 
-    /// Unlock a stored secret key with its passphrase.
+    /// Unlock a stored secret key set with its passphrase (§4.3).
     ///
-    /// Pass the bytes returned by [`Self::encrypt`] or [`Self::encrypt_with_params`],
-    /// optionally followed by a single `\n`. This function checks the version
-    /// byte and stored settings before running Argon2id, compares the key
-    /// commitment in constant time, and verifies the encrypted seed before
-    /// deriving either private key.
-    ///
-    /// Even an invalid key file can request up to 512 MiB of memory and 8
-    /// passes. Call [`Self::encrypted_params`] first if you want to enforce
-    /// stricter cost limits before running Argon2id.
+    /// Checks canonical base64, length divisibility, version, and Argon2id
+    /// bounds before running Argon2id, compares `kcm` in constant time, verifies
+    /// GCM authentication, and validates all KEM record windows and distinct
+    /// `d_j` seeds. Does not expand ML-KEM seeds or recompute `PK.root`.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidKey`] for malformed input or failed authentication,
-    /// including an incorrect passphrase, and [`Error::Cryptography`] if key
-    /// derivation fails.
+    /// Returns [`Error::InvalidKey`] for malformed input or failed
+    /// authentication, including an incorrect passphrase, and
+    /// [`Error::Cryptography`] if key derivation fails.
     pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
-        let bytes = decode::<STORED_KEY_SIZE>(encoded)?;
+        let bytes = decode_stored_bytes(encoded)?;
         let params = Argon2Params::read_from(&bytes[HEADER])?;
         let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
         if !bool::from(kcm.ct_eq(&bytes[KEY_COMMITMENT])) {
             return Err(Error::InvalidKey);
         }
-        let mut seed = Zeroizing::new([0; SEED_SIZE]);
-        seed.copy_from_slice(&bytes[ENCRYPTED_SEED]);
-        let tag = bytes[SEED_TAG].try_into().unwrap();
+        let plain_len = bytes.len() - AD.end - AesGcm::TAG_SIZE;
+        let mut plain = Zeroizing::new(bytes[AD.end..AD.end + plain_len].to_vec());
+        let tag: &[u8; AesGcm::TAG_SIZE] = bytes[AD.end + plain_len..].try_into().unwrap();
         cipher
-            .decrypt_in_place(&[0; 12], &bytes[AD], &mut *seed, tag)
+            .decrypt_in_place(&[0; 12], &bytes[AD], &mut plain, tag)
             .map_err(|_| Error::InvalidKey)?;
-        Self::expand(seed)
+        let count = usize::from(plain[SLH_SECRET_KEY_SIZE]);
+        if plain.len() != STORED_MIN_PLAIN + count * KEM_RECORD_SIZE {
+            return Err(Error::InvalidKey);
+        }
+        let sk_bytes: &[u8; SLH_SECRET_KEY_SIZE] = plain[..SLH_SECRET_KEY_SIZE].try_into().unwrap();
+        let sk = SigningKey256s::from_bytes(sk_bytes);
+
+        let mut kem_keys = Vec::with_capacity(count);
+        let mut seen_d: HashSet<[u8; 32]> = HashSet::with_capacity(count);
+        for chunk in plain[STORED_MIN_PLAIN..].as_chunks::<KEM_RECORD_SIZE>().0 {
+            let seed: [u8; KEM_SEED_SIZE] = chunk[..KEM_SEED_SIZE].try_into().unwrap();
+            let d: [u8; 32] = seed[..32].try_into().unwrap();
+            if !seen_d.insert(d) {
+                return Err(Error::InvalidKey);
+            }
+            let not_before =
+                u64::from_be_bytes(chunk[KEM_SEED_SIZE..KEM_SEED_SIZE + 8].try_into().unwrap());
+            let not_after = u64::from_be_bytes(chunk[KEM_SEED_SIZE + 8..].try_into().unwrap());
+            if not_before >= not_after {
+                return Err(Error::InvalidKey);
+            }
+            kem_keys.push(SecretKemKey::new(
+                Zeroizing::new(seed),
+                not_before,
+                not_after,
+            ));
+        }
+
+        Ok(Self::from_signing_key(sk, kem_keys))
     }
 }
 
@@ -472,9 +970,6 @@ impl fmt::Debug for Passphrase {
 impl Passphrase {
     /// Validate a passphrase using its raw UTF-8 bytes without Unicode
     /// normalization, trimming, or case folding.
-    ///
-    /// Because no normalization is performed, canonically equivalent forms
-    /// such as NFC `"café"` and NFD `"cafe\u{301}"` derive different keys.
     ///
     /// # Errors
     /// Returns [`Error::InvalidPassphrase`] for an initial byte-order mark or
@@ -517,7 +1012,7 @@ impl Passphrase {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::KEYS;
+    use crate::vectors::{KEYS, REJECT};
 
     #[test]
     fn passphrase_raw_utf8() {
@@ -541,33 +1036,131 @@ mod tests {
     }
 
     #[test]
-    fn key_vector() {
-        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
-        let encoded = key.public_key().encode();
-        assert_eq!(encoded, KEYS.field("public"));
-        let bytes = URL_SAFE_NO_PAD.decode(&encoded).unwrap();
-        assert_eq!(bytes, KEYS.bytes::<PUBLIC_KEY_SIZE>("pk"));
-        let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
-        assert_eq!(key.public_key(), pk);
-        assert_eq!(key.as_ref(), &pk);
-        assert_eq!(pk.encode(), KEYS.field("public"));
+    fn key_vectors() {
+        let mut key = SecretKey::from_slh_seed(&KEYS.bytes("slh_seed"));
+        assert_eq!(key.0.sk.as_bytes(), &KEYS.bytes::<128>("sk"));
+        assert_eq!(key.identity().as_bytes(), &KEYS.bytes::<64>("vk"));
+        assert_eq!(
+            SecretKey::from_raw_slh_key(&KEYS.bytes("sk"))
+                .unwrap()
+                .identity(),
+            key.identity()
+        );
+
+        let mut bad_sk = KEYS.bytes::<128>("sk");
+        bad_sk[127] ^= 1;
+        assert!(matches!(
+            SecretKey::from_raw_slh_key(&bad_sk),
+            Err(Error::InvalidKey)
+        ));
+
         let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
+        let salt = KEYS.bytes("salt");
+
+        // Signing-only (c = 0) vectors.
+        let pub_so = key
+            .build_public_key_set(Some(&KEYS.bytes("pub_signing_only_rnd")))
+            .unwrap();
+        assert_eq!(pub_so.encode(), KEYS.field("public_signing_only"));
+        let decoded_so =
+            PublicKeySet::decode(KEYS.field("public_signing_only").as_bytes()).unwrap();
+        assert_eq!(decoded_so, pub_so);
+        assert!(decoded_so.kem_keys().is_empty());
+        assert_eq!(
+            key.encrypt_with_salt(&pw, Argon2Params::default(), &salt)
+                .unwrap(),
+            KEYS.field("stored_signing_only")
+        );
+
+        // Two KEM keys stored in reverse ek order inside .key, sorted ascending in .pub.
+        let ek_0 = KEYS.bytes::<1568>("ek_0");
+        let ek_1 = KEYS.bytes::<1568>("ek_1");
+        let nb0 = KEYS.u64("not_before_0");
+        let na0 = KEYS.u64("not_after_0");
+        let nb1 = KEYS.u64("not_before_1");
+        let na1 = KEYS.u64("not_after_1");
+        let (first, second) = if ek_0 < ek_1 {
+            (
+                (
+                    KEYS.bytes("kem_seed_1"),
+                    nb1,
+                    na1,
+                    KEYS.bytes::<64>("pkh_kem_1"),
+                ),
+                (
+                    KEYS.bytes("kem_seed_0"),
+                    nb0,
+                    na0,
+                    KEYS.bytes::<64>("pkh_kem_0"),
+                ),
+            )
+        } else {
+            (
+                (
+                    KEYS.bytes("kem_seed_0"),
+                    nb0,
+                    na0,
+                    KEYS.bytes::<64>("pkh_kem_0"),
+                ),
+                (
+                    KEYS.bytes("kem_seed_1"),
+                    nb1,
+                    na1,
+                    KEYS.bytes::<64>("pkh_kem_1"),
+                ),
+            )
+        };
+        let k_a = key.add_kem_seed(&first.0, first.1, first.2).unwrap();
+        assert_eq!(k_a.kem_key_hash(), &first.3);
+        let k_b = key.add_kem_seed(&second.0, second.1, second.2).unwrap();
+        assert_eq!(k_b.kem_key_hash(), &second.3);
+
+        let pub_set = key
+            .build_public_key_set(Some(&KEYS.bytes("pub_rnd")))
+            .unwrap();
+        assert_eq!(pub_set.encode(), KEYS.field("public"));
+        let decoded = PublicKeySet::decode(KEYS.field("public").as_bytes()).unwrap();
+        assert_eq!(decoded, pub_set);
+        assert_eq!(decoded.kem_keys().len(), 2);
+        assert!(
+            decoded.kem_keys()[0].recipient.ek().as_bytes()
+                < decoded.kem_keys()[1].recipient.ek().as_bytes()
+        );
+        assert_eq!(decoded.active_recipients(nb0).len(), 1);
+        assert_eq!(decoded.active_recipients(nb1).len(), 2);
+        assert_eq!(decoded.active_recipients(na0).len(), 1);
+        assert_eq!(decoded.active_recipients(na1).len(), 0);
+
         for (field, params) in [
             ("stored", Argon2Params::default()),
             ("stored_custom", Argon2Params::new(81921, 2, 3).unwrap()),
         ] {
-            let stored = key
-                .encrypt_with_salt(&pw, params, &KEYS.bytes("salt"))
-                .unwrap();
+            let stored = key.encrypt_with_salt(&pw, params, &salt).unwrap();
             assert_eq!(stored, KEYS.field(field));
+            assert_eq!(
+                SecretKey::encrypted_params(stored.as_bytes()).unwrap(),
+                params
+            );
             let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
-            assert_eq!(*restored.0.seed, *key.0.seed);
-            assert_eq!(restored.public_key(), pk);
+            assert_eq!(restored.identity(), key.identity());
+            assert_eq!(restored.kem_key_count(), 2);
+            let re_pub = restored
+                .build_public_key_set(Some(&KEYS.bytes("pub_rnd")))
+                .unwrap();
+            assert_eq!(re_pub, pub_set);
+        }
+
+        // Context separation rejections on .pub.
+        for field in ["pub_detached_ctx", "pub_header_ctx"] {
+            assert!(matches!(
+                PublicKeySet::decode(REJECT.field(field).as_bytes()),
+                Err(Error::InvalidKey)
+            ));
         }
     }
 
     #[test]
-    fn argon2_cost_bounds() {
+    fn argon2_cost_bounds_and_stored_key_lengths() {
         for (m, t, p) in [(32_768, 2, 1), (524_288, 8, 16)] {
             let params = Argon2Params::new(m, t, p).unwrap();
             assert_eq!(
@@ -589,7 +1182,7 @@ mod tests {
                 Argon2Params::new(m, t, p),
                 Err(Error::InvalidArgon2Params)
             ));
-            let mut bytes = [0; STORED_KEY_SIZE];
+            let mut bytes = [0u8; STORED_MIN_SIZE];
             bytes[VERSION] = STORED_KEY_VERSION;
             bytes[MEMORY_KIB].copy_from_slice(&m.to_be_bytes());
             bytes[ITERATIONS].copy_from_slice(&t.to_be_bytes());
@@ -600,98 +1193,162 @@ mod tests {
                 Err(Error::InvalidKey)
             ));
         }
-    }
 
-    #[test]
-    fn identity_includes_both_components() {
-        let pk = PublicKey::decode(KEYS.field("public").as_bytes()).unwrap();
-        for i in [EncapsulationKey1024::SIZE - 1, EncapsulationKey1024::SIZE] {
-            let mut bytes = KEYS.bytes::<PUBLIC_KEY_SIZE>("pk");
-            bytes[i] ^= 1;
-            let other = PublicKey::decode(URL_SAFE_NO_PAD.encode(bytes).as_bytes()).unwrap();
-            assert_ne!(pk, other);
-            assert_ne!(pk.hash(), other.hash());
-        }
-    }
-
-    #[test]
-    fn public_key_text_round_trip() {
-        let encoded = KEYS.field("public");
-        let key = encoded.parse::<PublicKey>().unwrap();
-        assert_eq!(key.to_string(), encoded);
-        assert_eq!(format!("{encoded}\n").parse::<PublicKey>().unwrap(), key);
-        for suffix in [" ", "=", "\r\n", "\n\n"] {
+        // Lengths not matching 238 + 80*c must reject before Argon2id.
+        for bad_len in [
+            STORED_MIN_SIZE - 1,
+            STORED_MIN_SIZE + 1,
+            STORED_MIN_SIZE + 79,
+            STORED_MAX_SIZE + 80,
+        ] {
+            let mut bytes = vec![0u8; bad_len];
+            Argon2Params::default().write_to(&mut bytes[HEADER]);
+            let encoded = URL_SAFE_NO_PAD.encode(&bytes);
             assert!(matches!(
-                format!("{encoded}{suffix}").parse::<PublicKey>(),
+                SecretKey::encrypted_params(encoded.as_bytes()),
+                Err(Error::InvalidKey)
+            ));
+            assert!(matches!(
+                SecretKey::decrypt(encoded.as_bytes(), &pw),
                 Err(Error::InvalidKey)
             ));
         }
     }
 
     #[test]
-    fn public_key_hash_is_shared_across_clones_and_secret_keys() {
-        let encoded = KEYS.field("public");
-        let pk = PublicKey::decode(encoded.as_bytes()).unwrap();
-        let key = SecretKey::from_seed(&KEYS.bytes("seed")).unwrap();
-        let other = key.public_key();
-        let hash = pk.hash();
-        assert!(std::ptr::eq(hash, pk.hash()));
-        assert!(std::ptr::eq(hash, pk.clone().hash()));
-        assert_eq!(pk, other);
-        assert_eq!(hash, other.hash());
-        assert_eq!(pk.encode(), encoded);
-        assert!(std::ptr::eq(key.as_ref().hash(), other.hash()));
-        assert!(std::ptr::eq(key.as_ref().hash(), key.public_key().hash()));
-    }
+    fn public_key_set_rejects_unsorted_duplicate_and_invalid_windows() {
+        let mut raw = URL_SAFE_NO_PAD.decode(KEYS.field("public")).unwrap();
+        let sk = SecretKey::from_slh_seed(&KEYS.bytes("slh_seed"));
+        let body_len = raw.len() - SLH_SIGNATURE_SIZE;
 
-    #[test]
-    fn encrypted_params_validates_header_without_passphrase() {
-        assert_eq!(
-            SecretKey::encrypted_params(KEYS.field("stored").as_bytes()).unwrap(),
-            Argon2Params::default()
-        );
-        assert_eq!(
-            SecretKey::encrypted_params(KEYS.field("stored_custom").as_bytes()).unwrap(),
-            Argon2Params::new(81921, 2, 3).unwrap()
-        );
+        // Swap the two sorted entries and re-sign -> unsorted must be rejected.
+        let mut unsorted = raw[..body_len].to_vec();
+        let (first, second) = unsorted[66..].split_at_mut(PUB_ENTRY_SIZE);
+        first.swap_with_slice(second);
+        let sig = sk.sign_bytes_with_rnd(&unsorted, PUB_SIG_CTX, &[7; 32]);
+        unsorted.extend_from_slice(&sig);
         assert!(matches!(
-            SecretKey::encrypted_params(KEYS.field("public").as_bytes()),
+            PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&unsorted).as_bytes()),
+            Err(Error::InvalidKey)
+        ));
+
+        // Duplicate entry -> rejected.
+        let mut dup = raw[..body_len].to_vec();
+        let entry0 = dup[66..66 + PUB_ENTRY_SIZE].to_vec();
+        dup[66 + PUB_ENTRY_SIZE..].copy_from_slice(&entry0);
+        let sig = sk.sign_bytes_with_rnd(&dup, PUB_SIG_CTX, &[8; 32]);
+        dup.extend_from_slice(&sig);
+        assert!(matches!(
+            PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&dup).as_bytes()),
+            Err(Error::InvalidKey)
+        ));
+
+        // Equal not_before == not_after -> rejected.
+        let mut bad_win = raw[..body_len].to_vec();
+        let nb =
+            bad_win[66 + EncapsulationKey1024::SIZE..66 + EncapsulationKey1024::SIZE + 8].to_vec();
+        bad_win[66 + EncapsulationKey1024::SIZE + 8..66 + PUB_ENTRY_SIZE].copy_from_slice(&nb);
+        let sig = sk.sign_bytes_with_rnd(&bad_win, PUB_SIG_CTX, &[9; 32]);
+        bad_win.extend_from_slice(&sig);
+        assert!(matches!(
+            PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&bad_win).as_bytes()),
+            Err(Error::InvalidKey)
+        ));
+
+        // Flip signature byte -> rejected.
+        raw[body_len] ^= 1;
+        assert!(matches!(
+            PublicKeySet::decode(URL_SAFE_NO_PAD.encode(&raw).as_bytes()),
             Err(Error::InvalidKey)
         ));
     }
 
     #[test]
+    fn kem_management_and_duplicate_d_rejection() {
+        let mut key = SecretKey::from_slh_seed(&KEYS.bytes("slh_seed"));
+        let seed_a = [1u8; 64];
+        let mut seed_same_d = [1u8; 64];
+        seed_same_d[32] ^= 1;
+        let k1 = key.add_kem_seed(&seed_a, 100, 200).unwrap();
+        assert!(matches!(
+            key.add_kem_seed(&seed_same_d, 100, 200),
+            Err(Error::InvalidKey)
+        ));
+        assert!(matches!(
+            key.add_kem_seed(&[2u8; 64], 200, 200),
+            Err(Error::InvalidKey)
+        ));
+        assert!(matches!(
+            key.add_kem_seed(&[2u8; 64], 201, 200),
+            Err(Error::InvalidKey)
+        ));
+        let k2 = key.add_kem_seed(&[2u8; 64], 150, 300).unwrap();
+        assert_eq!(key.kem_key_count(), 2);
+        assert_eq!(key.prune_expired(199), 0);
+        assert_eq!(key.prune_expired(200), 1);
+        assert_eq!(key.kem_key_count(), 1);
+        assert!(!key.remove_kem_key(k1.kem_key_hash()).unwrap());
+        assert!(key.remove_kem_key(k2.kem_key_hash()).unwrap());
+        assert_eq!(key.kem_key_count(), 0);
+    }
+
+    #[test]
     fn canonical_encodings() {
-        fn check<const N: usize>(text: &str) {
-            let decoded = decode::<N>(text.as_bytes()).unwrap();
+        fn check<T>(
+            text: &str,
+            min_raw: usize,
+            max_raw: usize,
+            parse: impl Fn(&[u8]) -> Result<T, Error>,
+        ) {
+            let decoded = decode_base64_variable(text.as_bytes(), min_raw, max_raw).unwrap();
             assert_eq!(
-                decode::<N>(format!("{text}\n").as_bytes()).unwrap(),
+                decode_base64_variable(format!("{text}\n").as_bytes(), min_raw, max_raw).unwrap(),
                 decoded
             );
-            for suffix in ["=", " ", "\r\n", "\n\n", "A"] {
-                assert!(decode::<N>(format!("{text}{suffix}").as_bytes()).is_err());
+            assert!(parse(format!("{text}\n").as_bytes()).is_ok());
+            for suffix in ["=", " ", "\r\n", "\n\n"] {
+                assert!(
+                    decode_base64_variable(format!("{text}{suffix}").as_bytes(), min_raw, max_raw)
+                        .is_err()
+                );
+                assert!(parse(format!("{text}{suffix}").as_bytes()).is_err());
             }
-            assert!(decode::<N>(&text.as_bytes()[1..]).is_err());
-            if N.is_multiple_of(3) {
+            assert!(parse(format!("{text}A").as_bytes()).is_err());
+            if decoded.len().is_multiple_of(3) {
                 return;
             }
-            // Flip only a discarded bit in the last base64 digit.
             let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
             let mut alias = text.as_bytes().to_vec();
             let last = alias.last_mut().unwrap();
             let i = alphabet.iter().position(|x| x == last).unwrap();
             *last = alphabet[i ^ 1];
-            assert!(decode::<N>(&alias).is_err());
+            assert!(decode_base64_variable(&alias, min_raw, max_raw).is_err());
+            assert!(parse(&alias).is_err());
         }
-        check::<PUBLIC_KEY_SIZE>(KEYS.field("public"));
-        check::<STORED_KEY_SIZE>(KEYS.field("stored"));
-    }
-
-    #[test]
-    fn invalid_kem_coefficient() {
-        let mut bytes = decode::<PUBLIC_KEY_SIZE>(KEYS.field("public").as_bytes()).unwrap();
-        bytes[..2].fill(0xff);
-        assert!(PublicKey::decode(URL_SAFE_NO_PAD.encode(bytes).as_bytes()).is_err());
+        check(
+            KEYS.field("public"),
+            PUB_MIN_SIZE,
+            PUB_MAX_SIZE,
+            PublicKeySet::decode,
+        );
+        check(
+            KEYS.field("public_signing_only"),
+            PUB_MIN_SIZE,
+            PUB_MAX_SIZE,
+            PublicKeySet::decode,
+        );
+        check(
+            KEYS.field("stored"),
+            STORED_MIN_SIZE,
+            STORED_MAX_SIZE,
+            decode_stored_bytes,
+        );
+        check(
+            KEYS.field("stored_signing_only"),
+            STORED_MIN_SIZE,
+            STORED_MAX_SIZE,
+            decode_stored_bytes,
+        );
     }
 
     #[test]
@@ -703,12 +1360,7 @@ mod tests {
             SecretKey::decrypt(stored, &wrong),
             Err(Error::InvalidKey)
         ));
-        let bytes = decode::<STORED_KEY_SIZE>(stored).unwrap();
-        let without_argon2_params = URL_SAFE_NO_PAD.encode(&bytes[SALT.start..]);
-        assert!(matches!(
-            SecretKey::decrypt(without_argon2_params.as_bytes(), &pw),
-            Err(Error::InvalidKey)
-        ));
+        let bytes = decode_stored_bytes(stored).unwrap();
         for index in [
             VERSION,
             MEMORY_KIB.end - 1,
@@ -717,12 +1369,12 @@ mod tests {
             SALT.start,
             KEY_COMMITMENT.start,
             KEY_COMMITMENT.end - 1,
-            ENCRYPTED_SEED.start,
-            SEED_TAG.start,
+            AD.end,
+            bytes.len() - 1,
         ] {
-            let mut bytes = decode::<STORED_KEY_SIZE>(stored).unwrap();
-            bytes[index] ^= 1;
-            let encoded = URL_SAFE_NO_PAD.encode(bytes);
+            let mut mutated = bytes.clone();
+            mutated[index] ^= 1;
+            let encoded = URL_SAFE_NO_PAD.encode(mutated);
             assert!(matches!(
                 SecretKey::decrypt(encoded.as_bytes(), &pw),
                 Err(Error::InvalidKey)

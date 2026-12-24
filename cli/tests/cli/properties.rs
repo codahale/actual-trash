@@ -208,10 +208,8 @@ fn check_cli(fixture: &CliFixture, case: CliInput) {
         Some("\"-\": --offset and --length require a seekable input file".to_owned())
     } else if verify && range && !indexed {
         Some("signature verification failed".to_owned())
-    } else if verify && (start > size || len > remaining) {
-        Some("file size, encrypted message size or byte range out of bounds".to_owned())
     } else if start > size || len > remaining {
-        Some("message rejected".to_owned())
+        Some("file size, encrypted message size or byte range out of bounds".to_owned())
     } else {
         None
     };

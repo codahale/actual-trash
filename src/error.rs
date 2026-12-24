@@ -4,8 +4,8 @@ use std::{fmt, io};
 /// Errors returned by key, signature, and message operations.
 ///
 /// Encrypted message operations ([`crate::decrypt`], [`crate::authenticate`],
-/// [`crate::decrypt_reader`], and their `*_with_options` variants) deliberately
-/// report all protocol and authentication rejections as the single opaque
+/// [`crate::decrypt_reader`], and their `*_with_options` variants) report all
+/// protocol and authentication rejections as the single opaque
 /// [`Self::InvalidMessage`] variant. Detached signature operations report empty
 /// signer lists as [`Self::InvalidKey`], invalid signatures or indexes as
 /// [`Self::InvalidSignature`], and out-of-bounds ranges as
@@ -13,15 +13,16 @@ use std::{fmt, io};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// A key is malformed, a stored key could not be unlocked, or no signer
-    /// was supplied to a detached verification function.
+    /// A key or public key set is malformed, a stored key could not be unlocked,
+    /// a KEM key window is invalid or full, or no signer was supplied to a
+    /// detached verification function.
     InvalidKey,
     /// The encrypted message failed verification, the supplied keys didn't match,
-    /// or an identity or sender list was empty.
+    /// or a receiver or sender list was empty.
     InvalidMessage,
-    /// The recipient list is empty, contains duplicate keys, real plus dummy
-    /// recipients exceed [`crate::MAX_RECIPIENTS`], or a recipient limit passed
-    /// to [`crate::DecryptOptions::with_max_recipients`] is outside
+    /// The recipient list is empty, contains duplicate encapsulation keys, real
+    /// plus dummy recipients exceed [`crate::MAX_RECIPIENTS`], or a recipient
+    /// limit passed to [`crate::DecryptOptions::with_max_recipients`] is outside
     /// `1..=[crate::MAX_RECIPIENTS]`.
     InvalidRecipients,
     /// The passphrase starts with a byte-order mark, is empty, or exceeds
@@ -29,11 +30,12 @@ pub enum Error {
     InvalidPassphrase,
     /// A setting is outside the range accepted by [`crate::Argon2Params::new`].
     InvalidArgon2Params,
-    /// The file size, encrypted message size, or detached verification range is
-    /// out of bounds. (Out-of-bounds seeks on [`crate::DecryptReader`] return
+    /// The file size, encrypted message size, or byte range is out of bounds.
+    /// (Out-of-bounds seeks on [`crate::DecryptReader`] return
     /// [`io::ErrorKind::InvalidInput`] instead.)
     InvalidLength,
-    /// A detached signature or index is invalid, or no acceptable signer key matched.
+    /// A detached signature or index is invalid, or no acceptable signer
+    /// identity matched.
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,
@@ -49,7 +51,7 @@ impl fmt::Display for Error {
             Self::InvalidMessage => f.write_str("message rejected"),
             Self::InvalidRecipients => write!(
                 f,
-                "recipient count or limit must be between 1 and {}, with unique recipient keys",
+                "recipient count or limit must be between 1 and {}, with unique encapsulation keys",
                 crate::MAX_RECIPIENTS
             ),
             Self::InvalidKey => f.write_str("missing or invalid key, or incorrect passphrase"),

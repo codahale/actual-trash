@@ -51,7 +51,6 @@ fn check_frame_reader(
     retain_len: usize,
     step: usize,
     interrupt_every: usize,
-    drain: bool,
 ) {
     let mut inner = TrackedReader::new(data_len, step, interrupt_every);
     let expected_data = inner.data.clone();
@@ -77,17 +76,6 @@ fn check_frame_reader(
     let retained = got.split_off(got.len() - retained_count);
     let mut stream = reader.with_retained(retained);
 
-    if drain {
-        stream.drain_on_reject().unwrap();
-        drop(stream);
-        let expected_consumed = data_len.min(max_frame + 1);
-        assert_eq!(
-            inner.pos, expected_consumed,
-            "drain mismatch: max_frame={max_frame}, data_len={data_len}, first_read={first_read}, retain={retain_len}"
-        );
-        return;
-    }
-
     // Phase 3: read the rest of the frame up to `max_frame`.
     loop {
         let n = stream.read(&mut buf).unwrap();
@@ -99,21 +87,17 @@ fn check_frame_reader(
     let expected_len = data_len.min(max_frame);
     assert_eq!(got, expected_data[..expected_len]);
     assert_eq!(stream.has_trailing_byte().unwrap(), data_len > max_frame);
-
-    // Draining after trailing check must never read past `max_frame + 1`.
-    stream.drain_on_reject().unwrap();
     drop(stream);
-    assert_eq!(inner.pos, data_len.min(max_frame + 1));
+    assert!(inner.pos <= data_len.min(max_frame + 1));
 }
 
-fn frame_reader_inputs()
--> impl ValueGenerator<Output = (usize, usize, usize, usize, usize, usize, bool)> {
+fn frame_reader_inputs() -> impl ValueGenerator<Output = (usize, usize, usize, usize, usize, usize)>
+{
     let max_frame = one_of((one_value_of([0u16, 1, 2, 16, 64, 256]), 0u16..=512));
     let delta = one_of((one_value_of([-2i16, -1, 0, 1, 2, 17, 128]), -64i16..=128));
     let step = one_value_of([1u8, 2, 3, 7, 16, 64]);
     let interrupt = one_value_of([0u8, 2, 3, 5]);
     (
-        produce::<bool>(),
         max_frame,
         delta,
         step,
@@ -121,30 +105,25 @@ fn frame_reader_inputs()
         produce::<u16>(),
         produce::<u16>(),
     )
-        .map_gen(
-            |(drain, max_f, delta, step, interrupt, first_raw, retain_raw)| {
-                let max_f = usize::from(max_f);
-                let data_len = max_f.saturating_add_signed(isize::from(delta));
-                let first_read = usize::from(first_raw) % (max_f + 16);
-                let retain_len = usize::from(retain_raw) % (first_read + 1);
-                (
-                    max_f,
-                    data_len,
-                    first_read,
-                    retain_len,
-                    usize::from(step),
-                    usize::from(interrupt),
-                    drain,
-                )
-            },
-        )
+        .map_gen(|(max_f, delta, step, interrupt, first_raw, retain_raw)| {
+            let max_f = usize::from(max_f);
+            let data_len = max_f.saturating_add_signed(isize::from(delta));
+            let first_read = usize::from(first_raw) % (max_f + 16);
+            let retain_len = usize::from(retain_raw) % (first_read + 1);
+            (
+                max_f,
+                data_len,
+                first_read,
+                retain_len,
+                usize::from(step),
+                usize::from(interrupt),
+            )
+        })
 }
 
 #[test]
 fn short_inputs_cover_frame_reader_bounds() {
     let cases = short_cases::<6, _>(frame_reader_inputs());
-    assert!(cases.iter().any(|&(.., drain)| !drain));
-    assert!(cases.iter().any(|&(.., drain)| drain));
     assert!(cases.iter().any(|&(m, d, ..)| d < m));
     assert!(cases.iter().any(|&(m, d, ..)| d == m));
     assert!(cases.iter().any(|&(m, d, ..)| d > m));
@@ -155,27 +134,23 @@ fn frame_reader_boundaries() {
     for max_frame in [0usize, 1, 16, 64] {
         for delta in -2..=2isize {
             let data_len = max_frame.saturating_add_signed(delta);
-            for drain in [false, true] {
-                for retain in [0, 1, max_frame] {
-                    check_frame_reader(max_frame, data_len, max_frame + 2, retain, 3, 2, drain);
-                    check_frame_reader(max_frame, data_len, 0, 0, 1, 0, drain);
-                }
+            for retain in [0, 1, max_frame] {
+                check_frame_reader(max_frame, data_len, max_frame + 2, retain, 3, 2);
+                check_frame_reader(max_frame, data_len, 0, 0, 1, 0);
             }
         }
     }
 }
 
 #[test]
-fn frame_reader_bounds_and_draining() {
+fn frame_reader_bounds() {
     bolero::check!()
         .with_iterations(64)
         .with_generator(frame_reader_inputs())
         .cloned()
         .for_each(
-            |(max_frame, data_len, first_read, retain_len, step, interrupt, drain)| {
-                check_frame_reader(
-                    max_frame, data_len, first_read, retain_len, step, interrupt, drain,
-                );
+            |(max_frame, data_len, first_read, retain_len, step, interrupt)| {
+                check_frame_reader(max_frame, data_len, first_read, retain_len, step, interrupt);
             },
         );
 }

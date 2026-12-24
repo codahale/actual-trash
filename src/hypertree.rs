@@ -1,0 +1,592 @@
+//! Ephemeral WOTS+ (`n = 32`, `w = 16`, `len = 67`) and 4-layer lazy hypertree (§5.3).
+use std::sync::Arc;
+
+use rayon::prelude::*;
+use subtle::ConstantTimeEq;
+use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
+use zeroize::Zeroizing;
+
+use crate::{
+    Error,
+    dem::Dem,
+    header::{open_gcm, seal_gcm},
+    layout::SUBTREE_CERT_SIZE,
+};
+
+pub(crate) const HT_H: usize = 6;
+pub(crate) const HT_BRANCH: usize = 1 << HT_H;
+pub(crate) const WOTS_N: usize = 32;
+pub(crate) const WOTS_LEN: usize = 67;
+pub(crate) const WOTS_SIG_SIZE: usize = WOTS_LEN * WOTS_N;
+pub(crate) const HT_AUTH_SIZE: usize = HT_H * WOTS_N;
+pub(crate) const SUBTREE_CERT_PLAIN: usize = WOTS_N + WOTS_SIG_SIZE + HT_AUTH_SIZE;
+pub(crate) const TRAILER_LAYER: u8 = 0xFF;
+
+const LEVEL_OFFSET: [usize; HT_H + 1] = [0, 64, 96, 112, 120, 124, 126];
+const TREE_NODES: usize = 127;
+
+const WOTS_SK_LABEL: &[u8] = b"actual-trash-v1 hash:wots:sk";
+const WOTS_F_LABEL: &[u8] = b"actual-trash-v1 hash:wots:f";
+const WOTS_PK_LABEL: &[u8] = b"actual-trash-v1 hash:wots:pk";
+const HT_NODE_LABEL: &[u8] = b"actual-trash-v1 hash:ht:node";
+
+const _: () = assert!(WOTS_SIG_SIZE == 2_144);
+const _: () = assert!(HT_AUTH_SIZE == 192);
+const _: () = assert!(SUBTREE_CERT_PLAIN == 2_368);
+const _: () = assert!(SUBTREE_CERT_PLAIN + AesGcm::TAG_SIZE == SUBTREE_CERT_SIZE);
+const _: () = assert!(WOTS_SK_LABEL.len() + 32 + 32 + 1 + 4 + 1 + 1 == 99);
+const _: () = assert!(WOTS_F_LABEL.len() + 32 + 1 + 4 + 1 + 1 + 1 + 32 == 99);
+
+#[inline]
+pub(crate) fn truncate_sha512(digest: [u8; 64]) -> [u8; WOTS_N] {
+    digest[..WOTS_N].try_into().unwrap()
+}
+
+#[inline]
+fn sha512_256t(data: &[u8]) -> [u8; WOTS_N] {
+    truncate_sha512(Sha512::digest(data))
+}
+
+#[inline]
+pub(crate) fn pub_seed_of(cm: &[u8; 64]) -> &[u8; WOTS_N] {
+    cm[..WOTS_N].try_into().unwrap()
+}
+
+fn prf_sk(
+    tree_seed: &[u8; WOTS_N],
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    chain: u8,
+) -> [u8; WOTS_N] {
+    let mut buf = Zeroizing::new([0u8; 99]);
+    let mut off = 0;
+    buf[off..off + WOTS_SK_LABEL.len()].copy_from_slice(WOTS_SK_LABEL);
+    off += WOTS_SK_LABEL.len();
+    buf[off..off + WOTS_N].copy_from_slice(pub_seed);
+    off += WOTS_N;
+    buf[off..off + WOTS_N].copy_from_slice(tree_seed);
+    off += WOTS_N;
+    buf[off] = layer;
+    off += 1;
+    buf[off..off + 4].copy_from_slice(&tree.to_be_bytes());
+    off += 4;
+    buf[off] = leaf;
+    buf[off + 1] = chain;
+    sha512_256t(&*buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_step(
+    start_val: [u8; WOTS_N],
+    start: u8,
+    steps: u8,
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    chain: u8,
+) -> [u8; WOTS_N] {
+    let mut buf = [0u8; 99];
+    let mut off = 0;
+    buf[off..off + WOTS_F_LABEL.len()].copy_from_slice(WOTS_F_LABEL);
+    off += WOTS_F_LABEL.len();
+    buf[off..off + WOTS_N].copy_from_slice(pub_seed);
+    off += WOTS_N;
+    buf[off] = layer;
+    off += 1;
+    buf[off..off + 4].copy_from_slice(&tree.to_be_bytes());
+    off += 4;
+    buf[off] = leaf;
+    buf[off + 1] = chain;
+    let step_idx = off + 2;
+    let val_idx = off + 3;
+
+    let mut y = start_val;
+    for r in 0..steps {
+        buf[step_idx] = start + r;
+        buf[val_idx..val_idx + WOTS_N].copy_from_slice(&y);
+        y = sha512_256t(&buf);
+    }
+    y
+}
+
+fn compress_wots_pk(
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    tips: &[[u8; WOTS_N]; WOTS_LEN],
+) -> [u8; WOTS_N] {
+    let mut h = Sha512::default();
+    h.update(WOTS_PK_LABEL);
+    h.update(pub_seed);
+    h.update(&[layer]);
+    h.update(&tree.to_be_bytes());
+    h.update(&[leaf]);
+    h.update(tips.as_flattened());
+    truncate_sha512(h.finalize())
+}
+
+pub(crate) fn encode_nibbles(msg: &[u8; WOTS_N]) -> [u8; WOTS_LEN] {
+    let mut out = [0u8; WOTS_LEN];
+    let mut csum = 0u16;
+    for (k, &byte) in msg.iter().enumerate() {
+        let hi = byte >> 4;
+        let lo = byte & 0x0f;
+        out[2 * k] = hi;
+        out[2 * k + 1] = lo;
+        csum += u16::from(15 - hi) + u16::from(15 - lo);
+    }
+    out[64] = ((csum >> 8) & 0x0f) as u8;
+    out[65] = ((csum >> 4) & 0x0f) as u8;
+    out[66] = (csum & 0x0f) as u8;
+    out
+}
+
+pub(crate) fn wots_pk(
+    tree_seed: &[u8; WOTS_N],
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+) -> [u8; WOTS_N] {
+    let mut tips = [[0u8; WOTS_N]; WOTS_LEN];
+    for (c, tip) in tips.iter_mut().enumerate() {
+        let sk_c = prf_sk(tree_seed, pub_seed, layer, tree, leaf, c as u8);
+        *tip = chain_step(sk_c, 0, 15, pub_seed, layer, tree, leaf, c as u8);
+    }
+    compress_wots_pk(pub_seed, layer, tree, leaf, &tips)
+}
+
+pub(crate) fn wots_sign(
+    tree_seed: &[u8; WOTS_N],
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    msg: &[u8; WOTS_N],
+) -> [u8; WOTS_SIG_SIZE] {
+    let nibbles = encode_nibbles(msg);
+    let mut sig = [[0u8; WOTS_N]; WOTS_LEN];
+    for (c, (&steps, slot)) in nibbles.iter().zip(&mut sig).enumerate() {
+        let sk_c = prf_sk(tree_seed, pub_seed, layer, tree, leaf, c as u8);
+        *slot = chain_step(sk_c, 0, steps, pub_seed, layer, tree, leaf, c as u8);
+    }
+    let mut out = [0u8; WOTS_SIG_SIZE];
+    out.copy_from_slice(sig.as_flattened());
+    out
+}
+
+fn wots_recover_pk(
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    msg: &[u8; WOTS_N],
+    sig: &[u8; WOTS_SIG_SIZE],
+) -> [u8; WOTS_N] {
+    let nibbles = encode_nibbles(msg);
+    let (sig_chunks, _) = sig.as_chunks::<WOTS_N>();
+    let mut tips = [[0u8; WOTS_N]; WOTS_LEN];
+    for (c, ((&start, sig_c), tip)) in nibbles.iter().zip(sig_chunks).zip(&mut tips).enumerate() {
+        *tip = chain_step(
+            *sig_c,
+            start,
+            15 - start,
+            pub_seed,
+            layer,
+            tree,
+            leaf,
+            c as u8,
+        );
+    }
+    compress_wots_pk(pub_seed, layer, tree, leaf, &tips)
+}
+
+pub(crate) fn verify_standalone(
+    cm: &[u8; 64],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    msg: &[u8; WOTS_N],
+    sig: &[u8; WOTS_SIG_SIZE],
+    expected_pk: &[u8; WOTS_N],
+) -> bool {
+    let recovered = wots_recover_pk(pub_seed_of(cm), layer, tree, leaf, msg, sig);
+    bool::from(recovered.ct_eq(expected_pk))
+}
+
+fn ht_node(
+    pub_seed: &[u8; WOTS_N],
+    layer: u8,
+    tree: u32,
+    height: u8,
+    pos: u8,
+    left: &[u8; WOTS_N],
+    right: &[u8; WOTS_N],
+) -> [u8; WOTS_N] {
+    let mut h = Sha512::default();
+    h.update(HT_NODE_LABEL);
+    h.update(pub_seed);
+    h.update(&[layer]);
+    h.update(&tree.to_be_bytes());
+    h.update(&[height, pos]);
+    h.update(left);
+    h.update(right);
+    truncate_sha512(h.finalize())
+}
+
+/// Complete 64-leaf Merkle subtree storing all 127 nodes for O(1) root and auth-path queries.
+pub(crate) struct Subtree {
+    nodes: [[u8; WOTS_N]; TREE_NODES],
+}
+
+impl Subtree {
+    pub(crate) fn build(
+        tree_seed: &[u8; WOTS_N],
+        pub_seed: &[u8; WOTS_N],
+        layer: u8,
+        tree: u32,
+    ) -> Self {
+        let mut nodes = [[0u8; WOTS_N]; TREE_NODES];
+        if rayon::current_num_threads() > 1 {
+            nodes[..HT_BRANCH]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(leaf, slot)| {
+                    *slot = wots_pk(tree_seed, pub_seed, layer, tree, leaf as u8);
+                });
+        } else {
+            for (leaf, slot) in nodes[..HT_BRANCH].iter_mut().enumerate() {
+                *slot = wots_pk(tree_seed, pub_seed, layer, tree, leaf as u8);
+            }
+        }
+        for height in 1..=HT_H {
+            let prev_off = LEVEL_OFFSET[height - 1];
+            let cur_off = LEVEL_OFFSET[height];
+            let count = HT_BRANCH >> height;
+            for pos in 0..count {
+                let left = nodes[prev_off + 2 * pos];
+                let right = nodes[prev_off + 2 * pos + 1];
+                nodes[cur_off + pos] = ht_node(
+                    pub_seed,
+                    layer,
+                    tree,
+                    height as u8,
+                    pos as u8,
+                    &left,
+                    &right,
+                );
+            }
+        }
+        Self { nodes }
+    }
+
+    pub(crate) fn root(&self) -> [u8; WOTS_N] {
+        self.nodes[LEVEL_OFFSET[HT_H]]
+    }
+
+    pub(crate) fn auth_path(&self, leaf: u8) -> [u8; HT_AUTH_SIZE] {
+        let mut out = [0u8; HT_AUTH_SIZE];
+        let leaf = usize::from(leaf);
+        for r in 0..HT_H {
+            let sib = &self.nodes[LEVEL_OFFSET[r] + ((leaf >> r) ^ 1)];
+            out[r * WOTS_N..(r + 1) * WOTS_N].copy_from_slice(sib);
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_subtree_proof(
+    cm: &[u8; 64],
+    layer: u8,
+    tree: u32,
+    leaf: u8,
+    msg: &[u8; WOTS_N],
+    sig: &[u8; WOTS_SIG_SIZE],
+    auth_path: &[u8; HT_AUTH_SIZE],
+    expected_root: &[u8; WOTS_N],
+) -> bool {
+    let pub_seed = pub_seed_of(cm);
+    let mut acc = wots_recover_pk(pub_seed, layer, tree, leaf, msg, sig);
+    let (siblings, _) = auth_path.as_chunks::<WOTS_N>();
+    for (r, sib) in siblings.iter().enumerate() {
+        let pos = leaf >> (r + 1);
+        acc = if (leaf >> r) & 1 == 0 {
+            ht_node(pub_seed, layer, tree, (r + 1) as u8, pos, &acc, sib)
+        } else {
+            ht_node(pub_seed, layer, tree, (r + 1) as u8, pos, sib, &acc)
+        };
+    }
+    bool::from(acc.ct_eq(expected_root))
+}
+
+fn cert_aad(cm: &[u8; 64], layer: u8, tree: u32) -> [u8; 69] {
+    let mut aad = [0u8; 69];
+    aad[..64].copy_from_slice(cm);
+    aad[64] = layer;
+    aad[65..69].copy_from_slice(&tree.to_be_bytes());
+    aad
+}
+
+pub(crate) fn seal_subtree_cert(
+    dem: &Dem,
+    cm: &[u8; 64],
+    layer: u8,
+    tree: u32,
+    child_root: &[u8; WOTS_N],
+    wots_sig: &[u8; WOTS_SIG_SIZE],
+    auth_path: &[u8; HT_AUTH_SIZE],
+) -> [u8; SUBTREE_CERT_SIZE] {
+    let key = dem.subtree_cert_key(layer, tree);
+    let mut bytes = [0u8; SUBTREE_CERT_SIZE];
+    bytes[..WOTS_N].copy_from_slice(child_root);
+    bytes[WOTS_N..WOTS_N + WOTS_SIG_SIZE].copy_from_slice(wots_sig);
+    bytes[WOTS_N + WOTS_SIG_SIZE..SUBTREE_CERT_PLAIN].copy_from_slice(auth_path);
+    seal_gcm(&key, &cert_aad(cm, layer, tree), &mut bytes);
+    bytes
+}
+
+pub(crate) fn open_and_verify_subtree_cert(
+    dem: &Dem,
+    cm: &[u8; 64],
+    layer: u8,
+    tree: u32,
+    expected_parent_root: &[u8; WOTS_N],
+    bytes: &mut [u8; SUBTREE_CERT_SIZE],
+) -> Result<[u8; WOTS_N], Error> {
+    debug_assert!((1..=3).contains(&layer));
+    let key = dem.subtree_cert_key(layer, tree);
+    let plain = open_gcm(&key, &cert_aad(cm, layer, tree), bytes)?;
+    let root: &[u8; WOTS_N] = plain[..WOTS_N].try_into().unwrap();
+    let sig: &[u8; WOTS_SIG_SIZE] = plain[WOTS_N..WOTS_N + WOTS_SIG_SIZE].try_into().unwrap();
+    let path: &[u8; HT_AUTH_SIZE] = plain[WOTS_N + WOTS_SIG_SIZE..].try_into().unwrap();
+    let p_tree = tree / HT_BRANCH as u32;
+    let p_leaf = (tree % HT_BRANCH as u32) as u8;
+    if !verify_subtree_proof(
+        cm,
+        layer - 1,
+        p_tree,
+        p_leaf,
+        root,
+        sig,
+        path,
+        expected_parent_root,
+    ) {
+        return Err(Error::InvalidMessage);
+    }
+    Ok(*root)
+}
+
+/// Lazy single-pass 4-layer ephemeral hypertree signer for multi-chunk encryption (§5.3).
+pub(crate) struct HypertreeSigner {
+    tree_seed: Zeroizing<[u8; WOTS_N]>,
+    pub_seed: [u8; WOTS_N],
+    active: [Option<(u32, Arc<Subtree>)>; 4],
+}
+
+impl HypertreeSigner {
+    pub(crate) fn generate(cm: &[u8; 64]) -> Result<(Self, [u8; WOTS_N], [u8; WOTS_N]), Error> {
+        let mut tree_seed = Zeroizing::new([0u8; WOTS_N]);
+        getrandom::fill(&mut *tree_seed).map_err(|_| Error::Randomness)?;
+        Ok(Self::from_seed(tree_seed, cm))
+    }
+
+    pub(crate) fn from_seed(
+        tree_seed: Zeroizing<[u8; WOTS_N]>,
+        cm: &[u8; 64],
+    ) -> (Self, [u8; WOTS_N], [u8; WOTS_N]) {
+        let pub_seed = *pub_seed_of(cm);
+        let root_tree = Arc::new(Subtree::build(&tree_seed, &pub_seed, 0, 0));
+        let ht_root = root_tree.root();
+        let trailer_pk = wots_pk(&tree_seed, &pub_seed, TRAILER_LAYER, 0, 0);
+        let signer = Self {
+            tree_seed,
+            pub_seed,
+            active: [Some((0, root_tree)), None, None, None],
+        };
+        (signer, ht_root, trailer_pk)
+    }
+
+    /// Lazily build any boundary subtrees triggered at chunk leaf index `j = i - 1`,
+    /// sealing their certificates in top-down order (`ℓ = 1, 2, 3`), and return the
+    /// active layer-3 subtree for signing chunk `i`.
+    pub(crate) fn prepare_chunk(
+        &mut self,
+        j: u64,
+        dem: &Dem,
+        cm: &[u8; 64],
+    ) -> (Vec<[u8; SUBTREE_CERT_SIZE]>, Arc<Subtree>) {
+        let mut certs = Vec::new();
+        for (layer, stride) in [(1u8, 262_144u64), (2, 4_096), (3, 64)] {
+            if j.is_multiple_of(stride) {
+                let t_l = (j / stride) as u32;
+                let child = Arc::new(Subtree::build(&self.tree_seed, &self.pub_seed, layer, t_l));
+                let child_root = child.root();
+                let p_tree = t_l / HT_BRANCH as u32;
+                let p_leaf = (t_l % HT_BRANCH as u32) as u8;
+                let (parent_tree_idx, parent_tree) =
+                    self.active[usize::from(layer - 1)].as_ref().unwrap();
+                debug_assert_eq!(*parent_tree_idx, p_tree);
+                let sig = wots_sign(
+                    &self.tree_seed,
+                    &self.pub_seed,
+                    layer - 1,
+                    p_tree,
+                    p_leaf,
+                    &child_root,
+                );
+                let path = parent_tree.auth_path(p_leaf);
+                certs.push(seal_subtree_cert(
+                    dem,
+                    cm,
+                    layer,
+                    t_l,
+                    &child_root,
+                    &sig,
+                    &path,
+                ));
+                self.active[usize::from(layer)] = Some((t_l, child));
+            }
+        }
+        let t_3 = (j / 64) as u32;
+        let (cur_t3, sub3) = self.active[3].as_ref().unwrap();
+        debug_assert_eq!(*cur_t3, t_3);
+        (certs, Arc::clone(sub3))
+    }
+
+    pub(crate) fn tree_seed(&self) -> &[u8; WOTS_N] {
+        &self.tree_seed
+    }
+
+    pub(crate) fn sign_trailer(&self, d_end: &[u8; WOTS_N]) -> [u8; WOTS_SIG_SIZE] {
+        wots_sign(&self.tree_seed, &self.pub_seed, TRAILER_LAYER, 0, 0, d_end)
+    }
+}
+
+#[cfg(test)]
+#[path = "hypertree/properties.rs"]
+mod properties;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vectors::HYPERTREE;
+
+    #[test]
+    fn reference_hypertree_vectors() {
+        let tree_seed = HYPERTREE.bytes("tree_seed");
+        let cm = HYPERTREE.bytes("cm");
+        let pub_seed = pub_seed_of(&cm);
+        let dem = Dem::new(&HYPERTREE.bytes("k"));
+
+        let d_zero = HYPERTREE.bytes("digest_zero");
+        let d_ff = HYPERTREE.bytes("digest_ff");
+        let d_seq = HYPERTREE.bytes("digest_seq");
+        assert_eq!(encode_nibbles(&d_zero), HYPERTREE.bytes("nibbles_zero"));
+        assert_eq!(encode_nibbles(&d_ff), HYPERTREE.bytes("nibbles_ff"));
+        assert_eq!(encode_nibbles(&d_seq), HYPERTREE.bytes("nibbles_seq"));
+
+        let sk0 = prf_sk(&tree_seed, pub_seed, 0, 0, 0, 0);
+        assert_eq!(sk0, HYPERTREE.bytes("prf_sk_0_0_0_0"));
+        assert_eq!(
+            chain_step(sk0, 0, 1, pub_seed, 0, 0, 0, 0),
+            HYPERTREE.bytes("f_0_0_0_0_0")
+        );
+        assert_eq!(
+            wots_pk(&tree_seed, pub_seed, 0, 0, 0),
+            HYPERTREE.bytes("wots_pk_0_0_0")
+        );
+
+        let (mut signer, ht_root, trailer_pk) =
+            HypertreeSigner::from_seed(Zeroizing::new(tree_seed), &cm);
+        assert_eq!(ht_root, HYPERTREE.bytes("ht_root"));
+        assert_eq!(trailer_pk, HYPERTREE.bytes("trailer_pk"));
+
+        let trailer_sig = signer.sign_trailer(&d_seq);
+        assert_eq!(trailer_sig, HYPERTREE.bytes("trailer_sig"));
+        assert!(verify_standalone(
+            &cm,
+            TRAILER_LAYER,
+            0,
+            0,
+            &d_seq,
+            &trailer_sig,
+            &trailer_pk
+        ));
+
+        let (certs_0, sub_3_0) = signer.prepare_chunk(0, &dem, &cm);
+        assert_eq!(certs_0.len(), 3);
+        assert_eq!(certs_0[0], HYPERTREE.bytes("cert_1_0"));
+        assert_eq!(certs_0[1], HYPERTREE.bytes("cert_2_0"));
+        assert_eq!(certs_0[2], HYPERTREE.bytes("cert_3_0"));
+
+        let mut c1 = certs_0[0];
+        let r1 = open_and_verify_subtree_cert(&dem, &cm, 1, 0, &ht_root, &mut c1).unwrap();
+        assert_eq!(r1, HYPERTREE.bytes("root_1_0"));
+        let mut c2 = certs_0[1];
+        let r2 = open_and_verify_subtree_cert(&dem, &cm, 2, 0, &r1, &mut c2).unwrap();
+        assert_eq!(r2, HYPERTREE.bytes("root_2_0"));
+        let mut c3 = certs_0[2];
+        let r3 = open_and_verify_subtree_cert(&dem, &cm, 3, 0, &r2, &mut c3).unwrap();
+        assert_eq!(r3, HYPERTREE.bytes("root_3_0"));
+        assert_eq!(sub_3_0.root(), r3);
+
+        let sig_zero = wots_sign(&tree_seed, pub_seed, 3, 0, 0, &d_zero);
+        let path_3_0_0 = sub_3_0.auth_path(0);
+        assert_eq!(sig_zero, HYPERTREE.bytes("wots_sig_zero"));
+        assert_eq!(path_3_0_0, HYPERTREE.bytes("auth_path_3_0_0"));
+        assert!(verify_subtree_proof(
+            &cm,
+            3,
+            0,
+            0,
+            &d_zero,
+            &sig_zero,
+            &path_3_0_0,
+            &r3
+        ));
+
+        let sig_ff = wots_sign(&tree_seed, pub_seed, 3, 0, 63, &d_ff);
+        let path_3_0_63 = sub_3_0.auth_path(63);
+        assert_eq!(sig_ff, HYPERTREE.bytes("wots_sig_ff"));
+        assert_eq!(path_3_0_63, HYPERTREE.bytes("auth_path_3_0_63"));
+        assert!(verify_subtree_proof(
+            &cm,
+            3,
+            0,
+            63,
+            &d_ff,
+            &sig_ff,
+            &path_3_0_63,
+            &r3
+        ));
+
+        // Roll over to j = 64 -> triggers only layer 3 certificate (3, 1).
+        let (certs_64, sub_3_1) = signer.prepare_chunk(64, &dem, &cm);
+        assert_eq!(certs_64.len(), 1);
+        assert_eq!(certs_64[0], HYPERTREE.bytes("cert_3_1"));
+        let mut c3_1 = certs_64[0];
+        let r3_1 = open_and_verify_subtree_cert(&dem, &cm, 3, 1, &r2, &mut c3_1).unwrap();
+        assert_eq!(r3_1, HYPERTREE.bytes("root_3_1"));
+        assert_eq!(sub_3_1.root(), r3_1);
+
+        let sig_seq = wots_sign(&tree_seed, pub_seed, 3, 1, 0, &d_seq);
+        let path_3_1_0 = sub_3_1.auth_path(0);
+        assert_eq!(sig_seq, HYPERTREE.bytes("wots_sig_seq"));
+        assert_eq!(path_3_1_0, HYPERTREE.bytes("auth_path_3_1_0"));
+        assert!(verify_subtree_proof(
+            &cm,
+            3,
+            1,
+            0,
+            &d_seq,
+            &sig_seq,
+            &path_3_1_0,
+            &r3_1
+        ));
+    }
+}

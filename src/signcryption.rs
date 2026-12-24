@@ -5,74 +5,55 @@ use std::{
 };
 
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, Padding, PublicKey, SecretKey,
+    CHUNK_SIZE, Error, Identity, MAX_MESSAGE_LEN, Padding, Recipient, SecretKey,
     chunks::{self, ChunkBuf, SeekableState},
     header,
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
 };
 
-/// The public keys that matched the sender and recipient of a message.
+/// The authenticated sender identity and matched recipient target of a message (§6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identities {
-    /// The first matching public key in your list of trusted senders.
-    pub sender: PublicKey,
-    /// The public key corresponding to the secret key that opened the message.
+    /// The authenticated 64-byte sender identity `vk_S`.
+    pub sender: Identity,
+    /// The matched recipient target `(vk_R, ek_R)` corresponding to the local
+    /// secret key that opened the message.
     ///
     /// Matches are selected in recipient-entry order within the message first,
-    /// and then in `identities` slice order if duplicate keys were supplied.
-    pub recipient: PublicKey,
+    /// and then in local receiver-key order.
+    pub recipient: Recipient,
 }
 
-/// Sign a file and encrypt it once for all recipients.
+/// Sign a file and encrypt it once for all recipient targets (§6.1).
 ///
-/// Supply each real recipient's public key once. Include the sender's public
-/// key if the sender also needs to decrypt the file.
+/// Supply each recipient target `(vk_R, ek_R)` from a validated
+/// [`crate::PublicKeySet`] (for example via
+/// [`crate::PublicKeySet::active_recipients`]). The same identity `vk_R` may
+/// appear in multiple targets with distinct encapsulation keys (for example
+/// during key rotation); duplicate encapsulation keys are rejected. Include
+/// your own active targets (via [`SecretKey::active_recipients`]) if you also
+/// need to decrypt the file later.
 ///
-/// `padding` configures [`Padding::recipients`] (dummy recipients appended to
-/// the header) and [`Padding::message`] (trailing padding bytes appended after
-/// the encrypted body). [`Padding::default`] and [`Padding::padme`] use
+/// `padding` configures [`Padding::recipients`] (dummy entries appended to the
+/// header) and [`Padding::message`] (trailing padding bytes appended after the
+/// encrypted body). [`Padding::default`] and [`Padding::padme`] use
 /// [`crate::PaddingPolicy::Padme`] for both; [`Padding::none`] omits all
-/// padding. Note that Padmé adds zero dummy recipients for 1–7 real
-/// recipients.
+/// padding.
 ///
 /// This function reads `body` once, writes the ciphertext once without
 /// seeking, and flushes `output` on success, so both input and output can be
 /// pipes. Discard any partial output on error.
 ///
-/// # Examples
-///
-/// Alice sends a file to Bob with three dummy recipients and Padmé message
-/// padding. Bob can tell there are at most four real recipients.
-///
-/// ```
-/// use actual_trash::{Padding, PaddingPolicy, SecretKey, encrypt};
-///
-/// let alice = SecretKey::generate()?;
-/// let bob = SecretKey::generate()?;
-/// let mut message = Vec::new();
-/// encrypt(
-///     &alice,
-///     &[bob.public_key()],
-///     Padding {
-///         recipients: PaddingPolicy::Extra(3),
-///         message: PaddingPolicy::Padme,
-///     },
-///     b"Hello, Bob.".as_slice(),
-///     &mut message,
-/// )?;
-/// # Ok::<(), actual_trash::Error>(())
-/// ```
-///
 /// # Errors
-/// Returns [`Error::InvalidRecipients`] if the list is empty, a key appears
-/// twice, or real plus dummy recipients exceed [`crate::MAX_RECIPIENTS`].
+/// Returns [`Error::InvalidRecipients`] if the list is empty, an encapsulation
+/// key appears twice, or real plus dummy entries exceed [`crate::MAX_RECIPIENTS`].
 ///
 /// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`],
 /// or the unpadded message plus trailing padding exceeds [`crate::MAX_MESSAGE_LEN`].
 /// Other failures return [`Error::Io`], [`Error::Randomness`], or [`Error::Cryptography`].
 pub fn encrypt(
     sender: &SecretKey,
-    recipients: &[PublicKey],
+    recipients: &[Recipient],
     padding: Padding,
     body: impl Read,
     output: impl Write,
@@ -145,14 +126,14 @@ impl DecryptOptions {
 /// The result of checking a whole message with [`authenticate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authentication {
-    /// The matching sender and recipient public keys.
+    /// The authenticated sender identity and matched recipient target.
     pub identities: Identities,
     /// Size of the original file in bytes, excluding all padding.
     pub payload_len: u64,
 }
 
-/// Wraps an unframed or bounded stream, enforcing a uniform `max_frame + 1`
-/// ceiling across both normal reads and rejection draining (§6.2).
+/// Wraps an input stream, enforcing the `max_frame` ceiling and prepending
+/// retained recipient-search lookahead bytes (§6.2).
 pub(crate) struct FrameReader<R> {
     inner: R,
     retained: Vec<u8>,
@@ -174,18 +155,6 @@ impl<R: Read> FrameReader<R> {
             eof: false,
             exceeded: false,
         }
-    }
-
-    pub(crate) fn drain_on_reject(&mut self) -> Result<(), Error> {
-        self.retained.clear();
-        self.retained_pos = 0;
-        let mut buf = [0u8; 8192];
-        while !self.eof && !self.exceeded {
-            if self.read(&mut buf)? == 0 {
-                break;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn has_trailing_byte(&mut self) -> Result<bool, Error> {
@@ -245,8 +214,6 @@ impl<R: Read> Read for FrameReader<R> {
                     self.bytes_read += n as u64;
                     if self.bytes_read > self.max_frame {
                         self.exceeded = true;
-                        // Return the bytes up to max_frame only if any fell within it;
-                        // the next read or trailing check will observe exceeded.
                         let valid = n.saturating_sub((self.bytes_read - self.max_frame) as usize);
                         return Ok(valid);
                     }
@@ -259,25 +226,9 @@ impl<R: Read> Read for FrameReader<R> {
     }
 }
 
-struct CountingWriter<'a>(&'a mut dyn Write, bool);
-
-impl Write for CountingWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.0.write(buf)?;
-        if n > 0 {
-            self.1 = true;
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-fn verify_message(
+fn verify_message<S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     options: DecryptOptions,
     input: impl Read,
     output: Option<&mut dyn Write>,
@@ -286,72 +237,30 @@ fn verify_message(
         return Err(Error::InvalidMessage);
     }
     let mut reader = FrameReader::new(input, MAX_MESSAGE_LEN);
-    let mut opened = match header::read(&mut reader, identities, senders, options.max_recipients) {
-        Ok(opened) => opened,
-        Err(Error::InvalidMessage) => {
-            reader.drain_on_reject()?;
-            return Err(Error::InvalidMessage);
-        }
-        Err(err) => return Err(err),
-    };
+    let mut opened = header::read(&mut reader, identities, senders, options.max_recipients)?;
     let retained = std::mem::take(&mut opened.retained);
     let mut stream = reader.with_retained(retained);
-    let mut counted = output.map(|out| CountingWriter(out, false));
-    let result = chunks::verify_body(
-        &opened,
-        &mut stream,
-        counted.as_mut().map(|w| w as &mut dyn Write),
-    );
-    if matches!(result, Err(Error::InvalidMessage)) && !counted.is_some_and(|w| w.1) {
-        stream.drain_on_reject()?;
-    }
-    let payload_len = result?;
+    let payload_len = chunks::verify_body(&opened, &mut stream, output)?;
     Ok(Authentication {
         identities: opened.identities,
         payload_len,
     })
 }
 
-/// Verify an entire encrypted message without decrypting the file contents.
+/// Verify an entire encrypted message without decrypting the file contents (§6.2.1).
 ///
-/// Supply your secret keys in `identities` and the public keys of senders
-/// you trust in `senders` (duplicate keys are allowed; the first match wins).
-/// On success you get the matching public keys and the original file size.
-///
-/// The input must end immediately after the message. Empty key lists fail
-/// immediately without reading input. On any other authentication failure,
-/// the function drains the remaining input (up to [`crate::MAX_MESSAGE_LEN`] + 1
-/// bytes) before returning [`Error::InvalidMessage`].
-///
-/// # Examples
-///
-/// ```
-/// use actual_trash::{Padding, SecretKey, authenticate, encrypt};
-///
-/// let alice = SecretKey::generate()?;
-/// let bob = SecretKey::generate()?;
-/// let mut message = Vec::new();
-/// encrypt(
-///     &alice,
-///     &[bob.public_key()],
-///     Padding::default(),
-///     b"Hello, Bob.".as_slice(),
-///     &mut message,
-/// )?;
-///
-/// let auth = authenticate(&[bob], &[alice.public_key()], message.as_slice())?;
-/// assert_eq!(auth.identities.sender, alice.public_key());
-/// assert_eq!(auth.payload_len, 11);
-/// # Ok::<(), actual_trash::Error>(())
-/// ```
+/// Supply your secret keys in `identities` and the acceptable sender identities
+/// (either [`Identity`] or [`crate::PublicKeySet`]) in `senders`. Validity
+/// windows on ML-KEM keys are ignored when decrypting or verifying historical
+/// messages. On success returns the matched identities and original file size.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, or failed authentication, and
 /// [`Error::Io`] if reading fails.
-pub fn authenticate(
+pub fn authenticate<S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     input: impl Read,
 ) -> Result<Authentication, Error> {
     authenticate_with_options(identities, senders, DecryptOptions::default(), input)
@@ -360,49 +269,40 @@ pub fn authenticate(
 /// Verify an entire encrypted message without decrypting the file contents,
 /// applying the caller-configured [`DecryptOptions`].
 ///
-/// Behaves identically to [`authenticate`], except that recipient discovery and
-/// the signed padded recipient count are capped at
-/// [`DecryptOptions::max_recipients`].
-///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, messages exceeding
 /// [`DecryptOptions::max_recipients`], or failed authentication, and
 /// [`Error::Io`] if reading fails.
-pub fn authenticate_with_options(
+pub fn authenticate_with_options<S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     options: DecryptOptions,
     input: impl Read,
 ) -> Result<Authentication, Error> {
     verify_message(identities, senders, options, input, None)
 }
 
-/// Verify and decrypt one complete message in a single pass.
+/// Verify and decrypt one complete message in a single pass (§6.2).
 ///
-/// Supply your secret keys in `identities` and the public keys of senders
-/// you trust in `senders` (duplicate keys are allowed; the first match wins).
-/// On success this flushes `output` and returns the matching public keys.
+/// Supply your secret keys in `identities` and acceptable sender identities
+/// (either [`Identity`] or [`crate::PublicKeySet`]) in `senders`. On success
+/// this flushes `output` and returns the authenticated sender identity and
+/// matched recipient target.
 ///
 /// Each 16 MiB chunk is verified before the function writes it to `output`.
-/// Verification can still fail after the last byte of the original file
-/// has been written, for example if the padding or trailer is corrupt or
-/// extra bytes follow the message. If readers must see only complete files,
-/// write to a temporary file and rename it on success.
-///
-/// The input must end immediately after the message. Empty key lists fail
-/// immediately without reading input. If verification fails before any
-/// plaintext is released, the function reads and discards the remaining input
-/// (up to [`crate::MAX_MESSAGE_LEN`] + 1 bytes) before returning
-/// [`Error::InvalidMessage`].
+/// Verification can still fail after the last byte of the original file has
+/// been written, for example if the padding or trailer is corrupt or extra
+/// bytes follow the message. If readers must see only complete files, write to
+/// a temporary file and rename it on success.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, or failed authentication. Other read,
 /// write, and flush failures return [`Error::Io`].
-pub fn decrypt(
+pub fn decrypt<S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     input: impl Read,
     output: impl Write,
 ) -> Result<Identities, Error> {
@@ -418,18 +318,14 @@ pub fn decrypt(
 /// Verify and decrypt one complete message in a single pass, applying the
 /// caller-configured [`DecryptOptions`].
 ///
-/// Behaves identically to [`decrypt`], except that recipient discovery and the
-/// signed padded recipient count are capped at
-/// [`DecryptOptions::max_recipients`].
-///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, messages exceeding
 /// [`DecryptOptions::max_recipients`], or failed authentication. Other read,
 /// write, and flush failures return [`Error::Io`].
-pub fn decrypt_with_options(
+pub fn decrypt_with_options<S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     options: DecryptOptions,
     input: impl Read,
     mut output: impl Write,
@@ -439,18 +335,16 @@ pub fn decrypt_with_options(
     Ok(message.identities)
 }
 
-/// A reader that lets you seek through the original file inside an encrypted message.
+/// A reader that lets you seek through the original file inside an encrypted message (§6.2.2).
 ///
 /// Use [`decrypt_reader`] to open the message. You can seek to any byte
 /// offset from zero through [`Self::payload_len`], inclusive. Seeking
 /// outside that range returns [`io::ErrorKind::InvalidInput`].
 ///
-/// The reader caches one decrypted chunk of up to 16 MiB. Each time it
-/// loads a chunk, it verifies the whole chunk against its signed hash in the
-/// manifest (for the first chunk) or its own signed chunk header (for
-/// subsequent chunks) before decrypting it. [`BufRead::fill_buf`] borrows the
-/// bytes from the current position to the end of the cached chunk, reporting
-/// chunk authentication failures as [`io::ErrorKind::InvalidData`].
+/// The reader caches one decrypted chunk of up to 16 MiB and verified hypertree
+/// subtree roots. Each time it loads a chunk, it verifies its subtree
+/// certificates (when multi-chunk) and WOTS+ proof or `H_0` before decrypting
+/// it, reporting authentication failures as [`io::ErrorKind::InvalidData`].
 pub struct DecryptReader<R> {
     input: R,
     state: SeekableState,
@@ -459,52 +353,24 @@ pub struct DecryptReader<R> {
     buffer: ChunkBuf,
 }
 
-/// Open an encrypted message so you can read part of the original file in `O(1)` seeks.
+/// Open an encrypted message so you can read part of the original file in `O(1)` seeks (§6.2.2).
 ///
-/// Use the same keys as for [`decrypt`] (duplicate keys are allowed; empty key
-/// lists fail immediately without reading or seeking). The message must occupy
-/// the rest of `input` from its current position. This function checks the
-/// sender's header signature, trailer signature (for multi-chunk messages), and
-/// encrypted message size, then returns the matching public keys and a
-/// reader at the start of the original file.
+/// Use the same keys as for [`decrypt`]. The message must occupy the rest of
+/// `input` from its current position. This function checks the sender's header
+/// signature, trailer WOTS+ signature (for multi-chunk messages), and encrypted
+/// message size, then returns the matched identities and a reader at the start
+/// of the original file.
 ///
-/// The reader verifies only the chunks you read. It skips padding even
-/// if you read to the end. Use [`authenticate`] or [`decrypt`] to verify
-/// the entire message.
-///
-/// # Examples
-///
-/// Read three bytes starting at offset seven in the original file.
-///
-/// ```
-/// use actual_trash::{Padding, SecretKey, decrypt_reader, encrypt};
-/// use std::io::{Cursor, Read, Seek, SeekFrom};
-///
-/// let alice = SecretKey::generate()?;
-/// let bob = SecretKey::generate()?;
-/// let mut message = Vec::new();
-/// encrypt(
-///     &alice,
-///     &[bob.public_key()],
-///     Padding::default(),
-///     b"Hello, Bob.".as_slice(),
-///     &mut message,
-/// )?;
-///
-/// let (_, mut file) = decrypt_reader(&[bob], &[alice.public_key()], Cursor::new(message))?;
-/// file.seek(SeekFrom::Start(7))?;
-/// let mut name = [0; 3];
-/// file.read_exact(&mut name)?;
-/// assert_eq!(&name, b"Bob");
-/// # Ok::<(), actual_trash::Error>(())
-/// ```
+/// The reader verifies only the subtree certificates and chunks you read. It
+/// skips padding even if you read to the end. Use [`authenticate`] or
+/// [`decrypt`] to verify the entire message.
 ///
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
 /// Subsequent reads report authentication failures as [`io::ErrorKind::InvalidData`].
-pub fn decrypt_reader<R: Read + Seek>(
+pub fn decrypt_reader<R: Read + Seek, S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
     decrypt_reader_with_options(identities, senders, DecryptOptions::default(), input)
@@ -513,18 +379,14 @@ pub fn decrypt_reader<R: Read + Seek>(
 /// Open an encrypted message for `O(1)` seekable range reads, applying the
 /// caller-configured [`DecryptOptions`].
 ///
-/// Behaves identically to [`decrypt_reader`], except that recipient discovery
-/// and the signed padded recipient count are capped at
-/// [`DecryptOptions::max_recipients`].
-///
 /// # Errors
 /// Opening failures (including messages exceeding
 /// [`DecryptOptions::max_recipients`]) return [`Error::InvalidMessage`] or
 /// [`Error::Io`]. Subsequent reads report authentication failures as
 /// [`io::ErrorKind::InvalidData`].
-pub fn decrypt_reader_with_options<R: Read + Seek>(
+pub fn decrypt_reader_with_options<R: Read + Seek, S: AsRef<Identity>>(
     identities: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     options: DecryptOptions,
     mut input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
@@ -576,11 +438,6 @@ impl<R> DecryptReader<R> {
     }
 
     /// Return the underlying encrypted input without changing its position.
-    ///
-    /// [`decrypt_reader`] initially leaves it at the end of the message.
-    /// After loading a chunk it points just past that encrypted chunk.
-    /// Seeking within the original file or reading cached bytes leaves
-    /// the underlying position unchanged.
     pub fn into_inner(self) -> R {
         self.input
     }
@@ -605,7 +462,6 @@ impl<R: Read + Seek> BufRead for DecryptReader<R> {
         let index = self.position / CHUNK_SIZE as u64;
         let len = self.state.chunk_len(index).unwrap();
         if self.cached != Some(index) {
-            // A failed read may have overwritten the previously cached chunk.
             self.cached = None;
             self.state
                 .read_chunk(&mut self.input, index, &mut self.buffer)
@@ -651,26 +507,24 @@ mod tests {
 
     #[test]
     fn reloaded_chunks_are_reverified() {
-        let keys = [SecretKey::generate().unwrap()];
-        let recipients = [keys[0].public_key()];
+        let mut key = SecretKey::from_slh_seed(&[9; 96]);
+        let recipient = key.add_kem_seed(&[9; 64], 0, 100).unwrap().recipient();
+        let senders = [key.identity()];
         let mut frame = Vec::new();
         encrypt(
-            &keys[0],
-            &recipients,
+            &key,
+            &[recipient],
             Padding::none(),
             io::repeat(7).take(CHUNK_SIZE as u64 + 1),
             &mut frame,
         )
         .unwrap();
-        let (_, mut reader) = decrypt_reader(&keys, &recipients, Cursor::new(frame)).unwrap();
+        let (_, mut reader) = decrypt_reader(&[key], &senders, Cursor::new(frame)).unwrap();
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
-        // Flip the single ciphertext byte of chunk 1 (just before the 4659-byte trailer).
         let ct1_pos = reader.input.get_ref().len() - crate::layout::TRAILER_SIZE - 1;
         reader.input.get_mut()[ct1_pos] ^= 1;
-        // Cached chunk 1 still returns ok.
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
-        // Switching to chunk 0 evicts cache; reloading chunk 1 must fail.
         reader.rewind().unwrap();
         assert_eq!(reader.fill_buf().unwrap().len(), CHUNK_SIZE);
         reader.seek(SeekFrom::End(-1)).unwrap();

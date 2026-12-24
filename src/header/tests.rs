@@ -5,7 +5,11 @@ mod properties;
 use super::*;
 use crate::{
     chunks,
-    layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, chunk_count},
+    hypertree::{WOTS_N, open_and_verify_subtree_cert, seal_subtree_cert},
+    layout::{
+        CHUNK_HEADER_SIZE, SUBTREE_CERT_SIZE, TRAILER_SIZE, chunk_count, chunk_hdr_offset,
+        chunk_record_offset,
+    },
     vectors::{ENCRYPTION, REJECT, Vector},
 };
 
@@ -18,8 +22,9 @@ fn reference_header(v: &Vector) -> Vec<u8> {
 }
 
 fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    assert_eq!(sender.identity().as_bytes(), &v.bytes::<64>("vk_s"));
+    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
     assert_eq!(keys.cm, v.bytes("cm"));
     assert_eq!(*keys.stream, v.bytes("k"));
     assert_eq!(*keys.manifest, v.bytes("a"));
@@ -41,28 +46,57 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     let h_0 = chunks::first_chunk_hash(&ct_0);
     assert_eq!(h_0, v.bytes("h_0"));
 
+    let (ht_root, trailer_pk) = if multi {
+        (
+            v.bytes::<WOTS_N>("ht_root"),
+            v.bytes::<WOTS_N>("trailer_pk"),
+        )
+    } else {
+        ([0u8; WOTS_N], [0u8; WOTS_N])
+    };
+
     let padding = v.u64("padding_length");
     let metadata_0 = build_metadata_0(
-        sender.as_ref().hash(),
+        sender.identity(),
         v.padded_recipient_count(),
         ct_0.len() as u32,
         !multi,
         if multi { 0 } else { padding },
+        &region_digest,
         &h_0,
+        &ht_root,
+        &trailer_pk,
     );
     assert_eq!(metadata_0, v.bytes("metadata_0"));
     assert_eq!(
-        header_digest(&keys.cm, &region_digest, &metadata_0),
-        v.bytes("d_0")
-    );
-    assert_eq!(
-        seal_manifest(&keys, &metadata_0, &v.bytes("signature_0")),
-        v.bytes_at("header", 64)
+        *seal_manifest(&keys, &metadata_0, &v.bytes("signature_0")),
+        v.bytes_at::<MANIFEST_SIZE>("header", 64)
     );
 
     let mut body = ct_0;
     if multi {
+        let mut cur_roots = [[0u8; WOTS_N]; 4];
+        cur_roots[0] = ht_root;
         for i in 1..chunk_n {
+            let j = i - 1;
+            for (layer, stride) in [(1u8, 262_144u64), (2, 4_096), (3, 64)] {
+                if j.is_multiple_of(stride) {
+                    let t_l = (j / stride) as u32;
+                    let mut cert = v.bytes::<SUBTREE_CERT_SIZE>(&format!("cert_{layer}_{t_l}"));
+                    body.extend_from_slice(&cert);
+                    let root_l = open_and_verify_subtree_cert(
+                        &dem,
+                        &keys.cm,
+                        layer,
+                        t_l,
+                        &cur_roots[usize::from(layer - 1)],
+                        &mut cert,
+                    )
+                    .unwrap();
+                    assert_eq!(root_l, v.bytes::<WOTS_N>(&format!("root_{layer}_{t_l}")));
+                    cur_roots[usize::from(layer)] = root_l;
+                }
+            }
             let start = (i as usize) * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(file.len());
             let mut ct_i = file[start..end].to_vec();
@@ -74,10 +108,20 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
                 if is_final { padding } else { 0 },
             );
             assert_eq!(meta_i, v.bytes(&format!("chunk_meta_{i}")));
-            let d_i = chunks::chunk_digest(&keys.cm, i, &meta_i, &ct_i);
+            let salt_i = v.bytes(&format!("chunk_salt_{i}"));
+            let d_i = chunks::chunk_digest(&keys.cm, i, &salt_i, &meta_i, &ct_i);
             assert_eq!(d_i, v.bytes(&format!("chunk_d_{i}")));
-            let sig_i = v.bytes(&format!("chunk_sig_{i}"));
-            let hdr_i = chunks::seal_chunk_header(&dem, &keys.cm, i, &meta_i, &sig_i);
+            let wots_sig_i = v.bytes(&format!("chunk_wots_sig_{i}"));
+            let auth_path_i = v.bytes(&format!("chunk_auth_path_{i}"));
+            let hdr_i = chunks::seal_chunk_header(
+                &dem,
+                &keys.cm,
+                i,
+                &meta_i,
+                &salt_i,
+                &wots_sig_i,
+                &auth_path_i,
+            );
             assert_eq!(hdr_i, v.bytes(&format!("chunk_hdr_{i}")));
             body.extend_from_slice(&hdr_i);
             body.extend_from_slice(&ct_i);
@@ -98,7 +142,7 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
         let total = v.message_len();
         let d_end = chunks::trailer_digest(&keys.cm, total, length);
         assert_eq!(d_end, v.bytes("trailer_d"));
-        let sig_end = v.bytes("trailer_sig");
+        let sig_end = v.bytes("trailer_wots_sig");
         let trailer = chunks::seal_trailer(&dem, &keys.cm, total, length, &sig_end);
         assert_eq!(trailer, v.bytes("trailer"));
         frame.extend_from_slice(&trailer);
@@ -112,15 +156,16 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn reference_messages() {
     for v in ENCRYPTION {
-        let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
+        let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
         let (file, frame) = reconstruct_reference_frame(&v);
-        let senders = [sender.public_key()];
+        let senders = [sender.identity()];
         for i in v.recipient_indices() {
-            let receiver = SecretKey::from_seed(&v.bytes(&format!("recipient_{i}"))).unwrap();
+            let receiver = v.recipient_secret(i);
+            let expected_recipient = receiver.receiver_entries().unwrap()[0].1.clone();
             let receivers = std::slice::from_ref(&receiver);
             let verified = crate::authenticate(receivers, &senders, frame.as_slice()).unwrap();
             assert_eq!(verified.identities.sender, senders[0]);
-            assert_eq!(verified.identities.recipient, receiver.public_key());
+            assert_eq!(verified.identities.recipient, expected_recipient);
             assert_eq!(verified.payload_len, file.len() as u64);
 
             let mut output = Vec::new();
@@ -138,18 +183,33 @@ fn reference_messages() {
             assert_eq!(output, file);
         }
     }
+
+    // ENCRYPTION[8] has [B, -, A2, A]: A holding both KEM seeds must match A2 (slot 2) first.
+    let v8 = &ENCRYPTION[8];
+    let sender = SecretKey::from_slh_seed(&v8.bytes("sender_slh_seed"));
+    let (_, frame8) = reconstruct_reference_frame(v8);
+    let mut a_both = SecretKey::from_slh_seed(&[1; 96]);
+    // Insert A (slot 3) before A2 (slot 2) to prove wire order wins over local key order.
+    let _k_a = a_both
+        .add_kem_seed(&v8.bytes("recipient_kem_seed_3"), 0, 1)
+        .unwrap();
+    let k_a2 = a_both
+        .add_kem_seed(&v8.bytes("recipient_kem_seed_2"), 0, 1)
+        .unwrap();
+    let auth = crate::authenticate(&[a_both], &[sender.identity()], frame8.as_slice()).unwrap();
+    assert_eq!(auth.identities.recipient, k_a2.recipient());
 }
 
 #[test]
-fn reject_context_exchange_vectors() {
-    // Message 0: manifest signed with detached or chunk context.
+fn reject_context_exchange_and_wots_address_vectors() {
     let v0 = &ENCRYPTION[0];
-    let sender = SecretKey::from_seed(&v0.bytes("sender")).unwrap();
-    let receiver = SecretKey::from_seed(&v0.bytes("recipient_0")).unwrap();
-    let senders = [sender.public_key()];
+    let sender = SecretKey::from_slh_seed(&v0.bytes("sender_slh_seed"));
+    let receiver = v0.recipient_secret(0);
+    let senders = [sender.identity()];
     let receivers = [receiver];
     let (_, frame0) = reconstruct_reference_frame(v0);
-    for field in ["manifest", "manifest_chunk"] {
+
+    for field in ["manifest_detached_ctx", "manifest_pubkey_ctx"] {
         let mut bad = frame0.clone();
         bad[64..PREFIX].copy_from_slice(&REJECT.bytes::<MANIFEST_SIZE>(field));
         assert!(matches!(
@@ -164,18 +224,41 @@ fn reject_context_exchange_vectors() {
         assert!(out.is_empty());
     }
 
-    // Message 16777217: chunk_hdr signed with header context, trailer signed with chunk context.
+    // Identity misbinding: valid frame addressed to (vk_B, ek_A) must fail for (vk_A, dk_A).
+    let misbound = REJECT.bytes_vec("misbound_frame");
+    assert!(matches!(
+        crate::authenticate(&receivers, &senders, misbound.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+
+    // Message 16777217: cert(3,0), chunk_hdr_1, and trailer with wrong WOTS+ addresses.
     let v1 = &ENCRYPTION[6];
     let (file1, frame1) = reconstruct_reference_frame(v1);
-    let chunk1_off = v1.u64("chunk_offset_1") as usize;
+    let body_off = v1.u64("body_offset");
+    let cert3_off = (chunk_record_offset(body_off, 1) + 2 * SUBTREE_CERT_SIZE as u64) as usize;
+    let mut bad_cert = frame1.clone();
+    bad_cert[cert3_off..cert3_off + SUBTREE_CERT_SIZE]
+        .copy_from_slice(&REJECT.bytes::<SUBTREE_CERT_SIZE>("cert_wrong_addr"));
+    assert!(matches!(
+        crate::authenticate(&receivers, &senders, bad_cert.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    let mut out = Vec::new();
+    assert!(matches!(
+        crate::decrypt(&receivers, &senders, bad_cert.as_slice(), &mut out),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(out == file1[..CHUNK_SIZE] || out.is_empty());
+
+    let chunk1_hdr_off = chunk_hdr_offset(body_off, 1) as usize;
     let mut bad_chunk = frame1.clone();
-    bad_chunk[chunk1_off..chunk1_off + CHUNK_HEADER_SIZE]
-        .copy_from_slice(&REJECT.bytes::<CHUNK_HEADER_SIZE>("chunk_hdr"));
+    bad_chunk[chunk1_hdr_off..chunk1_hdr_off + CHUNK_HEADER_SIZE]
+        .copy_from_slice(&REJECT.bytes::<CHUNK_HEADER_SIZE>("chunk_hdr_wrong_addr"));
     assert!(matches!(
         crate::authenticate(&receivers, &senders, bad_chunk.as_slice()),
         Err(Error::InvalidMessage)
     ));
-    let mut out = Vec::new();
+    out.clear();
     assert!(matches!(
         crate::decrypt(&receivers, &senders, bad_chunk.as_slice(), &mut out),
         Err(Error::InvalidMessage)
@@ -184,7 +267,7 @@ fn reject_context_exchange_vectors() {
 
     let mut bad_trailer = frame1;
     let trailer_off = bad_trailer.len() - TRAILER_SIZE;
-    bad_trailer[trailer_off..].copy_from_slice(&REJECT.bytes::<TRAILER_SIZE>("trailer"));
+    bad_trailer[trailer_off..].copy_from_slice(&REJECT.bytes::<TRAILER_SIZE>("trailer_wrong_addr"));
     assert!(matches!(
         crate::authenticate(&receivers, &senders, bad_trailer.as_slice()),
         Err(Error::InvalidMessage)
@@ -203,12 +286,13 @@ fn reject_context_exchange_vectors() {
 
 #[test]
 fn random_assignment_and_streaming_round_trip() {
-    let sender = SecretKey::generate().unwrap();
-    let receivers = [
-        SecretKey::generate().unwrap(),
-        SecretKey::generate().unwrap(),
-    ];
-    let recipients = receivers.each_ref().map(SecretKey::public_key);
+    let sender = SecretKey::from_slh_seed(&[21; 96]);
+    let mut r0 = SecretKey::from_slh_seed(&[22; 96]);
+    let mut r1 = SecretKey::from_slh_seed(&[23; 96]);
+    let rec0 = r0.add_kem_seed(&[22; 64], 0, 100).unwrap().recipient();
+    let rec1 = r1.add_kem_seed(&[23; 64], 0, 100).unwrap().recipient();
+    let receivers = [r0, r1];
+    let recipients = [rec0.clone(), rec1.clone()];
     let mut frame = b"prefix".to_vec();
     let base = frame.len();
     crate::encrypt(
@@ -227,19 +311,18 @@ fn random_assignment_and_streaming_round_trip() {
     let expected_total = header_len(5).unwrap() + 5 + 17;
     assert_eq!(message.len() as u64, expected_total);
 
-    for receiver in &receivers {
-        // Split a recipient entry across reads, as with a pipe.
+    for (receiver, expected_rec) in receivers.iter().zip(&recipients) {
         let (first, rest) = message.split_at(PREFIX + 17);
         let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
         let opened = read(
             &mut reader,
             std::slice::from_ref(receiver),
-            &[recipients[0].clone(), sender.public_key()],
+            &[rec0.identity(), sender.identity()],
             MAX_RECIPIENTS,
         )
         .unwrap();
-        assert_eq!(opened.identities.recipient, receiver.public_key());
-        assert_eq!(opened.identities.sender, sender.public_key());
+        assert_eq!(opened.identities.recipient, *expected_rec);
+        assert_eq!(opened.identities.sender, sender.identity());
         assert_eq!(
             (
                 opened.len_0,
@@ -267,16 +350,25 @@ fn every_recipient_opens_messages_across_batches_and_worker_counts() {
     };
     let one = pool(1);
     let four = pool(4);
-    let keys: Vec<_> = (0..33).map(|_| SecretKey::generate().unwrap()).collect();
-    let public: Vec<_> = keys.iter().map(SecretKey::public_key).collect();
+    let sender = SecretKey::from_slh_seed(&[30; 96]);
+    // Create 33 distinct recipient targets (using distinct KEM seeds) quickly.
+    let mut keys = Vec::with_capacity(33);
+    let mut targets = Vec::with_capacity(33);
+    for i in 0u8..33 {
+        let mut k = SecretKey::from_slh_seed(&[31 + (i % 4); 96]);
+        let r = k.add_kem_seed(&[100 + i; 64], 0, 100).unwrap().recipient();
+        keys.push(k);
+        targets.push(r);
+    }
+    let senders = [sender.identity()];
     for (writer, reader) in [(&one, &four), (&four, &one)] {
         let mut frame = Vec::new();
         writer.install(|| {
             crate::encrypt(
-                &keys[0],
-                &public,
+                &sender,
+                &targets,
                 Padding {
-                    recipients: crate::PaddingPolicy::Extra((2 * BATCH + 3 - public.len()) as u64),
+                    recipients: crate::PaddingPolicy::Extra((2 * BATCH + 3 - targets.len()) as u64),
                     message: crate::PaddingPolicy::Extra(19),
                 },
                 b"body".as_slice(),
@@ -285,16 +377,16 @@ fn every_recipient_opens_messages_across_batches_and_worker_counts() {
             .unwrap();
         });
         reader.install(|| {
-            for key in &keys {
+            for (key, target) in keys.iter().zip(&targets) {
                 let mut out = Vec::new();
                 let matched = crate::decrypt(
                     std::slice::from_ref(key),
-                    &public[..1],
+                    &senders,
                     frame.as_slice(),
                     &mut out,
                 )
                 .unwrap();
-                assert_eq!(matched.recipient, key.public_key());
+                assert_eq!(matched.recipient, *target);
                 assert_eq!(out, b"body");
             }
         });
@@ -303,26 +395,27 @@ fn every_recipient_opens_messages_across_batches_and_worker_counts() {
 
 #[test]
 fn discovery_excludes_body_bytes_from_the_region_hash() {
-    let sender = SecretKey::generate().unwrap();
-    let keys = [
-        SecretKey::generate().unwrap(),
-        SecretKey::generate().unwrap(),
-    ];
-    let public = keys.each_ref().map(SecretKey::public_key);
-    let senders = [sender.public_key()];
+    let sender = SecretKey::from_slh_seed(&[40; 96]);
+    let mut k0 = SecretKey::from_slh_seed(&[41; 96]);
+    let mut k1 = SecretKey::from_slh_seed(&[42; 96]);
+    let r0 = k0.add_kem_seed(&[41; 64], 0, 100).unwrap().recipient();
+    let r1 = k1.add_kem_seed(&[42; 64], 0, 100).unwrap().recipient();
+    let keys = [k0, k1];
+    let targets = [r0, r1];
+    let senders = [sender.identity()];
     let mut frame = Vec::new();
     crate::encrypt(
         &sender,
-        &public,
+        &targets,
         Padding::none(),
         io::repeat(42).take((8 * RECIPIENT_ENTRY_SIZE) as u64),
         &mut frame,
     )
     .unwrap();
 
-    let mut r1 = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
-    let first = read(&mut r1, &keys, &senders, MAX_RECIPIENTS).unwrap();
-    let second = if first.identities.recipient == public[0] {
+    let mut r1_reader = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
+    let first = read(&mut r1_reader, &keys, &senders, MAX_RECIPIENTS).unwrap();
+    let second = if first.identities.recipient == targets[0] {
         &keys[1..]
     } else {
         &keys[..1]
@@ -339,16 +432,17 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
 fn wire_order_precedes_identity_order() {
     // ENCRYPTION[4] = 16777215 with 3 entries [B, -, A], pad = C_SIZE + 15.
     let v = &ENCRYPTION[4];
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let b = SecretKey::from_seed(&v.bytes("recipient_0")).unwrap();
-    let a = SecretKey::from_seed(&v.bytes("recipient_2")).unwrap();
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    let b = v.recipient_secret(0);
+    let a = v.recipient_secret(2);
+    let b_rec = b.receiver_entries().unwrap()[0].1.clone();
+    let a_rec = a.receiver_entries().unwrap()[0].1.clone();
     let receivers = [a, b]; // A listed first, B is at index 0 in wire order.
-    let senders = [sender.public_key(), sender.public_key()];
+    let senders = [sender.identity(), sender.identity()];
     let mut header = reference_header(v);
     let body_offset = PREFIX + 3 * RECIPIENT_ENTRY_SIZE;
     assert_eq!(header.len(), body_offset);
 
-    // Split after first match, inside next entry, or at the end of header.
     for split in [
         PREFIX + RECIPIENT_ENTRY_SIZE,
         PREFIX + RECIPIENT_ENTRY_SIZE + 7,
@@ -357,17 +451,15 @@ fn wire_order_precedes_identity_order() {
         let (first, rest) = header.split_at(split);
         let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
         let opened = read(&mut reader, &receivers, &senders, MAX_RECIPIENTS).unwrap();
-        assert_eq!(opened.identities.recipient, receivers[1].public_key());
+        assert_eq!(opened.identities.recipient, b_rec);
         assert!(opened.retained.is_empty());
     }
 
-    // Without B's key, A's partial entry must carry over across fragmented reads.
     let (first, rest) = header.split_at(PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7);
     let mut reader = FrameReader::new(first.chain(rest), MAX_MESSAGE_LEN);
     let opened = read(&mut reader, &receivers[..1], &senders, MAX_RECIPIENTS).unwrap();
-    assert_eq!(opened.identities.recipient, receivers[0].public_key());
+    assert_eq!(opened.identities.recipient, a_rec);
 
-    // A pipe may pause immediately after the signed opening msg[0..h].
     struct Paused;
     impl Read for Paused {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -377,47 +469,57 @@ fn wire_order_precedes_identity_order() {
     let mut reader = FrameReader::new(header.as_slice().chain(Paused), MAX_MESSAGE_LEN);
     read(&mut reader, &receivers, &senders, MAX_RECIPIENTS).unwrap();
 
-    // Mutating the dummy entry in R must fail signature verification.
+    // Mutating the dummy entry in R must fail H_R verification.
     header[PREFIX + RECIPIENT_ENTRY_SIZE] ^= 1;
-    let mut input = header.as_slice();
     assert!(matches!(
-        crate::authenticate(&receivers, &senders, &mut input),
+        crate::authenticate(&receivers, &senders, header.as_slice()),
         Err(Error::InvalidMessage)
     ));
-    assert!(input.is_empty());
 }
 
 #[test]
 fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let v = &ENCRYPTION[0];
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let senders = [sender.public_key()];
-    let receivers = [SecretKey::from_seed(&v.bytes("recipient_0")).unwrap()];
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    let senders = [sender.identity()];
+    let receiver = v.recipient_secret(0);
+    let expected_rec = receiver.receiver_entries().unwrap()[0].1.clone();
+    let receivers = [receiver];
+    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
     let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
     let h_0 = chunks::empty_chunk_hash();
+    let zero = [0u8; WOTS_N];
 
-    // Match the last entry at a receiver-configured max_recipients limit, then
-    // verify discovery stops at the limit when the match moves one slot past it.
     let limit = 1024;
     let total = PREFIX + limit * RECIPIENT_ENTRY_SIZE;
     let mut frame = vec![0; total];
     frame[..64].copy_from_slice(&keys.cm);
     frame[total - RECIPIENT_ENTRY_SIZE..].copy_from_slice(&entry);
-    let fields = build_metadata_0(sender.as_ref().hash(), limit, 0, true, 0, &h_0);
     let mut reg = region_hasher();
     reg.update(&frame[PREFIX..]);
-    let d_0 = header_digest(&keys.cm, &reg.finalize(), &fields);
-    let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
-    frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
+    let fields = build_metadata_0(
+        sender.identity(),
+        limit,
+        0,
+        true,
+        0,
+        &reg.finalize(),
+        &h_0,
+        &zero,
+        &zero,
+    );
+    let sig = sender
+        .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
+        .unwrap();
+    frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
     let opts = crate::DecryptOptions::new()
         .with_max_recipients(limit)
         .unwrap();
     let opened =
         crate::authenticate_with_options(&receivers, &senders, opts, frame.as_slice()).unwrap();
-    assert_eq!(opened.identities.recipient, receivers[0].public_key());
+    assert_eq!(opened.identities.recipient, expected_rec);
 
-    // Put the only match one entry beyond `limit`. Observe discovery before draining.
+    // Put the only match one entry beyond `limit`.
     frame.extend_from_within(total - RECIPIENT_ENTRY_SIZE..);
     frame[total - RECIPIENT_ENTRY_SIZE..total].fill(0);
     let mut input = frame.as_slice();
@@ -428,33 +530,32 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     ));
     assert_eq!(input, &frame[total..]);
 
-    // A full MAX_RECIPIENTS (u16::MAX) header succeeds by default and rejects
-    // immediately after opening metadata_0 when s > max_recipients.
+    // Full MAX_RECIPIENTS header succeeds by default and rejects immediately when s > max_recipients.
     let max_total = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
     let mut max_frame = vec![0; max_total];
     max_frame[..64].copy_from_slice(&keys.cm);
     max_frame[PREFIX..PREFIX + RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
-    let max_fields = build_metadata_0(sender.as_ref().hash(), MAX_RECIPIENTS, 0, true, 0, &h_0);
     let mut reg = region_hasher();
     reg.update(&max_frame[PREFIX..]);
-    let d_0 = header_digest(&keys.cm, &reg.finalize(), &max_fields);
-    let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
-    max_frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &max_fields, &sig));
+    let max_fields = build_metadata_0(
+        sender.identity(),
+        MAX_RECIPIENTS,
+        0,
+        true,
+        0,
+        &reg.finalize(),
+        &h_0,
+        &zero,
+        &zero,
+    );
+    let sig = sender
+        .sign_bytes(&header_sign_message(&keys.cm, &max_fields), HEADER_SIG_CTX)
+        .unwrap();
+    max_frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &max_fields, &sig));
 
     let opened = crate::authenticate(&receivers, &senders, max_frame.as_slice()).unwrap();
-    assert_eq!(opened.identities.recipient, receivers[0].public_key());
+    assert_eq!(opened.identities.recipient, expected_rec);
 
-    // Even though the matching entry is at index 0, s > max_recipients must reject
-    // before reading the rest of R.
-    let mut input = max_frame.as_slice();
-    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    assert!(matches!(
-        read(&mut reader, &receivers, &senders, MAX_RECIPIENTS - 1),
-        Err(Error::InvalidMessage)
-    ));
-    assert_eq!(input, &max_frame[PREFIX + RECIPIENT_ENTRY_SIZE..]);
-
-    // And the public API drains the full frame before returning the opaque error.
     let mut input = max_frame.as_slice();
     let tighter = crate::DecryptOptions::new()
         .with_max_recipients(MAX_RECIPIENTS - 1)
@@ -463,23 +564,22 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
         crate::authenticate_with_options(&receivers, &senders, tighter, &mut input),
         Err(Error::InvalidMessage)
     ));
-    assert!(input.is_empty());
+    // Immediate rejection without draining the remaining 138 MiB of R (§6.2).
+    assert_eq!(input.len(), max_total - (PREFIX + RECIPIENT_ENTRY_SIZE));
 }
 
 #[test]
-fn rejected_openings_consume_the_supplied_frame() {
+fn rejected_openings_fail_immediately() {
     let v = &ENCRYPTION[0];
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let receivers = [SecretKey::from_seed(&v.bytes("recipient_0")).unwrap()];
-    let senders = [sender.public_key()];
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    let receivers = [v.recipient_secret(0)];
+    let senders = [sender.identity()];
     let header = reference_header(v);
     let reject = |bytes: &[u8]| {
-        let mut input = bytes;
         assert!(matches!(
-            crate::authenticate(&receivers, &senders, &mut input),
+            crate::authenticate(&receivers, &senders, bytes),
             Err(Error::InvalidMessage)
         ));
-        assert!(input.is_empty());
     };
     for end in [0, 63, PREFIX - 1, PREFIX, header.len() - 1] {
         reject(&header[..end]);
@@ -493,24 +593,39 @@ fn rejected_openings_consume_the_supplied_frame() {
     }
 
     // Sign malformed metadata_0 layouts so that only metadata checks reject.
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
     let region = v.bytes("recipient_digest");
     let h_0 = chunks::empty_chunk_hash();
     let mut bad_h_0 = h_0;
     bad_h_0[0] ^= 1;
+    let zero = [0u8; WOTS_N];
+    let nonzero = [1u8; WOTS_N];
     let h1 = header_len(1).unwrap();
-    for (s, len_0, is_final_0, p_0, digest_0) in [
-        (0, 0, true, 0, h_0),
-        (1, CHUNK_SIZE as u32 + 1, true, 0, h_0),
-        (1, 0, true, MAX_MESSAGE_LEN - h1 + 1, h_0),
-        (1, 0, true, 0, bad_h_0),
-        (1, 0, false, 0, h_0),
-        (1, CHUNK_SIZE as u32, false, 1, h_0),
+    for (s, len_0, is_final_0, p_0, digest_0, ht_root, trailer_pk) in [
+        (0, 0, true, 0, h_0, zero, zero),
+        (1, CHUNK_SIZE as u32 + 1, true, 0, h_0, zero, zero),
+        (1, 0, true, MAX_MESSAGE_LEN - h1 + 1, h_0, zero, zero),
+        (1, 0, true, 0, bad_h_0, zero, zero),
+        (1, 0, true, 0, h_0, nonzero, zero),
+        (1, 0, true, 0, h_0, zero, nonzero),
+        (1, 0, false, 0, h_0, nonzero, nonzero),
+        (1, CHUNK_SIZE as u32, false, 1, h_0, nonzero, nonzero),
     ] {
-        let fields = build_metadata_0(sender.as_ref().hash(), s, len_0, is_final_0, p_0, &digest_0);
-        let d_0 = header_digest(&keys.cm, &region, &fields);
-        let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
-        frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
+        let fields = build_metadata_0(
+            sender.identity(),
+            s,
+            len_0,
+            is_final_0,
+            p_0,
+            &region,
+            &digest_0,
+            &ht_root,
+            &trailer_pk,
+        );
+        let sig = sender
+            .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
+            .unwrap();
+        frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
         reject(&frame);
     }
 }
@@ -518,45 +633,76 @@ fn rejected_openings_consume_the_supplied_frame() {
 #[test]
 fn signed_padded_recipient_count_must_include_the_selected_recipient() {
     let v = &ENCRYPTION[4]; // [B, -, A] -> A is at index 2
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let receiver = SecretKey::from_seed(&v.bytes("recipient_2")).unwrap();
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    let receiver = v.recipient_secret(2);
+    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
     let mut frame = reference_header(v);
     let s = 2;
     let h = PREFIX + s * RECIPIENT_ENTRY_SIZE;
     let h_0 = chunks::empty_chunk_hash();
-    let fields = build_metadata_0(sender.as_ref().hash(), s, 0, true, 0, &h_0);
+    let zero = [0u8; WOTS_N];
     let mut reg = region_hasher();
     reg.update(&frame[PREFIX..h]);
-    let d_0 = header_digest(&keys.cm, &reg.finalize(), &fields);
-    let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
-    frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
+    let fields = build_metadata_0(
+        sender.identity(),
+        s,
+        0,
+        true,
+        0,
+        &reg.finalize(),
+        &h_0,
+        &zero,
+        &zero,
+    );
+    let sig = sender
+        .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
+        .unwrap();
+    frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
 
-    let mut input = frame.as_slice();
     assert!(matches!(
-        crate::authenticate(&[receiver], &[sender.public_key()], &mut input),
+        crate::authenticate(&[receiver], &[sender.identity()], frame.as_slice()),
         Err(Error::InvalidMessage)
     ));
-    assert!(input.is_empty());
 }
 
 #[test]
 fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     let v = &ENCRYPTION[3]; // 17-byte single-chunk message
-    let sender = SecretKey::from_seed(&v.bytes("sender")).unwrap();
-    let receiver = SecretKey::from_seed(&v.bytes("recipient_0")).unwrap();
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.as_ref());
+    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+    let receiver = v.recipient_secret(0);
+    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
     let (_, mut frame) = reconstruct_reference_frame(v);
     let region = v.bytes::<64>("recipient_digest");
     let h_0 = v.bytes::<64>("h_0");
+    let zero = [0u8; WOTS_N];
     let original_signature = v.bytes("signature_0");
-    let senders = [sender.public_key()];
+    let senders = [sender.identity()];
 
     for fields in [
-        build_metadata_0(sender.as_ref().hash(), 1, 17, true, 1, &h_0),
-        build_metadata_0(sender.as_ref().hash(), 1, 16, true, 0, &h_0),
+        build_metadata_0(
+            sender.identity(),
+            1,
+            17,
+            true,
+            1,
+            &region,
+            &h_0,
+            &zero,
+            &zero,
+        ),
+        build_metadata_0(
+            sender.identity(),
+            1,
+            16,
+            true,
+            0,
+            &region,
+            &h_0,
+            &zero,
+            &zero,
+        ),
     ] {
-        frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &original_signature));
+        frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &original_signature));
         let mut output = Vec::new();
         assert!(matches!(
             crate::decrypt(
@@ -569,10 +715,10 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
         ));
         assert!(output.is_empty());
 
-        // Re-signing the same fields makes header opening succeed.
-        let d_0 = header_digest(&keys.cm, &region, &fields);
-        let sig = sender.sign_bytes(&d_0, HEADER_SIG_CTX).unwrap();
-        frame[64..PREFIX].copy_from_slice(&seal_manifest(&keys, &fields, &sig));
+        let sig = sender
+            .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
+            .unwrap();
+        frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
         let mut reader = FrameReader::new(frame.as_slice(), MAX_MESSAGE_LEN);
         let opened = read(
             &mut reader,
@@ -594,18 +740,19 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
 
 #[test]
 fn invalid_recipients_do_not_write_a_header() {
-    let sender = SecretKey::generate().unwrap();
-    let keys = [sender.public_key(), sender.public_key()];
+    let mut sender = SecretKey::from_slh_seed(&[50; 96]);
+    let rec = sender.add_kem_seed(&[50; 64], 0, 100).unwrap().recipient();
+    let targets = [rec.clone(), rec];
     for (recipients, extra_recipients) in [
-        (&keys[..0], crate::PaddingPolicy::None),
-        (&keys[..0], crate::PaddingPolicy::Extra(1)),
-        (&keys[..], crate::PaddingPolicy::None),
-        (&keys[..], crate::PaddingPolicy::Extra(1)),
+        (&targets[..0], crate::PaddingPolicy::None),
+        (&targets[..0], crate::PaddingPolicy::Extra(1)),
+        (&targets[..], crate::PaddingPolicy::None),
+        (&targets[..], crate::PaddingPolicy::Extra(1)),
         (
-            &keys[..1],
+            &targets[..1],
             crate::PaddingPolicy::Extra(MAX_RECIPIENTS as u64),
         ),
-        (&keys[..1], crate::PaddingPolicy::Extra(u64::MAX)),
+        (&targets[..1], crate::PaddingPolicy::Extra(u64::MAX)),
     ] {
         let mut frame = Vec::new();
         assert!(matches!(
@@ -626,51 +773,203 @@ fn invalid_recipients_do_not_write_a_header() {
 }
 
 #[test]
-fn recipient_assignment_and_opening_use_both_keys() {
-    let a = SecretKey::from_seed(&[1; 64]).unwrap();
-    let b = SecretKey::from_seed(&[2; 64]).unwrap();
-    let mixed = PublicKey::from_parts(a.as_ref().ek().clone(), b.as_ref().vk().clone());
-    assert!(recipients::assign(&[a.public_key(), mixed.clone(), b.public_key()], 3).is_ok());
+fn recipient_binding_rejects_identity_misbinding_and_duplicate_ek() {
+    let mut a = SecretKey::from_slh_seed(&[1; 96]);
+    let mut b = SecretKey::from_slh_seed(&[2; 96]);
+    let rec_a = a.add_kem_seed(&[1; 64], 0, 100).unwrap().recipient();
+    let _rec_b = b.add_kem_seed(&[2; 64], 0, 100).unwrap().recipient();
+    // Pair A's encapsulation key with B's identity.
+    let mixed = Recipient::from_parts(b.identity(), rec_a.ek().clone());
 
-    let sender = SecretKey::generate().unwrap();
-    let senders = &[sender.public_key()];
-    let encrypt = |recipients: &[PublicKey]| {
-        let mut frame = Vec::new();
-        crate::encrypt(
-            &sender,
-            recipients,
-            Padding::none(),
-            io::empty(),
-            &mut frame,
-        )
-        .unwrap();
-        frame
-    };
-    let both = encrypt(&[a.public_key(), mixed.clone()]);
-    let receiver = std::slice::from_ref(&a);
-    let verified = crate::authenticate(receiver, senders, both.as_slice()).unwrap();
-    assert_eq!(verified.identities.recipient, a.public_key());
+    // Duplicate ek_R must be rejected even under different identities (§6.1).
+    assert!(matches!(
+        recipients::assign(&[rec_a, mixed.clone()], 2),
+        Err(Error::InvalidRecipients)
+    ));
 
-    let cm = both.first_chunk().unwrap();
-    let manifest_sealed: &[u8; MANIFEST_SIZE] = both[64..PREFIX].try_into().unwrap();
-    let (entries, _) = both[PREFIX..].as_chunks::<RECIPIENT_ENTRY_SIZE>();
-    let mut sender_map = HashMap::new();
-    sender_map.insert(*senders[0].hash(), &senders[0]);
-    let matches = entries
-        .iter()
-        .filter(|entry| {
-            recipients::find(entry, cm, manifest_sealed, receiver, &sender_map)
-                .unwrap()
-                .is_some()
-        })
-        .count();
-    assert_eq!(matches, 1);
-
-    let mixed_only = encrypt(&[mixed]);
+    let sender = SecretKey::from_slh_seed(&[3; 96]);
+    let senders = [sender.identity()];
+    let mut mixed_only = Vec::new();
+    crate::encrypt(
+        &sender,
+        &[mixed],
+        Padding::none(),
+        io::empty(),
+        &mut mixed_only,
+    )
+    .unwrap();
     for key in [a, b] {
         assert!(matches!(
-            crate::authenticate(&[key], senders, mixed_only.as_slice()),
+            crate::authenticate(&[key], &senders, mixed_only.as_slice()),
             Err(Error::InvalidMessage)
         ));
     }
+}
+
+#[test]
+fn signing_only_receiver_key_cannot_decrypt() {
+    let v0 = &ENCRYPTION[0];
+    let sender = SecretKey::from_slh_seed(&v0.bytes("sender_slh_seed"));
+    let (_, frame0) = reconstruct_reference_frame(v0);
+    let signing_only = SecretKey::from_slh_seed(&[1; 96]);
+    assert_eq!(signing_only.kem_key_count(), 0);
+    assert!(matches!(
+        crate::authenticate(&[signing_only], &[sender.identity()], frame0.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+}
+
+#[test]
+fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
+    // Exercise j = 64 (chunk 65, L = 65 * C_SIZE + 1) layer-3 subtree certificate rollover
+    // via a virtual sparse seekable stream without allocating 1 GiB in memory.
+    use crate::hypertree::{HypertreeSigner, pub_seed_of, wots_sign};
+    use crate::layout::{body_len, cert_offset};
+
+    let v = &ENCRYPTION[6];
+    let cm = v.bytes("cm");
+    let stream_key = v.bytes("k");
+    let dem = Dem::new(&stream_key);
+    let header_len_val = header_len(1).unwrap();
+    let payload_len = 65 * CHUNK_SIZE as u64 + 17;
+    let total_frame = header_len_val + body_len(payload_len).unwrap() + TRAILER_SIZE as u64;
+
+    let (mut ht, ht_root, trailer_pk) = HypertreeSigner::from_seed(Zeroizing::new([0x77; 32]), &cm);
+    let (certs_0, _sub_3_0) = ht.prepare_chunk(0, &dem, &cm);
+    let (certs_64, sub_3_1) = ht.prepare_chunk(64, &dem, &cm);
+    assert_eq!(certs_0.len(), 3);
+    assert_eq!(certs_64.len(), 1);
+
+    let plain_65 = b"layer-3 rollover!";
+    let mut ct_65 = plain_65.to_vec();
+    dem.apply_chunk(65, &mut ct_65);
+    let salt_65 = [0x55; 32];
+    let meta_65 = chunks::chunk_meta(ct_65.len() as u32, true, 0);
+    let d_65 = chunks::chunk_digest(&cm, 65, &salt_65, &meta_65, &ct_65);
+    let sig_65 = wots_sign(ht.tree_seed(), pub_seed_of(&cm), 3, 1, 0, &d_65);
+    let path_65 = sub_3_1.auth_path(0);
+    let hdr_65 = chunks::seal_chunk_header(&dem, &cm, 65, &meta_65, &salt_65, &sig_65, &path_65);
+    let mut chunk_65_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_65.len());
+    chunk_65_bytes.extend_from_slice(&hdr_65);
+    chunk_65_bytes.extend_from_slice(&ct_65);
+
+    let d_end = chunks::trailer_digest(&cm, total_frame, payload_len);
+    let trailer = chunks::seal_trailer(
+        &dem,
+        &cm,
+        total_frame,
+        payload_len,
+        &ht.sign_trailer(&d_end),
+    );
+
+    let overlays: Vec<(u64, Vec<u8>)> = vec![
+        (cert_offset(header_len_val, 1, 0), certs_0[0].to_vec()),
+        (cert_offset(header_len_val, 2, 0), certs_0[1].to_vec()),
+        (cert_offset(header_len_val, 3, 0), certs_0[2].to_vec()),
+        (cert_offset(header_len_val, 3, 1), certs_64[0].to_vec()),
+        (chunk_hdr_offset(header_len_val, 65), chunk_65_bytes),
+        (total_frame - TRAILER_SIZE as u64, trailer.to_vec()),
+    ];
+
+    struct OverlayStream {
+        len: u64,
+        pos: u64,
+        overlays: Vec<(u64, Vec<u8>)>,
+    }
+    impl Read for OverlayStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.len || buf.is_empty() {
+                return Ok(0);
+            }
+            let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+            let start = self.pos;
+            let end = start + avail as u64;
+            buf[..avail].fill(0);
+            for (rstart, bytes) in &self.overlays {
+                let rend = rstart + bytes.len() as u64;
+                let lo = start.max(*rstart);
+                let hi = end.min(rend);
+                if lo < hi {
+                    let dst = (lo - start) as usize;
+                    let src = (lo - rstart) as usize;
+                    let n = (hi - lo) as usize;
+                    buf[dst..dst + n].copy_from_slice(&bytes[src..src + n]);
+                }
+            }
+            self.pos = end;
+            Ok(avail)
+        }
+    }
+    impl io::Seek for OverlayStream {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            let next = match pos {
+                io::SeekFrom::Start(n) => Some(n),
+                io::SeekFrom::End(n) => self.len.checked_add_signed(n),
+                io::SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+            };
+            self.pos = next.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            Ok(self.pos)
+        }
+    }
+
+    let sender_id = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed")).identity();
+    let rec = v.recipient_secret(0).receiver_entries().unwrap()[0]
+        .1
+        .clone();
+    let opened = Opened {
+        identities: Identities {
+            sender: sender_id,
+            recipient: rec,
+        },
+        cm,
+        dem,
+        padded_recipient_count: 1,
+        header_len: header_len_val,
+        len_0: CHUNK_SIZE as u32,
+        is_final_0: false,
+        p_0: 0,
+        h_0: v.bytes("h_0"),
+        ht_root,
+        trailer_pk,
+        retained: Vec::new(),
+    };
+
+    let mut stream = OverlayStream {
+        len: total_frame,
+        pos: 0,
+        overlays,
+    };
+    let mut state = chunks::SeekableState::open(opened, 0, total_frame, &mut stream).unwrap();
+    let mut out = chunks::ChunkBuf::sensitive(Vec::new());
+    state.read_chunk(&mut stream, 65, &mut out).unwrap();
+    assert_eq!(&*out, plain_65);
+
+    // Corrupting cert(3, 1) and reloading must reject after cache invalidation.
+    stream.overlays[3].1[0] ^= 1;
+    // Also check seal_subtree_cert compiles cleanly.
+    let _ = seal_subtree_cert;
+    let opened2 = Opened {
+        identities: Identities {
+            sender: sender_id,
+            recipient: v.recipient_secret(0).receiver_entries().unwrap()[0]
+                .1
+                .clone(),
+        },
+        cm,
+        dem: Dem::new(&stream_key),
+        padded_recipient_count: 1,
+        header_len: header_len_val,
+        len_0: CHUNK_SIZE as u32,
+        is_final_0: false,
+        p_0: 0,
+        h_0: v.bytes("h_0"),
+        ht_root,
+        trailer_pk,
+        retained: Vec::new(),
+    };
+    let mut state2 = chunks::SeekableState::open(opened2, 0, total_frame, &mut stream).unwrap();
+    assert!(matches!(
+        state2.read_chunk(&mut stream, 65, &mut out),
+        Err(Error::InvalidMessage)
+    ));
 }

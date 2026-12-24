@@ -1,41 +1,60 @@
 //! Streaming single-chunk and multi-chunk encryption, authentication, and decryption (§§6.1–6.2).
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 
 use zeroize::Zeroizing;
 
 use super::{
-    CHUNK_HEADER_PLAIN, CHUNK_META_SIZE, CHUNK_SIG_CTX, ChunkBuf, OpenedChunkHeader,
-    TRAILER_SIG_CTX, chunk_digest, chunk_meta, first_chunk_hash, open_chunk_header,
-    parse_chunk_meta,
+    CHUNK_META_SIZE, CHUNK_SALT_SIZE, ChunkBuf, OpenedChunkHeader, chunk_digest, chunk_meta,
+    first_chunk_hash, open_chunk_header, parse_chunk_meta,
     pipeline::{Pipeline, worker_budget},
     read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
     seal_chunk_header_with_key, seal_trailer, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy, SecretKey,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy,
     dem::Dem,
-    header::{MANIFEST_SIZE, Opened},
+    header::{MANIFEST_SIZE, Opened, Region},
+    hypertree::{
+        HT_AUTH_SIZE, HypertreeSigner, Subtree, WOTS_N, WOTS_SIG_SIZE,
+        open_and_verify_subtree_cert, pub_seed_of, verify_subtree_proof, wots_sign,
+    },
     io_util::read_exact,
-    layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, checked_padding_len},
-    signature::ML_DSA_SIGNATURE_SIZE,
+    layout::{
+        CHUNK_HEADER_SIZE, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, checked_padding_len,
+        total_certs,
+    },
     signcryption::FrameReader,
 };
 
-type ManifestSealer<'a> =
-    &'a (dyn Fn(u32, bool, u64, &[u8; 64]) -> Result<Box<[u8; MANIFEST_SIZE]>, Error> + Sync);
+type ManifestSealer<'a> = &'a (
+        dyn Fn(
+    u32,
+    bool,
+    u64,
+    &[u8; 64],
+    &[u8; WOTS_N],
+    &[u8; WOTS_N],
+) -> Result<Box<[u8; MANIFEST_SIZE]>, Error>
+            + Sync
+    );
 
 pub(crate) struct EncryptParams<'a> {
-    pub(crate) sender: &'a SecretKey,
     pub(crate) cm: &'a [u8; 64],
     pub(crate) dem: &'a Dem,
     pub(crate) header_len: u64,
-    pub(crate) region: &'a [u8],
+    pub(crate) region: &'a Region,
     pub(crate) seal_manifest: ManifestSealer<'a>,
 }
 
 enum EncryptedHeader {
     Manifest(Box<[u8; MANIFEST_SIZE]>),
-    Chunk(Box<[u8; CHUNK_HEADER_SIZE]>),
+    Chunk {
+        certs: Vec<[u8; SUBTREE_CERT_SIZE]>,
+        hdr: Box<[u8; CHUNK_HEADER_SIZE]>,
+    },
 }
 
 struct EncryptedChunk {
@@ -48,30 +67,41 @@ impl EncryptParams<'_> {
         &self,
         is_final: bool,
         pad: u64,
+        ht_root: &[u8; WOTS_N],
+        trailer_pk: &[u8; WOTS_N],
         data: &mut [u8],
     ) -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
         self.dem.apply_chunk(0, data);
         let h_0 = first_chunk_hash(data);
-        (self.seal_manifest)(data.len() as u32, is_final, pad, &h_0)
+        (self.seal_manifest)(data.len() as u32, is_final, pad, &h_0, ht_root, trailer_pk)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encrypt_subsequent(
         &self,
         index: u64,
         is_final: bool,
         pad: u64,
+        salt_i: [u8; CHUNK_SALT_SIZE],
+        tree_seed: Zeroizing<[u8; WOTS_N]>,
+        certs: Vec<[u8; SUBTREE_CERT_SIZE]>,
+        sub3: Arc<Subtree>,
         mut data: ChunkBuf,
     ) -> Result<EncryptedChunk, Error> {
         let (hdr_key, body_key) = self.dem.chunk_keys(index);
         Dem::apply_chunk_with_key(&body_key, &mut data);
         let meta = chunk_meta(data.len() as u32, is_final, pad);
-        let d_i = chunk_digest(self.cm, index, &meta, &data);
-        let sig_i = Zeroizing::new(self.sender.sign_bytes(&d_i, CHUNK_SIG_CTX)?);
+        let d_i = chunk_digest(self.cm, index, &salt_i, &meta, &data);
+        let j = index - 1;
+        let t_3 = (j / 64) as u32;
+        let leaf = (j % 64) as u8;
+        let wots_sig = wots_sign(&tree_seed, pub_seed_of(self.cm), 3, t_3, leaf, &d_i);
+        let auth_path = sub3.auth_path(leaf);
         let hdr = Box::new(seal_chunk_header_with_key(
-            &hdr_key, self.cm, index, &meta, &sig_i,
+            &hdr_key, self.cm, index, &meta, &salt_i, &wots_sig, &auth_path,
         ));
         Ok(EncryptedChunk {
-            header: EncryptedHeader::Chunk(hdr),
+            header: EncryptedHeader::Chunk { certs, hdr },
             data,
         })
     }
@@ -86,9 +116,14 @@ impl EncryptParams<'_> {
             EncryptedHeader::Manifest(manifest) => {
                 output.write_all(self.cm)?;
                 output.write_all(&**manifest)?;
-                output.write_all(self.region)?;
+                self.region.write_to(output)?;
             }
-            EncryptedHeader::Chunk(hdr) => output.write_all(&**hdr)?,
+            EncryptedHeader::Chunk { certs, hdr } => {
+                for cert in certs {
+                    output.write_all(cert)?;
+                }
+                output.write_all(&**hdr)?;
+            }
         }
         output.write_all(data)?;
         Ok(())
@@ -106,8 +141,9 @@ fn drive_encrypt_multi<'a, 'scope, F>(
 where
     F: FnMut(EncryptedChunk) -> Result<ChunkBuf, Error>,
 {
+    let (mut ht, ht_root, trailer_pk) = HypertreeSigner::generate(params.cm)?;
     pipe.submit(0, move || {
-        let manifest = params.encrypt_chunk_0(false, 0, &mut chunk_0)?;
+        let manifest = params.encrypt_chunk_0(false, 0, &ht_root, &trailer_pk, &mut chunk_0)?;
         Ok(EncryptedChunk {
             header: EncryptedHeader::Manifest(manifest),
             data: chunk_0,
@@ -126,18 +162,28 @@ where
         if payload_len == MAX_PAYLOAD_LEN && lookahead.is_some() {
             return Err(Error::InvalidLength);
         }
+        let mut salt_i = [0u8; CHUNK_SALT_SIZE];
+        getrandom::fill(&mut salt_i).map_err(|_| Error::Randomness)?;
+
         let cur = index;
         index += 1;
+        let (certs, sub3) = ht.prepare_chunk(cur - 1, params.dem, params.cm);
+        let seed_copy = Zeroizing::new(*ht.tree_seed());
+
         if let Some(next) = lookahead {
             carry = next;
-            pipe.submit(cur, move || params.encrypt_subsequent(cur, false, 0, buf))?;
+            pipe.submit(cur, move || {
+                params.encrypt_subsequent(cur, false, 0, salt_i, seed_copy, certs, sub3, buf)
+            })?;
         } else {
             let minimum = params.header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
             let (pad, total) = checked_padding_len(minimum, message_padding)?;
-            pipe.submit(cur, move || params.encrypt_subsequent(cur, true, pad, buf))?;
+            pipe.submit(cur, move || {
+                params.encrypt_subsequent(cur, true, pad, salt_i, seed_copy, certs, sub3, buf)
+            })?;
             let trailer = pipe.spawn_aux(move || {
                 let d_end = trailer_digest(params.cm, total, payload_len);
-                let sig_end = Zeroizing::new(params.sender.sign_bytes(&d_end, TRAILER_SIG_CTX)?);
+                let sig_end = ht.sign_trailer(&d_end);
                 Ok(Box::new(seal_trailer(
                     params.dem,
                     params.cm,
@@ -154,7 +200,8 @@ where
     Ok((pad, trailer_task.join()?))
 }
 
-/// Encrypt chunk 0 (and any subsequent chunks, padding, and trailer) in a single pass (§6.1).
+/// Encrypt chunk 0 (and any subsequent chunks, subtree certs, padding, and trailer)
+/// in a single pass (§6.1).
 pub(crate) fn encrypt_body(
     params: &EncryptParams<'_>,
     message_padding: &PaddingPolicy,
@@ -165,7 +212,8 @@ pub(crate) fn encrypt_body(
     let Some(carry) = read_chunk_with_lookahead(&mut body, None, &mut chunk_0)? else {
         let minimum = params.header_len + chunk_0.len() as u64;
         let (pad, _) = checked_padding_len(minimum, message_padding)?;
-        let manifest = params.encrypt_chunk_0(true, pad, &mut chunk_0)?;
+        let zero = [0u8; WOTS_N];
+        let manifest = params.encrypt_chunk_0(true, pad, &zero, &zero, &mut chunk_0)?;
         params.write_chunk(&mut output, &EncryptedHeader::Manifest(manifest), &chunk_0)?;
         chunk_0.clear();
         write_padding(&mut output, params.dem, pad)?;
@@ -200,6 +248,7 @@ pub(super) enum VerifyKind {
         meta: [u8; CHUNK_META_SIZE],
         hdr: Box<Zeroizing<[u8; CHUNK_HEADER_SIZE]>>,
         body_key: Zeroizing<[u8; 32]>,
+        expected_root: [u8; WOTS_N],
     },
 }
 
@@ -217,16 +266,38 @@ pub(super) fn verify_chunk(
 ) -> bool {
     let ok = match kind {
         VerifyKind::First(h_0) => first_chunk_hash(data) == *h_0,
-        VerifyKind::Subsequent { meta, hdr, .. } => {
-            let sig: &[u8; ML_DSA_SIGNATURE_SIZE] =
-                hdr[CHUNK_META_SIZE..CHUNK_HEADER_PLAIN].try_into().unwrap();
-            let d_i = chunk_digest(&opened.cm, index, meta, data);
-            opened
-                .identities
-                .sender
-                .vk()
-                .verify(&d_i, CHUNK_SIG_CTX, sig)
-                .is_ok()
+        VerifyKind::Subsequent {
+            meta,
+            hdr,
+            expected_root,
+            ..
+        } => {
+            let salt: &[u8; CHUNK_SALT_SIZE] = hdr
+                [CHUNK_META_SIZE..CHUNK_META_SIZE + CHUNK_SALT_SIZE]
+                .try_into()
+                .unwrap();
+            let sig_start = CHUNK_META_SIZE + CHUNK_SALT_SIZE;
+            let wots_sig: &[u8; WOTS_SIG_SIZE] = hdr[sig_start..sig_start + WOTS_SIG_SIZE]
+                .try_into()
+                .unwrap();
+            let path_start = sig_start + WOTS_SIG_SIZE;
+            let auth_path: &[u8; HT_AUTH_SIZE] = hdr[path_start..path_start + HT_AUTH_SIZE]
+                .try_into()
+                .unwrap();
+            let d_i = chunk_digest(&opened.cm, index, salt, meta, data);
+            let j = index - 1;
+            let t_3 = (j / 64) as u32;
+            let leaf = (j % 64) as u8;
+            verify_subtree_proof(
+                &opened.cm,
+                3,
+                t_3,
+                leaf,
+                &d_i,
+                wots_sig,
+                auth_path,
+                expected_root,
+            )
         }
     };
     if ok && decrypt && !data.is_empty() {
@@ -241,11 +312,30 @@ pub(super) fn verify_chunk(
 pub(super) fn read_subsequent_chunk<R: Read>(
     opened: &Opened,
     stream: &mut FrameReader<R>,
+    cur_roots: &mut [[u8; WOTS_N]; 4],
     i: u64,
     l_seen: u64,
     n_seen: u64,
     data: &mut ChunkBuf,
 ) -> Result<(u32, bool, u64, VerifyKind), Error> {
+    let j = i - 1;
+    let mut cert_buf = Zeroizing::new([0u8; SUBTREE_CERT_SIZE]);
+    for (layer, stride) in [(1u8, 262_144u64), (2, 4_096), (3, 64)] {
+        if j.is_multiple_of(stride) {
+            let t_l = (j / stride) as u32;
+            read_exact(stream, &mut *cert_buf)?;
+            let root_l = open_and_verify_subtree_cert(
+                &opened.dem,
+                &opened.cm,
+                layer,
+                t_l,
+                &cur_roots[usize::from(layer - 1)],
+                &mut cert_buf,
+            )?;
+            cur_roots[usize::from(layer)] = root_l;
+        }
+    }
+
     let mut hdr = Box::new(Zeroizing::new([0u8; CHUNK_HEADER_SIZE]));
     read_exact(stream, &mut **hdr)?;
     let OpenedChunkHeader {
@@ -272,9 +362,12 @@ pub(super) fn read_subsequent_chunk<R: Read>(
             .checked_add(u64::from(len_i))
             .filter(|&v| v <= MAX_PAYLOAD_LEN)
             .ok_or(Error::InvalidMessage)?;
-        let m =
-            opened.header_len + next_l + n_seen * CHUNK_HEADER_SIZE as u64 + TRAILER_SIZE as u64;
-        if p_i > MAX_MESSAGE_LEN - m {
+        let m = opened.header_len
+            + next_l
+            + n_seen * CHUNK_HEADER_SIZE as u64
+            + total_certs(n_seen + 1) * SUBTREE_CERT_SIZE as u64
+            + TRAILER_SIZE as u64;
+        if m > MAX_MESSAGE_LEN || p_i > MAX_MESSAGE_LEN - m {
             return Err(Error::InvalidMessage);
         }
     }
@@ -288,6 +381,7 @@ pub(super) fn read_subsequent_chunk<R: Read>(
             meta,
             hdr,
             body_key,
+            expected_root: cur_roots[3],
         },
     ))
 }
@@ -309,11 +403,14 @@ where
         Ok(VerifiedChunk { data: buf, valid })
     })?;
 
+    let mut cur_roots = [[0u8; WOTS_N]; 4];
+    cur_roots[0] = opened.ht_root;
+
     let (mut l_seen, mut n_seen, mut i) = (u64::from(opened.len_0), 1u64, 1u64);
     let (mut final_pad, mut deferred_err) = (None, None);
     loop {
         let mut buf = pipe.acquire_buf()?;
-        match read_subsequent_chunk(opened, stream, i, l_seen, n_seen, &mut buf) {
+        match read_subsequent_chunk(opened, stream, &mut cur_roots, i, l_seen, n_seen, &mut buf) {
             Ok((len_i, is_final_i, p_i, kind)) => {
                 let index = i;
                 l_seen += u64::from(len_i);
@@ -343,7 +440,7 @@ where
     Ok((l_seen, n_seen, final_pad.unwrap()))
 }
 
-/// Verify chunks, padding, trailer (when multi-chunk), and exact frame EOF (§6.2).
+/// Verify chunks, subtree certificates, padding, trailer (when multi-chunk), and exact frame EOF (§6.2).
 /// When `output` is `Some`, decrypts and writes each verified chunk; when `None`,
 /// skips AES-CTR payload decryption (§6.2.1).
 pub(crate) fn verify_body<R: Read>(
@@ -391,12 +488,14 @@ pub(crate) fn verify_body<R: Read>(
         })?
     };
 
-    let b = l_seen + (n_seen - 1) * CHUNK_HEADER_SIZE as u64;
+    let b = l_seen
+        + (n_seen - 1) * CHUNK_HEADER_SIZE as u64
+        + total_certs(n_seen) * SUBTREE_CERT_SIZE as u64;
     let p_expected = opened.header_len + b + TRAILER_SIZE as u64 + p_last;
     verify_padding(stream, &opened.dem, p_last)?;
 
     let (p_trailer, l_trailer) =
-        read_and_verify_trailer(&opened.dem, &opened.cm, &opened.identities.sender, stream)?;
+        read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, stream)?;
     if l_trailer != l_seen || p_trailer != p_expected || stream.has_trailing_byte()? {
         return Err(Error::InvalidMessage);
     }

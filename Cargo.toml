@@ -28,7 +28,7 @@ base64 = "0.22"
 getrandom = "0.4"
 rayon = "1"
 subtle = "2"
-verified-garbage = "=0.1.1"
+verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
 zeroize.workspace = true
 
 [dev-dependencies]

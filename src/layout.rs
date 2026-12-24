@@ -1,15 +1,21 @@
-//! Message lengths and flat signed-chunk offsets (§§5.1, 5.3).
+//! Message lengths, subtree certificate counts, and chunk offsets (§§5.1, 5.3).
 use std::{fmt, sync::Arc};
 
 use crate::{CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, kemeleon};
 
-pub(crate) const PREFIX: usize = 4850;
+pub(crate) const PREFIX: usize = 30_143;
 pub(crate) const RECIPIENT_ENTRY_SIZE: usize = kemeleon::ENCODED_SIZE + 64 + 64 + 16;
-pub(crate) const CHUNK_HEADER_SIZE: usize = 4656;
-pub(crate) const TRAILER_SIZE: usize = 4659;
+pub(crate) const SUBTREE_CERT_SIZE: usize = 2_384;
+pub(crate) const CHUNK_HEADER_SIZE: usize = 2_397;
+pub(crate) const TRAILER_SIZE: usize = 2_176;
 const C: u64 = CHUNK_SIZE as u64;
+const L1_STRIDE: u64 = 64 * 64 * 64;
+const L2_STRIDE: u64 = 64 * 64;
+const L3_STRIDE: u64 = 64;
 
-const _: () = assert!(RECIPIENT_ENTRY_SIZE == 2104);
+const _: () = assert!(RECIPIENT_ENTRY_SIZE == 2_104);
+const _: () = assert!(L1_STRIDE == 262_144);
+const _: () = assert!(L2_STRIDE == 4_096);
 
 pub(crate) fn header_len(padded_recipient_count: usize) -> Result<u64, Error> {
     if !(1..=MAX_RECIPIENTS).contains(&padded_recipient_count) {
@@ -22,7 +28,7 @@ pub(crate) fn chunk_count(plaintext_len: u64) -> u64 {
     plaintext_len.div_ceil(C)
 }
 
-fn is_multi_chunk(plaintext_len: u64) -> bool {
+pub(crate) fn is_multi_chunk(plaintext_len: u64) -> bool {
     plaintext_len > C
 }
 
@@ -33,11 +39,68 @@ pub(crate) fn chunk_size(plaintext_len: u64, i: u64) -> Result<usize, Error> {
     Ok((plaintext_len - i * C).min(C) as usize)
 }
 
-pub(crate) fn chunk_offset(header: u64, i: u64) -> u64 {
+/// Number of subtree boundary certificates emitted immediately before `chunk_hdr_i` (`j = i - 1`).
+pub(crate) const fn certs_at(j: u64) -> u64 {
+    (j.is_multiple_of(L1_STRIDE) as u64)
+        + (j.is_multiple_of(L2_STRIDE) as u64)
+        + (j.is_multiple_of(L3_STRIDE) as u64)
+}
+
+/// Total subtree boundary certificates emitted strictly before record `i = j + 1`.
+pub(crate) const fn certs_before(j: u64) -> u64 {
+    if j == 0 {
+        0
+    } else {
+        ((j - 1) / L1_STRIDE + 1) + ((j - 1) / L2_STRIDE + 1) + ((j - 1) / L3_STRIDE + 1)
+    }
+}
+
+/// Total subtree boundary certificates emitted in a message with `n` chunks.
+pub(crate) const fn total_certs(chunks: u64) -> u64 {
+    if chunks <= 1 {
+        0
+    } else {
+        let m = chunks - 1;
+        m.div_ceil(L1_STRIDE) + m.div_ceil(L2_STRIDE) + m.div_ceil(L3_STRIDE)
+    }
+}
+
+/// Frame byte offset where record `i` (its boundary certificates, or `ct_0` for `i == 0`) begins.
+pub(crate) const fn chunk_record_offset(header: u64, i: u64) -> u64 {
     if i == 0 {
         header
     } else {
-        header + C + (i - 1) * (CHUNK_HEADER_SIZE as u64 + C)
+        header
+            + C
+            + (i - 1) * (CHUNK_HEADER_SIZE as u64 + C)
+            + certs_before(i - 1) * SUBTREE_CERT_SIZE as u64
+    }
+}
+
+/// Frame byte offset where `chunk_hdr_i` begins (or `ct_0` for `i == 0`).
+pub(crate) const fn chunk_hdr_offset(header: u64, i: u64) -> u64 {
+    if i == 0 {
+        header
+    } else {
+        chunk_record_offset(header, i) + certs_at(i - 1) * SUBTREE_CERT_SIZE as u64
+    }
+}
+
+/// Frame byte offset of subtree boundary certificate `(layer, tree)` (`layer ∈ {1, 2, 3}`).
+pub(crate) const fn cert_offset(header: u64, layer: u8, tree: u32) -> u64 {
+    let t = tree as u64;
+    match layer {
+        1 => chunk_record_offset(header, 1 + t * L1_STRIDE),
+        2 => {
+            chunk_record_offset(header, 1 + t * L2_STRIDE)
+                + (t.is_multiple_of(64) as u64) * SUBTREE_CERT_SIZE as u64
+        }
+        3 => {
+            chunk_record_offset(header, 1 + t * L3_STRIDE)
+                + ((t.is_multiple_of(4_096) as u64) + (t.is_multiple_of(64) as u64))
+                    * SUBTREE_CERT_SIZE as u64
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -48,12 +111,14 @@ pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
     if !is_multi_chunk(plaintext_len) {
         return Ok(plaintext_len);
     }
-    let headers = (chunk_count(plaintext_len) - 1) * CHUNK_HEADER_SIZE as u64;
-    Ok(plaintext_len + headers)
+    let n = chunk_count(plaintext_len);
+    let headers = (n - 1) * CHUNK_HEADER_SIZE as u64;
+    let certs = total_certs(n) * SUBTREE_CERT_SIZE as u64;
+    Ok(plaintext_len + headers + certs)
 }
 
 pub(crate) fn min_multi_chunk_frame_len(header: u64) -> u64 {
-    header + C + CHUNK_HEADER_SIZE as u64 + 1 + TRAILER_SIZE as u64
+    header + C + 3 * SUBTREE_CERT_SIZE as u64 + CHUNK_HEADER_SIZE as u64 + 1 + TRAILER_SIZE as u64
 }
 
 /// Policy for choosing how many dummy recipients or trailing padding bytes to add.
@@ -68,12 +133,12 @@ pub(crate) fn min_multi_chunk_frame_len(header: u64) -> u64 {
 /// ```
 /// use actual_trash::PaddingPolicy;
 ///
-/// assert_eq!(PaddingPolicy::None.extra(6954), 0);
-/// assert_eq!(PaddingPolicy::Padme.extra(6954), 214);
+/// assert_eq!(PaddingPolicy::None.extra(32_247), 0);
+/// assert_eq!(PaddingPolicy::Padme.extra(32_247), 521);
 /// assert_eq!(PaddingPolicy::Padme.extra(9), 1);
-/// assert_eq!(PaddingPolicy::Extra(128).extra(6954), 128);
+/// assert_eq!(PaddingPolicy::Extra(128).extra(32_247), 128);
 /// let pow2 = PaddingPolicy::custom(|n| n.next_power_of_two() - n);
-/// assert_eq!(pow2.extra(6954), 1238);
+/// assert_eq!(pow2.extra(32_247), 521);
 /// ```
 #[derive(Clone, Default)]
 pub enum PaddingPolicy {
@@ -96,11 +161,11 @@ pub enum PaddingPolicy {
     ///
     /// When passed to [`crate::encrypt`], the callback receives the real
     /// recipient count (`1..=MAX_RECIPIENTS`) for [`Padding::recipients`], or
-    /// the unpadded message size in bytes (including header, chunk headers, and
-    /// any trailer) for [`Padding::message`]. Returning a value whose sum with
-    /// the input overflows or exceeds [`crate::MAX_RECIPIENTS`] or
-    /// [`crate::MAX_MESSAGE_LEN`] fails encryption with
-    /// [`Error::InvalidRecipients`] or [`Error::InvalidLength`].
+    /// the unpadded message size in bytes (including header, subtree
+    /// certificates, chunk headers, and any trailer) for [`Padding::message`].
+    /// Returning a value whose sum with the input overflows or exceeds
+    /// [`crate::MAX_RECIPIENTS`] or [`crate::MAX_MESSAGE_LEN`] fails encryption
+    /// with [`Error::InvalidRecipients`] or [`Error::InvalidLength`].
     Custom(Arc<dyn Fn(u64) -> u64 + Send + Sync>),
 }
 
@@ -160,7 +225,7 @@ impl PaddingPolicy {
 ///     ..Padding::default()
 /// };
 /// assert_eq!(padding.recipients.extra(1), 3);
-/// assert_eq!(padding.message.extra(6954), 214);
+/// assert_eq!(padding.message.extra(32_247), 521);
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct Padding {
@@ -266,10 +331,18 @@ mod tests {
             );
             let chunks = chunk_count(length);
             assert_eq!(chunks, v.u64("chunks"));
-            assert_eq!(chunk_offset(header, 0), v.u64("chunk_offset_0"));
+            assert_eq!(total_certs(chunks), v.u64("subtree_certs"));
+            assert_eq!(chunk_record_offset(header, 0), v.u64("chunk_offset_0"));
             if is_multi_chunk(length) {
                 for i in 1..chunks {
-                    assert_eq!(chunk_offset(header, i), v.u64(&format!("chunk_offset_{i}")));
+                    assert_eq!(
+                        chunk_record_offset(header, i),
+                        v.u64(&format!("chunk_record_offset_{i}"))
+                    );
+                    assert_eq!(
+                        chunk_hdr_offset(header, i),
+                        v.u64(&format!("chunk_hdr_offset_{i}"))
+                    );
                 }
             }
         }
@@ -278,27 +351,51 @@ mod tests {
     #[test]
     fn appendix_a_table_and_limits() {
         let rows = [
-            (1, 0, 6954, 0, 0, 0, 6954, 0),
-            (1, 0, 6954, 0, 0, 0, 7168, 214),
-            (1, 1, 6954, 1, 1, 0, 6955, 0),
-            (1, 16_777_216, 6954, 1, 16_777_216, 0, 16_784_170, 0),
-            (1, 16_777_217, 6954, 2, 16_781_873, 4659, 16_793_486, 0),
-            (4, 67_108_864, 13266, 4, 67_122_832, 4659, 67_140_758, 1),
-            (4, 67_108_865, 13266, 5, 67_127_489, 4659, 67_145_414, 0),
+            (1, 0, 32_247, 0, 0, 0, 0, 32_247, 0),
+            (1, 0, 32_247, 0, 0, 0, 0, 32_768, 521),
+            (1, 1, 32_247, 1, 0, 1, 0, 32_248, 0),
+            (1, 16_777_216, 32_247, 1, 0, 16_777_216, 0, 16_809_463, 0),
+            (
+                1, 16_777_217, 32_247, 2, 3, 16_786_766, 2_176, 16_821_189, 0,
+            ),
+            (
+                4,
+                1_090_519_040,
+                38_559,
+                65,
+                3,
+                1_090_679_600,
+                2_176,
+                1_090_720_336,
+                1,
+            ),
+            (
+                4,
+                1_090_519_041,
+                38_559,
+                66,
+                4,
+                1_090_684_382,
+                2_176,
+                1_090_725_117,
+                0,
+            ),
             (
                 65_535,
                 MAX_PAYLOAD_LEN,
-                137_890_490,
+                137_915_783,
                 16_777_216,
-                281_553_091_423_696,
-                4659,
+                266_304,
+                281_515_826_563_747,
+                2_176,
                 MAX_MESSAGE_LEN,
-                281_396_724_102_467,
+                281_433_988_939_606,
             ),
         ];
-        for (s, l, h, n, b, t, p, pad) in rows {
+        for (s, l, h, n, certs, b, t, p, pad) in rows {
             assert_eq!(header_len(s).unwrap(), h);
             assert_eq!(chunk_count(l), n);
+            assert_eq!(total_certs(n), certs);
             assert_eq!(body_len(l).unwrap(), b);
             assert_eq!(trailer_len(l), t);
             let m = minimum_message_len(s, l).unwrap();
@@ -325,6 +422,43 @@ mod tests {
     }
 
     #[test]
+    fn cert_offset_identities_across_boundaries() {
+        let h = header_len(1).unwrap();
+        for j in [
+            0u64,
+            1,
+            63,
+            64,
+            65,
+            4_095,
+            4_096,
+            4_097,
+            262_143,
+            262_144,
+            262_145,
+            (1 << 24) - 2,
+        ] {
+            assert_eq!(certs_before(j) + certs_at(j), certs_before(j + 1));
+            assert_eq!(certs_before(j + 1), total_certs(j + 2));
+            let i = j + 1;
+            let mut cursor = chunk_record_offset(h, i);
+            if j.is_multiple_of(L1_STRIDE) {
+                assert_eq!(cert_offset(h, 1, (j / L1_STRIDE) as u32), cursor);
+                cursor += SUBTREE_CERT_SIZE as u64;
+            }
+            if j.is_multiple_of(L2_STRIDE) {
+                assert_eq!(cert_offset(h, 2, (j / L2_STRIDE) as u32), cursor);
+                cursor += SUBTREE_CERT_SIZE as u64;
+            }
+            if j.is_multiple_of(L3_STRIDE) {
+                assert_eq!(cert_offset(h, 3, (j / L3_STRIDE) as u32), cursor);
+                cursor += SUBTREE_CERT_SIZE as u64;
+            }
+            assert_eq!(cursor, chunk_hdr_offset(h, i));
+        }
+    }
+
+    #[test]
     fn padding_policies_match_definition_and_boundaries() {
         let reference = |len: u64| -> u128 {
             if len < 2 {
@@ -336,7 +470,6 @@ mod tests {
             u128::from(len).div_ceil(q) * q
         };
 
-        // Check every small length through 1024.
         let mut prev = 0;
         for len in 0..=1024 {
             assert_eq!(PaddingPolicy::None.extra(len), 0);
@@ -360,23 +493,21 @@ mod tests {
         let v = &ENCRYPTION[1];
         assert_eq!(v.u64("length"), 0);
         let m = minimum_message_len(v.padded_recipient_count(), 0).unwrap();
-        assert_eq!(m, 6954);
-        assert_eq!(PaddingPolicy::Padme.extra(m), 214);
+        assert_eq!(m, 32_247);
+        assert_eq!(PaddingPolicy::Padme.extra(m), 521);
         assert_eq!(
             checked_padding_len(m, &PaddingPolicy::Padme).unwrap(),
             (v.u64("padding_length"), v.message_len())
         );
 
-        // Custom policy (capturing closure) maps actual size -> extra bytes/dummies.
         let block = 4096u64;
         let align = PaddingPolicy::custom(move |n| n.next_multiple_of(block) - n);
-        assert_eq!(align.extra(6954), 1238);
-        assert_eq!(checked_padding_len(6954, &align).unwrap(), (1238, 8192));
+        assert_eq!(align.extra(32_247), 521);
+        assert_eq!(checked_padding_len(32_247, &align).unwrap(), (521, 32_768));
         let pow2_recips = PaddingPolicy::custom(|r| r.next_power_of_two() - r);
         assert_eq!(padded_recipient_count(3, &pow2_recips).unwrap(), 4);
         assert_eq!(format!("{align:?}"), "Custom(..)");
 
-        // Check every power-of-two bucket across the full u64 range.
         for e in 3u32..64 {
             let base = 1u64 << e;
             let b = e.ilog2() + 1;
@@ -408,7 +539,6 @@ mod tests {
             }
         }
 
-        // Exact saturation boundary near u64::MAX.
         let max_exact = 0xfe00_0000_0000_0000u64;
         assert_eq!(PaddingPolicy::Padme.extra(max_exact - 1), 1);
         assert_eq!(PaddingPolicy::Padme.extra(max_exact), 0);
@@ -418,15 +548,12 @@ mod tests {
         );
         assert_eq!(PaddingPolicy::Padme.extra(u64::MAX), 0);
 
-        // Largest possible unpadded message still fits within MAX_MESSAGE_LEN.
         let min_max = minimum_message_len(MAX_RECIPIENTS, MAX_PAYLOAD_LEN).unwrap();
         let (pad, total) = checked_padding_len(min_max, &PaddingPolicy::Padme).unwrap();
         assert_eq!(total, min_max + pad);
         assert!(total <= MAX_MESSAGE_LEN);
         assert_eq!(PaddingPolicy::Padme.extra(MAX_MESSAGE_LEN), 0);
 
-        // Every valid recipient count stays within MAX_RECIPIENTS under Padmé,
-        // clamping the top Padmé bucket (63_489..=65_535) to MAX_RECIPIENTS.
         for r in 1..=MAX_RECIPIENTS {
             let s = padded_recipient_count(r, &PaddingPolicy::Padme).unwrap();
             assert!((r..=MAX_RECIPIENTS).contains(&s), "r={r}, s={s}");
@@ -452,7 +579,6 @@ mod tests {
             padded_recipient_count(MAX_RECIPIENTS, &PaddingPolicy::Padme).unwrap(),
             MAX_RECIPIENTS
         );
-        // Raw Padmé on message bytes does not clamp at u16::MAX.
         assert_eq!(PaddingPolicy::Padme.extra(63_489), 65_536 - 63_489);
         assert_eq!(
             padded_recipient_count(1, &PaddingPolicy::Extra(3)).unwrap(),

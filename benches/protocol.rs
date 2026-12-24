@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, CHUNK_SIZE, Error, FLAT_SIGNATURE_SIZE, Padding, Passphrase, PublicKey,
-    SecretKey, authenticate, decrypt, decrypt_reader, encrypt, verify,
+    Argon2Params, CHUNK_SIZE, Error, MAX_KEM_KEYS, Padding, Passphrase, SecretKey, authenticate,
+    decrypt, decrypt_reader, encrypt, strip_index, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
@@ -25,10 +25,19 @@ mod kemeleon;
 
 const MIB: u64 = 1 << 20;
 const CHUNK: u64 = CHUNK_SIZE as u64;
-const SEED: [u8; 64] = [42; 64];
+const SLH_SEED: [u8; 96] = [42; 96];
+const KEM_SEED: [u8; 64] = [43; 64];
+const NOW: u64 = 1_750_000_000;
+const EXP: u64 = NOW + 365 * 86_400;
 const RANGE: usize = 4096;
 const LARGE: u64 = 64 * MIB;
 const DISCOVERY_ENTRIES: usize = 1024;
+
+fn seeded_key(slh_seed: &[u8; 96], kem_seed: &[u8; 64]) -> SecretKey {
+    let mut key = SecretKey::from_slh_seed(slh_seed);
+    key.add_kem_seed(kem_seed, NOW, EXP).unwrap();
+    key
+}
 
 fn body(n: u64) -> impl Read {
     io::repeat(0).take(n)
@@ -98,8 +107,8 @@ fn recipient_work(op: &str, count: usize) {
 // Reconstruct the independent empty frames from vectors/generate.py. The
 // measured operation includes the full header read and signature check on hits.
 fn discovery(op: &str) {
-    const PREFIX: usize = 4850;
-    const RECIPIENT_ENTRY_SIZE: usize = 2104;
+    const PREFIX: usize = 30_143;
+    const RECIPIENT_ENTRY_SIZE: usize = 2_104;
     let (case, index) = match op {
         "first" | "miss" => (0, 0),
         "middle" => (1, 511),
@@ -130,11 +139,14 @@ fn discovery(op: &str) {
             shake.finalize(recipient_entry);
         }
     }
-    let sender = SecretKey::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
-    let senders = [sender.public_key()];
+    let sender = SecretKey::from_slh_seed(&std::array::from_fn(|i| i as u8));
+    let senders = [sender.identity()];
     let miss = op == "miss";
-    let seed = if miss { [2; 64] } else { [1; 64] };
-    let receivers = [SecretKey::from_seed(&seed).unwrap()];
+    let receivers = if miss {
+        [seeded_key(&[2; 96], &[2; 64])]
+    } else {
+        [seeded_key(&[1; 96], &[1; 64])]
+    };
     measure(|| {
         let result = authenticate(&receivers, &senders, frame.as_slice());
         if miss {
@@ -153,8 +165,8 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
         "first" | "middle" | "last" | "miss" => return discovery(op),
         _ => {}
     }
-    let keys = [SecretKey::from_seed(&SEED).unwrap()];
-    let public = [keys[0].public_key()];
+    let keys = [seeded_key(&SLH_SEED, &KEM_SEED)];
+    let senders = [keys[0].identity()];
     match op {
         "unlock" => {
             let stored = fs::read(dir.join("key")).unwrap();
@@ -167,43 +179,49 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             keys[0].sign_indexed(body(n), scratch, io::sink()).unwrap()
         }),
         "verify" | "verify-indexed" => {
-            let mut sig = fs::read(dir.join("signature")).unwrap();
-            if op == "verify" {
-                sig.truncate(FLAT_SIGNATURE_SIZE);
-            }
-            measure(|| verify(&public, body(n), &sig).unwrap());
+            let sig = fs::read(dir.join("signature")).unwrap();
+            let sig = if op == "verify" {
+                strip_index(sig.as_slice()).unwrap().to_vec()
+            } else {
+                sig
+            };
+            measure(|| verify(&senders, body(n), &sig).unwrap());
         }
         "encrypt" => {
-            // Use decoded keys as the CLI does. Keep key setup outside the timing loop.
-            let recipients: Vec<_> = (0..recipients)
-                .map(|i| {
-                    let mut seed = [0; 64];
-                    seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
-                    let key = SecretKey::from_seed(&seed).unwrap().public_key();
-                    PublicKey::decode(key.encode().as_bytes()).unwrap()
-                })
-                .collect();
-            measure(|| {
-                encrypt(&keys[0], &recipients, Padding::none(), body(n), io::sink()).unwrap()
-            });
+            // Keep recipient key setup outside the timing loop (group up to MAX_KEM_KEYS
+            // distinct ML-KEM keys per identity to avoid 1024 SLH-DSA keygens/signs in setup).
+            let mut targets = Vec::with_capacity(recipients);
+            for group in 0..recipients.div_ceil(MAX_KEM_KEYS) {
+                let mut slh_seed = [0; 96];
+                slh_seed[..8].copy_from_slice(&(group as u64).to_le_bytes());
+                let mut key = SecretKey::from_slh_seed(&slh_seed);
+                let count = (recipients - targets.len()).min(MAX_KEM_KEYS);
+                for j in 0..count {
+                    let idx = (group * MAX_KEM_KEYS + j) as u64;
+                    let mut kem_seed = [0; 64];
+                    kem_seed[..8].copy_from_slice(&idx.to_le_bytes());
+                    targets.push(key.add_kem_seed(&kem_seed, NOW, EXP).unwrap().recipient());
+                }
+            }
+            measure(|| encrypt(&keys[0], &targets, Padding::none(), body(n), io::sink()).unwrap());
         }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
             measure(|| {
                 msg.rewind().unwrap();
-                decrypt(&keys, &public, &mut msg, io::sink()).unwrap()
+                decrypt(&keys, &senders, &mut msg, io::sink()).unwrap()
             });
         }
         "authenticate" => {
             let mut msg = File::open(dir.join("message")).unwrap();
             measure(|| {
                 msg.rewind().unwrap();
-                authenticate(&keys, &public, &mut msg).unwrap()
+                authenticate(&keys, &senders, &mut msg).unwrap()
             });
         }
         "random-4K" | "cached-4K" => {
             let msg = File::open(dir.join("message")).unwrap();
-            let (_, mut reader) = decrypt_reader(&keys, &public, msg).unwrap();
+            let (_, mut reader) = decrypt_reader(&keys, &senders, msg).unwrap();
             let mut buf = [0; RANGE];
             let mut offset = 0;
             if op == "cached-4K" {
@@ -310,8 +328,8 @@ fn main() {
 
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let key = SecretKey::from_seed(&SEED).unwrap();
-    let public = [key.public_key()];
+    let key = seeded_key(&SLH_SEED, &KEM_SEED);
+    let recipients = key.active_recipients(NOW).unwrap();
     let params = Argon2Params::default();
     let stored = key
         .encrypt_with_params(&Passphrase::new("sample").unwrap(), params)
@@ -353,7 +371,7 @@ fn main() {
                 .unwrap();
         }
         let msg = File::create(dir.join("message")).unwrap();
-        encrypt(&key, &public, Padding::none(), body(n), msg).unwrap();
+        encrypt(&key, &recipients, Padding::none(), body(n), msg).unwrap();
         for threads in [1, 4] {
             if signatures {
                 for op in ["sign", "sign-indexed", "verify", "verify-indexed"] {

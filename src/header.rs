@@ -1,38 +1,39 @@
 //! Message header, manifest, and ordered recipient search (§§5.2, 5.4, 6).
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     io::{Read, Write},
 };
 
 use rayon::prelude::*;
+use subtle::ConstantTimeEq;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, PublicKey, SecretKey,
-    chunks,
+    CHUNK_SIZE, Error, Identities, Identity, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, Recipient,
+    SecretKey, chunks,
     dem::Dem,
+    hypertree::WOTS_N,
     io_util::{read_at_least, read_exact},
-    keys::hkdf_expand,
+    keys::{SLH_SIGNATURE_SIZE, hkdf_expand},
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
-    signature::ML_DSA_SIGNATURE_SIZE,
     signcryption::FrameReader,
 };
 
 mod recipients;
+pub(crate) use recipients::Region;
 
 const COMMITMENT_LABEL: &[u8] = b"actual-trash-v1 kdf:commitment";
 const MESSAGE_LABEL: &[u8] = b"actual-trash-v1 kdf:message";
 const REGION_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:recipients";
-const HEADER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:header";
 const HEADER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:header";
 const NONCE: &[u8; 12] = &[0; 12];
-pub(crate) const METADATA_SIZE: usize = 64 + 2 + 4 + 1 + 8 + 64;
-pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + ML_DSA_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+pub(crate) const METADATA_SIZE: usize = 64 + 2 + 4 + 1 + 8 + 64 + 64 + 32 + 32;
+pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + SLH_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
 const BATCH: usize = 128;
 
-const _: () = assert!(METADATA_SIZE == 143);
-const _: () = assert!(MANIFEST_SIZE == 4786);
+const _: () = assert!(METADATA_SIZE == 271);
+const _: () = assert!(MANIFEST_SIZE == 30_079);
 const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
 
 struct MessageKeys {
@@ -42,10 +43,10 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive_cm_from(hkdf: &Hkdf<Sha512>, pkh_s: &[u8; 64]) -> [u8; 64] {
+    fn derive_cm_from(hkdf: &Hkdf<Sha512>, vk_s: Identity) -> [u8; 64] {
         let mut info = [0; COMMITMENT_LABEL.len() + 64];
         info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
-        info[COMMITMENT_LABEL.len()..].copy_from_slice(pkh_s);
+        info[COMMITMENT_LABEL.len()..].copy_from_slice(vk_s.as_bytes());
         *hkdf_expand::<64>(hkdf, &info)
     }
 
@@ -57,9 +58,9 @@ impl MessageKeys {
         )
     }
 
-    fn derive(z: &[u8; 64], sender: &PublicKey) -> Self {
+    fn derive(z: &[u8; 64], sender: Identity) -> Self {
         let hkdf = Hkdf::<Sha512>::new(None, z);
-        let cm = Self::derive_cm_from(&hkdf, sender.hash());
+        let cm = Self::derive_cm_from(&hkdf, sender);
         let (stream, manifest) = Self::derive_keys_from(&hkdf);
         Self {
             cm,
@@ -91,83 +92,63 @@ pub(crate) fn open_gcm<'a>(
     Ok(data)
 }
 
-fn region_hasher() -> Sha512 {
+pub(super) fn region_hasher() -> Sha512 {
     let mut h = Sha512::default();
     h.update(REGION_HASH_LABEL);
     h
 }
 
-fn header_digest(
+fn header_sign_message(
     cm: &[u8; 64],
-    region_digest: &[u8; 64],
     metadata_0: &[u8; METADATA_SIZE],
-) -> [u8; 64] {
-    let mut h = Sha512::default();
-    h.update(HEADER_HASH_LABEL);
-    h.update(cm);
-    h.update(region_digest);
-    h.update(metadata_0);
-    h.finalize()
+) -> [u8; 64 + METADATA_SIZE] {
+    let mut msg = [0u8; 64 + METADATA_SIZE];
+    msg[..64].copy_from_slice(cm);
+    msg[64..].copy_from_slice(metadata_0);
+    msg
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_metadata_0(
-    pkh_s: &[u8; 64],
+    vk_s: Identity,
     s: usize,
     len_0: u32,
     is_final: bool,
     p_if_final: u64,
+    h_r: &[u8; 64],
     h_0: &[u8; 64],
+    ht_root: &[u8; WOTS_N],
+    trailer_pk: &[u8; WOTS_N],
 ) -> [u8; METADATA_SIZE] {
     let mut bytes = [0; METADATA_SIZE];
-    bytes[..64].copy_from_slice(pkh_s);
+    bytes[..64].copy_from_slice(vk_s.as_bytes());
     bytes[64..66].copy_from_slice(&(s as u16).to_be_bytes());
     bytes[66..70].copy_from_slice(&len_0.to_be_bytes());
     bytes[70] = u8::from(is_final);
     bytes[71..79].copy_from_slice(&p_if_final.to_be_bytes());
-    bytes[79..143].copy_from_slice(h_0);
+    bytes[79..143].copy_from_slice(h_r);
+    bytes[143..207].copy_from_slice(h_0);
+    bytes[207..239].copy_from_slice(ht_root);
+    bytes[239..271].copy_from_slice(trailer_pk);
     bytes
 }
 
 fn seal_manifest(
     keys: &MessageKeys,
     metadata_0: &[u8; METADATA_SIZE],
-    signature_0: &[u8; ML_DSA_SIGNATURE_SIZE],
-) -> [u8; MANIFEST_SIZE] {
-    let mut bytes = [0; MANIFEST_SIZE];
+    signature_0: &[u8; SLH_SIGNATURE_SIZE],
+) -> Box<[u8; MANIFEST_SIZE]> {
+    let mut bytes = Box::new([0; MANIFEST_SIZE]);
     bytes[..METADATA_SIZE].copy_from_slice(metadata_0);
-    bytes[METADATA_SIZE..METADATA_SIZE + ML_DSA_SIGNATURE_SIZE].copy_from_slice(signature_0);
-    seal_gcm(&keys.manifest, &keys.cm, &mut bytes);
+    bytes[METADATA_SIZE..METADATA_SIZE + SLH_SIGNATURE_SIZE].copy_from_slice(signature_0);
+    seal_gcm(&keys.manifest, &keys.cm, &mut *bytes);
     bytes
-}
-
-fn build_region(
-    assignment: &[Option<&PublicKey>],
-    cm: &[u8; 64],
-    z: &[u8; 64],
-) -> Result<(Vec<[u8; RECIPIENT_ENTRY_SIZE]>, [u8; 64]), Error> {
-    let mut entries = vec![[0; RECIPIENT_ENTRY_SIZE]; assignment.len()];
-    if assignment.len() >= 4 && rayon::current_num_threads() > 1 {
-        entries
-            .par_iter_mut()
-            .zip(assignment)
-            .try_for_each(|(entry, &recipient)| {
-                *entry = recipients::generate(recipient, cm, z)?;
-                Ok::<_, Error>(())
-            })?;
-    } else {
-        for (entry, &recipient) in entries.iter_mut().zip(assignment) {
-            *entry = recipients::generate(recipient, cm, z)?;
-        }
-    }
-    let mut hasher = region_hasher();
-    hasher.update(entries.as_flattened());
-    Ok((entries, hasher.finalize()))
 }
 
 /// Sign and encrypt an entire message in a single pipe-to-pipe pass (§6.1).
 pub(crate) fn encrypt_stream(
     sender: &SecretKey,
-    recipients: &[PublicKey],
+    recipients: &[Recipient],
     padding: &Padding,
     body: impl Read,
     output: impl Write,
@@ -177,35 +158,39 @@ pub(crate) fn encrypt_stream(
     let assignment = recipients::assign(recipients, padded_recipient_count)?;
     let mut z = Zeroizing::new([0; 64]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = MessageKeys::derive(&z, sender.as_ref());
-    let (region, region_digest) = build_region(&assignment, &keys.cm, &z)?;
+    let keys = MessageKeys::derive(&z, sender.identity());
+    let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
     let seal_manifest = |len_0: u32,
                          is_final: bool,
                          pad: u64,
-                         h_0: &[u8; 64]|
+                         h_0: &[u8; 64],
+                         ht_root: &[u8; WOTS_N],
+                         trailer_pk: &[u8; WOTS_N]|
      -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
         let metadata_0 = build_metadata_0(
-            sender.as_ref().hash(),
+            sender.identity(),
             padded_recipient_count,
             len_0,
             is_final,
             pad,
+            &region_digest,
             h_0,
+            ht_root,
+            trailer_pk,
         );
-        let d_0 = header_digest(&keys.cm, &region_digest, &metadata_0);
-        let sig_0 = Zeroizing::new(sender.sign_bytes(&d_0, HEADER_SIG_CTX)?);
-        Ok(Box::new(seal_manifest(&keys, &metadata_0, &sig_0)))
+        let msg = header_sign_message(&keys.cm, &metadata_0);
+        let sig_0 = Zeroizing::new(sender.sign_bytes(&msg, HEADER_SIG_CTX)?);
+        Ok(seal_manifest(&keys, &metadata_0, &sig_0))
     };
 
     chunks::encrypt_body(
         &chunks::EncryptParams {
-            sender,
             cm: &keys.cm,
             dem: &dem,
             header_len: h,
-            region: region.as_flattened(),
+            region: &region,
             seal_manifest: &seal_manifest,
         },
         &padding.message,
@@ -214,7 +199,7 @@ pub(crate) fn encrypt_stream(
     )
 }
 
-/// Verified header state returned only after `σ_0` passes (§6.2).
+/// Verified header state returned only after `σ_0` and `H_R` pass (§6.2).
 /// Pass `opened.retained` to `FrameReader::with_retained` for sequential reads.
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
@@ -227,28 +212,37 @@ pub(crate) struct Opened {
     pub(crate) is_final_0: bool,
     pub(crate) p_0: u64,
     pub(crate) h_0: [u8; 64],
+    pub(crate) ht_root: [u8; WOTS_N],
+    pub(crate) trailer_pk: [u8; WOTS_N],
     pub(crate) retained: Vec<u8>,
 }
 
-pub(crate) fn read<R: Read>(
+pub(crate) fn read<R: Read, S: AsRef<Identity>>(
     input: &mut FrameReader<R>,
     receivers: &[SecretKey],
-    senders: &[PublicKey],
+    senders: &[S],
     max_recipients: usize,
 ) -> Result<Opened, Error> {
     if receivers.is_empty() || senders.is_empty() || !(1..=MAX_RECIPIENTS).contains(&max_recipients)
     {
         return Err(Error::InvalidMessage);
     }
-    let mut sender_map = HashMap::with_capacity(senders.len());
-    for pk in senders {
-        sender_map.entry(*pk.hash()).or_insert(pk);
+    let mut receiver_entries = Vec::new();
+    for key in receivers {
+        receiver_entries.extend(key.receiver_entries()?);
+    }
+    if receiver_entries.is_empty() {
+        return Err(Error::InvalidMessage);
+    }
+    let mut sender_set = HashSet::with_capacity(senders.len());
+    for sender in senders {
+        sender_set.insert(*sender.as_ref());
     }
 
     let mut cm = [0; 64];
-    let mut sealed = [0; MANIFEST_SIZE];
+    let mut sealed = Box::new([0; MANIFEST_SIZE]);
     read_exact(input, &mut cm)?;
-    read_exact(input, &mut sealed)?;
+    read_exact(input, &mut *sealed)?;
 
     // Grow read-ahead from 1 to 8, 32 and 128 entries after misses. A pipe
     // only needs to supply enough bytes to complete one more entry.
@@ -261,7 +255,7 @@ pub(crate) fn read<R: Read>(
             partial + read_at_least(input, &mut batch[partial..], RECIPIENT_ENTRY_SIZE - partial)?;
         let (candidates, tail) = batch[..n].as_chunks::<RECIPIENT_ENTRY_SIZE>();
         let check = |(i, entry): (usize, &[u8; RECIPIENT_ENTRY_SIZE])| {
-            recipients::find(entry, &cm, &sealed, receivers, &sender_map)
+            recipients::find(entry, &cm, &sealed, &receiver_entries, &sender_set)
                 .transpose()
                 .map(|result| (i, result))
         };
@@ -301,18 +295,21 @@ pub(crate) fn read<R: Read>(
         _ => return Err(Error::InvalidMessage),
     };
     let p_0 = u64::from_be_bytes(metadata_0[71..79].try_into().unwrap());
-    let h_0: [u8; 64] = metadata_0[79..143].try_into().unwrap();
+    let h_r_claimed: &[u8; 64] = metadata_0[79..143].try_into().unwrap();
+    let h_0: [u8; 64] = metadata_0[143..207].try_into().unwrap();
+    let ht_root: [u8; WOTS_N] = metadata_0[207..239].try_into().unwrap();
+    let trailer_pk: [u8; WOTS_N] = metadata_0[239..271].try_into().unwrap();
 
     if s > max_recipients || index >= s {
         return Err(Error::InvalidMessage);
     }
     let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
     if is_final_0 {
-        if len_0 as usize > CHUNK_SIZE {
+        if len_0 as usize > CHUNK_SIZE || ht_root != [0; WOTS_N] || trailer_pk != [0; WOTS_N] {
             return Err(Error::InvalidMessage);
         }
         let m = h + u64::from(len_0);
-        if p_0 > MAX_MESSAGE_LEN - m {
+        if m > MAX_MESSAGE_LEN || p_0 > MAX_MESSAGE_LEN - m {
             return Err(Error::InvalidMessage);
         }
         if len_0 == 0 && h_0 != chunks::empty_chunk_hash() {
@@ -321,6 +318,15 @@ pub(crate) fn read<R: Read>(
     } else if len_0 as usize != CHUNK_SIZE || p_0 != 0 {
         return Err(Error::InvalidMessage);
     }
+
+    // Verify σ_0 before reading the remaining bytes of R so a forged signature
+    // rejects immediately without reading up to h (§6.2).
+    let sig_msg = header_sign_message(&cm, metadata_0);
+    matched
+        .identities
+        .sender
+        .verify(&sig_msg, HEADER_SIG_CTX, &matched.signature_0)
+        .map_err(|_| Error::InvalidMessage)?;
 
     // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
     let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;
@@ -348,13 +354,9 @@ pub(crate) fn read<R: Read>(
         missing -= n;
     }
 
-    let d_0 = header_digest(&cm, &region.finalize(), metadata_0);
-    matched
-        .identities
-        .sender
-        .vk()
-        .verify(&d_0, HEADER_SIG_CTX, &matched.signature_0)
-        .map_err(|_| Error::InvalidMessage)?;
+    if !bool::from(region.finalize().ct_eq(h_r_claimed)) {
+        return Err(Error::InvalidMessage);
+    }
 
     Ok(Opened {
         identities: matched.identities,
@@ -367,6 +369,8 @@ pub(crate) fn read<R: Read>(
         is_final_0,
         p_0,
         h_0,
+        ht_root,
+        trailer_pk,
         retained,
     })
 }
