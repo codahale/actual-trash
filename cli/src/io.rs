@@ -144,23 +144,38 @@ impl Output {
         f: impl FnOnce(&mut WithPath<'_, &mut File>) -> std::result::Result<T, E>,
     ) -> Result<T> {
         let path = &self.output;
-        #[cfg(unix)]
-        let mut tmp = {
-            use std::os::unix::fs::PermissionsExt;
-            let mut builder = tempfile::Builder::new();
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-            builder.tempfile_in(self.parent_dir())
-        }
-        .map_err(|e| file_error(path, e))?;
-        #[cfg(not(unix))]
+        // Stage in an owner-only (0600 on Unix) temp file so unverified or
+        // partially written bytes are never readable by other local users.
         let mut tmp =
             tempfile::NamedTempFile::new_in(self.parent_dir()).map_err(|e| file_error(path, e))?;
         let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
         tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
-        tmp.persist_noclobber(path)
+        #[cfg(unix)]
+        let mode = default_file_mode(self.parent_dir()).map_err(|e| file_error(path, e))?;
+        let file = tmp
+            .persist_noclobber(path)
             .map_err(|e| file_error(path, e.error))?;
+        #[cfg(unix)]
+        if mode != 0o600 {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|e| file_error(path, e))?;
+        }
+        #[cfg(not(unix))]
+        let _ = file;
         Ok(result)
     }
+}
+
+/// Determine the process's effective `0o666 & !umask` file mode without using
+/// `unsafe` by creating an empty probe file in `dir`.
+#[cfg(unix)]
+fn default_file_mode(dir: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o666));
+    let probe = builder.tempfile_in(dir)?;
+    Ok(probe.as_file().metadata()?.permissions().mode() & 0o777)
 }
 
 #[cfg(unix)]
@@ -295,5 +310,65 @@ mod tests {
             let output = Output { output: ok };
             output.check().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_file_is_owner_only_until_persisted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("ref");
+        let expected_mode = File::create(&reference)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::remove_file(&reference).unwrap();
+
+        let output = Output {
+            output: dir.path().join("out"),
+        };
+        let mut saw_staged = false;
+        output
+            .write(|out| -> io::Result<()> {
+                out.write_all(b"verified payload")?;
+                let entries: Vec<_> = std::fs::read_dir(dir.path())?
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                let mode = std::fs::metadata(&entries[0])?.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+                saw_staged = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(saw_staged);
+        let final_mode = std::fs::metadata(&output.output)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(final_mode, expected_mode);
+
+        // Failing write keeps the staging file at 0600 and removes it on error.
+        let failed = Output {
+            output: dir.path().join("failed"),
+        };
+        let err = failed.write(|out| -> io::Result<()> {
+            out.write_all(b"unverified")?;
+            for entry in std::fs::read_dir(dir.path())? {
+                let path = entry?.path();
+                if path != output.output {
+                    let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600);
+                }
+            }
+            Err(io::Error::other("verification failed"))
+        });
+        assert!(err.is_err());
+        assert!(!failed.output.exists());
     }
 }

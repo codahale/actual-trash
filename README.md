@@ -357,19 +357,22 @@ both options to check the entire file and index.
 
 ### Use pipes and save output
 
-Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI creates
-the named file only on success and never overwrites an existing file. On Unix,
-the data directory (`0700`) and `secret.db.enc` (`0600`) are owner-only; `-o FILE`
-outputs follow `umask`.
+Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI stages
+output in an owner-only (`0600` on Unix) temporary file, publishes the named
+file only on success, and never overwrites an existing file. On Unix, the data
+directory (`0700`) and `secret.db.enc` (`0600`) are owner-only; published
+`-o FILE` outputs follow `umask`.
 
 - `encrypt` accepts piped input and requires `-o FILE` or `-o -` so binary
   ciphertext is not accidentally dumped to a terminal. Pipe-to-pipe
   encryption streams in a single pass without seeking.
 - `decrypt` requires `-o FILE` or `-o -`, including for range reads.
   With `--check`, omit `-o`.
+- `sign` requires `-o FILE` or `-o -` so binary signatures are not accidentally
+  dumped to a terminal.
 - `verify` requires a filename to save a copy. Omit `-o` to check without
   saving.
-- `export` and `sign` write to stdout by default (`-o -`).
+- `export` writes to stdout by default (`-o -`).
 
 When decrypting to stdout, the CLI writes each 16 MiB chunk after verifying it.
 A later check can still fail, even after the last byte of the original

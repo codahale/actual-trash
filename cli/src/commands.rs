@@ -8,7 +8,7 @@ use std::{
 };
 
 use actual_trash::{
-    DecryptOptions, Identity, Padding, Recipient, SecretKey,
+    DecryptOptions, Identity, Padding, PublicKeySet, Recipient, SecretKey,
     keyring::{
         self, Argon2Params, IdentityRef, KeyringDir, Nickname, PublicKeyring, SecretKeyring,
         format_identity,
@@ -124,6 +124,11 @@ impl VerifyArgs {
             .map(|s| IdentityRef::parse(s).map_err(Into::into))
             .collect::<Result<_>>()?;
         let needs_secret = parsed.iter().any(|r| matches!(r, IdentityRef::Nickname(_)));
+        if !needs_secret && self.password.passphrase_file.is_some() {
+            return Err(
+                "--passphrase-file is only used when verifying a signer by nickname".into(),
+            );
+        }
 
         check_stdin(
             [&self.signature, &self.input]
@@ -459,6 +464,9 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             input,
         } => {
             let nicknames = Nickname::parse_unique(&nicknames)?;
+            if nicknames.is_empty() && password.passphrase_file.is_some() {
+                return Err("--passphrase-file is only used with --nickname".into());
+            }
             check_stdin([&input].into_iter().chain(&password.passphrase_file))?;
             let set = read_public_key_set(&input)?;
             let now = current_unix_secs()?;
@@ -487,6 +495,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 "{action} {} (+{} KEM, ~{} updated, {} total)",
                 stats.identity, stats.kem_keys_added, stats.kem_keys_updated, stats.total_kem_keys
             ));
+            warn_inactive_imported_kem_keys(&set, &public, now)?;
             Ok(())
         }
         Command::Nickname(sub) => match sub {
@@ -580,13 +589,17 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             let body = open_input(&input)?;
 
             let now = current_unix_secs()?;
+            let public = if !parsed_recipients.is_empty() {
+                Some(load_public_or_err(&data_dir)?)
+            } else {
+                None
+            };
             let secret = open_secret_ro(&data_dir, &password)?;
             let sk = resolve_acting_secret_key(&secret, identity.as_ref())?;
 
             let mut recipients: Vec<Recipient> = Vec::with_capacity(parsed_recipients.len() + 1);
             let mut seen_kem: HashMap<[u8; 64], String> = HashMap::new();
-            if !parsed_recipients.is_empty() {
-                let public = load_public_or_err(&data_dir)?;
+            if let Some(public) = &public {
                 for (raw, reference) in &parsed_recipients {
                     let id = secret.resolve_identity_ref(reference)?;
                     let active = public.active_recipients(id, now)?;
@@ -639,6 +652,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
         } => {
             let identity = identity.as_deref().map(IdentityRef::parse).transpose()?;
             check_stdin(password.passphrase_file.iter().chain([&input]))?;
+            let output = Output { output };
             output.check()?;
             let body = open_input(&input)?;
             let secret = open_secret_ro(&data_dir, &password)?;
@@ -653,6 +667,48 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
         }
         Command::Verify(args) => args.run(&data_dir),
     }
+}
+
+fn warn_inactive_imported_kem_keys(
+    set: &PublicKeySet,
+    public: &PublicKeyring,
+    now: u64,
+) -> Result<()> {
+    let mut expired = 0usize;
+    let mut not_yet_active = 0usize;
+    for kem in set.kem_keys() {
+        if now >= kem.not_after() {
+            expired += 1;
+        } else if now < kem.not_before() {
+            not_yet_active += 1;
+        }
+    }
+    let expired_part = match expired {
+        0 => None,
+        1 => Some("1 imported KEM key is already expired".to_owned()),
+        e => Some(format!("{e} imported KEM keys are already expired")),
+    };
+    let future_part = match not_yet_active {
+        0 => None,
+        1 if expired == 0 => Some("1 imported KEM key is not yet active".to_owned()),
+        1 => Some("1 is not yet active".to_owned()),
+        f if expired == 0 => Some(format!("{f} imported KEM keys are not yet active")),
+        f => Some(format!("{f} are not yet active")),
+    };
+    let detail = match (expired_part, future_part) {
+        (Some(e), Some(f)) => format!("{e} and {f}"),
+        (Some(e), None) => e,
+        (None, Some(f)) => f,
+        (None, None) => return Ok(()),
+    };
+    if public.active_recipients(set.identity(), now)?.is_empty() {
+        diagnostic(format_args!(
+            "Warning: {detail}; identity has no active encryption keys"
+        ));
+    } else {
+        diagnostic(format_args!("Warning: {detail}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

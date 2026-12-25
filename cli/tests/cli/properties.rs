@@ -127,7 +127,7 @@ fn check_cli(fixture: &CliFixture, case: CliInput) {
         let sig = if indexed { "index" } else { "flat" };
         let mut a = vec!["--data-dir", "data", "verify", "-S", sig];
         if input == Conflict {
-            a.extend(["--passphrase-file", "-"]);
+            a.extend(["-s", "alice", "--passphrase-file", "-"]);
         }
         a
     } else {

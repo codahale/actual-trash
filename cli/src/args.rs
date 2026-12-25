@@ -11,7 +11,7 @@ use crate::Result;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nExisting output files are never overwritten.\nIdentities are referenced by unique nickname or 128-character hex public key.\nFor encrypt and decrypt (without --check), -o is required; use -o - for stdout.\nFor verify, -o requires a filename; export and sign default to stdout.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nExisting output files are never overwritten.\nIdentities are referenced by unique nickname or 128-character hex public key.\nFor encrypt, decrypt (without --check), and sign, -o is required; use -o - for stdout.\nFor verify, -o requires a filename; export defaults to stdout.\nRun actual-trash <COMMAND> --help for examples."
 )]
 pub(crate) struct Cli {
     /// Directory holding the local public and secret keyrings (or set ACTUAL_TRASH_DATA_DIR).
@@ -144,8 +144,12 @@ pub(crate) enum Command {
         indexed: bool,
         #[command(flatten)]
         password: Password,
-        #[command(flatten)]
-        output: Output,
+        /// Write to a new file or use -o - to stream to stdout. Required.
+        ///
+        /// Existing files are never replaced; file outputs are created only on
+        /// success.
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
         /// File to sign or - for stdin.
         #[arg(default_value = "-")]
         input: PathBuf,

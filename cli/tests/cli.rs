@@ -1407,3 +1407,254 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
     let bad_dir_err = String::from_utf8_lossy(&bad_dir.stderr);
     assert!(bad_dir_err.contains("not-a-dir"), "{bad_dir_err}");
 }
+
+#[test]
+fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_import_warns() {
+    let (tmp, alice_hex) = keypair_dir();
+    let dir = tmp.path();
+    let now = now_unix();
+    fs::write(dir.join("body"), b"hello").unwrap();
+
+    // 1. `sign` requires -o FILE / -o - (never dumps raw binary to stdout by default).
+    let missing_out = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "sign",
+            "--passphrase-file",
+            "pw",
+            "body",
+        ],
+        b"",
+        false,
+    );
+    assert!(missing_out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("--output <FILE>"),
+        "{}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+
+    let sig_out = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "sign",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "-",
+            "body",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(sig_out.stdout.len(), 29_889);
+    fs::write(dir.join("body.sig"), &sig_out.stdout).unwrap();
+
+    // 2. `verify` and `import` reject `--passphrase-file` when secret keyring is not needed.
+    for args in [
+        vec![
+            "--data-dir",
+            "data",
+            "verify",
+            "--passphrase-file",
+            "no-such-pw",
+            "-S",
+            "body.sig",
+            "body",
+        ],
+        vec![
+            "--data-dir",
+            "data",
+            "verify",
+            "--passphrase-file",
+            "-",
+            "-S",
+            "body.sig",
+            "-",
+        ],
+        vec![
+            "--data-dir",
+            "data",
+            "verify",
+            "-s",
+            &alice_hex,
+            "--passphrase-file",
+            "pw",
+            "-S",
+            "body.sig",
+            "body",
+        ],
+    ] {
+        let res = run(dir, &args, b"", false);
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            err.contains("--passphrase-file is only used when verifying a signer by nickname"),
+            "{args:?}: {err}"
+        );
+    }
+
+    let alice_pub = run(
+        dir,
+        &["--data-dir", "data", "export", "--passphrase-file", "pw"],
+        b"",
+        true,
+    )
+    .stdout;
+    fs::write(dir.join("alice.pub"), &alice_pub).unwrap();
+
+    for args in [
+        vec![
+            "--data-dir",
+            "data",
+            "import",
+            "--passphrase-file",
+            "no-such-pw",
+            "alice.pub",
+        ],
+        vec![
+            "--data-dir",
+            "data",
+            "import",
+            "--passphrase-file",
+            "-",
+            "-",
+        ],
+    ] {
+        let res = run(dir, &args, b"", false);
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            err.contains("--passphrase-file is only used with --nickname"),
+            "{args:?}: {err}"
+        );
+    }
+
+    // 3. `encrypt -r` checks public.db before reading passphrase / unlocking secret.db.enc.
+    fs::remove_file(dir.join("data").join("public.db")).unwrap();
+    let no_pub = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "encrypt",
+            "-r",
+            &alice_hex,
+            "--passphrase-file",
+            "no-such-pw",
+            "-o",
+            "out.at",
+            "body",
+        ],
+        b"",
+        false,
+    );
+    let no_pub_err = String::from_utf8_lossy(&no_pub.stderr);
+    assert!(
+        no_pub_err.contains("public keyring is empty"),
+        "{no_pub_err}"
+    );
+    assert!(!no_pub_err.contains("no-such-pw"), "{no_pub_err}");
+
+    // 4. `import` warns on expired and not-yet-active KEM keys (and stays silent for signing-only).
+    let mut expired = actual_trash::SecretKey::from_slh_seed(&[11u8; 96]);
+    expired
+        .add_kem_seed(
+            &[11u8; 64],
+            now.saturating_sub(7200),
+            now.saturating_sub(60),
+        )
+        .unwrap();
+    fs::write(
+        dir.join("expired.pub"),
+        expired.public_key_set().unwrap().encode(),
+    )
+    .unwrap();
+    let imp_exp = run(
+        dir,
+        &["--data-dir", "warn-test", "import", "expired.pub"],
+        b"",
+        true,
+    );
+    let imp_exp_err = String::from_utf8_lossy(&imp_exp.stderr);
+    assert!(
+        imp_exp_err.contains(
+            "Warning: 1 imported KEM key is already expired; identity has no active encryption keys"
+        ),
+        "{imp_exp_err}"
+    );
+
+    let mut future = actual_trash::SecretKey::from_slh_seed(&[12u8; 96]);
+    future
+        .add_kem_seed(&[12u8; 64], now + 3600, now + 7200)
+        .unwrap();
+    fs::write(
+        dir.join("future.pub"),
+        future.public_key_set().unwrap().encode(),
+    )
+    .unwrap();
+    let imp_fut = run(
+        dir,
+        &["--data-dir", "warn-test", "import", "future.pub"],
+        b"",
+        true,
+    );
+    let imp_fut_err = String::from_utf8_lossy(&imp_fut.stderr);
+    assert!(
+        imp_fut_err.contains(
+            "Warning: 1 imported KEM key is not yet active; identity has no active encryption keys"
+        ),
+        "{imp_fut_err}"
+    );
+
+    // Mixed active + expired: warns about expired key without claiming no active encryption keys.
+    let mut mixed = actual_trash::SecretKey::from_slh_seed(&[13u8; 96]);
+    mixed
+        .add_kem_seed(
+            &[13u8; 64],
+            now.saturating_sub(7200),
+            now.saturating_sub(60),
+        )
+        .unwrap();
+    mixed
+        .add_kem_seed(&[14u8; 64], now.saturating_sub(60), now + 3600)
+        .unwrap();
+    fs::write(
+        dir.join("mixed.pub"),
+        mixed.public_key_set().unwrap().encode(),
+    )
+    .unwrap();
+    let imp_mix = run(
+        dir,
+        &["--data-dir", "warn-test", "import", "mixed.pub"],
+        b"",
+        true,
+    );
+    let imp_mix_err = String::from_utf8_lossy(&imp_mix.stderr);
+    assert!(
+        imp_mix_err.contains("Warning: 1 imported KEM key is already expired"),
+        "{imp_mix_err}"
+    );
+    assert!(
+        !imp_mix_err.contains("no active encryption keys"),
+        "{imp_mix_err}"
+    );
+
+    // Signing-only key (0 KEM keys): no warning.
+    let sign_only = actual_trash::SecretKey::from_slh_seed(&[15u8; 96]);
+    fs::write(
+        dir.join("signonly.pub"),
+        sign_only.public_key_set().unwrap().encode(),
+    )
+    .unwrap();
+    let imp_so = run(
+        dir,
+        &["--data-dir", "warn-test", "import", "signonly.pub"],
+        b"",
+        true,
+    );
+    let imp_so_err = String::from_utf8_lossy(&imp_so.stderr);
+    assert!(!imp_so_err.contains("Warning:"), "{imp_so_err}");
+}
