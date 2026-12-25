@@ -43,7 +43,7 @@ enum Task {
     Doc,
     /// Test all workspace targets with Rust 1.95.0.
     Msrv,
-    /// Check formatting, run Clippy, check docs, and test in debug and release modes.
+    /// Check formatting, Clippy, docs, weekly-fuzz tests, and debug/release tests.
     Ci,
 }
 
@@ -147,6 +147,12 @@ fn clippy() -> io::Result<()> {
     Ok(())
 }
 
+fn weekly_fuzz_tests() -> Command {
+    let mut command = Command::new("python3");
+    command.args(["-B", ".github/test_weekly_fuzz.py"]);
+    command
+}
+
 fn doc() -> io::Result<()> {
     run(
         cargo(&["doc", "--locked", "-p", "actual-trash", "--no-deps"])
@@ -193,6 +199,7 @@ fn execute(task: Task) -> io::Result<()> {
             fmt()?;
             clippy()?;
             doc()?;
+            run(&mut weekly_fuzz_tests())?;
             run(tests(false).env("RAYON_NUM_THREADS", "1"))?;
             run(tests(true).env("RAYON_NUM_THREADS", "4"))
         }
@@ -231,5 +238,15 @@ mod test {
             std::ffi::OsStr::new("PROPTEST_CASES"),
             Some(std::ffi::OsStr::new("128"))
         )));
+    }
+
+    #[test]
+    fn weekly_fuzz_test_command() {
+        assert_eq!(weekly_fuzz_tests().get_program(), "python3");
+        assert!(
+            weekly_fuzz_tests()
+                .get_args()
+                .eq(["-B", ".github/test_weekly_fuzz.py"])
+        );
     }
 }
