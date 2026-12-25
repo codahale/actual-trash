@@ -432,6 +432,18 @@ macro_rules! property {
     };
 }
 
+// Properties that run hedged SLH-DSA-SHAKE-256s signing on every iteration use
+// fewer default `cargo test` cases; `BOLERO_RANDOM_ITERATIONS` overrides this
+// and weekly libFuzzer runs ignore `.with_iterations(...)`.
+macro_rules! signing_property {
+    ($inputs:expr) => {
+        bolero::check!()
+            .with_iterations(16)
+            .with_generator($inputs)
+            .cloned()
+    };
+}
+
 #[path = "properties/index_io.rs"]
 mod index_io;
 #[path = "properties/key_text.rs"]
@@ -659,7 +671,7 @@ fn signcryption_propagates_io_failures() {
     });
     let (keys, senders, recipients) = keys();
     let inputs = (0u8..6, produce::<bool>(), positions(), positions());
-    property!(inputs).for_each(|(case, parallel, body_pos, wire_pos)| {
+    signing_property!(inputs).for_each(|(case, parallel, body_pos, wire_pos)| {
         let (body, msg) = &FIXTURES[usize::from(case)];
         let offset = index(body_pos, body.len() + 1);
         let cut = index(wire_pos, msg.len());
@@ -736,7 +748,7 @@ fn signatures_survive_short_and_interrupted_io() {
         schedules::<2>(),
         produce::<u64>(),
     );
-    property!(inputs).for_each(|(indexed_mode, parallel, len, [sign, check], seed)| {
+    signing_property!(inputs).for_each(|(indexed_mode, parallel, len, [sign, check], seed)| {
         let pool = if parallel { &pools().1 } else { &pools().0 };
         pool.install(|| check_signature(&payload(seed, len), &sign, &check, indexed_mode));
     });
@@ -751,7 +763,7 @@ fn encryption_survives_short_and_interrupted_io() {
         schedules::<4>(),
         produce::<u64>(),
     );
-    property!(inputs).for_each(
+    signing_property!(inputs).for_each(
         |(parallel, offset, len, [read, write, ciphertext_read, output], seed)| {
             let pool = if parallel { &pools().1 } else { &pools().0 };
             pool.install(|| {
@@ -788,7 +800,7 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         padding,
         produce::<u64>(),
     );
-    property!(inputs).for_each(
+    signing_property!(inputs).for_each(
         |(recipients, dummy_recipients, parallel, len, padding, seed)| {
             let recipients = usize::from(recipients);
             let dummy_recipients = usize::from(dummy_recipients);

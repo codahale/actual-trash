@@ -108,7 +108,7 @@ fn indexed_io_failure_boundaries() {
 
 #[test]
 fn indexed_io_failures_preserve_the_error_and_written_prefix() {
-    property!(indexed_io_inputs()).for_each(|(at, field)| check_indexed_io(at, field));
+    signing_property!(indexed_io_inputs()).for_each(|(at, field)| check_indexed_io(at, field));
 }
 
 #[test]

@@ -567,7 +567,8 @@ commands:
 | `cargo xtask msrv` | Test all workspace targets with Rust 1.95.0 via rustup |
 | `cargo xtask vectors [--output DIR]` | Reproduce the [reference vectors](vectors/README.md) with Python and OpenSSL |
 
-Bolero generates 64 cases per property by default. Run
+Bolero generates 64 cases per property by default (16 for properties that run
+`SLH-DSA` signing on every iteration; override with `--iterations N`). Run
 `cargo xtask properties --short-inputs` (or `cargo test short_inputs`) to
 check that structured generators reach their modes and boundaries with a few
 bytes.

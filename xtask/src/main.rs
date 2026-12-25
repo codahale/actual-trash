@@ -23,7 +23,7 @@ enum Task {
         /// Use the release profile.
         #[arg(long)]
         release: bool,
-        /// Override BOLERO_RANDOM_ITERATIONS (default 64 per property).
+        /// Override BOLERO_RANDOM_ITERATIONS (default 64, or 16 for signing properties).
         #[arg(long)]
         iterations: Option<usize>,
         /// Replay a specific BOLERO_RANDOM_SEED.
