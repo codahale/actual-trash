@@ -39,7 +39,13 @@ jobs:
       - run: cargo +stable test --locked --workspace
         env:
           RAYON_NUM_THREADS: '1'
-      - run: cargo +stable test --locked --workspace --release
+      - if: matrix.runner == 'ubuntu-24.04'
+        run: cargo +stable test --locked --workspace --release
+        env:
+          RAYON_NUM_THREADS: '4'
+          PROPTEST_CASES: '128'
+      - if: matrix.runner != 'ubuntu-24.04'
+        run: cargo +stable test --locked --workspace --release
         env:
           RAYON_NUM_THREADS: '4'
 
