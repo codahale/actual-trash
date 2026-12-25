@@ -296,9 +296,9 @@ impl DecryptArgs {
                 None => Vec::new(),
             };
             let mut seen: HashSet<Identity> = out.iter().copied().collect();
-            for sk in secret.load_all_secret_keys_default_first()? {
-                if seen.insert(sk.identity()) {
-                    out.push(sk.identity());
+            for id in secret.secret_identities()? {
+                if seen.insert(id) {
+                    out.push(id);
                 }
             }
             if out.is_empty() {

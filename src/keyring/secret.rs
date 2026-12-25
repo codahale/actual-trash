@@ -139,23 +139,11 @@ impl SecretKeyring {
     where
         E: From<Error>,
     {
-        let path = dir.secret_db_path();
-        if !path.exists() {
+        if !dir.secret_db_path().exists() {
             return Err(Error::NotFound.into());
         }
         let lock = acquire_lock(dir, false)?;
-        let ciphertext = read_secret_file(&path)?;
-        let params = Self::envelope_params(&ciphertext)?;
-        let passphrase = get_passphrase(params)?;
-        let conn = decrypt_to_memory(&ciphertext, &passphrase, params, true)?;
-        Ok(Self {
-            dir: dir.clone(),
-            _lock: lock,
-            conn,
-            params,
-            passphrase,
-            read_only: true,
-        })
+        Self::open_existing_locked(dir, lock, true, get_passphrase)
     }
 
     /// Unlock an existing `secret.db.enc` for read-write mutations (exclusive lock).
@@ -173,26 +161,11 @@ impl SecretKeyring {
     where
         E: From<Error>,
     {
-        let path = dir.secret_db_path();
-        if !path.exists() {
+        if !dir.secret_db_path().exists() {
             return Err(Error::NotFound.into());
         }
         let lock = acquire_lock(dir, true)?;
-        let ciphertext = read_secret_file(&path)?;
-        let params = Self::envelope_params(&ciphertext)?;
-        let passphrase = get_passphrase(params)?;
-        let conn = decrypt_to_memory(&ciphertext, &passphrase, params, false)?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(Error::from)?;
-        conn.execute_batch(SECRET_SCHEMA).map_err(Error::from)?;
-        Ok(Self {
-            dir: dir.clone(),
-            _lock: lock,
-            conn,
-            params,
-            passphrase,
-            read_only: false,
-        })
+        Self::open_existing_locked(dir, lock, false, get_passphrase)
     }
 
     /// Unlock `secret.db.enc` for read-write mutations, or create a fresh
@@ -229,29 +202,12 @@ impl SecretKeyring {
     {
         dir.ensure_exists()?;
         let lock = acquire_lock(dir, true)?;
-        let path = dir.secret_db_path();
-        if path.exists() {
+        if dir.secret_db_path().exists() {
             if custom_params.is_some() {
                 return Err(Error::AlreadyExists.into());
             }
-            let ciphertext = read_secret_file(&path)?;
-            let params = Self::envelope_params(&ciphertext)?;
-            let passphrase = on_existing(params)?;
-            let conn = decrypt_to_memory(&ciphertext, &passphrase, params, false)?;
-            conn.pragma_update(None, "foreign_keys", "ON")
-                .map_err(Error::from)?;
-            conn.execute_batch(SECRET_SCHEMA).map_err(Error::from)?;
-            Ok((
-                Self {
-                    dir: dir.clone(),
-                    _lock: lock,
-                    conn,
-                    params,
-                    passphrase,
-                    read_only: false,
-                },
-                false,
-            ))
+            let ring = Self::open_existing_locked(dir, lock, false, on_existing)?;
+            Ok((ring, false))
         } else {
             let params = custom_params.unwrap_or_default();
             let passphrase = on_create(params)?;
@@ -271,6 +227,34 @@ impl SecretKeyring {
                 true,
             ))
         }
+    }
+
+    fn open_existing_locked<E>(
+        dir: &KeyringDir,
+        lock: File,
+        read_only: bool,
+        get_passphrase: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
+    ) -> std::result::Result<Self, E>
+    where
+        E: From<Error>,
+    {
+        let ciphertext = read_secret_file(&dir.secret_db_path())?;
+        let params = Self::envelope_params(&ciphertext)?;
+        let passphrase = get_passphrase(params)?;
+        let conn = decrypt_to_memory(&ciphertext, &passphrase, params, read_only)?;
+        if !read_only {
+            conn.pragma_update(None, "foreign_keys", "ON")
+                .map_err(Error::from)?;
+            conn.execute_batch(SECRET_SCHEMA).map_err(Error::from)?;
+        }
+        Ok(Self {
+            dir: dir.clone(),
+            _lock: lock,
+            conn,
+            params,
+            passphrase,
+            read_only,
+        })
     }
 
     /// Return the Argon2id parameters protecting this secret keyring.
@@ -489,9 +473,9 @@ impl SecretKeyring {
         Ok(key)
     }
 
-    /// Load all secret keys, ordered with `is_default = 1` first, then by
-    /// creation order and `vk`.
-    pub fn load_all_secret_keys_default_first(&self) -> Result<Vec<SecretKey>> {
+    /// Return all secret identities, ordered with `is_default = 1` first, then
+    /// by creation order and `vk`, without loading any secret key material.
+    pub fn secret_identities(&self) -> Result<Vec<Identity>> {
         let mut stmt = self.conn.prepare(
             "SELECT vk FROM secret_identities ORDER BY is_default DESC, created_at ASC, vk ASC",
         )?;
@@ -504,6 +488,13 @@ impl SecretKeyring {
                 .map_err(|_| Error::Corrupt("invalid identity length"))?;
             ids.push(Identity::from_bytes(arr));
         }
+        Ok(ids)
+    }
+
+    /// Load all secret keys, ordered with `is_default = 1` first, then by
+    /// creation order and `vk`.
+    pub fn load_all_secret_keys_default_first(&self) -> Result<Vec<SecretKey>> {
+        let ids = self.secret_identities()?;
         let mut keys = Vec::with_capacity(ids.len());
         for id in ids {
             keys.push(self.load_secret_key(id)?);
@@ -797,6 +788,10 @@ mod tests {
                 SecretKeyring::open_read_only(&data_dir, Passphrase::new("correct horse").unwrap())
                     .unwrap();
             assert_eq!(ring.default_identity().unwrap(), Some(sk1.identity()));
+            assert_eq!(
+                ring.secret_identities().unwrap(),
+                vec![sk1.identity(), sk2.identity()]
+            );
             let all = ring.load_all_secret_keys_default_first().unwrap();
             assert_eq!(all.len(), 2);
             assert_eq!(all[0].identity(), sk1.identity());
@@ -820,6 +815,10 @@ mod tests {
                 SecretKeyring::open_read_only(&data_dir, Passphrase::new("correct horse").unwrap())
                     .unwrap();
             assert_eq!(ring.default_identity().unwrap(), Some(sk2.identity()));
+            assert_eq!(
+                ring.secret_identities().unwrap(),
+                vec![sk2.identity(), sk1.identity()]
+            );
             let all = ring.load_all_secret_keys_default_first().unwrap();
             assert_eq!(all[0].identity(), sk2.identity());
             assert_eq!(all[1].identity(), sk1.identity());
