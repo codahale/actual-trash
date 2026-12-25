@@ -560,9 +560,10 @@ Run `cargo xtask --help` for the local development commands:
 | `cargo xtask test [--release]` | Run workspace tests |
 | `cargo xtask properties [--release] [--iterations N]` | Run only the `proptest` property tests |
 | `cargo xtask fmt` | Check formatting with `rustfmt` (including `fuzz/`) |
-| `cargo xtask clippy` | Lint all workspace targets with `-D warnings` |
+| `cargo xtask clippy` | Lint all workspace targets (and `fuzz/` on Unix) with `-D warnings` |
 | `cargo xtask doc` | Build library API docs with `RUSTDOCFLAGS="-D warnings"` |
-| `cargo xtask ci` | Run `fmt`, `clippy`, `doc`, then debug (1 worker) and release (4 workers) tests |
+| `cargo xtask ci` | Run `fmt`, `clippy`, `doc`, `.github/test_weekly_fuzz.py`, then debug (1 worker) and release (4 workers) tests |
+| `cargo xtask cov [--html \| --lcov PATH]` | Measure workspace coverage with `cargo-llvm-cov` |
 | `cargo xtask bench` | Run the protocol benchmarks |
 | `cargo xtask msrv` | Test all workspace targets with Rust 1.95.0 via rustup |
 | `cargo xtask vectors [--output DIR]` | Reproduce the [reference vectors](vectors/README.md) with Python and OpenSSL |
@@ -572,9 +573,9 @@ run `SLH-DSA` signing on every iteration; override with `--iterations N`, which
 sets `PROPTEST_CASES`) and saves failing seeds to `proptest-regressions/`
 alongside the source file for automatic replay.
 
-Use `cargo +stable xtask ci` to select the same toolchain as CI. `msrv` and
-`vectors` have separate prerequisites (Rust 1.95.0 via rustup and Python with
-OpenSSL 4.1.0, respectively).
+Use `cargo +stable xtask ci` to select the same toolchain as CI. `cov`, `msrv`,
+and `vectors` have separate prerequisites (`cargo-llvm-cov`, Rust 1.95.0 via
+rustup, and Python with OpenSSL 4.1.0, respectively).
 
 ### Longer fuzz runs
 

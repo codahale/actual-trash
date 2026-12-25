@@ -43,6 +43,15 @@ enum Task {
     Doc,
     /// Test all workspace targets with Rust 1.95.0.
     Msrv,
+    /// Measure workspace line and region coverage with `cargo-llvm-cov`.
+    Cov {
+        /// Generate an HTML report under `target/llvm-cov/html/`.
+        #[arg(long, conflicts_with = "lcov")]
+        html: bool,
+        /// Write an LCOV report to the given path.
+        #[arg(long, value_name = "PATH")]
+        lcov: Option<PathBuf>,
+    },
     /// Check formatting, Clippy, docs, weekly-fuzz tests, and debug/release tests.
     Ci,
 }
@@ -153,6 +162,16 @@ fn weekly_fuzz_tests() -> Command {
     command
 }
 
+fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
+    let mut command = cargo(&["llvm-cov", "--locked", "--workspace"]);
+    if html {
+        command.arg("--html");
+    } else if let Some(path) = lcov {
+        command.args(["--lcov", "--output-path"]).arg(path);
+    }
+    command
+}
+
 fn doc() -> io::Result<()> {
     run(
         cargo(&["doc", "--locked", "-p", "actual-trash", "--no-deps"])
@@ -195,6 +214,7 @@ fn execute(task: Task) -> io::Result<()> {
             "--workspace",
             "--all-targets",
         ])),
+        Task::Cov { html, lcov } => run(&mut cov_command(html, lcov.as_deref())),
         Task::Ci => {
             fmt()?;
             clippy()?;
@@ -247,6 +267,33 @@ mod test {
             weekly_fuzz_tests()
                 .get_args()
                 .eq(["-B", ".github/test_weekly_fuzz.py"])
+        );
+    }
+
+    #[test]
+    fn cov_command_flags() {
+        assert!(
+            cov_command(false, None)
+                .get_args()
+                .eq(["llvm-cov", "--locked", "--workspace"])
+        );
+        assert!(cov_command(true, None).get_args().eq([
+            "llvm-cov",
+            "--locked",
+            "--workspace",
+            "--html"
+        ]));
+        assert!(
+            cov_command(false, Some(Path::new("lcov.info")))
+                .get_args()
+                .eq([
+                    "llvm-cov",
+                    "--locked",
+                    "--workspace",
+                    "--lcov",
+                    "--output-path",
+                    "lcov.info",
+                ])
         );
     }
 }
