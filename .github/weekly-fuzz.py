@@ -91,20 +91,30 @@ def matrix():
     return targets_by_name(job["strategy"]["matrix"]["include"])
 
 
+@dataclass(frozen=True)
+class TargetConfig:
+    seconds: int
+    max_len: int = MAX_BYTES
+    min_rate: float = LOW_THROUGHPUT_PER_SEC
+
+
 def targets_by_name(entries):
     targets = {}
     for entry in entries:
         name, seconds = entry["target"], entry["seconds"]
         max_len = entry.get("max_len", MAX_BYTES)
+        min_rate = entry.get("min_rate", LOW_THROUGHPUT_PER_SEC)
         if not isinstance(name, str) or not re.fullmatch(r"\w+", name):
             raise SystemExit(f"Unexpected target: {entry}")
         if type(seconds) is not int or seconds <= 0:
             raise SystemExit(f"Invalid budget for {name}: {seconds}")
         if type(max_len) is not int or max_len <= 0:
             raise SystemExit(f"Invalid max_len for {name}: {max_len}")
+        if type(min_rate) not in (int, float) or min_rate < 0:
+            raise SystemExit(f"Invalid min_rate for {name}: {min_rate}")
         if name in targets:
             raise SystemExit(f"Duplicate target: {name}")
-        targets[name] = (seconds, max_len)
+        targets[name] = TargetConfig(seconds, max_len, float(min_rate))
     if not targets:
         raise SystemExit("Empty weekly fuzz matrix")
     return targets
@@ -203,12 +213,12 @@ def rate(count, seconds):
     return f"{count / seconds:.1f}" if seconds and count else "—"
 
 
-def low_throughput_warning(result):
-    if result["status"] != "passed" or not result["generation_seconds"]:
+def low_throughput_warning(result, threshold=LOW_THROUGHPUT_PER_SEC):
+    if threshold <= 0 or result["status"] != "passed" or not result["generation_seconds"]:
         return None
     per_sec = result["generated"] / result["generation_seconds"]
-    if per_sec < LOW_THROUGHPUT_PER_SEC:
-        return f"`{result['target']}` ran at {per_sec:.1f} new inputs/s (< {LOW_THROUGHPUT_PER_SEC:.0f}/s)"
+    if per_sec < threshold:
+        return f"`{result['target']}` ran at {per_sec:.1f} new inputs/s (< {threshold:g}/s)"
     return None
 
 
@@ -256,13 +266,13 @@ def merge(root, targets):
     passed = 0
     errors = []
     warnings = []
-    for name, (seconds, _max_len) in targets.items():
+    for name, config in targets.items():
         artifact = root / "targets" / f"fuzz-target-{name}"
         logs = report / name
         try:
             (artifact / "report").rename(logs)
             result = json.loads((logs / "result.json").read_text())
-            if (result["target"], result["seconds"]) != (name, seconds):
+            if (result["target"], result["seconds"]) != (name, config.seconds):
                 raise ValueError("result does not match the weekly matrix")
             row = summary_row(result)
             if result["status"] == "passed":
@@ -272,7 +282,7 @@ def merge(root, targets):
                 if result["saved"]:
                     source.rename(snapshot_dir / name)
                 passed += 1
-                if warning := low_throughput_warning(result):
+                if warning := low_throughput_warning(result, config.min_rate):
                     warnings.append(warning)
             rows[name] = row
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -317,9 +327,9 @@ def main():
     rows = {}
     passed = 0
     warnings = []
-    for name, (budget, default_max_len) in targets.items():
-        seconds = args.seconds or budget
-        max_len = args.max_len or default_max_len
+    for name, config in targets.items():
+        seconds = args.seconds or config.seconds
+        max_len = args.max_len or config.max_len
         corpus = root / "corpus" / name
         failures = (report if args.target else report / name) / "failures"
         log = failures.parent / "run.log"
@@ -372,7 +382,7 @@ def main():
         if args.target:
             (report / "result.json").write_text(metrics + "\n")
             return int(status != "passed")
-        if warning := low_throughput_warning(result):
+        if warning := low_throughput_warning(result, config.min_rate):
             warnings.append(warning)
         rows[name] = summary_row(result)
     return summarize(report, targets, rows, passed, warnings=warnings)

@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {target: "damaged_messages", seconds: 180}
+          - {target: "damaged_messages", seconds: 180, min_rate: 2}
           - {target: "damaged_signatures", seconds: 180}
           - {target: "arbitrary_frames_and_signatures", seconds: 120, max_len: 65536}
           - {target: "arbitrary_key_and_passphrase", seconds: 120, max_len: 65536}

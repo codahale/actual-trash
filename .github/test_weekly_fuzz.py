@@ -28,16 +28,42 @@ class WeeklyFuzz(unittest.TestCase):
             [], [target, target], [dict(target, target="bad/name")],
             [dict(target, seconds=0)], [dict(target, seconds=True)],
             [dict(target, max_len=0)], [dict(target, max_len=True)],
+            [dict(target, min_rate=-1)], [dict(target, min_rate=True)],
+            [dict(target, min_rate="fast")],
         ):
             with self.subTest(entries=entries), self.assertRaises(SystemExit):
                 weekly.targets_by_name(entries)
         self.assertEqual(
-            weekly.targets_by_name([target, {"target": "wide", "seconds": 60, "max_len": 65536}]),
-            {"sample": (120, 4096), "wide": (60, 65536)},
+            weekly.targets_by_name([
+                target,
+                {"target": "wide", "seconds": 60, "max_len": 65536, "min_rate": 2},
+                {"target": "quiet", "seconds": 60, "min_rate": 0},
+            ]),
+            {
+                "sample": weekly.TargetConfig(120, 4096, 10.0),
+                "wide": weekly.TargetConfig(60, 65536, 2.0),
+                "quiet": weekly.TargetConfig(60, 4096, 0.0),
+            },
+        )
+
+    def test_low_throughput_warning_respects_per_target_min_rate(self):
+        result = {"target": "slow_ok", "status": "passed", "generated": 480, "generation_seconds": 100.0}
+        self.assertEqual(
+            weekly.low_throughput_warning(result),
+            "`slow_ok` ran at 4.8 new inputs/s (< 10/s)",
+        )
+        self.assertIsNone(weekly.low_throughput_warning(result, 2.0))
+        self.assertIsNone(weekly.low_throughput_warning(result, 0.0))
+        self.assertEqual(
+            weekly.low_throughput_warning(result, 5.0),
+            "`slow_ok` ran at 4.8 new inputs/s (< 5/s)",
         )
 
     def test_discovery_requires_exact_names(self):
-        targets = {"first": (120, 4096), "second": (60, 65536)}
+        targets = {
+            "first": weekly.TargetConfig(120, 4096),
+            "second": weekly.TargetConfig(60, 65536),
+        }
 
         def run(command, log, stdout):
             self.assertEqual(command, ["cargo", "+nightly", "fuzz", "list"])
@@ -62,11 +88,15 @@ class WeeklyFuzz(unittest.TestCase):
                     weekly.check_discovery(Path(tmp), targets)
 
     def test_matrix_merges_only_complete_passing_targets(self):
-        targets = {"long_target": (180, 4096), "short": (60, 65536)}
+        targets = {
+            "long_target": weekly.TargetConfig(180, 4096),
+            "short": weekly.TargetConfig(60, 65536, 2.0),
+        }
 
         def run(command, log, progress=None, timer=None):
             name = command[command.index("run") + 1]
-            seconds, max_len = targets[name]
+            config = targets[name]
+            seconds, max_len = config.seconds, config.max_len
             if "-merge=1" in command:
                 self.assertIn(f"-max_len={max_len}", command)
                 return "passed"
@@ -137,6 +167,7 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertIn("Fuzz results for 2 targets", summary)
                 self.assertIn("| 362 | 0 | 0.000 | — | 360 | 180.00 | 2.0 | 0 | 1 | 1 |", summary)
                 self.assertIn("Warning: `long_target` ran at 2.0 new inputs/s", summary)
+                self.assertNotIn("Warning: `short`", summary)
                 if scenario == "passed":
                     self.assertIn("2 passed, 0 failed", summary)
                     self.assertEqual(summary.count("| `"), 2)
@@ -223,7 +254,7 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertEqual(out, corpus)
 
     def test_failed_run_saves_only_passing_targets(self):
-        targets = {name: (2, 4096) for name in ("crash", "slow", "ok_target")}
+        targets = {name: weekly.TargetConfig(2, 4096) for name in ("crash", "slow", "ok_target")}
 
         def run(command, log, progress=None, timer=None):
             name = command[command.index("run") + 1]
@@ -327,7 +358,7 @@ class WeeklyFuzz(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp,
                 patch("sys.argv", ["weekly-fuzz.py", tmp]),
                 patch("sys.stdout", new_callable=io.StringIO),
-                patch.object(weekly, "matrix", return_value={"sample": (180, 4096)}),
+                patch.object(weekly, "matrix", return_value={"sample": weekly.TargetConfig(180, 4096)}),
                 patch.object(weekly, "run", side_effect=run) as runner,
             ):
                 corpus = Path(tmp) / "corpus/sample"
