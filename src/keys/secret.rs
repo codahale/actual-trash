@@ -124,19 +124,13 @@ impl SecretKey {
 
     /// Reconstruct a secret key set from locally authenticated raw parts
     /// (`sk = SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root` and `0..=255` timed KEM
-    /// seeds).
+    /// seeds) loaded from [`crate::keyring::SecretKeyring`].
     ///
     /// Validates `kem_records.len() <= MAX_KEM_KEYS`, `not_before < not_after`,
     /// and distinct 32-byte `d` prefixes (`seed[0..32]`). Does not recompute
-    /// `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds; callers
-    /// MUST only pass keys loaded from authenticated local storage (use
-    /// [`Self::from_raw_slh_key`] when importing unauthenticated raw keys).
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidKey`] if there are more than
-    /// [`crate::MAX_KEM_KEYS`] records, any window has `not_before >= not_after`,
-    /// or two records share the same 32-byte `d` seed prefix.
-    pub fn from_trusted_parts(
+    /// `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds.
+    #[cfg(feature = "keyring")]
+    pub(crate) fn from_trusted_parts(
         sk_bytes: &[u8; SLH_SECRET_KEY_SIZE],
         kem_records: &[([u8; KEM_SEED_SIZE], u64, u64)],
     ) -> Result<Self, Error> {
