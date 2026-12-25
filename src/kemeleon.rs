@@ -1,6 +1,5 @@
 //! Kemeleon ciphertext encoding for ML-KEM-1024 (t = 140, 392 bytes/poly, §5.2).
 use verified_garbage::mlkem1024::EncapsulationKey1024;
-use zeroize::Zeroizing;
 
 use crate::Error;
 
@@ -364,8 +363,8 @@ fn encode_single(digits: &[u64; ENCODE_ROWS], out: &mut [u8; VECTOR_SIZE]) -> bo
 }
 
 pub(crate) fn encode(ct: &[u8; CT_SIZE]) -> Result<[u8; ENCODED_SIZE], Error> {
-    let mut raw_rng = Zeroizing::new([0u8; RNG_BUF_SIZE]);
-    getrandom::fill(&mut *raw_rng).map_err(|_| Error::Randomness)?;
+    let mut raw_rng = [0u8; RNG_BUF_SIZE];
+    getrandom::fill(&mut raw_rng).map_err(|_| Error::Randomness)?;
 
     let mut digits = [[0u64; ENCODE_ROWS]; POLYS];
     for p in 0..4 {
