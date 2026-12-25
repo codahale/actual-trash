@@ -220,28 +220,33 @@ fn keygen_rejects_invalid_costs_before_reading_passphrase() {
     }
 }
 
+fn keygen_fast(
+    dir: &Path,
+    data_dir: &str,
+    pw_file: &str,
+    nicknames: &[&str],
+    first: bool,
+) -> String {
+    let mut args = vec!["--data-dir", data_dir, "keygen"];
+    args.extend_from_slice(nicknames);
+    args.extend_from_slice(&["--passphrase-file", pw_file]);
+    if first {
+        args.extend_from_slice(&FAST_ARGON2);
+    }
+    String::from_utf8(run(dir, &args, b"", true).stdout)
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
 #[test]
-fn keygen_export_import_nicknames_default_and_round_trip() {
+fn passphrase_raw_utf8_and_default_export() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("pw-a"), "café\r\n").unwrap();
-    fs::write(dir.join("pw-b"), "bob-secret\n").unwrap();
 
     // Alice generates her default identity with two nicknames.
-    let mut a_args = vec![
-        "--data-dir",
-        "alice-dir",
-        "keygen",
-        "alice",
-        "primary",
-        "--passphrase-file",
-        "pw-a",
-    ];
-    a_args.extend_from_slice(&FAST_ARGON2);
-    let alice_hex = String::from_utf8(run(dir, &a_args, b"", true).stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
+    keygen_fast(dir, "alice-dir", "pw-a", &["alice", "primary"], true);
 
     // Raw UTF-8: NFD passphrase does not unlock NFC secret keyring.
     let nfd = run(
@@ -258,7 +263,7 @@ fn keygen_export_import_nicknames_default_and_round_trip() {
     );
     assert!(nfd.stdout.is_empty());
 
-    // Export Alice's public key using default identity (no -i).
+    // NFC passphrase unlocks and exports Alice's public key via default identity (no -i).
     run(
         dir,
         &[
@@ -273,40 +278,38 @@ fn keygen_export_import_nicknames_default_and_round_trip() {
         "café".as_bytes(),
         true,
     );
+    assert!(dir.join("alice.pub").is_file());
 
-    // Bob generates two identities (first is default, second is unnamed).
-    let mut b1_args = vec![
-        "--data-dir",
-        "bob-dir",
-        "keygen",
-        "bob",
-        "--passphrase-file",
-        "pw-b",
-    ];
-    b1_args.extend_from_slice(&FAST_ARGON2);
-    let bob1_hex = String::from_utf8(run(dir, &b1_args, b"", true).stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
-
-    let bob2_hex = String::from_utf8(
+    let list_one = String::from_utf8(
         run(
             dir,
             &[
                 "--data-dir",
-                "bob-dir",
-                "keygen",
+                "alice-dir",
+                "nickname",
+                "list",
+                "alice",
                 "--passphrase-file",
-                "pw-b",
+                "pw-a",
             ],
             b"",
             true,
         )
         .stdout,
     )
-    .unwrap()
-    .trim()
-    .to_owned();
+    .unwrap();
+    assert_eq!(list_one, "alice\nprimary\n");
+}
+
+#[test]
+fn default_identity_and_nickname_management() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("pw-b"), "bob-secret\n").unwrap();
+
+    // Bob generates two identities (first is default, second is unnamed).
+    let bob1_hex = keygen_fast(dir, "bob-dir", "pw-b", &["bob"], true);
+    let bob2_hex = keygen_fast(dir, "bob-dir", "pw-b", &[], false);
 
     // Default in Bob's keyring is still bob1.
     let cur_default = String::from_utf8(
@@ -328,101 +331,6 @@ fn keygen_export_import_nicknames_default_and_round_trip() {
     .trim()
     .to_owned();
     assert_eq!(cur_default, bob1_hex);
-
-    // Export Bob's second identity by hex vk.
-    run(
-        dir,
-        &[
-            "--data-dir",
-            "bob-dir",
-            "export",
-            "-i",
-            &bob2_hex,
-            "--passphrase-file",
-            "pw-b",
-            "-o",
-            "bob2.pub",
-        ],
-        b"",
-        true,
-    );
-
-    // Alice imports Bob2 with nickname `bob2` (and Bob1 without nickname).
-    run(
-        dir,
-        &[
-            "--data-dir",
-            "alice-dir",
-            "import",
-            "--nickname",
-            "bob2",
-            "--passphrase-file",
-            "pw-a",
-            "bob2.pub",
-        ],
-        b"",
-        true,
-    );
-
-    // Bob imports Alice with nickname `alice`.
-    run(
-        dir,
-        &[
-            "--data-dir",
-            "bob-dir",
-            "import",
-            "--nickname",
-            "alice",
-            "--passphrase-file",
-            "pw-b",
-            "alice.pub",
-        ],
-        b"",
-        true,
-    );
-
-    // Alice encrypts to bob2 using her default identity (no -i).
-    let body = b"contents\0\xff\n";
-    run(
-        dir,
-        &[
-            "--data-dir",
-            "alice-dir",
-            "encrypt",
-            "-r",
-            "bob2",
-            "--to-self",
-            "--passphrase-file",
-            "pw-a",
-            "-o",
-            "message",
-        ],
-        body,
-        true,
-    );
-
-    // Bob decrypts with NO -i and NO -s: tries default (bob1), then bob2 (matches!),
-    // and auto-detects sender `alice` from public.db!
-    let recovered = run(
-        dir,
-        &[
-            "--data-dir",
-            "bob-dir",
-            "decrypt",
-            "--passphrase-file",
-            "pw-b",
-            "-o",
-            "-",
-            "message",
-        ],
-        b"",
-        true,
-    );
-    assert_eq!(recovered.stdout, body);
-    assert_eq!(
-        String::from_utf8(recovered.stderr).unwrap(),
-        format!("Verified message from alice for {bob2_hex}\n")
-    );
 
     // Bob adds nickname `bob-alt` to bob2 (via hex vk) and switches default independently.
     run(
@@ -508,7 +416,33 @@ fn keygen_export_import_nicknames_default_and_round_trip() {
     .to_owned();
     assert_eq!(still_default, bob2_hex);
 
-    // Nickname uniqueness across secret and public identities + raw UTF-8 case sensitivity.
+    // Import an external public key with nickname `alice` and verify uniqueness
+    // across secret and public identities plus raw UTF-8 case sensitivity.
+    let alice_sk = actual_trash::SecretKey::from_slh_seed(&[0x33u8; 96]);
+    let alice_pub = alice_sk.public_key_set().unwrap().encode();
+    let alice_hex: String = alice_sk
+        .identity()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(dir.join("alice.pub"), alice_pub).unwrap();
+    run(
+        dir,
+        &[
+            "--data-dir",
+            "bob-dir",
+            "import",
+            "--nickname",
+            "alice",
+            "--passphrase-file",
+            "pw-b",
+            "alice.pub",
+        ],
+        b"",
+        true,
+    );
+
     run(
         dir,
         &[
@@ -559,26 +493,123 @@ fn keygen_export_import_nicknames_default_and_round_trip() {
     assert!(list_all.contains(&format!("Alice\t{bob2_hex}\n")));
     assert!(list_all.contains(&format!("alice\t{alice_hex}\n")));
     assert!(list_all.contains(&format!("bob\t{bob1_hex}\n")));
+}
 
-    let list_one = String::from_utf8(
-        run(
-            dir,
-            &[
-                "--data-dir",
-                "alice-dir",
-                "nickname",
-                "list",
-                "alice",
-                "--passphrase-file",
-                "pw-a",
-            ],
-            b"",
-            true,
-        )
-        .stdout,
-    )
-    .unwrap();
-    assert_eq!(list_one, "alice\nprimary\n");
+#[test]
+fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("pw-a"), "alice-secret\n").unwrap();
+    fs::write(dir.join("pw-b"), "bob-secret\n").unwrap();
+
+    keygen_fast(dir, "alice-dir", "pw-a", &["alice"], true);
+    run(
+        dir,
+        &[
+            "--data-dir",
+            "alice-dir",
+            "export",
+            "--passphrase-file",
+            "pw-a",
+            "-o",
+            "alice.pub",
+        ],
+        b"",
+        true,
+    );
+
+    keygen_fast(dir, "bob-dir", "pw-b", &["bob"], true);
+    let bob2_hex = keygen_fast(dir, "bob-dir", "pw-b", &[], false);
+    run(
+        dir,
+        &[
+            "--data-dir",
+            "bob-dir",
+            "export",
+            "-i",
+            &bob2_hex,
+            "--passphrase-file",
+            "pw-b",
+            "-o",
+            "bob2.pub",
+        ],
+        b"",
+        true,
+    );
+
+    run(
+        dir,
+        &[
+            "--data-dir",
+            "alice-dir",
+            "import",
+            "--nickname",
+            "bob2",
+            "--passphrase-file",
+            "pw-a",
+            "bob2.pub",
+        ],
+        b"",
+        true,
+    );
+    run(
+        dir,
+        &[
+            "--data-dir",
+            "bob-dir",
+            "import",
+            "--nickname",
+            "alice",
+            "--passphrase-file",
+            "pw-b",
+            "alice.pub",
+        ],
+        b"",
+        true,
+    );
+
+    // Alice encrypts to bob2 using her default identity (no -i).
+    let body = b"contents\0\xff\n";
+    run(
+        dir,
+        &[
+            "--data-dir",
+            "alice-dir",
+            "encrypt",
+            "-r",
+            "bob2",
+            "--to-self",
+            "--passphrase-file",
+            "pw-a",
+            "-o",
+            "message",
+        ],
+        body,
+        true,
+    );
+
+    // Bob decrypts with NO -i and NO -s: tries default (bob1), then bob2 (matches!),
+    // and auto-detects sender `alice` from public.db.
+    let recovered = run(
+        dir,
+        &[
+            "--data-dir",
+            "bob-dir",
+            "decrypt",
+            "--passphrase-file",
+            "pw-b",
+            "-o",
+            "-",
+            "message",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(recovered.stdout, body);
+    assert_eq!(
+        String::from_utf8(recovered.stderr).unwrap(),
+        format!("Verified message from alice for {bob2_hex}\n")
+    );
 }
 
 #[test]
