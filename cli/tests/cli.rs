@@ -1123,7 +1123,7 @@ fn passphrase_file_raw_utf8_and_limits() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
-    let max_pw = "a".repeat(actual_trash::MAX_PASSPHRASE_LEN);
+    let max_pw = "a".repeat(actual_trash::keyring::MAX_PASSPHRASE_LEN);
     fs::write(dir.join("pw-max"), format!("{max_pw}\r\n")).unwrap();
     let mut args = vec![
         "--data-dir",

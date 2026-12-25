@@ -12,9 +12,9 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, CHUNK_SIZE, Error, MAX_KEM_KEYS, Padding, Passphrase, SecretKey, authenticate,
-    decrypt, decrypt_reader, encrypt,
-    keyring::{KeyringDir, SecretKeyring},
+    CHUNK_SIZE, Error, MAX_KEM_KEYS, Padding, SecretKey, authenticate, decrypt, decrypt_reader,
+    encrypt,
+    keyring::{Argon2Params, KeyringDir, Passphrase, SecretKeyring},
     strip_index, verify,
 };
 use rayon::prelude::*;

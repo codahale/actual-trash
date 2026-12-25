@@ -47,9 +47,8 @@ fn generated_key_round_trip() {
 #[cfg(feature = "keyring")]
 #[test]
 fn keyring_end_to_end_round_trip() {
-    use actual_trash::{
-        Argon2Params, Passphrase,
-        keyring::{KeyringDir, PublicKeyring, SecretKeyring},
+    use actual_trash::keyring::{
+        Argon2Params, KeyringDir, Passphrase, PublicKeyring, SecretKeyring,
     };
 
     let tmp = tempfile::tempdir().unwrap();

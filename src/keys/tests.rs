@@ -2,38 +2,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use verified_garbage::mlkem1024::EncapsulationKey1024;
 
 use super::{
-    Argon2Params, Passphrase, PublicKeySet, SLH_SIGNATURE_SIZE, SecretKey, decode_base64_variable,
+    PublicKeySet, SLH_SIGNATURE_SIZE, SecretKey, decode_base64_variable,
     public::{PUB_ENTRY_SIZE, PUB_MAX_SIZE, PUB_MIN_SIZE, PUB_SIG_CTX},
-    storage::{
-        AD, ENVELOPE_MAGIC, ITERATIONS, KEY_COMMITMENT, LANES, MAGIC_RANGE, MEMORY_KIB,
-        MIN_ENVELOPE_SIZE, SALT, open_envelope, parse_envelope_header, seal_envelope_with_salt,
-    },
 };
 use crate::{
-    Error, MAX_PASSPHRASE_LEN,
+    Error,
     vectors::{KEYS, REJECT},
 };
-
-#[test]
-fn passphrase_raw_utf8() {
-    let nfc = Passphrase::new("café").unwrap();
-    let nfd = Passphrase::new("cafe\u{301}").unwrap();
-    assert!(nfc != nfd);
-
-    let unchanged = " A\u{a0}ﬁ\u{378}\nline2 ";
-    assert_eq!(Passphrase::new(unchanged).unwrap().as_str(), unchanged);
-}
-
-#[test]
-fn passphrase_length_limits() {
-    assert!(matches!(Passphrase::new(""), Err(Error::InvalidPassphrase)));
-    assert!(Passphrase::new("a").is_ok());
-    assert!(Passphrase::new(&"a".repeat(MAX_PASSPHRASE_LEN)).is_ok());
-    assert!(matches!(
-        Passphrase::new(&"a".repeat(MAX_PASSPHRASE_LEN + 1)),
-        Err(Error::InvalidPassphrase)
-    ));
-}
 
 #[test]
 fn key_vectors() {
@@ -53,9 +28,6 @@ fn key_vectors() {
         SecretKey::from_raw_slh_key(&bad_sk),
         Err(Error::InvalidKey)
     ));
-
-    let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
-    let salt = KEYS.bytes("salt");
 
     // Signing-only (c = 0) public key set vector.
     let pub_so = key
@@ -125,83 +97,12 @@ fn key_vectors() {
     assert_eq!(decoded.active_recipients(na0).len(), 1);
     assert_eq!(decoded.active_recipients(na1).len(), 0);
 
-    // Secret keyring envelope vectors (§4.3).
-    let payload = KEYS.bytes_vec("keyring_payload");
-    for (field, expected_plain, params) in [
-        (
-            "keyring_envelope",
-            payload.as_slice(),
-            Argon2Params::default(),
-        ),
-        (
-            "keyring_envelope_custom",
-            payload.as_slice(),
-            Argon2Params::new(81_921, 2, 3).unwrap(),
-        ),
-        ("keyring_envelope_empty", &[][..], Argon2Params::default()),
-    ] {
-        let sealed = seal_envelope_with_salt(expected_plain, &pw, params, &salt).unwrap();
-        assert_eq!(sealed, KEYS.bytes_vec(field));
-        assert_eq!(parse_envelope_header(&sealed).unwrap(), params);
-        let (got_params, plain) = open_envelope(&sealed, &pw).unwrap();
-        assert_eq!(got_params, params);
-        assert_eq!(plain.as_slice(), expected_plain);
-    }
-
     // Context separation rejections on .pub.
     for field in ["pub_detached_ctx", "pub_header_ctx"] {
         assert!(matches!(
             PublicKeySet::decode(REJECT.field(field).as_bytes()),
             Err(Error::InvalidKey)
         ));
-    }
-}
-
-#[test]
-fn argon2_cost_bounds_and_envelope_lengths() {
-    for (m, t, p) in [(32_768, 2, 1), (524_288, 8, 16)] {
-        let params = Argon2Params::new(m, t, p).unwrap();
-        assert_eq!(
-            (params.memory_kib(), params.iterations(), params.lanes()),
-            (m, t, p)
-        );
-    }
-    let pw = Passphrase::new("sample").unwrap();
-    for (m, t, p) in [
-        (32_767, 2, 1),
-        (524_289, 2, 1),
-        (32_768, 1, 1),
-        (32_768, 9, 1),
-        (32_768, 2, 0),
-        (32_768, 2, 17),
-        (u32::MAX, u32::MAX, u32::MAX),
-    ] {
-        assert!(matches!(
-            Argon2Params::new(m, t, p),
-            Err(Error::InvalidArgon2Params)
-        ));
-        let mut bytes = [0u8; MIN_ENVELOPE_SIZE];
-        bytes[MAGIC_RANGE].copy_from_slice(ENVELOPE_MAGIC);
-        bytes[MEMORY_KIB].copy_from_slice(&m.to_be_bytes());
-        bytes[ITERATIONS].copy_from_slice(&t.to_be_bytes());
-        bytes[LANES].copy_from_slice(&p.to_be_bytes());
-        assert!(matches!(
-            parse_envelope_header(&bytes),
-            Err(Error::InvalidKey)
-        ));
-        assert!(matches!(open_envelope(&bytes, &pw), Err(Error::InvalidKey)));
-    }
-
-    // Truncated envelopes reject before Argon2id.
-    for bad_len in [0, 7, 35, MIN_ENVELOPE_SIZE - 1] {
-        let mut bytes = vec![0u8; bad_len];
-        let copy = bad_len.min(ENVELOPE_MAGIC.len());
-        bytes[..copy].copy_from_slice(&ENVELOPE_MAGIC[..copy]);
-        assert!(matches!(
-            parse_envelope_header(&bytes),
-            Err(Error::InvalidKey)
-        ));
-        assert!(matches!(open_envelope(&bytes, &pw), Err(Error::InvalidKey)));
     }
 }
 
@@ -326,35 +227,4 @@ fn canonical_encodings() {
         PUB_MAX_SIZE,
         PublicKeySet::decode,
     );
-}
-
-#[test]
-fn envelope_rejection() {
-    let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
-    let wrong = Passphrase::new("different").unwrap();
-    let bytes = KEYS.bytes_vec("keyring_envelope");
-    assert!(matches!(
-        open_envelope(&bytes, &wrong),
-        Err(Error::InvalidKey)
-    ));
-    for index in [
-        MAGIC_RANGE.start,
-        MAGIC_RANGE.end - 1,
-        MEMORY_KIB.end - 1,
-        ITERATIONS.end - 1,
-        LANES.end - 1,
-        SALT.start,
-        KEY_COMMITMENT.start,
-        KEY_COMMITMENT.end - 1,
-        AD.end,
-        bytes.len() - 1,
-    ] {
-        let mut mutated = bytes.clone();
-        mutated[index] ^= 1;
-        assert!(
-            matches!(open_envelope(&mutated, &pw), Err(Error::InvalidKey)),
-            "byte {index} should fail authentication"
-        );
-    }
-    assert!(Passphrase::new("\u{feff}sample").is_err());
 }

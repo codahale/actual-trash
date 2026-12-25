@@ -12,14 +12,16 @@ use rusqlite::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Error, IdentityRef, KeyringDir, Result, public::timestamp_to_i64, validate_nickname};
-use crate::{
-    Argon2Params, Identity, MAX_KEM_KEYS, Passphrase, SecretKey,
-    keys::storage::{
+use super::{
+    Argon2Params, Error, IdentityRef, KeyringDir, Passphrase, Result,
+    envelope::{
         HEADER, MAX_ENVELOPE_SIZE, MIN_ENVELOPE_SIZE, open_envelope_with_params,
         parse_envelope_header, parse_header_prefix, seal_envelope,
     },
+    public::timestamp_to_i64,
+    validate_nickname,
 };
+use crate::{Identity, MAX_KEM_KEYS, SecretKey};
 
 const SECRET_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS secret_identities (
@@ -93,7 +95,7 @@ impl SecretKeyring {
     /// or [`Error::UnlockFailed`] if the envelope is truncated or has an
     /// invalid magic, version, or Argon2id parameters.
     pub fn envelope_params(bytes: &[u8]) -> Result<Argon2Params> {
-        parse_envelope_header(bytes).map_err(map_envelope_error)
+        parse_envelope_header(bytes)
     }
 
     /// Inspect `secret.db.enc`'s header and return its [`Argon2Params`] without
@@ -119,7 +121,7 @@ impl SecretKeyring {
         let mut header = [0u8; HEADER.end];
         file.read_exact(&mut header)
             .map_err(|_| Error::UnlockFailed)?;
-        parse_header_prefix(&header).map_err(map_envelope_error)
+        parse_header_prefix(&header)
     }
 
     /// Unlock `secret.db.enc` for read-only operations (shared lock).
@@ -285,11 +287,9 @@ impl SecretKeyring {
         let sealed = match self.conn.serialize(MAIN_DB)? {
             Data::Owned(owned) => {
                 let data = ZeroizingOwnedData(owned);
-                seal_envelope(&data.0, &self.passphrase, self.params).map_err(map_envelope_error)?
+                seal_envelope(&data.0, &self.passphrase, self.params)?
             }
-            Data::Shared(shared) => {
-                seal_envelope(&shared, &self.passphrase, self.params).map_err(map_envelope_error)?
-            }
+            Data::Shared(shared) => seal_envelope(&shared, &self.passphrase, self.params)?,
         };
         write_atomic_private(&self.dir, &sealed)?;
         Ok(())
@@ -626,14 +626,6 @@ impl SecretKeyring {
     }
 }
 
-fn map_envelope_error(err: crate::Error) -> Error {
-    match err {
-        crate::Error::InvalidKey => Error::UnlockFailed,
-        crate::Error::InvalidLength => Error::TooLarge,
-        other => Error::Protocol(other),
-    }
-}
-
 fn validate_unique_nickname_batch(nicknames: &[String]) -> Result<()> {
     let mut seen = HashSet::with_capacity(nicknames.len());
     for nick in nicknames {
@@ -691,8 +683,7 @@ fn decrypt_to_memory(
     params: Argon2Params,
     read_only: bool,
 ) -> Result<Connection> {
-    let plain =
-        open_envelope_with_params(ciphertext, passphrase, params).map_err(map_envelope_error)?;
+    let plain = open_envelope_with_params(ciphertext, passphrase, params)?;
     deserialize_db(&plain, read_only)
 }
 
@@ -710,7 +701,7 @@ fn write_atomic_private(dir: &KeyringDir, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::storage::{KEY_COMMITMENT, SALT};
+    use crate::keyring::envelope::{KEY_COMMITMENT, SALT};
 
     fn fast_params() -> Argon2Params {
         Argon2Params::new(32_768, 2, 1).unwrap()
@@ -904,7 +895,7 @@ mod properties {
 
     use super::*;
     use crate::{
-        keys::storage::{
+        keyring::envelope::{
             ENVELOPE_MAGIC, ITERATIONS, LANES, MAGIC_RANGE, MEMORY_KIB, SALT,
             seal_envelope_with_salt,
         },

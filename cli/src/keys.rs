@@ -5,7 +5,10 @@ use std::{
     path::Path,
 };
 
-use actual_trash::{MAX_PASSPHRASE_LEN, Passphrase, PublicKeySet};
+use actual_trash::{
+    PublicKeySet,
+    keyring::{MAX_PASSPHRASE_LEN, Passphrase},
+};
 use zeroize::Zeroizing;
 
 use crate::{

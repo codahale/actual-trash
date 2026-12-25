@@ -17,6 +17,11 @@ pub enum Error {
     AlreadyExists,
     /// The keyring directory path is empty or could not be resolved on this platform.
     InvalidDirectory(&'static str),
+    /// The passphrase starts with a byte-order mark, is empty, or exceeds
+    /// [`super::MAX_PASSPHRASE_LEN`] bytes.
+    InvalidPassphrase,
+    /// A setting is outside the range accepted by [`super::Argon2Params::new`].
+    InvalidArgon2Params,
     /// The encrypted secret keyring header, key commitment, or GCM tag failed
     /// validation (including an incorrect passphrase).
     UnlockFailed,
@@ -56,6 +61,21 @@ impl fmt::Display for Error {
                 "secret keyring already exists; Argon2id parameters can only be set when creating a new keyring",
             ),
             Self::InvalidDirectory(msg) => f.write_str(msg),
+            Self::InvalidPassphrase => write!(
+                f,
+                "passphrase is empty, exceeds {} bytes, or starts with a byte-order mark",
+                super::MAX_PASSPHRASE_LEN
+            ),
+            Self::InvalidArgon2Params => write!(
+                f,
+                "Argon2id requires {} to {} KiB, {} to {} iterations, and {} to {} lanes",
+                super::Argon2Params::MEMORY_KIB.start(),
+                super::Argon2Params::MEMORY_KIB.end(),
+                super::Argon2Params::ITERATIONS.start(),
+                super::Argon2Params::ITERATIONS.end(),
+                super::Argon2Params::LANES.start(),
+                super::Argon2Params::LANES.end(),
+            ),
             Self::UnlockFailed => f.write_str(
                 "could not unlock secret keyring; check the keyring file and passphrase",
             ),

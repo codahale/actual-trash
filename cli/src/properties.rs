@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use actual_trash::{MAX_PASSPHRASE_LEN, Passphrase};
+use actual_trash::keyring::{MAX_PASSPHRASE_LEN, Passphrase};
 use proptest::prelude::*;
 use zeroize::Zeroizing;
 

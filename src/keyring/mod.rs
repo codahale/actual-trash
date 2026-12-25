@@ -13,8 +13,8 @@
 //!
 //! ```
 //! use actual_trash::{
-//!     Argon2Params, Passphrase, SecretKey,
-//!     keyring::{KeyringDir, PublicKeyring, SecretKeyring},
+//!     SecretKey,
+//!     keyring::{Argon2Params, KeyringDir, Passphrase, PublicKeyring, SecretKeyring},
 //! };
 //!
 //! let tmp = tempfile::tempdir().unwrap();
@@ -34,6 +34,7 @@
 //! assert!(public.contains_identity(sk.identity())?);
 //! # Ok::<(), actual_trash::keyring::Error>(())
 //! ```
+mod envelope;
 mod error;
 mod public;
 mod secret;
@@ -45,11 +46,15 @@ use std::{
 
 use crate::Identity;
 
+pub use envelope::{Argon2Params, Passphrase};
 pub use error::{Error, Result};
 pub use public::{ImportStats, PublicKeyring};
 pub use secret::SecretKeyring;
 
 const APP_DIR_NAME: &str = "actual-trash";
+
+/// Maximum passphrase length in UTF-8 bytes (4 KiB).
+pub const MAX_PASSPHRASE_LEN: usize = 4096;
 
 /// Filename of the plaintext SQLite public keyring inside a [`KeyringDir`].
 pub const PUBLIC_DB_NAME: &str = "public.db";

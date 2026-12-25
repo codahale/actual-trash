@@ -14,7 +14,7 @@
 //! | Goal | API |
 //! |---|---|
 //! | Generate and exchange keys | [`SecretKey`], [`PublicKeySet`], [`Identity`], [`KemPublicKey`], [`Recipient`] |
-//! | Store keys in local SQLite keyrings (`keyring` feature) | `keyring::{KeyringDir, PublicKeyring, SecretKeyring}`, [`Passphrase`], [`Argon2Params`] |
+//! | Store keys in local SQLite keyrings (`keyring` feature) | `keyring::{Argon2Params, KeyringDir, Passphrase, PublicKeyring, SecretKeyring}` |
 //! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
 //! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
@@ -159,9 +159,7 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use keys::{
-    Argon2Params, Identity, KemPublicKey, Passphrase, PublicKeySet, Recipient, SecretKey,
-};
+pub use keys::{Identity, KemPublicKey, PublicKeySet, Recipient, SecretKey};
 pub use layout::{Padding, PaddingPolicy};
 pub use signature::{
     FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_range, verify_reader,
@@ -186,9 +184,6 @@ pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 
 /// Maximum encrypted message size in bytes, including all padding (512 TiB).
 pub const MAX_MESSAGE_LEN: u64 = 1 << 49;
-
-/// Maximum passphrase length in UTF-8 bytes (4 KiB).
-pub const MAX_PASSPHRASE_LEN: usize = 4096;
 
 /// Size of an encrypted message chunk and padding segment in bytes (16 MiB).
 pub const CHUNK_SIZE: usize = 1 << 24;

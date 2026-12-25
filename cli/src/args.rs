@@ -1,7 +1,7 @@
 //! CLI argument definitions, validation, and help text.
 use std::path::PathBuf;
 
-use actual_trash::{Argon2Params, MAX_MESSAGE_LEN, MAX_RECIPIENTS, PaddingPolicy};
+use actual_trash::{MAX_MESSAGE_LEN, MAX_RECIPIENTS, PaddingPolicy, keyring::Argon2Params};
 use clap::{Args, Parser, Subcommand};
 
 use crate::Result;

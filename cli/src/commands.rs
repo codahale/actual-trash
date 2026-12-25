@@ -8,9 +8,9 @@ use std::{
 };
 
 use actual_trash::{
-    Argon2Params, DecryptOptions, Identity, Padding, Recipient, SecretKey,
+    DecryptOptions, Identity, Padding, Recipient, SecretKey,
     keyring::{
-        self, IdentityRef, KeyringDir, PublicKeyring, SecretKeyring, format_identity,
+        self, Argon2Params, IdentityRef, KeyringDir, PublicKeyring, SecretKeyring, format_identity,
         validate_nickname,
     },
 };

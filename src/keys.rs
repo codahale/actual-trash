@@ -1,8 +1,7 @@
-//! Identity keys, timed ML-KEM confidentiality keys, signed public key sets,
-//! and passphrase/Argon2id primitives for the encrypted secret keyring (§§4.1–4.4).
+//! Identity keys, timed ML-KEM confidentiality keys, and signed public key
+//! sets (§§4.1, 4.2, 4.4).
 mod public;
 mod secret;
-pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 
@@ -21,7 +20,6 @@ use crate::Error;
 
 pub use public::PublicKeySet;
 pub use secret::SecretKey;
-pub use storage::{Argon2Params, Passphrase};
 
 pub(crate) const SLH_SIGNATURE_SIZE: usize = VerifyingKey256s::SIGNATURE_SIZE;
 pub(crate) const SLH_PUBLIC_KEY_SIZE: usize = VerifyingKey256s::SIZE;

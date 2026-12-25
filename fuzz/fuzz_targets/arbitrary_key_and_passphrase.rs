@@ -2,7 +2,10 @@
 
 use std::sync::LazyLock;
 
-use actual_trash::{Error, Identity, MAX_PASSPHRASE_LEN, Passphrase, PublicKeySet, SecretKey};
+use actual_trash::{
+    Error, Identity, PublicKeySet, SecretKey,
+    keyring::{Argon2Params, Error as KeyringError, MAX_PASSPHRASE_LEN, Passphrase, SecretKeyring},
+};
 use actual_trash_fuzz::{
     Cursor,
     fixtures::pub_set,
@@ -121,9 +124,24 @@ fuzz_target!(
                 !text.starts_with('\u{feff}') && (1..=MAX_PASSPHRASE_LEN).contains(&text.len());
             assert_eq!(res.is_ok(), should_accept);
             if !should_accept {
-                assert!(matches!(res, Err(Error::InvalidPassphrase)));
+                assert!(matches!(res, Err(KeyringError::InvalidPassphrase)));
             }
         }
+
+        // 2. SecretKeyring::envelope_params invariant over arbitrary bytes.
+        let env_res = SecretKeyring::envelope_params(&candidate);
+        let expected_env = if candidate.len() >= 115
+            && candidate.len() <= SecretKeyring::MAX_FILE_SIZE
+            && candidate.starts_with(b"ATSKDB\x01")
+        {
+            let m = u32::from_be_bytes(candidate[7..11].try_into().unwrap());
+            let t = u32::from_be_bytes(candidate[11..15].try_into().unwrap());
+            let p = u32::from_be_bytes(candidate[15..19].try_into().unwrap());
+            Argon2Params::new(m, t, p).ok()
+        } else {
+            None
+        };
+        assert_eq!(env_res.ok(), expected_env);
 
         // 2. Identity::from_hex & FromStr round-trip invariant.
         if let Ok(text) = std::str::from_utf8(&candidate) {
