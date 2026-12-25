@@ -826,10 +826,11 @@ fn signing_only_receiver_key_cannot_decrypt() {
 }
 
 #[test]
-fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
-    // Exercise j = 64 (chunk 65, L = 65 * C_SIZE + 1) layer-3 subtree certificate rollover
-    // via a virtual sparse seekable stream without allocating 1 GiB in memory.
-    use crate::hypertree::{HypertreeSigner, WotsAddr, pub_seed_of, wots_sign};
+fn subtree_rollover_and_cache_invalidation_in_seekable_reader() {
+    // Exercise layer-3 (j = 64, chunk 65) and layer-2 (j = 4096, chunk 4097) subtree
+    // certificate rollovers and cached_roots invalidation on the same SeekableState via
+    // a virtual sparse seekable stream without allocating 64 GiB in memory.
+    use crate::hypertree::{HypertreeSigner, Subtree, WotsAddr, pub_seed_of, wots_sign};
     use crate::layout::{body_len, cert_offset};
 
     let v = &ENCRYPTION[6];
@@ -837,27 +838,43 @@ fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
     let stream_key = v.bytes("k");
     let dem = Dem::new(&stream_key);
     let header_len_val = header_len(1).unwrap();
-    let payload_len = 65 * CHUNK_SIZE as u64 + 17;
+    let payload_len = 4097 * CHUNK_SIZE as u64 + 17;
     let total_frame = header_len_val + body_len(payload_len).unwrap() + TRAILER_SIZE as u64;
 
     let (mut ht, ht_root, trailer_pk) = HypertreeSigner::from_seed(Zeroizing::new([0x77; 32]), &cm);
-    let (certs_0, _sub_3_0) = ht.prepare_chunk(0, &dem, &cm);
+    let (certs_0, sub_3_0) = ht.prepare_chunk(0, &dem, &cm);
     let (certs_64, sub_3_1) = ht.prepare_chunk(64, &dem, &cm);
+    let (certs_4096, sub_3_64) = ht.prepare_chunk(4096, &dem, &cm);
     assert_eq!(certs_0.len(), 3);
     assert_eq!(certs_64.len(), 1);
+    assert_eq!(certs_4096.len(), 2);
 
-    let plain_65 = b"layer-3 rollover!";
-    let mut ct_65 = plain_65.to_vec();
-    dem.apply_chunk(65, &mut ct_65);
-    let salt_65 = [0x55; 32];
-    let meta_65 = chunks::chunk_meta(ct_65.len() as u32, true, 0);
-    let d_65 = chunks::chunk_digest(&cm, 65, &salt_65, &meta_65, &ct_65);
-    let sig_65 = wots_sign(ht.tree_seed(), pub_seed_of(&cm), WotsAddr::chunk(65), &d_65);
-    let path_65 = sub_3_1.auth_path(0);
-    let hdr_65 = chunks::seal_chunk_header(&dem, &cm, 65, &meta_65, &salt_65, &sig_65, &path_65);
-    let mut chunk_65_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_65.len());
-    chunk_65_bytes.extend_from_slice(&*hdr_65);
-    chunk_65_bytes.extend_from_slice(&ct_65);
+    let seal_chunk = |chunk_idx: u64, salt_byte: u8, is_final: bool, ct: &[u8], sub: &Subtree| {
+        let salt = [salt_byte; 32];
+        let meta = chunks::chunk_meta(ct.len() as u32, is_final, 0);
+        let d = chunks::chunk_digest(&cm, chunk_idx, &salt, &meta, ct);
+        let sig = wots_sign(
+            ht.tree_seed(),
+            pub_seed_of(&cm),
+            WotsAddr::chunk(chunk_idx),
+            &d,
+        );
+        let path = sub.auth_path(((chunk_idx - 1) % 64) as u8);
+        chunks::seal_chunk_header(&dem, &cm, chunk_idx, &meta, &salt, &sig, &path)
+    };
+
+    // Non-final chunks 1 and 65 use zero ciphertext (served directly by OverlayStream).
+    let zero_ct = vec![0u8; CHUNK_SIZE];
+    let hdr_1 = seal_chunk(1, 0x11, false, &zero_ct, &sub_3_0);
+    let hdr_65 = seal_chunk(65, 0x55, false, &zero_ct, &sub_3_1);
+
+    let plain_4097 = b"layer-2 rollover!";
+    let mut ct_4097 = plain_4097.to_vec();
+    dem.apply_chunk(4097, &mut ct_4097);
+    let hdr_4097 = seal_chunk(4097, 0x99, true, &ct_4097, &sub_3_64);
+    let mut chunk_4097_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_4097.len());
+    chunk_4097_bytes.extend_from_slice(&*hdr_4097);
+    chunk_4097_bytes.extend_from_slice(&ct_4097);
 
     let d_end = chunks::trailer_digest(&cm, total_frame, payload_len);
     let trailer = chunks::seal_trailer(
@@ -873,7 +890,11 @@ fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
         (cert_offset(header_len_val, 2, 0), certs_0[1].to_vec()),
         (cert_offset(header_len_val, 3, 0), certs_0[2].to_vec()),
         (cert_offset(header_len_val, 3, 1), certs_64[0].to_vec()),
-        (chunk_hdr_offset(header_len_val, 65), chunk_65_bytes),
+        (cert_offset(header_len_val, 2, 1), certs_4096[0].to_vec()),
+        (cert_offset(header_len_val, 3, 64), certs_4096[1].to_vec()),
+        (chunk_hdr_offset(header_len_val, 1), hdr_1.to_vec()),
+        (chunk_hdr_offset(header_len_val, 65), hdr_65.to_vec()),
+        (chunk_hdr_offset(header_len_val, 4097), chunk_4097_bytes),
         (total_frame - TRAILER_SIZE as u64, trailer.to_vec()),
     ];
 
@@ -940,6 +961,11 @@ fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
         retained: Vec::new(),
     };
 
+    let mut expected_1 = vec![0u8; CHUNK_SIZE];
+    Dem::new(&stream_key).apply_chunk(1, &mut expected_1);
+    let mut expected_65 = vec![0u8; CHUNK_SIZE];
+    Dem::new(&stream_key).apply_chunk(65, &mut expected_65);
+
     let mut stream = OverlayStream {
         len: total_frame,
         pos: 0,
@@ -947,35 +973,33 @@ fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
     };
     let mut state = chunks::SeekableState::open(opened, 0, total_frame, &mut stream).unwrap();
     let mut out = chunks::ChunkBuf::sensitive(Vec::new());
-    state.read_chunk(&mut stream, 65, &mut out).unwrap();
-    assert_eq!(&*out, plain_65);
 
-    // Corrupting cert(3, 1) and reloading must reject after cache invalidation.
+    // Populate (t_1=0, t_2=0, t_3=0), roll across layer-3 to t_3=1, roll across
+    // layer-2 to (t_2=1, t_3=64) (invalidating cached_roots[1..]), then roll back.
+    state.read_chunk(&mut stream, 1, &mut out).unwrap();
+    assert!(*out == expected_1);
+    state.read_chunk(&mut stream, 65, &mut out).unwrap();
+    assert!(*out == expected_65);
+    state.read_chunk(&mut stream, 4097, &mut out).unwrap();
+    assert_eq!(&*out, plain_4097);
+    state.read_chunk(&mut stream, 65, &mut out).unwrap();
+    assert!(*out == expected_65);
+
+    // Corrupt cert(3, 1), evict cached_roots[2] by reading chunk 1 on the same
+    // SeekableState, and verify reloading chunk 65 rejects the corrupted cert.
     stream.overlays[3].1[0] ^= 1;
-    // Also check seal_subtree_cert compiles cleanly.
-    let _ = seal_subtree_cert;
-    let opened2 = Opened {
-        identities: Identities {
-            sender: sender_id,
-            recipient: v.recipient_secret(0).receiver_entries().unwrap()[0]
-                .1
-                .clone(),
-        },
-        cm,
-        dem: Dem::new(&stream_key),
-        padded_recipient_count: 1,
-        header_len: header_len_val,
-        len_0: CHUNK_SIZE as u32,
-        is_final_0: false,
-        p_0: 0,
-        h_0: v.bytes("h_0"),
-        ht_root,
-        trailer_pk,
-        retained: Vec::new(),
-    };
-    let mut state2 = chunks::SeekableState::open(opened2, 0, total_frame, &mut stream).unwrap();
+    state.read_chunk(&mut stream, 1, &mut out).unwrap();
+    assert!(*out == expected_1);
     assert!(matches!(
-        state2.read_chunk(&mut stream, 65, &mut out),
+        state.read_chunk(&mut stream, 65, &mut out),
         Err(Error::InvalidMessage)
     ));
+
+    // Corrupt cert(2, 1) and verify rolling across layer-2 rejects on the same state.
+    stream.overlays[4].1[0] ^= 1;
+    assert!(matches!(
+        state.read_chunk(&mut stream, 4097, &mut out),
+        Err(Error::InvalidMessage)
+    ));
+    let _ = seal_subtree_cert;
 }
