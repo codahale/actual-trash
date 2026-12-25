@@ -227,12 +227,11 @@ export PATH="$PWD/target/release:$PATH"
 
 To install the command locally, run `cargo install --locked --path cli`.
 
-### Create keys and manage the local keyrings
+### Create keys and manage the local keyring
 
-The CLI stores public keys in a plaintext SQLite database (`public.db`) and
-secret keys, the default secret identity, and nicknames in an encrypted SQLite
-database (`secret.db.enc`) under the data directory (`--data-dir DIR` or
-`ACTUAL_TRASH_DATA_DIR`, defaulting to the platform application-data directory).
+The CLI stores secret keys, imported peer public keys, the default secret
+identity, and nicknames in a single encrypted keyring file (`--keyring FILE` or
+`ACTUAL_TRASH_KEYRING`, defaulting to `<platform-data-dir>/actual-trash/keyring`).
 Identities are referenced by unique raw UTF-8 nickname or 128-character hex
 `SLH-DSA-SHAKE-256s` public key.
 
@@ -240,24 +239,22 @@ Identities are referenced by unique raw UTF-8 nickname or 128-character hex
 printf 'Hello, Bob.\n' > note.txt
 
 # Alice generates her default identity and exports her signed public key set
-actual-trash --data-dir ./alice-data keygen alice
-actual-trash --data-dir ./alice-data export -o alice.pub
+actual-trash --keyring ./alice.keyring keygen alice
+actual-trash --keyring ./alice.keyring export -o alice.pub
 
 # Bob generates his default identity and exports his signed public key set
-actual-trash --data-dir ./bob-data keygen bob
-actual-trash --data-dir ./bob-data export -o bob.pub
+actual-trash --keyring ./bob.keyring keygen bob
+actual-trash --keyring ./bob.keyring export -o bob.pub
 
 # Each imports the other's .pub file (confirming the 64-byte hex identity out of band)
-actual-trash --data-dir ./alice-data import --nickname bob bob.pub
-actual-trash --data-dir ./bob-data import --nickname alice alice.pub
+actual-trash --keyring ./alice.keyring import --nickname bob bob.pub
+actual-trash --keyring ./bob.keyring import --nickname alice alice.pub
 ```
 
-Importing a `.pub` without `--nickname` writes only to plaintext `public.db`
-and does not require unlocking `secret.db.enc`. Re-importing an updated `.pub`
-for an existing identity adds any additional `ML-KEM-1024` keys and updates
-validity windows. Manage nicknames with `nickname add <ID> <NAME>`,
-`nickname remove <NAME>`, and `nickname list [ID]`, and inspect or change the
-default secret identity with `default [ID]`.
+Re-importing an updated `.pub` for an existing identity adds any additional
+`ML-KEM-1024` keys and updates validity windows. Manage nicknames with
+`nickname add <ID> <NAME>`, `nickname remove <NAME>`, and `nickname list [ID]`,
+and inspect or change the default secret identity with `default [ID]`.
 
 ### Send a file to Bob
 
@@ -265,7 +262,7 @@ Alice signs with her default secret identity (or `-i <ID>`) and encrypts for
 Bob using his nickname or hex identity.
 
 ```sh
-actual-trash --data-dir ./alice-data encrypt -r bob -o note.at note.txt
+actual-trash --keyring ./alice.keyring encrypt -r bob -o note.at note.txt
 ```
 
 Bob is the only recipient. Repeat `-r` for each additional recipient.
@@ -273,7 +270,7 @@ If Alice wants to decrypt the file later, she can include herself with
 `--to-self`. Each recipient encryption key can appear only once, including Alice's.
 
 ```sh
-actual-trash --data-dir ./alice-data encrypt -r bob --to-self -o shared.at note.txt
+actual-trash --keyring ./alice.keyring encrypt -r bob --to-self -o shared.at note.txt
 ```
 
 By default, `encrypt` uses Padmé for both trailing message padding
@@ -283,15 +280,15 @@ to append that many extra padding bytes or dummy recipients.
 
 ### Check or decrypt a file from Alice
 
-When `-i` is omitted, `decrypt` tries every secret identity in `secret.db.enc`
+When `-i` is omitted, `decrypt` tries every secret identity in the keyring
 starting with the default. When `-s` is omitted, it accepts any identity in
-`public.db` and reports the matched sender and recipient on stderr. Use
+the keyring and reports the matched sender and recipient on stderr. Use
 `--check` to verify the entire message and report the original file size
 without extracting the contents.
 
 ```sh
-actual-trash --data-dir ./bob-data decrypt --check note.at
-actual-trash --data-dir ./bob-data decrypt -o received.txt note.at
+actual-trash --keyring ./bob.keyring decrypt --check note.at
+actual-trash --keyring ./bob.keyring decrypt -o received.txt note.at
 cmp note.txt received.txt
 ```
 
@@ -306,7 +303,7 @@ Use `--offset` to skip bytes from the start of the original file and
 `--length` to limit how many bytes to extract. This prints `Bob`.
 
 ```sh
-actual-trash --data-dir ./bob-data decrypt --offset 7 --length 3 -o - note.at
+actual-trash --keyring ./bob.keyring decrypt --offset 7 --length 3 -o - note.at
 ```
 
 The encrypted input must support seeking, so a pipe won't work here.
@@ -317,24 +314,32 @@ padding. Use `--check` to verify the whole file.
 
 ### Sign a file that anyone can read
 
-Alice sends `note.txt` and `note.sig` together. Bob can verify against
-`public.db` without unlocking `secret.db.enc` (unless passing a nickname to
-`-s`).
+Alice sends `note.txt` and `note.sig` together. Bob can verify against his
+keyring (reporting Alice's nickname), or verify directly with `-k alice.pub` or
+a literal 128-character hex `-s <HEX>` without opening a keyring or entering a
+passphrase:
 
 ```sh
-actual-trash --data-dir ./alice-data sign -o note.sig note.txt
-actual-trash --data-dir ./bob-data verify -S note.sig note.txt
-actual-trash --data-dir ./bob-data verify -S note.sig -o verified.txt < note.txt
+actual-trash --keyring ./alice.keyring sign -o note.sig note.txt
+
+# Verify using Bob's keyring (prints Alice's nickname)
+actual-trash --keyring ./bob.keyring verify -S note.sig note.txt
+
+# Verify directly with a .pub file (no keyring or passphrase required)
+actual-trash verify -k alice.pub -S note.sig note.txt
+actual-trash verify -k alice.pub -S note.sig -o verified.txt < note.txt
 ```
 
 `sign` writes a 29,889-byte flat signature by default. Use `--indexed`
 to append the file length, root, and pairs of child hashes. The indexed
 signature takes 29,961 bytes plus 128 bytes for each 1 MiB leaf after the
-first. For either encoding, `sign` can read from stdin and write to stdout.
+first. For either encoding, `sign` can read from stdin and write to stdout
+(`-o -`).
 
-Repeat `-s` to accept only specific signers (by hex public key without
-unlocking `secret.db.enc`, or by nickname with unlock). `-S` accepts a flat or
-indexed signature file.
+Repeat `-k` to verify directly against one or more `.pub` files without opening
+a keyring, or repeat `-s` to accept only specific signers (all-hex `-s` also
+verifies directly without opening a keyring; nicknames or omitted `-s` unlock
+the keyring). `-S` accepts a flat or indexed signature file.
 
 `verify -o FILE` saves a copy of the exact bytes it checked, even when
 reading from a pipe. It requires a new filename and makes the copy
@@ -344,8 +349,8 @@ signature without saving a copy.
 ### Read part of a signed file
 
 ```sh
-actual-trash --data-dir ./alice-data sign --indexed -o indexed.sig note.txt
-actual-trash --data-dir ./bob-data verify -S indexed.sig --offset 7 --length 3 -o name.txt note.txt
+actual-trash --keyring ./alice.keyring sign --indexed -o indexed.sig note.txt
+actual-trash verify -k alice.pub -S indexed.sig --offset 7 --length 3 -o name.txt note.txt
 ```
 
 Either range option requires a seekable file, a seekable signature, and an
@@ -359,9 +364,9 @@ both options to check the entire file and index.
 
 Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI stages
 output in an owner-only (`0600` on Unix) temporary file, publishes the named
-file only on success, and never overwrites an existing file. On Unix, the data
-directory (`0700`) and `secret.db.enc` (`0600`) are owner-only; published
-`-o FILE` outputs follow `umask`.
+file only on success, and never overwrites an existing file. On Unix, newly
+created keyring parent directories (`0700`) and keyring files (`0600`) are
+owner-only; published `-o FILE` outputs follow `umask`.
 
 - `encrypt` accepts piped input and requires `-o FILE` or `-o -` so binary
   ciphertext is not accidentally dumped to a terminal. Pipe-to-pipe
@@ -382,10 +387,10 @@ file reaches stdout. Discard the output if the command fails.
 to suppress success messages, including the `--check` size report.
 Run `actual-trash <command> --help` for the full options.
 
-### Protect the secret keyring with a passphrase
+### Protect the keyring with a passphrase
 
-By default the CLI prompts for the secret keyring passphrase when creating or
-unlocking `secret.db.enc`. For unattended use, `--passphrase-file FILE` (or
+By default the CLI prompts for the keyring passphrase when creating or
+unlocking the keyring file. For unattended use, `--passphrase-file FILE` (or
 `--passphrase-file -` for stdin, subject to the single-stdin rule) reads the
 whole input as raw UTF-8. The input may contain up to 4 KiB of UTF-8, excluding
 one optional trailing LF or CRLF. Embedded newlines and a lone trailing CR are
@@ -393,11 +398,11 @@ preserved; leading UTF-8 BOMs and empty passphrases are rejected, and no Unicode
 normalization is performed.
 
 `keygen` generates an `SLH-DSA-SHAKE-256s` identity key together with an
-initial 1-year `ML-KEM-1024` confidentiality key and stores it in
-`secret.db.enc`, which is encrypted in memory with Argon2id, HKDF-SHA-512 (64-byte
+initial 1-year `ML-KEM-1024` confidentiality key and stores it in the encrypted
+keyring file, which is protected at rest with Argon2id, HKDF-SHA-512 (64-byte
 key commitment + 32-byte wrap key), and AES-256-GCM (fresh 16-byte salt on
 every write). The settings below control the Argon2id cost when creating a new
-`secret.db.enc` and are preserved automatically across updates.
+keyring file and are preserved automatically across updates.
 
 | Option | Default | Accepted range |
 |---|---:|---:|
@@ -416,14 +421,12 @@ callers can inspect and cap costs beforehand with
 
 ## Using the Rust library
 
-Use the repository root as a Cargo path dependency. The core crate is pure Rust
-with no SQLite dependency; enable the optional `keyring` feature
-(`actual-trash = { path = "...", features = ["keyring"] }`) to use the local
-SQLite-backed `Keyring` / `UnlockedKeyring` API in `actual_trash::keyring`.
+Use the repository root as a Cargo path dependency. The crate is pure Rust
+(`#![forbid(unsafe_code)]`) and includes the local encrypted
+`Keyring` / `UnlockedKeyring` API in `actual_trash::keyring`.
 The [crate examples](src/lib.rs) cover key exchange, encryption, decryption,
 and detached signatures. Run
-`cargo doc --locked -p actual-trash --all-features --no-deps --open` for the
-API docs.
+`cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
 
 ### Disguise the recipient count and file size
 

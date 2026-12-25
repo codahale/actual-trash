@@ -1,7 +1,7 @@
 //! Subcommand execution (`keygen`, `export`, `import`, `nickname`, `default`,
 //! `encrypt`, `decrypt`, `sign`, `verify`).
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::PathBuf,
@@ -23,6 +23,7 @@ use crate::{
 };
 
 const APP_DIR_NAME: &str = "actual-trash";
+const DEFAULT_KEYRING_FILE: &str = "keyring";
 const ONE_YEAR_SECS: u64 = 365 * 24 * 60 * 60;
 
 fn current_unix_secs() -> Result<u64> {
@@ -44,32 +45,37 @@ fn map_unlock_err(err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error>
     }
 }
 
-fn default_data_dir() -> Result<PathBuf> {
-    if let Some(env_dir) = env::var_os("ACTUAL_TRASH_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(env_dir));
+fn default_keyring_path() -> Result<PathBuf> {
+    if let Some(env_path) = env::var_os("ACTUAL_TRASH_KEYRING").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(env_path));
     }
     #[cfg(unix)]
     {
         if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
             let path = PathBuf::from(xdg);
             if path.is_absolute() {
-                return Ok(path.join(APP_DIR_NAME));
+                return Ok(path.join(APP_DIR_NAME).join(DEFAULT_KEYRING_FILE));
             }
         }
-        let home = env::var_os("HOME").filter(|v| !v.is_empty()).ok_or(
-            "could not determine default keyring directory: HOME is not set (use --data-dir)",
-        )?;
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or("could not determine default keyring path: HOME is not set (use --keyring)")?;
         let home = PathBuf::from(home);
         #[cfg(target_os = "macos")]
         {
             Ok(home
                 .join("Library")
                 .join("Application Support")
-                .join(APP_DIR_NAME))
+                .join(APP_DIR_NAME)
+                .join(DEFAULT_KEYRING_FILE))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Ok(home.join(".local").join("share").join(APP_DIR_NAME))
+            Ok(home
+                .join(".local")
+                .join("share")
+                .join(APP_DIR_NAME)
+                .join(DEFAULT_KEYRING_FILE))
         }
     }
     #[cfg(windows)]
@@ -78,23 +84,22 @@ fn default_data_dir() -> Result<PathBuf> {
             .or_else(|| env::var_os("APPDATA"))
             .filter(|v| !v.is_empty())
             .ok_or(
-                "could not determine default keyring directory: LOCALAPPDATA is not set (use --data-dir)",
+                "could not determine default keyring path: LOCALAPPDATA is not set (use --keyring)",
             )?;
-        Ok(PathBuf::from(base).join(APP_DIR_NAME))
+        Ok(PathBuf::from(base)
+            .join(APP_DIR_NAME)
+            .join(DEFAULT_KEYRING_FILE))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        Err(
-            "could not determine default keyring directory on this platform (use --data-dir)"
-                .into(),
-        )
+        Err("could not determine default keyring path on this platform (use --keyring)".into())
     }
 }
 
-fn resolve_keyring(override_dir: Option<PathBuf>) -> Result<Keyring> {
-    let path = match override_dir {
-        Some(dir) => dir,
-        None => default_data_dir()?,
+fn resolve_keyring(override_path: Option<PathBuf>) -> Result<Keyring> {
+    let path = match override_path {
+        Some(path) => path,
+        None => default_keyring_path()?,
     };
     Ok(Keyring::open(path)?)
 }
@@ -130,10 +135,10 @@ fn acting_secret_key(
         .ok_or_else(|| "no default secret identity; run `actual-trash keygen` or pass -i".into())
 }
 
-fn format_with_unlocked(keyring: &UnlockedKeyring, id: Identity) -> Result<String> {
-    let nicks = keyring.nicknames_for(id)?;
+fn format_with_unlocked(keyring: &UnlockedKeyring, id: Identity) -> String {
+    let nicks = keyring.nicknames_for(id);
     if nicks.is_empty() {
-        return Ok(id.to_hex());
+        return id.to_hex();
     }
     let mut out = String::new();
     for (i, nick) in nicks.iter().enumerate() {
@@ -142,16 +147,7 @@ fn format_with_unlocked(keyring: &UnlockedKeyring, id: Identity) -> Result<Strin
         }
         out.push_str(nick.as_str());
     }
-    Ok(out)
-}
-
-fn require_identities(keyring: &mut Keyring) -> Result<()> {
-    if !keyring.has_identities()? {
-        return Err(
-            "keyring has no identities; run `actual-trash keygen` or `import` first".into(),
-        );
-    }
-    Ok(())
+    out
 }
 
 impl VerifyArgs {
@@ -165,22 +161,28 @@ impl VerifyArgs {
         }
     }
 
-    fn run(self, mut keyring: Keyring) -> Result<()> {
+    fn run(self, keyring_override: Option<PathBuf>) -> Result<()> {
         let parsed: Vec<IdentityRef> = self
             .signer
             .iter()
             .map(|s| IdentityRef::parse(s).map_err(Into::into))
             .collect::<Result<_>>()?;
-        let needs_secret = parsed.iter().any(|r| matches!(r, IdentityRef::Nickname(_)));
-        if !needs_secret && self.password.passphrase_file.is_some() {
+        let direct_hex =
+            !parsed.is_empty() && parsed.iter().all(|r| matches!(r, IdentityRef::Hex(_)));
+        let direct_keys = !self.key.is_empty();
+        let needs_keyring = !direct_keys && !direct_hex;
+
+        if !needs_keyring && self.password.passphrase_file.is_some() {
             return Err(
-                "--passphrase-file is only used when verifying a signer by nickname".into(),
+                "--passphrase-file is not used when verifying directly with --key or hex --signer"
+                    .into(),
             );
         }
 
         check_stdin(
-            [&self.signature, &self.input]
-                .into_iter()
+            self.key
+                .iter()
+                .chain([&self.signature, &self.input])
                 .chain(&self.password.passphrase_file),
         )?;
 
@@ -217,24 +219,36 @@ impl VerifyArgs {
             }
         };
 
-        let (signers, unlocked) = if needs_secret {
-            let mut unlocked = unlock_ro(keyring, &self.password)?;
-            let signers = unlocked.trusted_identities(&parsed)?;
-            (signers, Some(unlocked))
+        let (signers, unlocked) = if direct_keys {
+            let mut out = Vec::with_capacity(self.key.len());
+            let mut seen = HashSet::with_capacity(self.key.len());
+            for path in &self.key {
+                let id = read_public_key_set(path)?.identity();
+                if seen.insert(id) {
+                    out.push(id);
+                }
+            }
+            (out, None)
+        } else if direct_hex {
+            let mut out = Vec::with_capacity(parsed.len());
+            let mut seen = HashSet::with_capacity(parsed.len());
+            for item in &parsed {
+                let IdentityRef::Hex(id) = *item else {
+                    unreachable!();
+                };
+                if seen.insert(id) {
+                    out.push(id);
+                }
+            }
+            (out, None)
         } else {
-            require_identities(&mut keyring)?;
-            let hex_signers: Vec<Identity> = parsed
-                .iter()
-                .map(|r| match r {
-                    IdentityRef::Hex(id) => *id,
-                    IdentityRef::Nickname(_) => unreachable!(),
-                })
-                .collect();
-            let signers = keyring.trusted_identities(&hex_signers)?;
+            let keyring = resolve_keyring(keyring_override)?;
+            let unlocked = unlock_ro(keyring, &self.password)?;
+            let signers = unlocked.trusted_identities(&parsed)?;
             if signers.is_empty() {
                 return Err("keyring has no trusted identities".into());
             }
-            (signers, None)
+            (signers, Some(unlocked))
         };
 
         let matched = match inputs {
@@ -256,7 +270,7 @@ impl VerifyArgs {
             return Ok(());
         }
         let label = match &unlocked {
-            Some(ring) => format_with_unlocked(ring, *matched)?,
+            Some(ring) => format_with_unlocked(ring, *matched),
             None => matched.to_hex(),
         };
         if range {
@@ -290,9 +304,9 @@ impl DecryptArgs {
 
         let (matched, original_size, unlocked) = if range {
             let file = open_input_file(&self.input, true)?;
-            let mut unlocked = unlock_ro(keyring, &self.password)?;
+            let unlocked = unlock_ro(keyring, &self.password)?;
             let identities = Self::load_identities(&unlocked, &parsed_identities)?;
-            let senders = Self::load_senders(&mut unlocked, &parsed_senders)?;
+            let senders = Self::load_senders(&unlocked, &parsed_senders)?;
             let (matched, reader) =
                 actual_trash::decrypt_reader_with_options(&identities, &senders, options, file)?;
             Self::copy_range(
@@ -304,9 +318,9 @@ impl DecryptArgs {
             (matched, None, unlocked)
         } else {
             let file = open_input(&self.input)?;
-            let mut unlocked = unlock_ro(keyring, &self.password)?;
+            let unlocked = unlock_ro(keyring, &self.password)?;
             let identities = Self::load_identities(&unlocked, &parsed_identities)?;
-            let senders = Self::load_senders(&mut unlocked, &parsed_senders)?;
+            let senders = Self::load_senders(&unlocked, &parsed_senders)?;
             match output {
                 None => {
                     let result = actual_trash::authenticate_with_options(
@@ -334,8 +348,8 @@ impl DecryptArgs {
         if self.quiet {
             return Ok(());
         }
-        let from = format_with_unlocked(&unlocked, matched.sender)?;
-        let to = format_with_unlocked(&unlocked, matched.recipient.identity())?;
+        let from = format_with_unlocked(&unlocked, matched.sender);
+        let to = format_with_unlocked(&unlocked, matched.recipient.identity());
         let verified = if range { "requested range" } else { "message" };
         diagnostic(format_args!("Verified {verified} from {from} for {to}"));
         if let Some(size) = original_size {
@@ -356,10 +370,7 @@ impl DecryptArgs {
         Ok(keys)
     }
 
-    fn load_senders(
-        keyring: &mut UnlockedKeyring,
-        explicit: &[IdentityRef],
-    ) -> Result<Vec<Identity>> {
+    fn load_senders(keyring: &UnlockedKeyring, explicit: &[IdentityRef]) -> Result<Vec<Identity>> {
         let senders = keyring.trusted_identities(explicit)?;
         if senders.is_empty() {
             return Err("keyring has no trusted identities".into());
@@ -408,8 +419,11 @@ impl DecryptArgs {
     }
 }
 
-pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
-    let mut keyring = resolve_keyring(data_dir)?;
+pub(crate) fn run(keyring_override: Option<PathBuf>, command: Command) -> Result<()> {
+    if let Command::Verify(args) = command {
+        return args.run(keyring_override);
+    }
+    let keyring = resolve_keyring(keyring_override)?;
     match command {
         Command::Keygen {
             nicknames,
@@ -436,7 +450,6 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             output,
         } => {
             let identity = identity.as_deref().map(IdentityRef::parse).transpose()?;
-            check_stdin(password.passphrase_file.iter())?;
             output.check()?;
             let unlocked = unlock_ro(keyring, &password)?;
             let sk = acting_secret_key(&unlocked, identity.as_ref())?;
@@ -449,21 +462,12 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             input,
         } => {
             let nicknames = Nickname::parse_unique(&nicknames)?;
-            if nicknames.is_empty() && password.passphrase_file.is_some() {
-                return Err("--passphrase-file is only used with --nickname".into());
-            }
             check_stdin([&input].into_iter().chain(&password.passphrase_file))?;
             let set = read_public_key_set(&input)?;
             let now = current_unix_secs()?;
 
-            let (stats, mut keyring) = if !nicknames.is_empty() {
-                let mut unlocked = unlock_rw(keyring, &password)?;
-                let stats = unlocked.import_public_key_set(&set, now, &nicknames)?;
-                (stats, unlocked.lock())
-            } else {
-                let stats = keyring.import_public_key_set(&set, now)?;
-                (stats, keyring)
-            };
+            let mut unlocked = unlock_rw(keyring, &password)?;
+            let stats = unlocked.import_public_key_set(&set, now, &nicknames)?;
             let action = if stats.is_new_identity {
                 "Imported"
             } else {
@@ -473,7 +477,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 "{action} {} (+{} KEM, ~{} updated, {} total)",
                 stats.identity, stats.kem_keys_added, stats.kem_keys_updated, stats.total_kem_keys
             ));
-            warn_inactive_imported_kem_keys(&set, &mut keyring, now)?;
+            warn_inactive_imported_kem_keys(&set, &unlocked, now)?;
             Ok(())
         }
         Command::Nickname(sub) => match sub {
@@ -500,11 +504,11 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 let mut stdout = io::stdout().lock();
                 if let Some(target) = &target {
                     let id = unlocked.resolve_identity_ref(target)?;
-                    for nick in unlocked.nicknames_for(id)? {
+                    for nick in unlocked.nicknames_for(id) {
                         writeln!(stdout, "{nick}")?;
                     }
                 } else {
-                    for (nick, id) in unlocked.all_nicknames()? {
+                    for (nick, id) in unlocked.all_nicknames() {
                         writeln!(stdout, "{nick}\t{id}")?;
                     }
                 }
@@ -515,7 +519,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             None => {
                 let unlocked = unlock_ro(keyring, &password)?;
                 let id = unlocked
-                    .default_identity()?
+                    .default_identity()
                     .ok_or("no default secret identity set")?;
                 let mut stdout = io::stdout().lock();
                 writeln!(stdout, "{id}")?;
@@ -557,10 +561,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             let body = open_input(&input)?;
 
             let now = current_unix_secs()?;
-            if !parsed_recipients.is_empty() {
-                require_identities(&mut keyring)?;
-            }
-            let mut unlocked = unlock_ro(keyring, &password)?;
+            let unlocked = unlock_ro(keyring, &password)?;
             let sk = acting_secret_key(&unlocked, identity.as_ref())?;
 
             let mut recipients: Vec<Recipient> = Vec::with_capacity(parsed_recipients.len() + 1);
@@ -572,6 +573,9 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 }
                 for target in active {
                     if let Some(first) = seen_kem.insert(*target.kem_key_hash(), raw.clone()) {
+                        if first == *raw {
+                            return Err(format!("duplicate recipient {raw:?}").into());
+                        }
                         return Err(format!(
                             "{raw:?} and {first:?} contain the same recipient key"
                         )
@@ -622,13 +626,13 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 output.write(|out| out.write_all(sig.as_slice()))
             }
         }
-        Command::Verify(args) => args.run(keyring),
+        Command::Verify(_) => unreachable!(),
     }
 }
 
 fn warn_inactive_imported_kem_keys(
     set: &PublicKeySet,
-    keyring: &mut Keyring,
+    keyring: &UnlockedKeyring,
     now: u64,
 ) -> Result<()> {
     let mut expired = 0usize;
@@ -658,7 +662,10 @@ fn warn_inactive_imported_kem_keys(
         (None, Some(f)) => f,
         (None, None) => return Ok(()),
     };
-    if keyring.active_recipients(set.identity(), now)?.is_empty() {
+    if keyring
+        .active_recipients(&IdentityRef::Hex(set.identity()), now)?
+        .is_empty()
+    {
         diagnostic(format_args!(
             "Warning: {detail}; identity has no active encryption keys"
         ));
@@ -690,13 +697,13 @@ mod tests {
             "{cli_unlock}"
         );
 
-        let explicit_dir_err = resolve_keyring(Some(PathBuf::new()))
+        let explicit_path_err = resolve_keyring(Some(PathBuf::new()))
             .err()
             .expect("empty path must fail")
             .to_string();
         assert!(
-            !explicit_dir_err.contains("--data-dir"),
-            "{explicit_dir_err}"
+            !explicit_path_err.contains("--keyring"),
+            "{explicit_path_err}"
         );
     }
 }

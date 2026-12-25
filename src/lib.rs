@@ -14,7 +14,7 @@
 //! | Goal | API |
 //! |---|---|
 //! | Generate and exchange keys | [`SecretKey`], [`PublicKeySet`], [`Identity`], [`KemPublicKey`], [`Recipient`] |
-//! | Store keys in a local SQLite keyring (`keyring` feature) | `keyring::{Argon2Params, Keyring, Passphrase, UnlockedKeyring}` |
+//! | Store keys in an encrypted local keyring | [`keyring::Keyring`], [`keyring::UnlockedKeyring`], [`keyring::Passphrase`], [`keyring::Argon2Params`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
 //! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
@@ -113,9 +113,9 @@
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! Enable the optional `keyring` feature for the local SQLite-backed
-//! `keyring::Keyring` / `keyring::UnlockedKeyring` API in
-//! `actual_trash::keyring`.
+//! Use [`keyring::Keyring`] and [`keyring::UnlockedKeyring`] in
+//! [`keyring`] to store secret keys, imported peer keys, and nicknames in a
+//! local passphrase-encrypted keyring file.
 //!
 //! # Security notes
 //!
@@ -151,7 +151,6 @@ mod header;
 mod hypertree;
 mod io_util;
 mod kemeleon;
-#[cfg(feature = "keyring")]
 pub mod keyring;
 mod keys;
 mod layout;

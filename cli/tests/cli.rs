@@ -26,7 +26,7 @@ fn run_with_env(
 ) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_actual-trash"));
     cmd.current_dir(dir)
-        .env_remove("ACTUAL_TRASH_DATA_DIR")
+        .env_remove("ACTUAL_TRASH_KEYRING")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -65,8 +65,8 @@ fn keypair_dir() -> (tempfile::TempDir, String) {
     let dir = tmp.path();
     fs::write(dir.join("pw"), "pw\n").unwrap();
     let mut args = vec![
-        "--data-dir",
-        "data",
+        "--keyring",
+        "data/keyring",
         "keygen",
         "alice",
         "--passphrase-file",
@@ -83,8 +83,8 @@ fn encrypt(dir: &Path, body: &[u8]) {
     run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "encrypt",
             "--to-self",
             "--passphrase-file",
@@ -111,6 +111,7 @@ fn subcommand_help_includes_examples_and_stream_defaults() {
         );
         if command == "verify" {
             assert!(help.contains("Cannot write to stdout"), "{help}");
+            assert!(help.contains("--key <FILE>"), "{help}");
         } else if matches!(command, "export" | "encrypt" | "decrypt" | "sign") {
             assert!(help.contains("stdout"), "{help}");
         }
@@ -129,18 +130,18 @@ fn keygen_stores_argon2_costs_and_rejects_changes_on_existing_keyring() {
     let dir = tmp.path();
     fs::write(dir.join("pw"), "password").unwrap();
 
-    for (sub, flags, expected) in [
-        ("d1", &[][..], (65_536u32, 3u32, 4u32)),
-        ("d2", &["--memory-kib", "32768"], (32_768, 3, 4)),
+    for (file, flags, expected) in [
+        ("k1.kr", &[][..], (65_536u32, 3u32, 4u32)),
+        ("k2.kr", &["--memory-kib", "32768"], (32_768, 3, 4)),
         (
-            "d3",
+            "k3.kr",
             &["--memory-kib", "32768", "--iterations", "2", "--lanes", "2"],
             (32_768, 2, 2),
         ),
     ] {
         let mut args = vec![
-            "--data-dir",
-            sub,
+            "--keyring",
+            file,
             "keygen",
             "alice",
             "--passphrase-file",
@@ -151,7 +152,7 @@ fn keygen_stores_argon2_costs_and_rejects_changes_on_existing_keyring() {
         let hex = String::from_utf8(out.stdout).unwrap().trim().to_owned();
         assert_eq!(hex.len(), 128);
 
-        let raw = fs::read(dir.join(sub).join("secret.db.enc")).unwrap();
+        let raw = fs::read(dir.join(file)).unwrap();
         assert_eq!(&raw[0..7], b"ATSKDB\x01");
         let m = u32::from_be_bytes(raw[7..11].try_into().unwrap());
         let t = u32::from_be_bytes(raw[11..15].try_into().unwrap());
@@ -160,7 +161,7 @@ fn keygen_stores_argon2_costs_and_rejects_changes_on_existing_keyring() {
 
         let exported = run(
             dir,
-            &["--data-dir", sub, "export", "--passphrase-file", "pw"],
+            &["--keyring", file, "export", "--passphrase-file", "pw"],
             b"",
             true,
         );
@@ -168,12 +169,12 @@ fn keygen_stores_argon2_costs_and_rejects_changes_on_existing_keyring() {
         assert_eq!(decoded.kem_keys().len(), 1);
     }
 
-    // Passing custom Argon2id flags when secret.db.enc already exists fails.
+    // Passing custom Argon2id flags when the keyring already exists fails.
     let err = run(
         dir,
         &[
-            "--data-dir",
-            "d3",
+            "--keyring",
+            "k3.kr",
             "keygen",
             "second",
             "--memory-kib",
@@ -205,8 +206,8 @@ fn keygen_rejects_invalid_costs_before_reading_passphrase() {
         let bad = run(
             tmp.path(),
             &[
-                "--data-dir",
-                "data",
+                "--keyring",
+                "data/keyring",
                 "keygen",
                 flag,
                 value,
@@ -226,12 +227,12 @@ fn keygen_rejects_invalid_costs_before_reading_passphrase() {
 
 fn keygen_fast(
     dir: &Path,
-    data_dir: &str,
+    keyring_path: &str,
     pw_file: &str,
     nicknames: &[&str],
     first: bool,
 ) -> String {
-    let mut args = vec!["--data-dir", data_dir, "keygen"];
+    let mut args = vec!["--keyring", keyring_path, "keygen"];
     args.extend_from_slice(nicknames);
     args.extend_from_slice(&["--passphrase-file", pw_file]);
     if first {
@@ -250,18 +251,12 @@ fn passphrase_raw_utf8_and_default_export() {
     fs::write(dir.join("pw-a"), "café\r\n").unwrap();
 
     // Alice generates her default identity with two nicknames.
-    keygen_fast(dir, "alice-dir", "pw-a", &["alice", "primary"], true);
+    keygen_fast(dir, "alice.kr", "pw-a", &["alice", "primary"], true);
 
-    // Raw UTF-8: NFD passphrase does not unlock NFC secret keyring.
+    // Raw UTF-8: NFD passphrase does not unlock NFC keyring.
     let nfd = run(
         dir,
-        &[
-            "--data-dir",
-            "alice-dir",
-            "export",
-            "--passphrase-file",
-            "-",
-        ],
+        &["--keyring", "alice.kr", "export", "--passphrase-file", "-"],
         "cafe\u{301}".as_bytes(),
         false,
     );
@@ -271,8 +266,8 @@ fn passphrase_raw_utf8_and_default_export() {
     run(
         dir,
         &[
-            "--data-dir",
-            "alice-dir",
+            "--keyring",
+            "alice.kr",
             "export",
             "--passphrase-file",
             "-",
@@ -288,8 +283,8 @@ fn passphrase_raw_utf8_and_default_export() {
         run(
             dir,
             &[
-                "--data-dir",
-                "alice-dir",
+                "--keyring",
+                "alice.kr",
                 "nickname",
                 "list",
                 "alice",
@@ -312,16 +307,16 @@ fn default_identity_and_nickname_management() {
     fs::write(dir.join("pw-b"), "bob-secret\n").unwrap();
 
     // Bob generates two identities (first is default, second is unnamed).
-    let bob1_hex = keygen_fast(dir, "bob-dir", "pw-b", &["bob"], true);
-    let bob2_hex = keygen_fast(dir, "bob-dir", "pw-b", &[], false);
+    let bob1_hex = keygen_fast(dir, "bob.kr", "pw-b", &["bob"], true);
+    let bob2_hex = keygen_fast(dir, "bob.kr", "pw-b", &[], false);
 
     // Default in Bob's keyring is still bob1.
     let cur_default = String::from_utf8(
         run(
             dir,
             &[
-                "--data-dir",
-                "bob-dir",
+                "--keyring",
+                "bob.kr",
                 "default",
                 "--passphrase-file",
                 "pw-b",
@@ -340,8 +335,8 @@ fn default_identity_and_nickname_management() {
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "nickname",
             "add",
             &bob2_hex,
@@ -355,8 +350,8 @@ fn default_identity_and_nickname_management() {
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "default",
             "bob-alt",
             "--passphrase-file",
@@ -369,8 +364,8 @@ fn default_identity_and_nickname_management() {
         run(
             dir,
             &[
-                "--data-dir",
-                "bob-dir",
+                "--keyring",
+                "bob.kr",
                 "default",
                 "--passphrase-file",
                 "pw-b",
@@ -389,8 +384,8 @@ fn default_identity_and_nickname_management() {
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "nickname",
             "remove",
             "bob-alt",
@@ -404,8 +399,8 @@ fn default_identity_and_nickname_management() {
         run(
             dir,
             &[
-                "--data-dir",
-                "bob-dir",
+                "--keyring",
+                "bob.kr",
                 "default",
                 "--passphrase-file",
                 "pw-b",
@@ -421,21 +416,16 @@ fn default_identity_and_nickname_management() {
     assert_eq!(still_default, bob2_hex);
 
     // Import an external public key with nickname `alice` and verify uniqueness
-    // across secret and public identities plus raw UTF-8 case sensitivity.
+    // across secret and peer identities plus raw UTF-8 case sensitivity.
     let alice_sk = actual_trash::SecretKey::from_slh_seed(&[0x33u8; 96]);
     let alice_pub = alice_sk.public_key_set().unwrap().encode();
-    let alice_hex: String = alice_sk
-        .identity()
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let alice_hex = alice_sk.identity().to_hex();
     fs::write(dir.join("alice.pub"), alice_pub).unwrap();
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "import",
             "--nickname",
             "alice",
@@ -450,8 +440,8 @@ fn default_identity_and_nickname_management() {
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "nickname",
             "add",
             &bob2_hex,
@@ -465,8 +455,8 @@ fn default_identity_and_nickname_management() {
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "nickname",
             "add",
             &bob2_hex,
@@ -481,8 +471,8 @@ fn default_identity_and_nickname_management() {
         run(
             dir,
             &[
-                "--data-dir",
-                "bob-dir",
+                "--keyring",
+                "bob.kr",
                 "nickname",
                 "list",
                 "--passphrase-file",
@@ -506,12 +496,12 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
     fs::write(dir.join("pw-a"), "alice-secret\n").unwrap();
     fs::write(dir.join("pw-b"), "bob-secret\n").unwrap();
 
-    keygen_fast(dir, "alice-dir", "pw-a", &["alice"], true);
+    keygen_fast(dir, "alice.kr", "pw-a", &["alice"], true);
     run(
         dir,
         &[
-            "--data-dir",
-            "alice-dir",
+            "--keyring",
+            "alice.kr",
             "export",
             "--passphrase-file",
             "pw-a",
@@ -522,13 +512,13 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
         true,
     );
 
-    keygen_fast(dir, "bob-dir", "pw-b", &["bob"], true);
-    let bob2_hex = keygen_fast(dir, "bob-dir", "pw-b", &[], false);
+    keygen_fast(dir, "bob.kr", "pw-b", &["bob"], true);
+    let bob2_hex = keygen_fast(dir, "bob.kr", "pw-b", &[], false);
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "export",
             "-i",
             &bob2_hex,
@@ -544,8 +534,8 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
     run(
         dir,
         &[
-            "--data-dir",
-            "alice-dir",
+            "--keyring",
+            "alice.kr",
             "import",
             "--nickname",
             "bob2",
@@ -559,8 +549,8 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
     run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "import",
             "--nickname",
             "alice",
@@ -577,8 +567,8 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
     run(
         dir,
         &[
-            "--data-dir",
-            "alice-dir",
+            "--keyring",
+            "alice.kr",
             "encrypt",
             "-r",
             "bob2",
@@ -593,12 +583,12 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
     );
 
     // Bob decrypts with NO -i and NO -s: tries default (bob1), then bob2 (matches!),
-    // and auto-detects sender `alice` from public.db.
+    // and auto-detects sender `alice` from the keyring.
     let recovered = run(
         dir,
         &[
-            "--data-dir",
-            "bob-dir",
+            "--keyring",
+            "bob.kr",
             "decrypt",
             "--passphrase-file",
             "pw-b",
@@ -617,7 +607,7 @@ fn encrypt_and_decrypt_auto_selects_non_default_recipient_and_sender() {
 }
 
 #[test]
-fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
+fn standalone_verify_bypasses_keyring_and_import_merges_kem_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let now = now_unix();
@@ -631,13 +621,7 @@ fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
     peer_v2
         .add_kem_seed(&[2u8; 64], now.saturating_sub(60), now + 7200)
         .unwrap();
-    let peer_hex = {
-        let mut s = String::new();
-        for b in peer_v1.identity().as_bytes() {
-            s.push_str(&format!("{b:02x}"));
-        }
-        s
-    };
+    let peer_hex = peer_v1.identity().to_hex();
 
     fs::write(
         dir.join("peer1.pub"),
@@ -650,75 +634,45 @@ fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
     )
     .unwrap();
 
-    // Import into a verifier-only data dir WITHOUT ever creating secret.db.enc!
-    run(
-        dir,
-        &["--data-dir", "pub-only", "import", "peer1.pub"],
-        b"",
-        true,
-    );
-    assert!(!dir.join("pub-only").join("secret.db.enc").exists());
-
     let msg = b"hello signed";
     fs::write(dir.join("doc.txt"), msg).unwrap();
     let sig = peer_v1.sign(msg.as_slice()).unwrap();
     fs::write(dir.join("doc.sig"), sig.as_slice()).unwrap();
 
-    // Verify with NO -s and NO secret.db.enc (no passphrase!).
-    let verified = run(
+    // 1. Standalone verify with -k peer1.pub needs NO keyring and NO passphrase!
+    let verified_key = run(
         dir,
-        &[
-            "--data-dir",
-            "pub-only",
-            "verify",
-            "-S",
-            "doc.sig",
-            "doc.txt",
-        ],
+        &["verify", "-k", "peer1.pub", "-S", "doc.sig", "doc.txt"],
         b"",
         true,
     );
     assert_eq!(
-        String::from_utf8(verified.stderr).unwrap(),
+        String::from_utf8(verified_key.stderr).unwrap(),
         format!("Verified signature with {peer_hex}\n")
     );
 
-    // Verify with explicit uppercase hex -s also needs no secret.db.enc.
+    // 2. Standalone verify with explicit uppercase hex -s also needs NO keyring and NO passphrase!
     let upper = peer_hex.to_ascii_uppercase();
-    run(
+    let verified_hex = run(
         dir,
-        &[
-            "--data-dir",
-            "pub-only",
-            "verify",
-            "-s",
-            &upper,
-            "-S",
-            "doc.sig",
-            "doc.txt",
-        ],
+        &["verify", "-s", &upper, "-S", "doc.sig", "doc.txt"],
         b"",
         true,
     );
+    assert_eq!(
+        String::from_utf8(verified_hex.stderr).unwrap(),
+        format!("Verified signature with {peer_hex}\n")
+    );
 
-    // Now test merging additional KEM keys on sender side.
+    // 3. Keyring-backed import merges additional KEM keys and keyring-backed verify prints nickname!
     fs::write(dir.join("pw"), "pw").unwrap();
-    let mut kg = vec![
-        "--data-dir",
-        "sender",
-        "keygen",
-        "sender",
-        "--passphrase-file",
-        "pw",
-    ];
-    kg.extend_from_slice(&FAST_ARGON2);
-    run(dir, &kg, b"", true);
+    keygen_fast(dir, "sender.kr", "pw", &["sender"], true);
 
     run(
         dir,
         &[
-            "--data-dir",
-            "sender",
+            "--keyring",
+            "sender.kr",
             "import",
             "--nickname",
             "peer",
@@ -731,7 +685,14 @@ fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
     );
     let update = run(
         dir,
-        &["--data-dir", "sender", "import", "peer2.pub"],
+        &[
+            "--keyring",
+            "sender.kr",
+            "import",
+            "--passphrase-file",
+            "pw",
+            "peer2.pub",
+        ],
         b"",
         true,
     );
@@ -741,12 +702,33 @@ fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
         String::from_utf8_lossy(&update.stderr)
     );
 
-    // Encrypting to `peer` now addresses BOTH active KEM keys, so both peer_v1 and peer_v2 decrypt!
+    // Keyring-backed verify (no -s, no -k) unlocks the keyring and prints the nickname `peer`.
+    let verified_ring = run(
+        dir,
+        &[
+            "--keyring",
+            "sender.kr",
+            "verify",
+            "--passphrase-file",
+            "pw",
+            "-S",
+            "doc.sig",
+            "doc.txt",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(
+        String::from_utf8(verified_ring.stderr).unwrap(),
+        "Verified signature with peer\n"
+    );
+
+    // Encrypting to `peer` addresses BOTH active KEM keys, so both peer_v1 and peer_v2 decrypt!
     let ct = run(
         dir,
         &[
-            "--data-dir",
-            "sender",
+            "--keyring",
+            "sender.kr",
             "encrypt",
             "-r",
             "peer",
@@ -762,7 +744,13 @@ fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
 
     let sender_pub = run(
         dir,
-        &["--data-dir", "sender", "export", "--passphrase-file", "pw"],
+        &[
+            "--keyring",
+            "sender.kr",
+            "export",
+            "--passphrase-file",
+            "pw",
+        ],
         b"",
         true,
     )
@@ -781,15 +769,15 @@ fn import_merges_additional_kem_keys_and_verify_needs_no_secret_keyring() {
 }
 
 #[test]
-fn env_var_data_dir_and_encrypt_stdout_streaming() {
+fn env_var_keyring_and_encrypt_stdout_streaming() {
     let (tmp, _hex) = keypair_dir();
     let dir = tmp.path();
-    let data_path = dir.join("data").to_string_lossy().into_owned();
+    let keyring_path = dir.join("data/keyring").to_string_lossy().into_owned();
 
     // Encrypt requires -o.
     let missing = run_with_env(
         dir,
-        &[("ACTUAL_TRASH_DATA_DIR", &data_path)],
+        &[("ACTUAL_TRASH_KEYRING", &keyring_path)],
         &["encrypt", "--to-self", "--passphrase-file", "pw"],
         b"",
         false,
@@ -799,7 +787,7 @@ fn env_var_data_dir_and_encrypt_stdout_streaming() {
     let body = b"pipe-to-pipe";
     let enc = run_with_env(
         dir,
-        &[("ACTUAL_TRASH_DATA_DIR", &data_path)],
+        &[("ACTUAL_TRASH_KEYRING", &keyring_path)],
         &["encrypt", "--to-self", "--passphrase-file", "pw", "-o", "-"],
         body,
         true,
@@ -808,7 +796,7 @@ fn env_var_data_dir_and_encrypt_stdout_streaming() {
 
     let dec = run_with_env(
         dir,
-        &[("ACTUAL_TRASH_DATA_DIR", &data_path)],
+        &[("ACTUAL_TRASH_KEYRING", &keyring_path)],
         &["decrypt", "--passphrase-file", "pw", "-o", "-"],
         &enc.stdout,
         true,
@@ -826,8 +814,8 @@ fn decrypt_check_quiet_and_rejected_message_produce_no_output() {
     let checked = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "decrypt",
             "--check",
             "--passphrase-file",
@@ -846,8 +834,8 @@ fn decrypt_check_quiet_and_rejected_message_produce_no_output() {
     let quiet = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "decrypt",
             "--check",
             "-q",
@@ -868,8 +856,8 @@ fn decrypt_check_quiet_and_rejected_message_produce_no_output() {
     let rejected = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "decrypt",
             "-q",
             "--passphrase-file",
@@ -915,8 +903,8 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
     run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "import",
             "--nickname",
             "signonly",
@@ -930,8 +918,8 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
     run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "import",
             "--nickname",
             "expired",
@@ -947,8 +935,8 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
         let fail = run(
             dir,
             &[
-                "--data-dir",
-                "data",
+                "--keyring",
+                "data/keyring",
                 "encrypt",
                 "-r",
                 target,
@@ -968,7 +956,7 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
         assert!(!dir.join("out.at").exists());
     }
 
-    // Both keys still verify detached signatures (both by nickname and auto-detected).
+    // Both keys still verify detached signatures (both via keyring and standalone -k).
     fs::write(dir.join("body"), b"release").unwrap();
     fs::write(
         dir.join("signonly.sig"),
@@ -984,8 +972,8 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
     let v1 = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "verify",
             "-s",
             "signonly",
@@ -1002,11 +990,28 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
 
     let v2 = run(
         dir,
-        &["--data-dir", "data", "verify", "-S", "expired.sig", "body"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "verify",
+            "--passphrase-file",
+            "pw",
+            "-S",
+            "expired.sig",
+            "body",
+        ],
         b"",
         true,
     );
-    assert!(String::from_utf8_lossy(&v2.stderr).starts_with("Verified signature with "));
+    assert_eq!(v2.stderr, b"Verified signature with expired\n");
+
+    let v3 = run(
+        dir,
+        &["verify", "-k", "expired.pub", "-S", "expired.sig", "body"],
+        b"",
+        true,
+    );
+    assert!(String::from_utf8_lossy(&v3.stderr).starts_with("Verified signature with "));
 }
 
 #[test]
@@ -1017,8 +1022,8 @@ fn missing_body_and_stdin_conflicts_fail_before_passphrase() {
     let missing = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "encrypt",
             "--to-self",
             "--passphrase-file",
@@ -1039,8 +1044,8 @@ fn missing_body_and_stdin_conflicts_fail_before_passphrase() {
     let conflict = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "sign",
             "--passphrase-file",
             "-",
@@ -1067,8 +1072,8 @@ fn encrypt_padding_and_max_recipients_options() {
     run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "encrypt",
             "--to-self",
             "--pad",
@@ -1090,8 +1095,8 @@ fn encrypt_padding_and_max_recipients_options() {
     run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "decrypt",
             "--check",
             "--max-recipients",
@@ -1107,8 +1112,8 @@ fn encrypt_padding_and_max_recipients_options() {
     run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "decrypt",
             "--check",
             "--max-recipients",
@@ -1130,8 +1135,8 @@ fn passphrase_file_raw_utf8_and_limits() {
     let max_pw = "a".repeat(actual_trash::keyring::MAX_PASSPHRASE_LEN);
     fs::write(dir.join("pw-max"), format!("{max_pw}\r\n")).unwrap();
     let mut args = vec![
-        "--data-dir",
-        "data",
+        "--keyring",
+        "data/keyring",
         "keygen",
         "alice",
         "--passphrase-file",
@@ -1142,7 +1147,13 @@ fn passphrase_file_raw_utf8_and_limits() {
 
     run(
         dir,
-        &["--data-dir", "data", "default", "--passphrase-file", "-"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "default",
+            "--passphrase-file",
+            "-",
+        ],
         max_pw.as_bytes(),
         true,
     );
@@ -1155,94 +1166,48 @@ fn passphrase_file_raw_utf8_and_limits() {
     ] {
         run(
             dir,
-            &["--data-dir", "bad-data", "keygen", "--passphrase-file", "-"],
+            &[
+                "--keyring",
+                "bad-data/keyring",
+                "keygen",
+                "--passphrase-file",
+                "-",
+            ],
             bad,
             false,
         );
-        assert!(!dir.join("bad-data").join("secret.db.enc").exists());
+        assert!(!dir.join("bad-data/keyring").exists());
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn data_dir_and_secret_keyring_use_owner_only_permissions() {
+fn keyring_parent_dir_and_file_use_owner_only_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let (tmp, _hex) = keypair_dir();
     let data = tmp.path().join("data");
     let dir_mode = fs::metadata(&data).unwrap().permissions().mode() & 0o777;
-    let secret_mode = fs::metadata(data.join("secret.db.enc"))
+    let file_mode = fs::metadata(data.join("keyring"))
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(dir_mode, 0o700);
-    assert_eq!(secret_mode, 0o600);
+    assert_eq!(file_mode, 0o600);
 }
 
 #[test]
-fn corrupt_public_keyring_errors_propagate_on_decrypt_and_nickname_add() {
-    let (tmp, alice_hex) = keypair_dir();
-    let dir = tmp.path();
-    encrypt(dir, b"hello");
-
-    fs::write(dir.join("data").join("public.db"), b"not a sqlite database").unwrap();
-
-    let dec = run(
-        dir,
-        &[
-            "--data-dir",
-            "data",
-            "decrypt",
-            "--check",
-            "-s",
-            &alice_hex,
-            "--passphrase-file",
-            "pw",
-            "message",
-        ],
-        b"",
-        false,
-    );
-    let dec_err = String::from_utf8_lossy(&dec.stderr);
-    assert!(
-        !dec_err.contains("is not in the keyring"),
-        "expected database error, got: {dec_err}"
-    );
-
-    let nick = run(
-        dir,
-        &[
-            "--data-dir",
-            "data",
-            "nickname",
-            "add",
-            &alice_hex,
-            "alias",
-            "--passphrase-file",
-            "pw",
-        ],
-        b"",
-        false,
-    );
-    let nick_err = String::from_utf8_lossy(&nick.stderr);
-    assert!(
-        !nick_err.contains("is not in the keyring"),
-        "expected database error, got: {nick_err}"
-    );
-}
-
-#[test]
-fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_keyring() {
+fn verify_checks_inputs_before_unlocking_and_mutating_ops_do_not_create_keyring() {
     let (tmp, alice_hex) = keypair_dir();
     let dir = tmp.path();
 
-    // Missing signature/body must fail BEFORE reading passphrase on `verify -s <nickname>`.
+    // Missing signature/body must fail BEFORE reading passphrase on keyring-backed `verify`.
     let missing_sig = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "verify",
             "-s",
             "alice",
@@ -1258,13 +1223,13 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
     let missing_err = String::from_utf8_lossy(&missing_sig.stderr);
     assert!(missing_err.contains("no-such-sig"), "{missing_err}");
 
-    // Non-seekable range input on `verify -s <nickname>` must fail BEFORE reading passphrase.
+    // Non-seekable range input on keyring-backed `verify` must fail BEFORE reading passphrase.
     fs::write(dir.join("dummy.sig"), b"x").unwrap();
     let nonseek = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "verify",
             "-s",
             "alice",
@@ -1282,22 +1247,28 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
     let nonseek_err = String::from_utf8_lossy(&nonseek.stderr);
     assert!(nonseek_err.contains("seekable"), "{nonseek_err}");
 
-    // Export alice's .pub to test `import --nickname` and `nickname add` on a fresh data dir.
+    // Export alice's .pub to test `import` and `nickname add` on a nonexistent keyring.
     let alice_pub = run(
         dir,
-        &["--data-dir", "data", "export", "--passphrase-file", "pw"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "export",
+            "--passphrase-file",
+            "pw",
+        ],
         b"",
         true,
     )
     .stdout;
     fs::write(dir.join("alice.pub"), &alice_pub).unwrap();
 
-    // `import --nickname` on a fresh dir must fail without creating secret.db.enc or public.db.
+    // `import` on a nonexistent keyring must fail without creating the keyring or directory.
     let imp = run(
         dir,
         &[
-            "--data-dir",
-            "fresh",
+            "--keyring",
+            "fresh/keyring",
             "import",
             "--nickname",
             "alice",
@@ -1315,12 +1286,12 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
     );
     assert!(!dir.join("fresh").exists());
 
-    // `nickname add` on a fresh dir must fail without creating secret.db.enc or the dir.
+    // `nickname add` on a nonexistent keyring must fail without creating the keyring or directory.
     let nick_add = run(
         dir,
         &[
-            "--data-dir",
-            "fresh",
+            "--keyring",
+            "fresh/keyring",
             "nickname",
             "add",
             &alice_hex,
@@ -1338,10 +1309,10 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
     );
     assert!(!dir.join("fresh").exists());
 
-    // Custom Argon2id parameters still work on the subsequent first `keygen` in `fresh`.
+    // Custom Argon2id parameters still work on the subsequent first `keygen` in `fresh/keyring`.
     let mut kg_args = vec![
-        "--data-dir",
-        "fresh",
+        "--keyring",
+        "fresh/keyring",
         "keygen",
         "me",
         "--passphrase-file",
@@ -1350,12 +1321,12 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
     kg_args.extend_from_slice(&FAST_ARGON2);
     run(dir, &kg_args, b"", true);
 
-    // `import --nickname` with an already-used nickname must NOT mutate `public.db`.
+    // `import --nickname` with an already-used nickname must NOT mutate the keyring.
     let dup = run(
         dir,
         &[
-            "--data-dir",
-            "fresh",
+            "--keyring",
+            "fresh/keyring",
             "import",
             "--nickname",
             "me",
@@ -1371,49 +1342,51 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
         "{}",
         String::from_utf8_lossy(&dup.stderr)
     );
-    // `alice` should NOT have been added to `fresh/public.db`.
-    let verify_unimported = run(
+    // `alice` should NOT have been added to `fresh/keyring`.
+    let enc_unimported = run(
         dir,
         &[
-            "--data-dir",
-            "fresh",
-            "verify",
-            "-s",
+            "--keyring",
+            "fresh/keyring",
+            "encrypt",
+            "-r",
             &alice_hex,
-            "-S",
-            "dummy.sig",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "out.at",
             "dummy.sig",
         ],
         b"",
         false,
     );
     assert!(
-        String::from_utf8_lossy(&verify_unimported.stderr).contains("not in the keyring"),
+        String::from_utf8_lossy(&enc_unimported.stderr).contains("not in the keyring"),
         "{}",
-        String::from_utf8_lossy(&verify_unimported.stderr)
+        String::from_utf8_lossy(&enc_unimported.stderr)
     );
 
-    // Keyring filesystem errors include the offending path (e.g. --data-dir pointing to a file).
-    let file_as_dir = dir.join("not-a-dir");
-    fs::write(&file_as_dir, b"file").unwrap();
-    let bad_dir = run(
+    // Keyring filesystem errors include the offending path (e.g. --keyring pointing to a dir).
+    let dir_as_file = dir.join("is-a-dir");
+    fs::create_dir(&dir_as_file).unwrap();
+    let bad_path = run(
         dir,
         &[
-            "--data-dir",
-            "not-a-dir",
-            "keygen",
+            "--keyring",
+            "is-a-dir",
+            "default",
             "--passphrase-file",
             "pw",
         ],
         b"",
         false,
     );
-    let bad_dir_err = String::from_utf8_lossy(&bad_dir.stderr);
-    assert!(bad_dir_err.contains("not-a-dir"), "{bad_dir_err}");
+    let bad_path_err = String::from_utf8_lossy(&bad_path.stderr);
+    assert!(bad_path_err.contains("is-a-dir"), "{bad_path_err}");
 }
 
 #[test]
-fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_import_warns() {
+fn sign_requires_output_direct_verify_rejects_passphrase_and_import_warns() {
     let (tmp, alice_hex) = keypair_dir();
     let dir = tmp.path();
     let now = now_unix();
@@ -1423,8 +1396,8 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     let missing_out = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "sign",
             "--passphrase-file",
             "pw",
@@ -1443,8 +1416,8 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     let sig_out = run(
         dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "sign",
             "--passphrase-file",
             "pw",
@@ -1458,31 +1431,46 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     assert_eq!(sig_out.stdout.len(), 29_889);
     fs::write(dir.join("body.sig"), &sig_out.stdout).unwrap();
 
-    // 2. `verify` and `import` reject `--passphrase-file` when secret keyring is not needed.
-    for args in [
-        vec![
-            "--data-dir",
-            "data",
-            "verify",
+    let alice_pub = run(
+        dir,
+        &[
+            "--keyring",
+            "data/keyring",
+            "export",
             "--passphrase-file",
-            "no-such-pw",
+            "pw",
+        ],
+        b"",
+        true,
+    )
+    .stdout;
+    fs::write(dir.join("alice.pub"), &alice_pub).unwrap();
+
+    // 2. Direct `verify` (-k or all-hex -s) rejects `--passphrase-file`.
+    let direct_key_pw = run(
+        dir,
+        &[
+            "verify",
+            "-k",
+            "alice.pub",
+            "--passphrase-file",
+            "pw",
             "-S",
             "body.sig",
             "body",
         ],
-        vec![
-            "--data-dir",
-            "data",
-            "verify",
-            "--passphrase-file",
-            "-",
-            "-S",
-            "body.sig",
-            "-",
-        ],
-        vec![
-            "--data-dir",
-            "data",
+        b"",
+        false,
+    );
+    assert!(
+        String::from_utf8_lossy(&direct_key_pw.stderr).contains("--passphrase-file"),
+        "{}",
+        String::from_utf8_lossy(&direct_key_pw.stderr)
+    );
+
+    let direct_hex_pw = run(
+        dir,
+        &[
             "verify",
             "-s",
             &alice_hex,
@@ -1492,77 +1480,28 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
             "body.sig",
             "body",
         ],
-    ] {
-        let res = run(dir, &args, b"", false);
-        let err = String::from_utf8_lossy(&res.stderr);
-        assert!(
-            err.contains("--passphrase-file is only used when verifying a signer by nickname"),
-            "{args:?}: {err}"
-        );
-    }
-
-    let alice_pub = run(
-        dir,
-        &["--data-dir", "data", "export", "--passphrase-file", "pw"],
-        b"",
-        true,
-    )
-    .stdout;
-    fs::write(dir.join("alice.pub"), &alice_pub).unwrap();
-
-    for args in [
-        vec![
-            "--data-dir",
-            "data",
-            "import",
-            "--passphrase-file",
-            "no-such-pw",
-            "alice.pub",
-        ],
-        vec![
-            "--data-dir",
-            "data",
-            "import",
-            "--passphrase-file",
-            "-",
-            "-",
-        ],
-    ] {
-        let res = run(dir, &args, b"", false);
-        let err = String::from_utf8_lossy(&res.stderr);
-        assert!(
-            err.contains("--passphrase-file is only used with --nickname"),
-            "{args:?}: {err}"
-        );
-    }
-
-    // 3. `encrypt -r` checks public.db before reading passphrase / unlocking secret.db.enc.
-    fs::remove_file(dir.join("data").join("public.db")).unwrap();
-    let no_pub = run(
-        dir,
-        &[
-            "--data-dir",
-            "data",
-            "encrypt",
-            "-r",
-            &alice_hex,
-            "--passphrase-file",
-            "no-such-pw",
-            "-o",
-            "out.at",
-            "body",
-        ],
         b"",
         false,
     );
-    let no_pub_err = String::from_utf8_lossy(&no_pub.stderr);
     assert!(
-        no_pub_err.contains("keyring has no identities"),
-        "{no_pub_err}"
+        String::from_utf8_lossy(&direct_hex_pw.stderr).contains("--passphrase-file"),
+        "{}",
+        String::from_utf8_lossy(&direct_hex_pw.stderr)
     );
-    assert!(!no_pub_err.contains("no-such-pw"), "{no_pub_err}");
 
-    // 4. `import` warns on expired and not-yet-active KEM keys (and stays silent for signing-only).
+    // Direct `verify -k -` reads .pub from stdin without needing any keyring.
+    let direct_stdin_key = run(
+        dir,
+        &["verify", "-k", "-", "-S", "body.sig", "body"],
+        &alice_pub,
+        true,
+    );
+    assert_eq!(
+        String::from_utf8(direct_stdin_key.stderr).unwrap(),
+        format!("Verified signature with {alice_hex}\n")
+    );
+
+    // 3. `import` warns on expired and not-yet-active KEM keys (and stays silent for signing-only).
     let mut expired = actual_trash::SecretKey::from_slh_seed(&[11u8; 96]);
     expired
         .add_kem_seed(
@@ -1578,7 +1517,14 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     .unwrap();
     let imp_exp = run(
         dir,
-        &["--data-dir", "warn-test", "import", "expired.pub"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "import",
+            "--passphrase-file",
+            "pw",
+            "expired.pub",
+        ],
         b"",
         true,
     );
@@ -1601,7 +1547,14 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     .unwrap();
     let imp_fut = run(
         dir,
-        &["--data-dir", "warn-test", "import", "future.pub"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "import",
+            "--passphrase-file",
+            "pw",
+            "future.pub",
+        ],
         b"",
         true,
     );
@@ -1632,7 +1585,14 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     .unwrap();
     let imp_mix = run(
         dir,
-        &["--data-dir", "warn-test", "import", "mixed.pub"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "import",
+            "--passphrase-file",
+            "pw",
+            "mixed.pub",
+        ],
         b"",
         true,
     );
@@ -1655,31 +1615,43 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     .unwrap();
     let imp_so = run(
         dir,
-        &["--data-dir", "warn-test", "import", "signonly.pub"],
+        &[
+            "--keyring",
+            "data/keyring",
+            "import",
+            "--passphrase-file",
+            "pw",
+            "signonly.pub",
+        ],
         b"",
         true,
     );
     let imp_so_err = String::from_utf8_lossy(&imp_so.stderr);
     assert!(!imp_so_err.contains("Warning:"), "{imp_so_err}");
 
-    // 5. `verify -s <own-nickname>` trusts local secret identities even if `public.db` is absent
-    // (consistent with `decrypt`).
-    let verify_local = run(
+    // 4. Duplicate -r prints a concise duplicate-recipient message.
+    let dup_recip = run(
         dir,
         &[
-            "--data-dir",
-            "data",
-            "verify",
-            "-s",
+            "--keyring",
+            "data/keyring",
+            "encrypt",
+            "-r",
+            "alice",
+            "-r",
             "alice",
             "--passphrase-file",
             "pw",
-            "-S",
-            "body.sig",
+            "-o",
+            "dup.at",
             "body",
         ],
         b"",
-        true,
+        false,
     );
-    assert_eq!(verify_local.stderr, b"Verified signature with alice\n");
+    let dup_recip_err = String::from_utf8_lossy(&dup_recip.stderr);
+    assert!(
+        dup_recip_err.contains("duplicate recipient \"alice\""),
+        "{dup_recip_err}"
+    );
 }

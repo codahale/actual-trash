@@ -13,13 +13,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The keyring's encrypted secret store does not exist yet.
+    /// The keyring file does not exist yet.
     NotFound,
     /// The keyring already exists and custom Argon2id parameters cannot be
     /// applied to an existing keyring.
     AlreadyExists,
-    /// The keyring directory path is empty.
-    InvalidDirectory(&'static str),
+    /// The keyring path is empty or does not name a file.
+    InvalidPath(&'static str),
     /// The passphrase starts with a byte-order mark, is empty, or exceeds
     /// [`super::MAX_PASSPHRASE_LEN`] bytes.
     InvalidPassphrase,
@@ -28,12 +28,14 @@ pub enum Error {
     /// The encrypted keyring header, key commitment, or GCM tag failed
     /// validation (including an incorrect passphrase).
     UnlockFailed,
-    /// The encrypted secret store exceeds [`super::Keyring::MAX_SECRET_FILE_SIZE`].
+    /// The encrypted keyring exceeds [`super::Keyring::MAX_FILE_SIZE`].
     TooLarge,
     /// Attempted to mutate an [`super::UnlockedKeyring`] opened read-only.
     ReadOnly,
-    /// The SQLite keyring database contains malformed or inconsistent rows.
+    /// The decrypted keyring payload contains malformed or inconsistent records.
     Corrupt(&'static str),
+    /// The identity already exists as a secret identity in the keyring.
+    IdentityAlreadyExists(Identity),
     /// The requested identity is not present in the keyring.
     UnknownIdentity(Identity),
     /// The requested identity does not have a secret key in the keyring.
@@ -46,12 +48,8 @@ pub enum Error {
     NicknameInUse(String),
     /// The requested nickname does not exist in the keyring.
     UnknownNickname(String),
-    /// A Unix timestamp exceeds SQLite's signed 64-bit integer range (`i64::MAX`).
-    TimestampOutOfRange,
     /// An underlying cryptographic or key-validation error from [`crate::Error`].
     Protocol(crate::Error),
-    /// An underlying SQLite database error.
-    Database(rusqlite::Error),
     /// A filesystem or locking I/O error.
     Io(io::Error),
 }
@@ -63,7 +61,7 @@ impl fmt::Display for Error {
             Self::AlreadyExists => f.write_str(
                 "keyring already exists; Argon2id parameters can only be set when creating a new keyring",
             ),
-            Self::InvalidDirectory(msg) => f.write_str(msg),
+            Self::InvalidPath(msg) => f.write_str(msg),
             Self::InvalidPassphrase => write!(
                 f,
                 "passphrase is empty, exceeds {} bytes, or starts with a byte-order mark",
@@ -83,6 +81,9 @@ impl fmt::Display for Error {
             Self::TooLarge => f.write_str("keyring exceeds size limit"),
             Self::ReadOnly => f.write_str("cannot modify a read-only keyring"),
             Self::Corrupt(msg) => write!(f, "corrupt keyring: {msg}"),
+            Self::IdentityAlreadyExists(id) => {
+                write!(f, "identity {id} already exists in the keyring")
+            }
             Self::UnknownIdentity(id) => {
                 write!(f, "identity {id} is not in the keyring")
             }
@@ -93,11 +94,7 @@ impl fmt::Display for Error {
             Self::DuplicateNickname(nick) => write!(f, "duplicate nickname {nick:?}"),
             Self::NicknameInUse(nick) => write!(f, "nickname {nick:?} is already in use"),
             Self::UnknownNickname(nick) => write!(f, "unknown nickname {nick:?}"),
-            Self::TimestampOutOfRange => {
-                f.write_str("timestamp exceeds SQLite signed 64-bit integer range")
-            }
             Self::Protocol(err) => err.fmt(f),
-            Self::Database(err) => err.fmt(f),
             Self::Io(err) => err.fmt(f),
         }
     }
@@ -107,7 +104,6 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Protocol(err) => Some(err),
-            Self::Database(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
         }
@@ -117,12 +113,6 @@ impl std::error::Error for Error {
 impl From<crate::Error> for Error {
     fn from(err: crate::Error) -> Self {
         Self::Protocol(err)
-    }
-}
-
-impl From<rusqlite::Error> for Error {
-    fn from(err: rusqlite::Error) -> Self {
-        Self::Database(err)
     }
 }
 

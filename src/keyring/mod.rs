@@ -1,14 +1,10 @@
-//! Local SQLite-backed keyring with a locked ([`Keyring`]) and unlocked
-//! ([`UnlockedKeyring`]) state transition, plus identity reference and nickname
-//! helpers (§4.3).
+//! Local encrypted keyring (`Keyring` locked → `UnlockedKeyring` unlocked),
+//! plus identity reference and nickname helpers (§4.3).
 //!
-//! Under the hood, public keys live in plaintext `public.db` so public
-//! operations (importing `.pub` key sets without nicknames, looking up
-//! recipient keys, and verifying signatures by raw hex identity) work while
-//! locked. Secret keys, the default secret identity, and unique raw UTF-8
-//! nicknames live inside `secret.db.enc`, an in-memory SQLite database
-//! protected at rest under Argon2id, HKDF-SHA-512, a 64-byte key commitment,
-//! and AES-256-GCM.
+//! A keyring is a single encrypted file holding your secret identity keys,
+//! imported peer public keys, unique raw UTF-8 nicknames, and default secret
+//! identity, protected at rest under Argon2id, HKDF-SHA-512, a 64-byte key
+//! commitment, and AES-256-GCM.
 //!
 //! # Example
 //!
@@ -16,118 +12,58 @@
 //! use actual_trash::keyring::{Argon2Params, IdentityRef, Keyring, Nickname, Passphrase};
 //!
 //! let tmp = tempfile::tempdir().unwrap();
+//! let path = tmp.path().join("keyring");
 //! let now = 1_750_000_000;
 //! let pw = Passphrase::new("example only")?;
 //! let params = Argon2Params::new(32_768, 2, 1)?;
 //!
-//! let keyring = Keyring::open(tmp.path())?;
+//! let keyring = Keyring::open(&path)?;
 //! let (mut unlocked, created) = keyring.unlock_or_create(pw, Some(params))?;
 //! assert!(created);
 //! let sk = unlocked.generate_identity(now, now + 86_400, true, &[Nickname::new("alice")?])?;
 //!
-//! let mut locked = unlocked.lock();
-//! assert!(locked.contains_identity(sk.identity())?);
+//! let locked = unlocked.lock();
 //! assert_eq!(locked.encrypted_params()?, params);
 //!
-//! let mut unlocked = locked.unlock_read_only(Passphrase::new("example only")?)?;
+//! let unlocked = locked.unlock_read_only(Passphrase::new("example only")?)?;
 //! let alice = IdentityRef::parse("alice")?;
 //! assert_eq!(unlocked.resolve_identity_ref(&alice)?, sk.identity());
+//! assert!(unlocked.contains_identity(sk.identity()));
 //! # Ok::<(), actual_trash::keyring::Error>(())
 //! ```
+mod codec;
 mod envelope;
 mod error;
-mod public;
-mod secret;
 mod store;
 
-use std::{
-    borrow::Borrow,
-    collections::HashSet,
-    fmt, fs,
-    path::{Path, PathBuf},
-    str::FromStr,
-};
+use std::{borrow::Borrow, collections::HashSet, fmt, str::FromStr};
 
 use crate::Identity;
 
 pub use envelope::{Argon2Params, Passphrase};
 pub use error::{Error, Result};
-pub use public::ImportStats;
 pub use store::{Keyring, UnlockedKeyring};
-
-pub(crate) use public::PublicKeyring;
-pub(crate) use secret::SecretKeyring;
 
 /// Maximum passphrase length in UTF-8 bytes (4 KiB).
 pub const MAX_PASSPHRASE_LEN: usize = 4096;
 
-pub(crate) const PUBLIC_DB_NAME: &str = "public.db";
-pub(crate) const SECRET_DB_NAME: &str = "secret.db.enc";
-pub(crate) const SECRET_LOCK_NAME: &str = "secret.db.lock";
-
 /// Maximum UTF-8 byte length of a nickname (`128`).
 pub const MAX_NICKNAME_LEN: usize = 128;
 
-/// Resolved directory holding `public.db`, `secret.db.enc`, and `secret.db.lock`.
+/// Summary of importing a signed [`crate::PublicKeySet`] into an
+/// [`UnlockedKeyring`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct KeyringDir(PathBuf);
-
-impl KeyringDir {
-    /// Construct a [`KeyringDir`] from an explicit directory path.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidDirectory`] if `path` is empty.
-    pub(super) fn new(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        if path.as_os_str().is_empty() {
-            return Err(Error::InvalidDirectory(
-                "keyring directory path must not be empty",
-            ));
-        }
-        Ok(Self(path))
-    }
-
-    /// Return the underlying directory path.
-    pub(super) fn path(&self) -> &Path {
-        &self.0
-    }
-
-    /// Return the path to `public.db` inside this directory.
-    pub(super) fn public_db_path(&self) -> PathBuf {
-        self.0.join(PUBLIC_DB_NAME)
-    }
-
-    /// Return the path to `secret.db.enc` inside this directory.
-    pub(super) fn secret_db_path(&self) -> PathBuf {
-        self.0.join(SECRET_DB_NAME)
-    }
-
-    /// Return the path to `secret.db.lock` inside this directory.
-    pub(super) fn secret_lock_path(&self) -> PathBuf {
-        self.0.join(SECRET_LOCK_NAME)
-    }
-
-    /// Ensure the keyring directory exists, creating it with owner-only
-    /// (`0700`) permissions on Unix.
-    pub(super) fn ensure_exists(&self) -> Result<()> {
-        if self.0.is_dir() {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder
-                .create(&self.0)
-                .map_err(|e| error::path_io_error(&self.0, e))?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(&self.0).map_err(|e| error::path_io_error(&self.0, e))?;
-        }
-        Ok(())
-    }
+pub struct ImportStats {
+    /// The imported participant's 64-byte identity.
+    pub identity: Identity,
+    /// `true` if the identity was newly added to the keyring.
+    pub is_new_identity: bool,
+    /// Number of newly inserted `ML-KEM-1024` encapsulation keys.
+    pub kem_keys_added: usize,
+    /// Number of existing encapsulation keys whose validity window changed.
+    pub kem_keys_updated: usize,
+    /// Total number of stored encapsulation keys for this identity after import.
+    pub total_kem_keys: usize,
 }
 
 /// Return `true` if `s` is a valid 128-character ASCII hex identity string.

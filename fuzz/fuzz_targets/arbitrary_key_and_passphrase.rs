@@ -145,10 +145,10 @@ fuzz_target!(
             assert!(matches!(input_res, Err(KeyringError::InvalidPassphrase)));
         }
 
-        // 2. Keyring::envelope_params invariant over arbitrary bytes.
+        // 2. Keyring::envelope_params and payload codec invariants over arbitrary bytes.
         let env_res = Keyring::envelope_params(&candidate);
         let expected_env = if candidate.len() >= 115
-            && candidate.len() <= Keyring::MAX_SECRET_FILE_SIZE
+            && candidate.len() <= Keyring::MAX_FILE_SIZE
             && candidate.starts_with(b"ATSKDB\x01")
         {
             let m = u32::from_be_bytes(candidate[7..11].try_into().unwrap());
@@ -159,6 +159,7 @@ fuzz_target!(
             None
         };
         assert_eq!(env_res.ok(), expected_env);
+        let _ = Keyring::validate_payload_bytes(&candidate);
 
         // 3. Identity::from_hex, Nickname::new, and IdentityRef::parse invariants.
         if let Ok(text) = std::str::from_utf8(&candidate) {

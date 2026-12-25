@@ -44,16 +44,16 @@ fn generated_key_round_trip() {
     verify(&[key.identity()], file, sig.as_slice()).unwrap();
 }
 
-#[cfg(feature = "keyring")]
 #[test]
 fn keyring_end_to_end_round_trip() {
     use actual_trash::keyring::{Argon2Params, IdentityRef, Keyring, Nickname, Passphrase};
 
     let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("keyring");
     let params = Argon2Params::new(32_768, 2, 1).unwrap();
     let key = SecretKey::generate(NOW, EXP).unwrap();
 
-    let (mut unlocked, created) = Keyring::open(tmp.path())
+    let (mut unlocked, created) = Keyring::open(&path)
         .unwrap()
         .unlock_or_create(Passphrase::new("café").unwrap(), Some(params))
         .unwrap();
@@ -65,14 +65,14 @@ fn keyring_end_to_end_round_trip() {
 
     // Raw UTF-8: NFD does not match NFC.
     assert!(
-        Keyring::open(tmp.path())
+        Keyring::open(&path)
             .unwrap()
             .unlock_read_only(Passphrase::new("cafe\u{301}").unwrap())
             .is_err()
     );
 
     assert_eq!(keyring.encrypted_params().unwrap(), params);
-    let mut unlocked = keyring
+    let unlocked = keyring
         .unlock_read_only(Passphrase::new("café").unwrap())
         .unwrap();
     let alice_ref = IdentityRef::parse("alice").unwrap();

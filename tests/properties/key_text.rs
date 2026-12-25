@@ -41,7 +41,6 @@ fn key_text_canonical_boundaries() {
     ));
 }
 
-#[cfg(feature = "keyring")]
 fn check_argon2_params(memory: u32, passes: u32, lanes: u32) {
     use actual_trash::keyring::{Argon2Params, Error as KeyringError};
 
@@ -60,7 +59,6 @@ fn check_argon2_params(memory: u32, passes: u32, lanes: u32) {
     }
 }
 
-#[cfg(feature = "keyring")]
 fn param_inputs() -> impl Strategy<Value = (u32, u32, u32)> {
     const MEMORY: [u32; 8] = [
         0,
@@ -84,7 +82,6 @@ fn param_inputs() -> impl Strategy<Value = (u32, u32, u32)> {
     prop_oneof![bounded, arbitrary]
 }
 
-#[cfg(feature = "keyring")]
 #[test]
 fn argon2_parameters_match_spec_bounds() {
     for m in [

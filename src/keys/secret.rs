@@ -6,11 +6,9 @@ use verified_garbage::{
 };
 use zeroize::Zeroizing;
 
-#[cfg(any(test, feature = "keyring"))]
-use super::SLH_SECRET_KEY_SIZE;
 use super::{
-    Identity, KEM_SEED_SIZE, KemPublicKey, PublicKeySet, Recipient, SLH_SEED_SIZE,
-    SLH_SIGNATURE_SIZE,
+    Identity, KEM_SEED_SIZE, KemPublicKey, PublicKeySet, Recipient, SLH_SECRET_KEY_SIZE,
+    SLH_SEED_SIZE, SLH_SIGNATURE_SIZE,
     public::{PUB_ENTRY_SIZE, PUB_SIG_CTX, PUB_VERSION},
 };
 use crate::{Error, MAX_KEM_KEYS};
@@ -110,7 +108,6 @@ impl SecretKey {
     /// Validates `kem_records.len() <= MAX_KEM_KEYS`, `not_before < not_after`,
     /// and distinct 32-byte `d` prefixes (`seed[0..32]`). Does not recompute
     /// `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds.
-    #[cfg(feature = "keyring")]
     pub(crate) fn from_trusted_parts(
         sk_bytes: &[u8; SLH_SECRET_KEY_SIZE],
         kem_records: &[([u8; KEM_SEED_SIZE], u64, u64)],
@@ -143,14 +140,12 @@ impl SecretKey {
 
     /// Return the raw 128-byte `SLH-DSA-SHAKE-256s` secret key
     /// (`SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`) for authenticated local storage.
-    #[cfg(any(test, feature = "keyring"))]
     pub(crate) fn slh_secret_key_bytes(&self) -> &[u8; SLH_SECRET_KEY_SIZE] {
         self.0.sk.as_bytes()
     }
 
     /// Iterate over all stored `ML-KEM-1024` confidentiality key records
     /// `(kem_seed, not_before, not_after)` without expanding them.
-    #[cfg(feature = "keyring")]
     pub(crate) fn kem_key_records(
         &self,
     ) -> impl ExactSizeIterator<Item = (&[u8; KEM_SEED_SIZE], u64, u64)> {

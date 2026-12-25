@@ -169,9 +169,13 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     match op {
         "unlock" => {
             let id = keys[0].identity();
+            let keyring_path = dir.join("keyring");
             measure(|| {
                 let pw = Passphrase::new("sample").unwrap();
-                let ring = Keyring::open(dir).unwrap().unlock_read_only(pw).unwrap();
+                let ring = Keyring::open(&keyring_path)
+                    .unwrap()
+                    .unlock_read_only(pw)
+                    .unwrap();
                 ring.load_secret_key(id).unwrap()
             });
         }
@@ -333,7 +337,7 @@ fn main() {
     let key = seeded_key(&SLH_SEED, &KEM_SEED);
     let recipients = key.active_recipients(NOW).unwrap();
     let params = Argon2Params::default();
-    let (mut ring, _) = Keyring::open(dir)
+    let (mut ring, _) = Keyring::open(dir.join("keyring"))
         .unwrap()
         .unlock_or_create(Passphrase::new("sample").unwrap(), Some(params))
         .unwrap();

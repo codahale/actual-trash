@@ -14,16 +14,16 @@ use crate::Result;
     after_help = "Use - for stdin or stdout. Only one input can use stdin.\nExisting output files are never overwritten.\nIdentities are referenced by unique nickname or 128-character hex public key.\nFor encrypt, decrypt (without --check), and sign, -o is required; use -o - for stdout.\nFor verify, -o requires a filename; export defaults to stdout.\nRun actual-trash <COMMAND> --help for examples."
 )]
 pub(crate) struct Cli {
-    /// Directory holding the local public and secret keyrings (or set ACTUAL_TRASH_DATA_DIR).
-    #[arg(long, global = true, value_name = "DIR")]
-    pub(crate) data_dir: Option<PathBuf>,
+    /// Path to the encrypted keyring file (or set ACTUAL_TRASH_KEYRING).
+    #[arg(long, global = true, value_name = "FILE")]
+    pub(crate) keyring: Option<PathBuf>,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Generate a new identity and store it in the local keyrings.
+    /// Generate a new identity and store it in the local keyring.
     ///
     /// Prints the new 128-character hex public identity to stdout. The first
     /// generated identity automatically becomes the default secret identity.
@@ -36,15 +36,15 @@ pub(crate) enum Command {
         #[arg(long)]
         default: bool,
         /// Total Argon2id memory in KiB (32768 to 524288; default 64 MiB).
-        /// Only valid when creating a new secret keyring.
+        /// Only valid when creating a new keyring.
         #[arg(long)]
         memory_kib: Option<u32>,
         /// Argon2id passes over memory (2 to 8; default 3).
-        /// Only valid when creating a new secret keyring.
+        /// Only valid when creating a new keyring.
         #[arg(long)]
         iterations: Option<u32>,
         /// Argon2id lanes (1 to 16; default 4). Lanes are processed serially.
-        /// Only valid when creating a new secret keyring.
+        /// Only valid when creating a new keyring.
         #[arg(long)]
         lanes: Option<u32>,
         #[command(flatten)]
@@ -61,11 +61,10 @@ pub(crate) enum Command {
         #[command(flatten)]
         output: Output,
     },
-    /// Import a signed public key set into the local public keyring.
+    /// Import a signed public key set into the local keyring.
     ///
     /// If the identity already exists, any additional ML-KEM keys are added
-    /// and existing keys have their validity windows updated. Unlocking the
-    /// secret keyring is only required when assigning --nickname.
+    /// and existing keys have their validity windows updated.
     #[command(after_help = "Example\n  actual-trash import --nickname bob bob.pub")]
     Import {
         /// Assign unique raw UTF-8 nickname(s) to the imported identity.
@@ -77,7 +76,7 @@ pub(crate) enum Command {
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// Manage unique raw UTF-8 nicknames stored in the encrypted secret keyring.
+    /// Manage unique raw UTF-8 nicknames stored in the keyring.
     #[command(
         subcommand,
         after_help = "Example\n  actual-trash nickname add <ID> work"
@@ -173,7 +172,7 @@ pub(crate) enum NicknameCommand {
         #[command(flatten)]
         password: Password,
     },
-    /// Remove a nickname from the secret keyring.
+    /// Remove a nickname from the keyring.
     #[command(after_help = "Example\n  actual-trash nickname remove work")]
     Remove {
         /// Nickname to remove.
@@ -201,7 +200,7 @@ pub(crate) struct DecryptArgs {
     #[arg(short, long, value_name = "ID")]
     pub(crate) identity: Vec<String>,
     /// Acceptable sender identity (nickname or hex public key). Repeat for more.
-    /// When omitted, accepts any identity in the public keyring.
+    /// When omitted, accepts any identity in the keyring.
     #[arg(short, long, value_name = "ID")]
     pub(crate) sender: Vec<String>,
     /// Suppress success messages on stderr (matched sender/recipient, and file size with --check).
@@ -246,8 +245,14 @@ pub(crate) struct DecryptArgs {
 
 #[derive(Args)]
 pub(crate) struct VerifyArgs {
-    /// Acceptable signer identity (nickname or hex public key). Repeat for more.
-    /// When omitted, accepts any identity in the public keyring without unlocking the secret keyring.
+    /// Signed public key set file (.pub, or - for stdin) to verify directly without opening a keyring. Repeat for more.
+    #[arg(short = 'k', long, value_name = "FILE", conflicts_with_all = ["signer", "passphrase_file"])]
+    pub(crate) key: Vec<PathBuf>,
+    /// Acceptable signer identity (nickname or 128-character hex public key). Repeat for more.
+    ///
+    /// When all values are 128-character hex public keys, verifies directly
+    /// without opening a keyring. When omitted (and --key is omitted), unlocks
+    /// the keyring and accepts any identity in it.
     #[arg(short, long, value_name = "ID")]
     pub(crate) signer: Vec<String>,
     /// Flat or indexed signature file.
@@ -288,7 +293,7 @@ pub(crate) struct Output {
 
 #[derive(Args)]
 pub(crate) struct Password {
-    /// Read the secret keyring passphrase from a file (or - for stdin) instead of prompting.
+    /// Read the keyring passphrase from a file (or - for stdin) instead of prompting.
     ///
     /// The input must be 1 byte to 4 KiB of raw UTF-8, excluding one optional
     /// trailing LF or CRLF. Embedded newlines and a lone trailing CR are

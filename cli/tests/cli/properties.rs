@@ -72,8 +72,22 @@ fn cli_fixture() -> CliFixture {
     run(
         &dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
+            "export",
+            "--passphrase-file",
+            "pw",
+            "-o",
+            "alice.pub",
+        ],
+        b"",
+        true,
+    );
+    run(
+        &dir,
+        &[
+            "--keyring",
+            "data/keyring",
             "sign",
             "--passphrase-file",
             "pw",
@@ -88,8 +102,8 @@ fn cli_fixture() -> CliFixture {
     run(
         &dir,
         &[
-            "--data-dir",
-            "data",
+            "--keyring",
+            "data/keyring",
             "sign",
             "--passphrase-file",
             "pw",
@@ -125,14 +139,17 @@ fn check_cli(fixture: &CliFixture, case: CliInput) {
 
     let mut args = if verify {
         let sig = if indexed { "index" } else { "flat" };
-        let mut a = vec!["--data-dir", "data", "verify", "-S", sig];
-        if input == Conflict {
-            a.extend(["-s", "alice", "--passphrase-file", "-"]);
-        }
-        a
+        let key_arg = if input == Conflict { "-" } else { "alice.pub" };
+        vec!["verify", "-k", key_arg, "-S", sig]
     } else {
         let pw_arg = if input == Conflict { "-" } else { "pw" };
-        vec!["--data-dir", "data", "decrypt", "--passphrase-file", pw_arg]
+        vec![
+            "--keyring",
+            "data/keyring",
+            "decrypt",
+            "--passphrase-file",
+            pw_arg,
+        ]
     };
     if check_mode {
         args.push("--check");

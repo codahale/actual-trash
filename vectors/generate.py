@@ -250,7 +250,17 @@ def keys(vk, sk, private_pem):
 
     salt = bytes(range(16))
     password = "sample"
-    keyring_payload = b"SQLite format 3\x00" + bytes(range(64))
+    keyring_payload = (
+        b"\x01"
+        + b"\x01" + vk
+        + u32(1)
+        + sk + u64(NOT_BEFORE_0) + b"\x02"
+        + SENDER_KEM_SEED_0 + u64(NOT_BEFORE_0) + u64(NOT_AFTER_0)
+        + SENDER_KEM_SEED_1 + u64(NOT_BEFORE_1) + u64(NOT_AFTER_1)
+        + u32(0)
+        + u32(1)
+        + b"\x05alice" + vk
+    )
     return dict(
         slh_seed=SENDER_SLH_SEED,
         sk=sk,

@@ -225,7 +225,7 @@ Quoted strings are ASCII. The `MAX_MESSAGE` limit leaves room to round a maximum
 | ML-KEM-1024 encapsulation key `ek` / ciphertext / shared secret / seed `d ‖ z` | 1,568 / 1,568 / 32 / 64 |
 | Ephemeral hypertree seed `tree_seed` | 32 |
 | Public key set `.pub` with `c` KEM keys (`0 ≤ c ≤ 255`) | `29,858 + 1,584·c` (39,811–578,371 base64 chars) |
-| Encrypted secret keyring `secret.db.enc` (§4.3) | `115 + |plaintext|` (115 B to 64 MiB) |
+| Encrypted keyring file (§4.3) | `115 + |plaintext|` (115 B to 64 MiB) |
 | Master secret `Z` | 64 |
 | Key hash `pkh_kem(ek)` / commitments `cm`, `rcm_i`, `kcm` / digests `H_R`, `H_0` | 64 each |
 | WOTS+ digests `d_i`, `d_end` / `ht_root`, `trailer_pk`, subtree roots | 32 each |
@@ -283,9 +283,9 @@ A **well-formed** public key set satisfies all of the following:
 
 **Identity and validity windows.** An identity is authenticated by its complete 64-byte `vk`. Confirming `vk` with its owner over a trusted channel authenticates the entire signed public key set—a verified `pub_sig` binds every `ek_j` and its `[not_before_j, not_after_j)` window to `vk`. An encapsulation key `ek_j` is **active at `now`** if and only if `not_before_j ≤ now < not_after_j`. Verifying signatures (§6.2, §6.4) depends only on `vk` and ignores whether any `ek_j` in the sender's public key set has expired.
 
-### 4.3 Secret keyring at rest
+### 4.3 Encrypted keyring at rest
 
-At-rest format 1 protects a local secret keyring database (holding one or more 128-byte `SLH-DSA-SHAKE-256s` secret keys, their `0..=255` timed ML-KEM seeds, the default secret identity, and unique raw UTF-8 nicknames) under one passphrase and is versioned independently of the protocol.
+At-rest format 1 protects a single local keyring file—holding one or more 128-byte `SLH-DSA-SHAKE-256s` secret keys with their `0..=255` timed ML-KEM seeds, imported peer identities with their timed ML-KEM encapsulation keys, the default secret identity, and unique raw UTF-8 nicknames—under one passphrase, and is versioned independently of the protocol.
 
 | Argon2id parameter | Minimum | Default | Maximum |
 |---|---:|---:|---:|
@@ -311,7 +311,21 @@ All passphrase inputs (whether from an API, terminal, file, or stdin) MUST be va
 
 **Envelope and record validation.** Generate a fresh salt on every write. The 35-byte header and 64-byte key commitment `kcm` are public; GCM authenticates `header ‖ kcm` as associated data. Before allocating Argon2id memory or starting key derivation on decryption, verify both the header magic, version, and Argon2id parameter bounds above and that the sealed envelope length satisfies `115 ≤ |sealed| ≤ 64 MiB`. Compare the derived `kcm` in constant time before opening GCM, and reject the keyring if either the commitment check or GCM authentication fails.
 
-The authenticated plaintext is the serialized local secret keyring database. Each stored identity holds a 128-byte `SLH-DSA-SHAKE-256s` secret key `sk` (`vk = sk[64..128]`) and `0..=255` timed 64-byte ML-KEM seeds satisfying `not_before_j < not_after_j` and distinct `d_j = kem_seed_j[0..32]` values per identity (since FIPS 203 `ek_j` depends only on `d_j`). Key generation and raw `sk` import MUST ensure `sk` is a valid FIPS 205 `SLH-DSA-SHAKE-256s` secret key (`PK.root` consistent with `SK.seed` and `PK.seed`). Because the secret keyring is authenticated under the passphrase via AES-256-GCM, loading keys from an unlocked keyring NEED NOT recompute `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds until needed, so signing operations need not expand any ML-KEM seeds and message decryption operations need not rerun `SLH-DSA` key generation. A later at-rest format—or any protocol version that changes the underlying key-generation algorithms (§4)—MUST increment the format version byte (§8) so keyrings are never silently reused across suites.
+The authenticated plaintext is a canonical big-endian binary keyring payload (`payload_version = 1`) encoding:
+
+```
+payload         = u8(1)
+                ‖ (u8(0) | u8(1) ‖ default_vk[64])
+                ‖ u32(secret_count)   ‖ secret_record[secret_count]
+                ‖ u32(peer_count)     ‖ peer_record[peer_count]
+                ‖ u32(nickname_count) ‖ nickname_record[nickname_count]
+
+secret_record   = sk[128] ‖ u64(created_at) ‖ u8(c) ‖ (kem_seed[64] ‖ u64(not_before) ‖ u64(not_after))[c]
+peer_record     = vk[64]  ‖ u64(created_at) ‖ u32(k) ‖ (ek[1568] ‖ u64(not_before) ‖ u64(not_after))[k]
+nickname_record = u8(len) ‖ utf8[len] ‖ vk[64]
+```
+
+Each stored secret identity holds a 128-byte `SLH-DSA-SHAKE-256s` secret key `sk` (`vk = sk[64..128]`) and `0..=255` timed 64-byte ML-KEM seeds satisfying `not_before_j < not_after_j` and distinct `d_j = kem_seed_j[0..32]` values per identity (since FIPS 203 `ek_j` depends only on `d_j`). Each imported peer identity is disjoint from secret identities and holds strictly ascending FIPS 203 §7.2 encapsulation keys with `not_before_j < not_after_j`. Every nickname is unique raw UTF-8 (`1..=128` bytes, no BOM, no leading/trailing whitespace, no control characters, and not a 128-character hex string) referencing an existing identity, and any `default_vk` MUST reference a stored secret identity. Key generation MUST ensure `sk` is a valid FIPS 205 `SLH-DSA-SHAKE-256s` secret key (`PK.root` consistent with `SK.seed` and `PK.seed`). Because the keyring is authenticated under the passphrase via AES-256-GCM, loading keys from an unlocked keyring NEED NOT recompute `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds until needed, so signing operations need not expand any ML-KEM seeds and message decryption operations need not rerun `SLH-DSA` key generation. A later at-rest format—or any protocol version that changes the underlying key-generation algorithms (§4)—MUST increment the format version byte (§8) so keyrings are never silently reused across suites.
 
 ### 4.4 Encapsulation key hash
 
