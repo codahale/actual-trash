@@ -15,6 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     CHUNK_SIZE, Error,
+    boxed::{self, ZeroizingBox},
     dem::Dem,
     header::{open_gcm, seal_gcm},
     hypertree::{
@@ -128,15 +129,19 @@ fn seal_chunk_header_with_key(
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
     salt: &[u8; CHUNK_SALT_SIZE],
-    wots_sig: &[u8; WOTS_SIG_SIZE],
+    sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
     auth_path: &[u8; HT_AUTH_SIZE],
-) -> [u8; CHUNK_HEADER_SIZE] {
-    let mut bytes = [0; CHUNK_HEADER_SIZE];
+) -> Box<[u8; CHUNK_HEADER_SIZE]> {
+    let mut bytes = boxed::zeroed::<CHUNK_HEADER_SIZE>();
     bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
     bytes[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET].copy_from_slice(salt);
-    bytes[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET].copy_from_slice(wots_sig);
+    sign_wots(
+        (&mut bytes[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET])
+            .try_into()
+            .unwrap(),
+    );
     bytes[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN].copy_from_slice(auth_path);
-    seal_gcm(hdr_key, &chunk_aad(cm, i), &mut bytes);
+    seal_gcm(hdr_key, &chunk_aad(cm, i), &mut *bytes);
     bytes
 }
 
@@ -149,13 +154,21 @@ pub(crate) fn seal_chunk_header(
     salt: &[u8; CHUNK_SALT_SIZE],
     wots_sig: &[u8; WOTS_SIG_SIZE],
     auth_path: &[u8; HT_AUTH_SIZE],
-) -> [u8; CHUNK_HEADER_SIZE] {
+) -> Box<[u8; CHUNK_HEADER_SIZE]> {
     let (hdr_key, _) = dem.chunk_keys(i);
-    seal_chunk_header_with_key(&hdr_key, cm, i, meta, salt, wots_sig, auth_path)
+    seal_chunk_header_with_key(
+        &hdr_key,
+        cm,
+        i,
+        meta,
+        salt,
+        |slot| slot.copy_from_slice(wots_sig),
+        auth_path,
+    )
 }
 
 pub(super) struct ParsedChunkHeader {
-    plain: Box<Zeroizing<[u8; CHUNK_HEADER_SIZE]>>,
+    plain: ZeroizingBox<CHUNK_HEADER_SIZE>,
     meta: ChunkMeta,
     body_key: Zeroizing<[u8; 32]>,
 }
@@ -196,11 +209,11 @@ fn open_chunk_header(
     dem: &Dem,
     cm: &[u8; 64],
     i: u64,
-    mut bytes: Box<Zeroizing<[u8; CHUNK_HEADER_SIZE]>>,
+    mut bytes: ZeroizingBox<CHUNK_HEADER_SIZE>,
 ) -> Result<ParsedChunkHeader, Error> {
     let (hdr_key, body_key) = dem.chunk_keys(i);
     let meta = {
-        let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), &mut **bytes)?;
+        let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), &mut *bytes)?;
         ChunkMeta::decode(plain[..CHUNK_META_SIZE].try_into().unwrap())?
     };
     Ok(ParsedChunkHeader {
@@ -219,20 +232,33 @@ pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8
     truncate_sha512(h.finalize())
 }
 
+fn seal_trailer_with(
+    dem: &Dem,
+    cm: &[u8; 64],
+    total: u64,
+    payload_len: u64,
+    sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
+) -> Box<[u8; TRAILER_SIZE]> {
+    let key = dem.trailer_key();
+    let mut bytes = boxed::zeroed::<TRAILER_SIZE>();
+    bytes[..8].copy_from_slice(&total.to_be_bytes());
+    bytes[8..16].copy_from_slice(&payload_len.to_be_bytes());
+    sign_wots((&mut bytes[16..TRAILER_PLAIN]).try_into().unwrap());
+    seal_gcm(&key, cm, &mut *bytes);
+    bytes
+}
+
+#[cfg(test)]
 pub(crate) fn seal_trailer(
     dem: &Dem,
     cm: &[u8; 64],
     total: u64,
     payload_len: u64,
     wots_sig: &[u8; WOTS_SIG_SIZE],
-) -> [u8; TRAILER_SIZE] {
-    let key = dem.trailer_key();
-    let mut bytes = [0; TRAILER_SIZE];
-    bytes[..8].copy_from_slice(&total.to_be_bytes());
-    bytes[8..16].copy_from_slice(&payload_len.to_be_bytes());
-    bytes[16..TRAILER_PLAIN].copy_from_slice(wots_sig);
-    seal_gcm(&key, cm, &mut bytes);
-    bytes
+) -> Box<[u8; TRAILER_SIZE]> {
+    seal_trailer_with(dem, cm, total, payload_len, |slot| {
+        slot.copy_from_slice(wots_sig)
+    })
 }
 
 fn read_and_verify_trailer(
@@ -241,7 +267,7 @@ fn read_and_verify_trailer(
     trailer_pk: &[u8; WOTS_N],
     input: &mut impl Read,
 ) -> Result<(u64, u64), Error> {
-    let mut trailer_bytes = Zeroizing::new([0u8; TRAILER_SIZE]);
+    let mut trailer_bytes = ZeroizingBox::<TRAILER_SIZE>::zeroed();
     read_exact(input, &mut *trailer_bytes)?;
     let key = dem.trailer_key();
     let plain = open_gcm(&key, cm, &mut *trailer_bytes)?;

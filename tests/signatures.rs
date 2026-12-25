@@ -66,7 +66,7 @@ fn an_invalid_index_never_counts_as_its_prefix() {
         }
         // Explicitly stripping the index rewrites tag 1 -> 0 and verifies as a flat signature.
         let stripped = strip_index(sig.as_slice()).unwrap();
-        assert!(check(&stripped));
+        assert!(check(stripped.as_slice()));
         for at in [
             0,
             TAG,

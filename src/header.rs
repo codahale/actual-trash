@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     CHUNK_SIZE, Error, Identities, Identity, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, Recipient,
-    SecretKey, chunks,
+    SecretKey, boxed, chunks,
     dem::Dem,
     hypertree::WOTS_N,
     io_util::{read_at_least, read_exact},
@@ -169,7 +169,7 @@ fn seal_manifest(
     metadata_0: &[u8; METADATA_SIZE],
     signature_0: &[u8; SLH_SIGNATURE_SIZE],
 ) -> Box<[u8; MANIFEST_SIZE]> {
-    let mut bytes = Box::new([0; MANIFEST_SIZE]);
+    let mut bytes = boxed::zeroed::<MANIFEST_SIZE>();
     bytes[..METADATA_SIZE].copy_from_slice(metadata_0);
     bytes[METADATA_SIZE..METADATA_SIZE + SLH_SIGNATURE_SIZE].copy_from_slice(signature_0);
     seal_gcm(&keys.manifest, &keys.cm, &mut *bytes);
@@ -261,7 +261,7 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
     }
 
     let mut cm = [0; 64];
-    let mut sealed = Box::new([0; MANIFEST_SIZE]);
+    let mut sealed = boxed::zeroed::<MANIFEST_SIZE>();
     read_exact(input, &mut cm)?;
     read_exact(input, &mut *sealed)?;
 

@@ -10,7 +10,7 @@ use super::{
     split, transcript,
 };
 use crate::{
-    Error, Identity, LEAF_SIZE,
+    Error, Identity, LEAF_SIZE, boxed,
     digest::{self, Hash, Salt, Tree, batch},
     io_util::next_byte,
 };
@@ -34,7 +34,7 @@ impl<'a, S: AsRef<Identity>, R: Read> Opened<'a, S, R> {
         if signers.is_empty() {
             return Err(Error::InvalidKey);
         }
-        let mut flat = Box::new([0; FLAT_SIGNATURE_SIZE]);
+        let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
         read_field(&mut input, &mut *flat)?;
         let (tag, vk, salt, sig) = split(&flat);
         match tag {

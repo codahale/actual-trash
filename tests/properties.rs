@@ -193,8 +193,8 @@ fn check_signature(body: &[u8], sign: &[usize], check: &[usize], indexed_mode: b
     let (keys, senders, _) = keys();
     if !indexed_mode {
         let sig = keys[0].sign(Scheduled::new(body, sign)).unwrap();
-        verify(senders, Scheduled::new(body, check), &sig).unwrap();
-        verify(senders, body, &sig).unwrap();
+        verify(senders, Scheduled::new(body, check), sig.as_slice()).unwrap();
+        verify(senders, body, sig.as_slice()).unwrap();
     } else {
         let mut sig = Vec::new();
         keys[0]
@@ -344,7 +344,7 @@ fn multichunk_messages_and_signatures_work_across_worker_counts() {
             keys[0].sign(sig_body).unwrap()
         });
         reader.install(|| {
-            verify(senders, sig_body, &sig).unwrap();
+            verify(senders, sig_body, sig.as_slice()).unwrap();
             let mut out = Vec::new();
             decrypt(keys, senders, msg.as_slice(), &mut out).unwrap();
             assert!(out == enc_body);
@@ -500,7 +500,7 @@ fn first_acceptable_signer() {
         let (file, sig): (&[u8], &[u8]) = if use_indexed {
             (b"abc", &idx_sig)
         } else {
-            (b"", &flat_sig)
+            (b"", flat_sig.as_slice())
         };
         let mut signers: Vec<_> = others
             .into_iter()
@@ -585,7 +585,7 @@ fn io_errors_never_sign_or_verify_a_prefix() {
         for at in [mid, len] {
             let input = || FailReadAfter::new(&prefix, at);
             assert_io_error(keys[0].sign(input()));
-            assert_io_error(verify(senders, input(), &sig));
+            assert_io_error(verify(senders, input(), sig.as_slice()));
             assert_io_error(verify_reader(senders, input(), sig.as_slice(), io::sink()));
         }
     });

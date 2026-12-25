@@ -103,7 +103,7 @@ impl ChunkTestFixture {
         is_final_byte: u8,
         p_i: u64,
         ct_i: &[u8],
-    ) -> [u8; CHUNK_HEADER_SIZE] {
+    ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
         let mut meta = chunk_meta(len_i, false, p_i);
         meta[4] = is_final_byte;
         let salt = [0x33; CHUNK_SALT_SIZE];
@@ -126,7 +126,7 @@ impl ChunkTestFixture {
         )
     }
 
-    fn signed_trailer(&self, total: u64, payload_len: u64) -> [u8; TRAILER_SIZE] {
+    fn signed_trailer(&self, total: u64, payload_len: u64) -> Box<[u8; TRAILER_SIZE]> {
         let d_end = trailer_digest(&self.cm, total, payload_len);
         let sig_end = wots_sign(
             &self.tree_seed,
@@ -247,7 +247,7 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
             wire.extend_from_slice(cert);
         }
     }
-    wire.extend_from_slice(&hdr);
+    wire.extend_from_slice(&*hdr);
     wire.extend_from_slice(&ct);
 
     let mut cursor = Cursor::new(wire.as_slice());
@@ -321,7 +321,7 @@ fn check_seekable_chunk_mismatch(len_i: u32, is_final_byte: u8, p_i: u64, pad: u
     Dem::new(&f.stream_key).apply_chunk(1, &mut ct_1);
     let hdr_1 = f.signed_chunk_hdr(1, len_i, is_final_byte, p_i, &ct_1);
     let mut chunk_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_1.len());
-    chunk_bytes.extend_from_slice(&hdr_1);
+    chunk_bytes.extend_from_slice(&*hdr_1);
     chunk_bytes.extend_from_slice(&ct_1);
 
     let mut input = SparseFrame {

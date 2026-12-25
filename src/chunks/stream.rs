@@ -11,15 +11,16 @@ use super::{
     open_chunk_header,
     pipeline::{Pipeline, worker_budget},
     read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
-    seal_chunk_header_with_key, seal_trailer, trailer_digest, verify_padding, write_padding,
+    seal_chunk_header_with_key, seal_trailer_with, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy,
+    boxed::ZeroizingBox,
     dem::Dem,
     header::{Chunk0Summary, MANIFEST_SIZE, Opened, Region},
     hypertree::{
         HypertreeSigner, Subtree, WOTS_N, WotsAddr, open_and_verify_subtree_cert, pub_seed_of,
-        verify_subtree_proof, wots_sign,
+        verify_subtree_proof, wots_sign_into,
     },
     io_util::read_exact,
     layout::{
@@ -96,17 +97,18 @@ impl EncryptParams<'_> {
         .encode();
         let d_i = chunk_digest(self.cm, chunk.index, &chunk.salt, &meta, &chunk.data);
         let addr = WotsAddr::chunk(chunk.index);
-        let wots_sig = wots_sign(&chunk.tree_seed, pub_seed_of(self.cm), addr, &d_i);
         let auth_path = chunk.sub3.auth_path(addr.leaf);
-        let hdr = Box::new(seal_chunk_header_with_key(
+        let hdr = seal_chunk_header_with_key(
             &hdr_key,
             self.cm,
             chunk.index,
             &meta,
             &chunk.salt,
-            &wots_sig,
+            |sig_slot| {
+                wots_sign_into(&chunk.tree_seed, pub_seed_of(self.cm), addr, &d_i, sig_slot);
+            },
             &auth_path,
-        ));
+        );
         Ok(EncryptedChunk {
             header: EncryptedHeader::Chunk {
                 certs: chunk.certs,
@@ -211,14 +213,13 @@ where
             })?;
             let trailer = pipe.spawn_aux(move || {
                 let d_end = trailer_digest(params.cm, total, payload_len);
-                let sig_end = ht.sign_trailer(&d_end);
-                Ok(Box::new(seal_trailer(
+                Ok(seal_trailer_with(
                     params.dem,
                     params.cm,
                     total,
                     payload_len,
-                    &sig_end,
-                )))
+                    |sig_slot| ht.sign_trailer_into(&d_end, sig_slot),
+                ))
             });
             break (pad, trailer);
         }
@@ -323,7 +324,7 @@ pub(super) fn read_subsequent_chunk<R: Read>(
     data: &mut ChunkBuf,
 ) -> Result<(u32, bool, u64, VerifyKind), Error> {
     let j = i - 1;
-    let mut cert_buf = Zeroizing::new([0u8; SUBTREE_CERT_SIZE]);
+    let mut cert_buf = ZeroizingBox::<SUBTREE_CERT_SIZE>::zeroed();
     for (layer, stride) in LAYER_STRIDES {
         if j.is_multiple_of(stride) {
             let t_l = (j / stride) as u32;
@@ -340,8 +341,8 @@ pub(super) fn read_subsequent_chunk<R: Read>(
         }
     }
 
-    let mut hdr_bytes = Box::new(Zeroizing::new([0u8; CHUNK_HEADER_SIZE]));
-    read_exact(stream, &mut **hdr_bytes)?;
+    let mut hdr_bytes = ZeroizingBox::<CHUNK_HEADER_SIZE>::zeroed();
+    read_exact(stream, &mut *hdr_bytes)?;
     let hdr = open_chunk_header(&opened.dem, &opened.cm, i, hdr_bytes)?;
     let ChunkMeta {
         len: len_i,

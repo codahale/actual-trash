@@ -18,13 +18,13 @@ use super::{
         STORED_MIN_SIZE, decode_stored_bytes,
     },
 };
-use crate::{Error, MAX_KEM_KEYS};
+use crate::{Error, MAX_KEM_KEYS, boxed::ZeroizingBox};
 
 struct SecretKemKey {
     seed: Zeroizing<[u8; KEM_SEED_SIZE]>,
     not_before: u64,
     not_after: u64,
-    expanded: OnceLock<(DecapsulationKey1024, Recipient)>,
+    expanded: OnceLock<Box<(DecapsulationKey1024, Recipient)>>,
 }
 
 impl SecretKemKey {
@@ -43,7 +43,7 @@ impl SecretKemKey {
         }
         let dk = DecapsulationKey1024::from_seed(&self.seed).map_err(|_| Error::Cryptography)?;
         let recipient = Recipient::from_parts(identity, dk.encapsulation_key().clone());
-        Ok(self.expanded.get_or_init(|| (dk, recipient)))
+        Ok(self.expanded.get_or_init(|| Box::new((dk, recipient))))
     }
 }
 
@@ -281,7 +281,7 @@ impl SecretKey {
         }
 
         let sig = match test_rnd {
-            Some(rnd) => Box::new(Zeroizing::new(
+            Some(rnd) => ZeroizingBox::from_boxed(Box::new(
                 self.0
                     .sk
                     .sign_with_randomness(&raw, PUB_SIG_CTX, rnd)
@@ -289,7 +289,7 @@ impl SecretKey {
             )),
             None => self.sign_bytes(&raw, PUB_SIG_CTX)?,
         };
-        raw.extend_from_slice(sig.as_slice());
+        raw.extend_from_slice(&*sig);
 
         Ok(PublicKeySet::from_verified_parts(
             self.0.identity,
@@ -313,12 +313,12 @@ impl SecretKey {
         &self,
         message: &[u8],
         context: &[u8],
-    ) -> Result<Box<Zeroizing<[u8; SLH_SIGNATURE_SIZE]>>, Error> {
+    ) -> Result<ZeroizingBox<SLH_SIGNATURE_SIZE>, Error> {
         debug_assert!(context.len() <= u8::MAX as usize);
         self.0
             .sk
             .sign(message, context)
-            .map(|sig| Box::new(Zeroizing::new(sig)))
+            .map(|sig| ZeroizingBox::from_boxed(Box::new(sig)))
             .map_err(|err| match err {
                 SlhDsaError::Randomness => Error::Randomness,
                 SlhDsaError::ContextTooLong => Error::Cryptography,

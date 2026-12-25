@@ -2,7 +2,7 @@
 use std::io::{self, Read, Seek, Write};
 
 use crate::{
-    Error, Identity, SecretKey,
+    Error, Identity, SecretKey, boxed,
     digest::{self, Hash, Salt},
     keys::{SLH_PUBLIC_KEY_SIZE, SLH_SIGNATURE_SIZE},
 };
@@ -60,8 +60,8 @@ impl SecretKey {
     /// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
     /// files larger than `u64::MAX` bytes. Signing can fail with
     /// [`Error::Randomness`] or [`Error::Cryptography`].
-    pub fn sign(&self, file: impl Read) -> Result<[u8; FLAT_SIGNATURE_SIZE], Error> {
-        self.sign_file(file, io::sink()).map(|(flat, _, _)| *flat)
+    pub fn sign(&self, file: impl Read) -> Result<Box<[u8; FLAT_SIGNATURE_SIZE]>, Error> {
+        self.sign_file(file, io::sink()).map(|(flat, _, _)| flat)
     }
 
     /// Sign a file once and write its indexed signature to `output` (§6.3).
@@ -109,11 +109,11 @@ impl SecretKey {
         getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
         let (length, root) = digest::build(&salt, file, scratch)?;
         let message = transcript(&salt, length, root);
-        let mut flat = Box::new([0; FLAT_SIGNATURE_SIZE]);
+        let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
         flat[0] = TAG_FLAT;
         flat[1..65].copy_from_slice(self.identity().as_bytes());
         flat[65..97].copy_from_slice(&salt);
-        flat[97..].copy_from_slice(self.sign_bytes(&message, DETACHED_SIG_CTX)?.as_slice());
+        flat[97..].copy_from_slice(&*self.sign_bytes(&message, DETACHED_SIG_CTX)?);
         Ok((flat, length, root))
     }
 }
@@ -181,17 +181,17 @@ mod tests {
         let id = key.identity();
         let file = b"example".as_slice();
         let mut sig = key.sign(file).unwrap();
-        assert!(verify(&[id], file, &sig).is_ok());
+        assert!(verify(&[id], file, &*sig).is_ok());
 
         // Non-zero tag on flat-length signature must fail.
         sig[0] = 2;
         assert!(matches!(
-            verify(&[id], file, &sig),
+            verify(&[id], file, &*sig),
             Err(Error::InvalidSignature)
         ));
         sig[0] = TAG_INDEXED;
         assert!(matches!(
-            verify(&[id], file, &sig),
+            verify(&[id], file, &*sig),
             Err(Error::InvalidSignature)
         ));
         sig[0] = TAG_FLAT;
@@ -200,12 +200,12 @@ mod tests {
         let salt = *split(&sig).2;
         let message = transcript(&salt, file.len() as u64, digest::leaf(&salt, 0, file));
         sig[97..].copy_from_slice(
-            key.sign_bytes(&message, b"actual-trash-v1 sig:header")
-                .unwrap()
-                .as_slice(),
+            &*key
+                .sign_bytes(&message, b"actual-trash-v1 sig:header")
+                .unwrap(),
         );
         assert!(matches!(
-            verify(&[id], file, &sig),
+            verify(&[id], file, &*sig),
             Err(Error::InvalidSignature)
         ));
     }

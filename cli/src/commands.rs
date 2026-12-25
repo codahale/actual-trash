@@ -287,7 +287,7 @@ pub(crate) fn run(command: Command) -> Result<()> {
                 output.write(|out| key.sign_indexed(body, scratch, io::BufWriter::new(out)))
             } else {
                 let sig = key.sign(body)?;
-                output.write(|out| out.write_all(&sig))
+                output.write(|out| out.write_all(sig.as_slice()))
             }
         }
         Command::Verify(args) => args.run(),

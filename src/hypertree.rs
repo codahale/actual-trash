@@ -7,10 +7,10 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::Zeroizing;
 
 use crate::{
-    Error,
+    Error, boxed,
     dem::Dem,
     header::{open_gcm, seal_gcm},
-    layout::{L3_STRIDE, LAYER_STRIDES, SUBTREE_CERT_SIZE},
+    layout::{L3_STRIDE, LAYER_STRIDES, SUBTREE_CERT_SIZE, certs_at},
 };
 
 pub(crate) const HT_H: usize = 6;
@@ -204,21 +204,32 @@ pub(crate) fn wots_pk(
     compress_wots_pk(pub_seed, addr, &tips)
 }
 
+pub(crate) fn wots_sign_into(
+    tree_seed: &[u8; WOTS_N],
+    pub_seed: &[u8; WOTS_N],
+    addr: WotsAddr,
+    msg: &[u8; WOTS_N],
+    out: &mut [u8; WOTS_SIG_SIZE],
+) {
+    let nibbles = encode_nibbles(msg);
+    let mut sk = WotsSkBuf::new(tree_seed, pub_seed, addr);
+    let mut chain = WotsChainBuf::new(pub_seed, addr);
+    let (slots, _) = out.as_chunks_mut::<WOTS_N>();
+    for (c, (&steps, slot)) in nibbles.iter().zip(slots).enumerate() {
+        let sk_c = sk.eval(c as u8);
+        *slot = chain.step(c as u8, sk_c, 0, steps);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn wots_sign(
     tree_seed: &[u8; WOTS_N],
     pub_seed: &[u8; WOTS_N],
     addr: WotsAddr,
     msg: &[u8; WOTS_N],
 ) -> [u8; WOTS_SIG_SIZE] {
-    let nibbles = encode_nibbles(msg);
-    let mut sk = WotsSkBuf::new(tree_seed, pub_seed, addr);
-    let mut chain = WotsChainBuf::new(pub_seed, addr);
     let mut out = [0u8; WOTS_SIG_SIZE];
-    let (slots, _) = out.as_chunks_mut::<WOTS_N>();
-    for (c, (&steps, slot)) in nibbles.iter().zip(slots).enumerate() {
-        let sk_c = sk.eval(c as u8);
-        *slot = chain.step(c as u8, sk_c, 0, steps);
-    }
+    wots_sign_into(tree_seed, pub_seed, addr, msg, &mut out);
     out
 }
 
@@ -271,7 +282,7 @@ fn ht_node(
 
 /// Complete 64-leaf Merkle subtree storing all 127 nodes for O(1) root and auth-path queries.
 pub(crate) struct Subtree {
-    nodes: [[u8; WOTS_N]; TREE_NODES],
+    nodes: Box<[[u8; WOTS_N]; TREE_NODES]>,
 }
 
 impl Subtree {
@@ -281,7 +292,7 @@ impl Subtree {
         layer: u8,
         tree: u32,
     ) -> Self {
-        let mut nodes = [[0u8; WOTS_N]; TREE_NODES];
+        let mut nodes = boxed::zeroed_chunks::<WOTS_N, TREE_NODES>();
         if rayon::current_num_threads() > 1 {
             nodes[..HT_BRANCH]
                 .par_iter_mut()
@@ -376,6 +387,28 @@ fn cert_aad(cm: &[u8; 64], layer: u8, tree: u32) -> [u8; 69] {
     aad
 }
 
+fn seal_subtree_cert_into(
+    dem: &Dem,
+    cm: &[u8; 64],
+    target: (u8, u32),
+    child_root: &[u8; WOTS_N],
+    sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
+    auth_path: &[u8; HT_AUTH_SIZE],
+    bytes: &mut [u8; SUBTREE_CERT_SIZE],
+) {
+    let (layer, tree) = target;
+    let key = dem.subtree_cert_key(layer, tree);
+    bytes[..WOTS_N].copy_from_slice(child_root);
+    sign_wots(
+        (&mut bytes[WOTS_N..WOTS_N + WOTS_SIG_SIZE])
+            .try_into()
+            .unwrap(),
+    );
+    bytes[WOTS_N + WOTS_SIG_SIZE..SUBTREE_CERT_PLAIN].copy_from_slice(auth_path);
+    seal_gcm(&key, &cert_aad(cm, layer, tree), bytes);
+}
+
+#[cfg(test)]
 pub(crate) fn seal_subtree_cert(
     dem: &Dem,
     cm: &[u8; 64],
@@ -384,13 +417,17 @@ pub(crate) fn seal_subtree_cert(
     child_root: &[u8; WOTS_N],
     wots_sig: &[u8; WOTS_SIG_SIZE],
     auth_path: &[u8; HT_AUTH_SIZE],
-) -> [u8; SUBTREE_CERT_SIZE] {
-    let key = dem.subtree_cert_key(layer, tree);
-    let mut bytes = [0u8; SUBTREE_CERT_SIZE];
-    bytes[..WOTS_N].copy_from_slice(child_root);
-    bytes[WOTS_N..WOTS_N + WOTS_SIG_SIZE].copy_from_slice(wots_sig);
-    bytes[WOTS_N + WOTS_SIG_SIZE..SUBTREE_CERT_PLAIN].copy_from_slice(auth_path);
-    seal_gcm(&key, &cert_aad(cm, layer, tree), &mut bytes);
+) -> Box<[u8; SUBTREE_CERT_SIZE]> {
+    let mut bytes = boxed::zeroed::<SUBTREE_CERT_SIZE>();
+    seal_subtree_cert_into(
+        dem,
+        cm,
+        (layer, tree),
+        child_root,
+        |slot| slot.copy_from_slice(wots_sig),
+        auth_path,
+        &mut bytes,
+    );
     bytes
 }
 
@@ -460,7 +497,9 @@ impl HypertreeSigner {
         dem: &Dem,
         cm: &[u8; 64],
     ) -> (Vec<[u8; SUBTREE_CERT_SIZE]>, Arc<Subtree>) {
-        let mut certs = Vec::new();
+        let count = certs_at(j) as usize;
+        let mut certs = vec![[0u8; SUBTREE_CERT_SIZE]; count];
+        let mut next = 0;
         for (layer, stride) in LAYER_STRIDES {
             if j.is_multiple_of(stride) {
                 let t_l = (j / stride) as u32;
@@ -471,20 +510,29 @@ impl HypertreeSigner {
                     .as_ref()
                     .unwrap();
                 debug_assert_eq!(*parent_tree_idx, parent_addr.tree);
-                let sig = wots_sign(&self.tree_seed, &self.pub_seed, parent_addr, &child_root);
                 let path = parent_tree.auth_path(parent_addr.leaf);
-                certs.push(seal_subtree_cert(
+                seal_subtree_cert_into(
                     dem,
                     cm,
-                    layer,
-                    t_l,
+                    (layer, t_l),
                     &child_root,
-                    &sig,
+                    |sig_slot| {
+                        wots_sign_into(
+                            &self.tree_seed,
+                            &self.pub_seed,
+                            parent_addr,
+                            &child_root,
+                            sig_slot,
+                        );
+                    },
                     &path,
-                ));
+                    &mut certs[next],
+                );
+                next += 1;
                 self.active[usize::from(layer)] = Some((t_l, child));
             }
         }
+        debug_assert_eq!(next, count);
         let t_3 = (j / L3_STRIDE) as u32;
         let (cur_t3, sub3) = self.active[3].as_ref().unwrap();
         debug_assert_eq!(*cur_t3, t_3);
@@ -495,8 +543,21 @@ impl HypertreeSigner {
         &self.tree_seed
     }
 
+    pub(crate) fn sign_trailer_into(&self, d_end: &[u8; WOTS_N], out: &mut [u8; WOTS_SIG_SIZE]) {
+        wots_sign_into(
+            &self.tree_seed,
+            &self.pub_seed,
+            WotsAddr::trailer(),
+            d_end,
+            out,
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn sign_trailer(&self, d_end: &[u8; WOTS_N]) -> [u8; WOTS_SIG_SIZE] {
-        wots_sign(&self.tree_seed, &self.pub_seed, WotsAddr::trailer(), d_end)
+        let mut out = [0u8; WOTS_SIG_SIZE];
+        self.sign_trailer_into(d_end, &mut out);
+        out
     }
 }
 

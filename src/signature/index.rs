@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, split};
 use crate::{
-    Error, LEAF_SIZE,
+    Error, LEAF_SIZE, boxed,
     digest::{self, Hash},
 };
 
@@ -108,14 +108,14 @@ pub fn index_signature(
 /// # Errors
 /// Returns [`Error::InvalidSignature`] for a short prefix or invalid encoding
 /// tag, or [`Error::Io`] on a read error.
-pub fn strip_index(mut signature: impl Read) -> Result<[u8; FLAT_SIGNATURE_SIZE], Error> {
-    let mut flat = Box::new([0; FLAT_SIGNATURE_SIZE]);
+pub fn strip_index(mut signature: impl Read) -> Result<Box<[u8; FLAT_SIGNATURE_SIZE]>, Error> {
+    let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
     read_field(&mut signature, &mut *flat)?;
     if flat[0] != TAG_FLAT && flat[0] != TAG_INDEXED {
         return Err(Error::InvalidSignature);
     }
     flat[0] = TAG_FLAT;
-    Ok(*flat)
+    Ok(flat)
 }
 
 pub(super) fn read_field(input: &mut impl Read, field: &mut [u8]) -> Result<(), Error> {
@@ -154,7 +154,7 @@ mod tests {
                 );
             }
             let mut input = indexed.as_slice();
-            assert_eq!(strip_index(&mut input).unwrap(), flat);
+            assert_eq!(*strip_index(&mut input).unwrap(), flat);
             assert_eq!(input, &indexed[FLAT_SIGNATURE_SIZE..]);
             assert!(matches!(
                 strip_index(&flat[..FLAT_SIGNATURE_SIZE - 1]),
@@ -172,7 +172,7 @@ mod tests {
         key.sign_indexed(file.as_slice(), &mut scratch, &mut indexed)
             .unwrap();
         let flat = strip_index(indexed.as_slice()).unwrap();
-        verify(&[key.identity()], file.as_slice(), &flat).unwrap();
+        verify(&[key.identity()], file.as_slice(), &*flat).unwrap();
         let mut rebuilt = Vec::new();
         index_signature(&flat, file.as_slice(), scratch, &mut rebuilt).unwrap();
         assert_eq!(indexed, rebuilt);

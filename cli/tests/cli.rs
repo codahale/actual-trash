@@ -520,7 +520,7 @@ fn only_indexed_signatures_count_for_a_range() {
     fs::write(dir.join("body"), body).unwrap();
     fs::write(dir.join("a"), a.public_key_set().unwrap().encode()).unwrap();
     fs::write(dir.join("b"), b.public_key_set().unwrap().encode()).unwrap();
-    fs::write(dir.join("flat"), a.sign(body).unwrap()).unwrap();
+    fs::write(dir.join("flat"), a.sign(body).unwrap().as_slice()).unwrap();
     let mut sig = Vec::new();
     b.sign_indexed(body, std::io::Cursor::new(Vec::new()), &mut sig)
         .unwrap();
@@ -557,7 +557,7 @@ fn verify_publishes_only_the_verified_bytes_from_a_pipe() {
     let key = actual_trash::SecretKey::generate_signing_only().unwrap();
     let mut data: Vec<_> = (0..=255u8).cycle().take((9 << 20) + 1).collect();
     fs::write(dir.join("pub"), key.public_key_set().unwrap().encode()).unwrap();
-    fs::write(dir.join("sig"), key.sign(&data[..]).unwrap()).unwrap();
+    fs::write(dir.join("sig"), key.sign(&data[..]).unwrap().as_slice()).unwrap();
     let args = ["verify", "-s", "pub", "-S", "sig", "-o", "out"];
     data[0] ^= 1;
     let rejected = run(dir, &args, &data, false);
@@ -2129,7 +2129,11 @@ fn encrypt_rejects_expired_and_signing_only_public_keys_while_verify_accepts_the
         (&signing_only, "signing_only.pub", "signing_only.sig"),
         (&expired, "expired.pub", "expired.sig"),
     ] {
-        fs::write(dir.join(sig_file), key.sign(body.as_slice()).unwrap()).unwrap();
+        fs::write(
+            dir.join(sig_file),
+            key.sign(body.as_slice()).unwrap().as_slice(),
+        )
+        .unwrap();
         run(
             dir,
             &["verify", "-s", pub_file, "-S", sig_file, "body"],

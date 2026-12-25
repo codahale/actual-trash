@@ -55,8 +55,8 @@ fn generated_key_round_trip() {
     let sig = restored.sign(file).unwrap();
     assert_eq!(sig.len(), FLAT);
     assert_ne!(sig, key.sign(file).unwrap());
-    verify(&[pks], file, &sig).unwrap();
-    verify(&[key.identity()], file, &sig).unwrap();
+    verify(&[pks], file, sig.as_slice()).unwrap();
+    verify(&[key.identity()], file, sig.as_slice()).unwrap();
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn multi_kem_rotation_and_signing_only_keys() {
     let sig = sender.sign(b"signed-only".as_slice()).unwrap();
     let sender_pub = sender.public_key_set().unwrap();
     assert!(sender_pub.kem_keys().is_empty());
-    verify(&[sender_pub], b"signed-only".as_slice(), &sig).unwrap();
+    verify(&[sender_pub], b"signed-only".as_slice(), sig.as_slice()).unwrap();
     assert!(matches!(
         authenticate(&[sender], &[bob_pub.identity()], msg.as_slice()),
         Err(Error::InvalidMessage)

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use super::{MANIFEST_SIZE, METADATA_SIZE, MessageKeys, open_gcm, region_hasher, seal_gcm};
 use crate::{
     Error, Identities, Identity, Recipient,
+    boxed::ZeroizingBox,
     dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
     keys::{SLH_SIGNATURE_SIZE, hkdf_expand},
@@ -25,7 +26,7 @@ pub(super) struct Matched {
     pub(super) identities: Identities,
     pub(super) dem: Dem,
     pub(super) metadata_0: [u8; METADATA_SIZE],
-    pub(super) signature_0: Box<[u8; SLH_SIGNATURE_SIZE]>,
+    pub(super) signature_0: ZeroizingBox<SLH_SIGNATURE_SIZE>,
 }
 
 /// Compact recipient region storing only real entries and an ephemeral CSPRNG
@@ -59,14 +60,13 @@ impl Region {
             real.par_iter_mut().zip(&real_slots).try_for_each(
                 |((slot_out, entry_out), &(slot, recipient))| {
                     *slot_out = slot;
-                    *entry_out = generate_real(recipient, cm, z)?;
-                    Ok::<_, Error>(())
+                    generate_real_into(recipient, cm, z, entry_out)
                 },
             )?;
         } else {
             for ((slot_out, entry_out), &(slot, recipient)) in real.iter_mut().zip(&real_slots) {
                 *slot_out = slot;
-                *entry_out = generate_real(recipient, cm, z)?;
+                generate_real_into(recipient, cm, z, entry_out)?;
             }
         }
 
@@ -178,34 +178,58 @@ fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
     bytes
 }
 
+#[cfg(test)]
 pub(super) fn generate_real(
     recipient: &Recipient,
     cm: &[u8; 64],
     z: &[u8; 64],
 ) -> Result<[u8; RECIPIENT_ENTRY_SIZE], Error> {
+    let mut entry = [0; RECIPIENT_ENTRY_SIZE];
+    generate_real_into(recipient, cm, z, &mut entry)?;
+    Ok(entry)
+}
+
+fn generate_real_into(
+    recipient: &Recipient,
+    cm: &[u8; 64],
+    z: &[u8; 64],
+    out: &mut [u8; RECIPIENT_ENTRY_SIZE],
+) -> Result<(), Error> {
     let (ss, ct) = recipient.ek().encapsulate().map_err(|e| match e {
         MlKemError::Randomness => Error::Randomness,
         _ => Error::Cryptography,
     })?;
     let keys = derive(&Zeroizing::new(ss), cm, recipient);
     let encoded = kemeleon::encode(&ct)?;
-    Ok(wrap(&encoded, &keys, cm, z))
+    wrap_into(&encoded, &keys, cm, z, out);
+    Ok(())
 }
 
-fn wrap(
+fn wrap_into(
     encoded: &[u8; ENCODED_SIZE],
     keys: &[u8; 96],
     cm: &[u8; 64],
     z: &[u8; 64],
-) -> [u8; RECIPIENT_ENTRY_SIZE] {
+    entry: &mut [u8; RECIPIENT_ENTRY_SIZE],
+) {
     let (rcm, key) = keys.split_at(64);
-    let mut entry = [0; RECIPIENT_ENTRY_SIZE];
     let (ec, rest) = entry.split_at_mut(ENCODED_SIZE);
     let (commitment, wrapped) = rest.split_at_mut(64);
     ec.copy_from_slice(encoded);
     commitment.copy_from_slice(rcm);
     wrapped[..64].copy_from_slice(z);
     seal_gcm(key.try_into().unwrap(), &aad(cm, rcm), wrapped);
+}
+
+#[cfg(test)]
+fn wrap(
+    encoded: &[u8; ENCODED_SIZE],
+    keys: &[u8; 96],
+    cm: &[u8; 64],
+    z: &[u8; 64],
+) -> [u8; RECIPIENT_ENTRY_SIZE] {
+    let mut entry = [0; RECIPIENT_ENTRY_SIZE];
+    wrap_into(encoded, keys, cm, z, &mut entry);
     entry
 }
 
@@ -248,8 +272,6 @@ pub(super) fn find(
             continue;
         }
         if senders.contains(&vk_s) {
-            let mut sig = Box::new([0u8; SLH_SIGNATURE_SIZE]);
-            sig.copy_from_slice(sig_slice);
             return Ok(Some(Box::new(Matched {
                 identities: Identities {
                     sender: vk_s,
@@ -257,7 +279,7 @@ pub(super) fn find(
                 },
                 dem: Dem::new(&stream_key),
                 metadata_0: *metadata_0,
-                signature_0: sig,
+                signature_0: ZeroizingBox::from_slice(sig_slice),
             })));
         }
     }

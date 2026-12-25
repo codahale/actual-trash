@@ -68,7 +68,7 @@
 //! let signers = [key.identity()];
 //! let file = b"release notes".as_slice();
 //! let signature = key.sign(file)?;
-//! let signer = verify(&signers, file, &signature)?;
+//! let signer = verify(&signers, file, signature.as_slice())?;
 //! assert_eq!(*signer, signers[0]);
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
@@ -138,6 +138,7 @@
 //! [`verify_stream`] and [`verify_range`] buffer one 1 MiB leaf at a time.
 #![forbid(unsafe_code)]
 
+mod boxed;
 mod chunks;
 mod dem;
 mod digest;

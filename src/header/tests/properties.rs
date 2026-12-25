@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CHUNK_SIZE, chunks, hypertree::WOTS_N};
+use crate::{CHUNK_SIZE, boxed::ZeroizingBox, chunks, hypertree::WOTS_N};
 use bolero::{ValueGenerator, one_of, one_value_of, produce};
 
 use crate::short_cases::short_cases;
@@ -7,21 +7,21 @@ use crate::short_cases::short_cases;
 fn signed_frame(
     sender: &SecretKey,
     keys: &MessageKeys,
-    fields: [u8; METADATA_SIZE],
+    fields: &[u8; METADATA_SIZE],
     region: &[u8],
     body: &[u8],
     sign_real: bool,
 ) -> Vec<u8> {
     let sig = if sign_real {
         sender
-            .sign_bytes(&header_sign_message(&keys.cm, &fields), HEADER_SIG_CTX)
+            .sign_bytes(&header_sign_message(&keys.cm, fields), HEADER_SIG_CTX)
             .unwrap()
     } else {
-        Box::new(Zeroizing::new([0u8; SLH_SIGNATURE_SIZE]))
+        ZeroizingBox::zeroed()
     };
     [
         &keys.cm[..],
-        &*seal_manifest(keys, &fields, &sig),
+        &*seal_manifest(keys, fields, &sig),
         region,
         body,
     ]
@@ -101,7 +101,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool, bool) {
 
         // Metadata bounds reject before verifying σ_0; only sign valid combinations
         // so fuzzing throughput is not bottlenecked by SLH-DSA signing on invalid headers.
-        let frame = signed_frame(&sender, &keys, fields, &region, &[], valid);
+        let frame = signed_frame(&sender, &keys, &fields, &region, &[], valid);
         let mut input = Bounded {
             bytes: &frame,
             max_request: 64 * 1024,
@@ -428,7 +428,7 @@ fn check_discovery(
     let will_verify = scenario != DiscoveryScenario::TruncatedRegion
         && position <= max_recipients
         && count <= max_recipients;
-    let mut frame = signed_frame(&f.sender, &f.keys, fields, &region, &f.body, will_verify);
+    let mut frame = signed_frame(&f.sender, &f.keys, &fields, &region, &f.body, will_verify);
     let senders: Vec<Identity> = match scenario {
         DiscoveryScenario::MultipleSenders => {
             vec![f.decoy_sender, f.sender.identity(), f.sender.identity()]

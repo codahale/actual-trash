@@ -1,14 +1,13 @@
 //! Verified `O(1)` seekable chunk access for `DecryptReader` (§6.2.2).
 use std::io::{Read, Seek, SeekFrom};
 
-use zeroize::Zeroizing;
-
 use super::{
     ChunkBuf, ChunkMeta, chunk_digest, first_chunk_hash, open_chunk_header,
     read_and_verify_trailer, read_exact_growing,
 };
 use crate::{
     CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN,
+    boxed::ZeroizingBox,
     dem::Dem,
     header::Opened,
     hypertree::{WOTS_N, WotsAddr, open_and_verify_subtree_cert, verify_subtree_proof},
@@ -89,7 +88,7 @@ impl SeekableState {
         j: u64,
     ) -> Result<[u8; WOTS_N], Error> {
         let mut parent = self.ht_root;
-        let mut cert_buf = Zeroizing::new([0u8; SUBTREE_CERT_SIZE]);
+        let mut cert_buf = ZeroizingBox::<SUBTREE_CERT_SIZE>::zeroed();
         for (idx, &(layer, stride)) in LAYER_STRIDES.iter().enumerate() {
             let t_l = (j / stride) as u32;
             if let Some((cached_t, cached_root)) = self.cached_roots[idx]
@@ -142,8 +141,8 @@ impl SeekableState {
         let n = chunk_count(self.payload_len);
         let offset = self.base + chunk_hdr_offset(self.header_len, i);
         input.seek(SeekFrom::Start(offset))?;
-        let mut hdr_bytes = Box::new(Zeroizing::new([0u8; CHUNK_HEADER_SIZE]));
-        read_exact(input, &mut **hdr_bytes)?;
+        let mut hdr_bytes = ZeroizingBox::<CHUNK_HEADER_SIZE>::zeroed();
+        read_exact(input, &mut *hdr_bytes)?;
         let hdr = open_chunk_header(&self.dem, &self.cm, i, hdr_bytes)?;
         let ChunkMeta {
             len: len_i,

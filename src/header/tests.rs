@@ -125,8 +125,8 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
                 &wots_sig_i,
                 &auth_path_i,
             );
-            assert_eq!(hdr_i, v.bytes(&format!("chunk_hdr_{i}")));
-            body.extend_from_slice(&hdr_i);
+            assert_eq!(*hdr_i, v.bytes(&format!("chunk_hdr_{i}")));
+            body.extend_from_slice(&*hdr_i);
             body.extend_from_slice(&ct_i);
         }
     }
@@ -147,8 +147,8 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
         assert_eq!(d_end, v.bytes("trailer_d"));
         let sig_end = v.bytes("trailer_wots_sig");
         let trailer = chunks::seal_trailer(&dem, &keys.cm, total, length, &sig_end);
-        assert_eq!(trailer, v.bytes("trailer"));
-        frame.extend_from_slice(&trailer);
+        assert_eq!(*trailer, v.bytes("trailer"));
+        frame.extend_from_slice(&*trailer);
     }
 
     assert_eq!(frame.len() as u64, v.message_len());
@@ -856,7 +856,7 @@ fn layer3_subtree_rollover_at_j64_in_seekable_reader() {
     let path_65 = sub_3_1.auth_path(0);
     let hdr_65 = chunks::seal_chunk_header(&dem, &cm, 65, &meta_65, &salt_65, &sig_65, &path_65);
     let mut chunk_65_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_65.len());
-    chunk_65_bytes.extend_from_slice(&hdr_65);
+    chunk_65_bytes.extend_from_slice(&*hdr_65);
     chunk_65_bytes.extend_from_slice(&ct_65);
 
     let d_end = chunks::trailer_digest(&cm, total_frame, payload_len);
