@@ -330,6 +330,17 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertFalse(runner.call_args.kwargs["timer"].is_alive())
                 self.assertFalse(stop_file.exists())
 
+    def test_fuzz_manifest_pins_same_verified_garbage_rev(self):
+        import re
+
+        pattern = re.compile(r'verified-garbage\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]+)"')
+        root = weekly.REPO_ROOT
+        workspace_rev = pattern.search((root / "Cargo.toml").read_text())
+        fuzz_rev = pattern.search((root / "fuzz/Cargo.toml").read_text())
+        self.assertIsNotNone(workspace_rev)
+        self.assertIsNotNone(fuzz_rev)
+        self.assertEqual(workspace_rev[1], fuzz_rev[1])
+
 
 if __name__ == "__main__":
     unittest.main()

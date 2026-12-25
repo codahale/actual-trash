@@ -51,17 +51,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: bash .github/install-fuzz.sh
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
+            ~/.cargo/bin/cargo-fuzz
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             fuzz/target/
-          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-fuzz-${{ hashFiles('.github/install-fuzz.sh', '**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-fuzz-
+      - run: bash .github/install-fuzz.sh
       - run: cargo +nightly metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
       - name: Test the runner and compare the matrix with cargo-fuzz discovery
         run: |

@@ -7,7 +7,11 @@ use actual_trash_fuzz::{
 };
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(
+    init: {
+        let _ = key_text_fixture();
+    },
+    |data: &[u8]| {
     let mut input = Cursor::new(data);
     let mode = input.u8() % 4;
     let drop = usize::from(input.u8() % 8) + 1;

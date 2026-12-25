@@ -6,7 +6,11 @@ use actual_trash_fuzz::{
 };
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(
+    init: {
+        let _ = message_fixtures();
+    },
+    |data: &[u8]| {
     let mut input = Cursor::new(data);
     let case = usize::from(input.u8()) % FIXTURES.len();
     let change = input.u8() % 6;

@@ -3,11 +3,15 @@
 use actual_trash_fuzz::{
     Cursor,
     layout::{FLAT, INDEX_ROOT, OUTBOARD, SALT, TAG, VK, indexed_len},
-    signatures::{SIG_LENGTHS, SigMutation, check_sig_mutation},
+    signatures::{SIG_LENGTHS, SigMutation, check_sig_mutation, sig_fixtures},
 };
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(
+    init: {
+        let _ = sig_fixtures();
+    },
+    |data: &[u8]| {
     let mut input = Cursor::new(data);
     let case = usize::from(input.u8()) % SIG_LENGTHS.len();
     let mutation = match input.u8() % 6 {
