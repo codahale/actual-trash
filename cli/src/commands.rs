@@ -15,8 +15,7 @@ use actual_trash::{
 use crate::{
     Result,
     args::{
-        Command, DecryptArgs, NicknameCommand, Output, Password, VerifyArgs, check_message_padding,
-        check_recipient_padding, parse_custom_argon2,
+        Command, DecryptArgs, NicknameCommand, Output, Password, VerifyArgs, parse_custom_argon2,
     },
     io::{check_stdin, diagnostic, is_stdio, open_input, open_input_file},
     keys::read_public_key_set,
@@ -505,11 +504,11 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             check_stdin(password.passphrase_file.iter().chain([&input]))?;
-            check_message_padding(&pad)?;
-            check_recipient_padding(
-                parsed_recipients.len() + usize::from(to_self),
-                &pad_recipients,
-            )?;
+            let padding = Padding {
+                recipients: pad_recipients,
+                message: pad,
+            };
+            padding.validate(parsed_recipients.len() + usize::from(to_self))?;
             let output = Output { output };
             output.check()?;
             let body = open_input(&input)?;
@@ -554,11 +553,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 }
             }
 
-            check_recipient_padding(recipients.len(), &pad_recipients)?;
-            let padding = Padding {
-                recipients: pad_recipients,
-                message: pad,
-            };
+            padding.validate(recipients.len())?;
             output.write(|out| actual_trash::encrypt(&sk, &recipients, padding, body, out))
         }
         Command::Decrypt(args) => args.run(keyring),

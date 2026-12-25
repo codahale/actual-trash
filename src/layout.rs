@@ -252,6 +252,21 @@ impl Padding {
             message: PaddingPolicy::Padme,
         }
     }
+
+    /// Validate that these padding policies can produce a valid message for
+    /// `real_recipients` real recipients (with at least an empty payload),
+    /// returning the padded recipient count `s`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidRecipients`] if `real_recipients` is `0` or the
+    /// padded recipient count exceeds [`crate::MAX_RECIPIENTS`], or
+    /// [`Error::InvalidLength`] if even an empty payload would exceed
+    /// [`crate::MAX_MESSAGE_LEN`] under [`Self::message`].
+    pub fn validate(&self, real_recipients: usize) -> Result<usize, Error> {
+        let s = padded_recipient_count(real_recipients, &self.recipients)?;
+        checked_padding_len(header_len(s)?, &self.message)?;
+        Ok(s)
+    }
 }
 
 const fn padme(len: u64) -> u64 {
@@ -591,5 +606,53 @@ mod tests {
             padded_recipient_count(2, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).is_err()
         );
         assert!(padded_recipient_count(1, &PaddingPolicy::Extra(u64::MAX)).is_err());
+
+        assert_eq!(Padding::none().validate(9).unwrap(), 9);
+        assert_eq!(Padding::padme().validate(1).unwrap(), 1);
+        assert_eq!(Padding::padme().validate(9).unwrap(), 10);
+        assert_eq!(Padding::padme().validate(63_488).unwrap(), 63_488);
+        assert_eq!(Padding::padme().validate(63_489).unwrap(), MAX_RECIPIENTS);
+        assert_eq!(
+            Padding::padme().validate(MAX_RECIPIENTS).unwrap(),
+            MAX_RECIPIENTS
+        );
+        let max_empty_pad = MAX_MESSAGE_LEN - header_len(1).unwrap();
+        assert_eq!(
+            Padding {
+                recipients: PaddingPolicy::None,
+                message: PaddingPolicy::Extra(max_empty_pad),
+            }
+            .validate(1)
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            Padding {
+                recipients: PaddingPolicy::None,
+                message: PaddingPolicy::Extra(max_empty_pad + 1),
+            }
+            .validate(1),
+            Err(Error::InvalidLength)
+        ));
+        assert!(matches!(
+            Padding {
+                recipients: PaddingPolicy::None,
+                message: PaddingPolicy::Extra(u64::MAX),
+            }
+            .validate(1),
+            Err(Error::InvalidLength)
+        ));
+        assert!(matches!(
+            Padding::none().validate(0),
+            Err(Error::InvalidRecipients)
+        ));
+        assert!(matches!(
+            Padding {
+                recipients: PaddingPolicy::Extra(MAX_RECIPIENTS as u64),
+                message: PaddingPolicy::None,
+            }
+            .validate(1),
+            Err(Error::InvalidRecipients)
+        ));
     }
 }

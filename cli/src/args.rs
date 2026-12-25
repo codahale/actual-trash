@@ -1,7 +1,7 @@
 //! CLI argument definitions, validation, and help text.
 use std::path::PathBuf;
 
-use actual_trash::{MAX_MESSAGE_LEN, MAX_RECIPIENTS, PaddingPolicy, keyring::Argon2Params};
+use actual_trash::{MAX_RECIPIENTS, PaddingPolicy, keyring::Argon2Params};
 use clap::{Args, Parser, Subcommand};
 
 use crate::Result;
@@ -337,31 +337,6 @@ pub(crate) fn parse_max_recipients(s: &str) -> std::result::Result<usize, String
     }
 }
 
-pub(crate) fn check_message_padding(pad: &PaddingPolicy) -> Result<()> {
-    if matches!(pad, PaddingPolicy::Extra(extra) if *extra >= MAX_MESSAGE_LEN) {
-        return Err(actual_trash::Error::InvalidLength.into());
-    }
-    Ok(())
-}
-
-pub(crate) fn check_recipient_padding(real: usize, pad: &PaddingPolicy) -> Result<()> {
-    if real == 0 || real > MAX_RECIPIENTS {
-        return Err(actual_trash::Error::InvalidRecipients.into());
-    }
-    if matches!(pad, PaddingPolicy::Padme) {
-        return Ok(());
-    }
-    let extra = pad.extra(real as u64);
-    let total = usize::try_from(extra)
-        .ok()
-        .and_then(|n| real.checked_add(n))
-        .unwrap_or(usize::MAX);
-    if total == 0 || total > MAX_RECIPIENTS {
-        return Err(actual_trash::Error::InvalidRecipients.into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,30 +366,6 @@ mod tests {
         ] {
             assert!(parse_padding(bad).is_err(), "{bad:?}");
         }
-
-        check_message_padding(&PaddingPolicy::None).unwrap();
-        check_message_padding(&PaddingPolicy::Padme).unwrap();
-        check_message_padding(&PaddingPolicy::Extra(0)).unwrap();
-        check_message_padding(&PaddingPolicy::Extra(MAX_MESSAGE_LEN - 1)).unwrap();
-        assert!(check_message_padding(&PaddingPolicy::Extra(MAX_MESSAGE_LEN)).is_err());
-        assert!(check_message_padding(&PaddingPolicy::Extra(u64::MAX)).is_err());
-
-        check_recipient_padding(9, &PaddingPolicy::None).unwrap();
-        check_recipient_padding(1, &PaddingPolicy::Padme).unwrap();
-        check_recipient_padding(9, &PaddingPolicy::Padme).unwrap();
-        check_recipient_padding(63_488, &PaddingPolicy::Padme).unwrap();
-        check_recipient_padding(63_489, &PaddingPolicy::Padme).unwrap();
-        check_recipient_padding(MAX_RECIPIENTS, &PaddingPolicy::Padme).unwrap();
-        check_recipient_padding(1, &PaddingPolicy::Extra(0)).unwrap();
-        check_recipient_padding(1, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).unwrap();
-        assert!(check_recipient_padding(0, &PaddingPolicy::None).is_err());
-        assert!(check_recipient_padding(MAX_RECIPIENTS + 1, &PaddingPolicy::None).is_err());
-        assert!(check_recipient_padding(MAX_RECIPIENTS + 1, &PaddingPolicy::Padme).is_err());
-        assert!(check_recipient_padding(1, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64)).is_err());
-        assert!(
-            check_recipient_padding(2, &PaddingPolicy::Extra(MAX_RECIPIENTS as u64 - 1)).is_err()
-        );
-        assert!(check_recipient_padding(1, &PaddingPolicy::Extra(u64::MAX)).is_err());
 
         assert_eq!(parse_max_recipients("1").unwrap(), 1);
         assert_eq!(parse_max_recipients("1024").unwrap(), 1024);
