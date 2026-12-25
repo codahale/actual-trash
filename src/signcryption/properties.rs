@@ -1,9 +1,7 @@
 use std::io::{self, Read};
 
 use super::FrameReader;
-use bolero::{ValueGenerator, one_of, one_value_of, produce};
-
-use crate::short_cases::short_cases;
+use proptest::prelude::*;
 
 /// Reader over deterministic bytes that tracks exact inner bytes read and simulates
 /// short reads and `Interrupted` errors.
@@ -91,42 +89,25 @@ fn check_frame_reader(
     assert!(inner.pos <= data_len.min(max_frame + 1));
 }
 
-fn frame_reader_inputs() -> impl ValueGenerator<Output = (usize, usize, usize, usize, usize, usize)>
-{
-    let max_frame = one_of((one_value_of([0u16, 1, 2, 16, 64, 256]), 0u16..=512));
-    let delta = one_of((one_value_of([-2i16, -1, 0, 1, 2, 17, 128]), -64i16..=128));
-    let step = one_value_of([1u8, 2, 3, 7, 16, 64]);
-    let interrupt = one_value_of([0u8, 2, 3, 5]);
-    (
-        max_frame,
-        delta,
-        step,
-        interrupt,
-        produce::<u16>(),
-        produce::<u16>(),
-    )
-        .map_gen(|(max_f, delta, step, interrupt, first_raw, retain_raw)| {
-            let max_f = usize::from(max_f);
-            let data_len = max_f.saturating_add_signed(isize::from(delta));
-            let first_read = usize::from(first_raw) % (max_f + 16);
-            let retain_len = usize::from(retain_raw) % (first_read + 1);
-            (
-                max_f,
-                data_len,
-                first_read,
-                retain_len,
-                usize::from(step),
-                usize::from(interrupt),
-            )
+fn frame_reader_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, usize, usize)> {
+    let max_frame = prop_oneof![
+        prop::sample::select(&[0usize, 1, 2, 16, 64, 256][..]),
+        0usize..=512,
+    ];
+    let delta = prop_oneof![
+        prop::sample::select(&[-2isize, -1, 0, 1, 2, 17, 128][..]),
+        -64isize..=128,
+    ];
+    let step = prop::sample::select(&[1usize, 2, 3, 7, 16, 64][..]);
+    let interrupt = prop::sample::select(&[0usize, 2, 3, 5][..]);
+    (max_frame, delta, step, interrupt).prop_flat_map(|(max_f, delta, step, interrupt)| {
+        let data_len = max_f.saturating_add_signed(delta);
+        (0..=(max_f + 15)).prop_flat_map(move |first_read| {
+            (0..=first_read).prop_map(move |retain_len| {
+                (max_f, data_len, first_read, retain_len, step, interrupt)
+            })
         })
-}
-
-#[test]
-fn short_inputs_cover_frame_reader_bounds() {
-    let cases = short_cases::<6, _>(frame_reader_inputs());
-    assert!(cases.iter().any(|&(m, d, ..)| d < m));
-    assert!(cases.iter().any(|&(m, d, ..)| d == m));
-    assert!(cases.iter().any(|&(m, d, ..)| d > m));
+    })
 }
 
 #[test]
@@ -144,13 +125,10 @@ fn frame_reader_boundaries() {
 
 #[test]
 fn frame_reader_bounds() {
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(frame_reader_inputs())
-        .cloned()
-        .for_each(
-            |(max_frame, data_len, first_read, retain_len, step, interrupt)| {
-                check_frame_reader(max_frame, data_len, first_read, retain_len, step, interrupt);
-            },
-        );
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((max_frame, data_len, first_read, retain_len, step, interrupt) in frame_reader_inputs())| {
+            check_frame_reader(max_frame, data_len, first_read, retain_len, step, interrupt);
+        }
+    );
 }

@@ -73,7 +73,7 @@ impl Seek for Patched<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ReaderOp {
     Start,
     End,
@@ -82,6 +82,18 @@ enum ReaderOp {
     Buffered,
     FaultRetry,
     FaultRevisit,
+}
+
+fn reader_op_strategy() -> impl Strategy<Value = ReaderOp> {
+    prop_oneof![
+        Just(ReaderOp::Start),
+        Just(ReaderOp::End),
+        Just(ReaderOp::Current),
+        Just(ReaderOp::Read),
+        Just(ReaderOp::Buffered),
+        Just(ReaderOp::FaultRetry),
+        Just(ReaderOp::FaultRevisit),
+    ]
 }
 
 struct ReaderFixture {
@@ -240,17 +252,14 @@ fn reader_operations_boundaries() {
 #[test]
 fn reader_operations_match_plaintext_cursor() {
     let _ = reader_fixture();
-    let operand = (0u8..2, produce::<u8>(), produce::<u16>()).map_gen(|(kind, edge, small)| {
-        if kind == 0 {
-            ENC_EDGES[usize::from(edge) % ENC_EDGES.len()]
-        } else {
-            usize::from(small)
-        }
+    let operand = prop_oneof![
+        prop::sample::select(&ENC_EDGES[..]),
+        0usize..=usize::from(u16::MAX),
+    ];
+    let ops = prop::collection::vec((reader_op_strategy(), operand, any::<u8>()), 1..=10);
+    proptest!(proptest_config(64, file!()), |(ops in ops)| {
+        check_reader_ops(&ops);
     });
-    let ops = produce_with::<Vec<(ReaderOp, usize, u8)>>()
-        .len(1..=10)
-        .values((produce::<ReaderOp>(), operand, produce::<u8>()));
-    property!(ops).for_each(|ops| check_reader_ops(&ops));
 }
 
 // Multiple Merkle tree shapes: 0, 1, 2, 3, 5, 6, 8, 9 leaves (covering asymmetric splits).
@@ -306,12 +315,21 @@ fn range_fixtures() -> &'static RangeFixtures {
     &FIXTURES
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum RangeDamage {
     Clean,
     TargetData,
     TargetMetadata,
     Unrelated,
+}
+
+fn range_damage_strategy() -> impl Strategy<Value = RangeDamage> {
+    prop_oneof![
+        Just(RangeDamage::Clean),
+        Just(RangeDamage::TargetData),
+        Just(RangeDamage::TargetMetadata),
+        Just(RangeDamage::Unrelated),
+    ]
 }
 
 fn check_signed_range(
@@ -505,38 +523,18 @@ fn select_range_bound(size: usize, unit: usize, mode: u8, pos: usize) -> u64 {
 }
 
 fn range_inputs()
--> impl ValueGenerator<Output = (u8, RangeDamage, bool, bool, u8, u8, u8, usize, usize)> {
+-> impl Strategy<Value = (usize, RangeDamage, bool, bool, u8, u8, u8, usize, usize)> {
     (
-        0u8..RANGE_SIG_LENGTHS.len() as u8,
-        produce::<RangeDamage>(),
-        produce::<bool>(),
-        produce::<bool>(),
-        produce::<u8>(),
-        produce::<u8>(),
-        produce::<u8>(),
-        positions(),
-        positions(),
+        0..RANGE_SIG_LENGTHS.len(),
+        range_damage_strategy(),
+        any::<bool>(),
+        any::<bool>(),
+        0u8..8,
+        0u8..8,
+        any::<u8>(),
+        any::<usize>(),
+        any::<usize>(),
     )
-}
-
-#[test]
-fn short_inputs_cover_range_cases() {
-    let cases = short_cases::<5, _>((
-        0u8..RANGE_SIG_LENGTHS.len() as u8,
-        produce::<RangeDamage>(),
-        produce::<bool>(),
-        produce::<bool>(),
-    ));
-    use RangeDamage::*;
-    for d in [Clean, TargetData, TargetMetadata, Unrelated] {
-        assert!(cases.iter().any(|&(_, dm, ..)| dm == d), "missing {d:?}");
-    }
-    for to_end in [false, true] {
-        assert!(cases.iter().any(|&(_, _, te, _)| te == to_end));
-    }
-    for base in [false, true] {
-        assert!(cases.iter().any(|&(_, _, _, b)| b == base));
-    }
 }
 
 #[test]
@@ -571,9 +569,10 @@ fn encrypted_and_signed_ranges_boundaries() {
 #[test]
 fn encrypted_and_signed_ranges_match_the_requested_slice() {
     let _ = range_fixtures();
-    property!(range_inputs()).for_each(
-        |(
-            case,
+    proptest!(
+        proptest_config(64, file!()),
+        |((
+            s_case,
             damage,
             to_end,
             base_offset,
@@ -582,8 +581,7 @@ fn encrypted_and_signed_ranges_match_the_requested_slice() {
             node_choice,
             start_pos,
             len_pos,
-        )| {
-            let s_case = usize::from(case);
+        ) in range_inputs())| {
             let s_size = RANGE_SIG_LENGTHS[s_case];
             let s_start = select_range_bound(s_size, SEGMENT, start_mode, start_pos);
             let s_len = (!to_end).then(|| select_range_bound(s_size, SEGMENT, len_mode, len_pos));
@@ -594,6 +592,6 @@ fn encrypted_and_signed_ranges_match_the_requested_slice() {
             let e_start = select_range_bound(e_size, CHUNK, start_mode, start_pos);
             let e_len = (!to_end).then(|| select_range_bound(e_size, CHUNK, len_mode, len_pos));
             check_encrypted_range(e_case, e_start, e_len, damage, base_offset);
-        },
+        }
     );
 }

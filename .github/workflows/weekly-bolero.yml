@@ -21,34 +21,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {package: actual-trash, test: "chunks::properties::signed_chunk_and_trailer_validation", seconds: 180}
-          - {package: actual-trash, test: "encryption_survives_short_and_interrupted_io", seconds: 180}
           - {package: actual-trash, test: "messages::damaged_messages_release_only_complete_verified_chunks", seconds: 180}
-          - {package: actual-trash, test: "padded_multirecipient_frames_match_an_independent_layout", seconds: 180}
-          - {package: actual-trash, test: "ranges::encrypted_and_signed_ranges_match_the_requested_slice", seconds: 180}
-          - {package: actual-trash, test: "ranges::reader_operations_match_plaintext_cursor", seconds: 180}
           - {package: actual-trash, test: "signatures::damaged_signatures_release_only_verified_leaves", seconds: 180}
-          - {package: actual-trash, test: "digest::properties::batches_preserve_bytes_and_error_boundaries", seconds: 120}
-          - {package: actual-trash, test: "header::tests::properties::discovery_preserves_wire_order_and_body", seconds: 120}
-          - {package: actual-trash, test: "hypertree::properties::wots_and_hypertree_proofs_and_layout", seconds: 120}
-          - {package: actual-trash, test: "index_io::conversion_and_staging_preserve_io_errors_and_exact_prefixes", seconds: 120}
-          - {package: actual-trash, test: "index_io::indexed_io_failures_preserve_the_error_and_written_prefix", seconds: 120}
-          - {package: actual-trash, test: "kemeleon::properties::ciphertext_decoding_matches_scalar_reference", seconds: 120}
-          - {package: actual-trash, test: "kemeleon::properties::ciphertext_encoding_matches_scalar_and_round_trips", seconds: 120}
           - {package: actual-trash, test: "parsers::arbitrary_frames_and_signatures_fail_opaquely", seconds: 120}
           - {package: actual-trash, test: "parsers::arbitrary_key_and_passphrase_text", seconds: 120}
-          - {package: actual-trash, test: "signatures_survive_short_and_interrupted_io", seconds: 120}
-          - {package: actual-trash, test: "signcryption::properties::frame_reader_bounds", seconds: 120}
-          - {package: actual-trash, test: "signcryption_propagates_io_failures", seconds: 120}
-          - {package: actual-trash, test: "first_acceptable_signer", seconds: 60}
-          - {package: actual-trash, test: "header::tests::properties::signed_field_combinations", seconds: 60}
-          - {package: actual-trash, test: "io_errors_never_sign_or_verify_a_prefix", seconds: 60}
           - {package: actual-trash, test: "key_text::key_text_accepts_only_canonical_encoding_and_optional_lf", seconds: 60}
-          - {package: actual-trash, test: "key_text::stored_parameters_are_checked_before_derivation", seconds: 60}
-          - {package: actual-trash, test: "public_key_encoding_is_canonical", seconds: 60}
-          - {package: actual-trash, test: "rejects_changed_signatures_and_files", seconds: 60}
-          - {package: actual-trash-cli, test: "properties::passphrase_stdin_and_range_rules", seconds: 60}
-          - {package: actual-trash-cli, test: "properties::range_options_and_publication", seconds: 60}
     defaults:
       run:
         shell: bash

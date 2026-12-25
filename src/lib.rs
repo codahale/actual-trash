@@ -191,7 +191,15 @@ pub const CHUNK_SIZE: usize = 1 << 24;
 const LEAF_SIZE: usize = 1 << 20;
 
 #[cfg(test)]
-#[path = "../tests/support/short_cases.rs"]
-mod short_cases;
+pub(crate) fn proptest_config(
+    default_cases: u32,
+    source_file: &'static str,
+) -> proptest::test_runner::Config {
+    let mut config = proptest::test_runner::Config::with_source_file(source_file);
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = default_cases;
+    }
+    config
+}
 #[cfg(test)]
 mod vectors;

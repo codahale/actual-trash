@@ -11,9 +11,6 @@ mod properties;
 
 use std::{error::Error, process::ExitCode};
 
-// cargo bolero instruments the CLI executable as well as its test harness.
-#[cfg(fuzzing)]
-use bolero as _;
 use clap::Parser;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

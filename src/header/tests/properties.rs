@@ -1,8 +1,6 @@
 use super::*;
 use crate::{CHUNK_SIZE, boxed::ZeroizingBox, chunks, hypertree::WOTS_N};
-use bolero::{ValueGenerator, one_of, one_value_of, produce};
-
-use crate::short_cases::short_cases;
+use proptest::prelude::*;
 
 fn signed_frame(
     sender: &SecretKey,
@@ -222,40 +220,40 @@ fn signed_fields_are_checked_before_reading_the_body() {
     check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true, true);
 }
 
-fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, usize, bool, bool)> {
-    let c = CHUNK_SIZE as u32;
-    let lens = one_of((
-        one_value_of([0, 1, c - 1, c, c + 1]),
-        c - 4..=c + 4,
-        0..=c + 4,
-    ));
-    let flags = one_value_of([0u8, 1, 2, 255]);
-    let limits = one_value_of([1u16, 2, 16, PROP_MAX_RECIPIENTS as u16]);
-    let counts = one_of((
-        one_value_of([
-            1u16,
-            0,
-            2,
-            (PROP_MAX_RECIPIENTS - 1) as u16,
-            PROP_MAX_RECIPIENTS as u16,
-            (PROP_MAX_RECIPIENTS + 1) as u16,
-        ]),
-        1u16..=(PROP_MAX_RECIPIENTS as u16 + 1),
-    ));
+fn field_inputs() -> impl Strategy<Value = (u32, u8, u64, usize, usize, bool, bool)> {
+    const C: u32 = CHUNK_SIZE as u32;
+    let lens = prop_oneof![
+        prop::sample::select(&[0u32, 1, C - 1, C, C + 1][..]),
+        (C - 4)..=(C + 4),
+        0..=(C + 4),
+    ];
+    let flags = prop::sample::select(&[0u8, 1, 2, 255][..]);
+    let limits = prop::sample::select(&[1usize, 2, 16, PROP_MAX_RECIPIENTS][..]);
+    let counts = prop_oneof![
+        prop::sample::select(
+            &[
+                1usize,
+                0,
+                2,
+                PROP_MAX_RECIPIENTS - 1,
+                PROP_MAX_RECIPIENTS,
+                PROP_MAX_RECIPIENTS + 1,
+            ][..],
+        ),
+        1usize..=(PROP_MAX_RECIPIENTS + 1),
+    ];
     (
         lens,
         flags,
         counts,
         limits,
         0u8..=3,
-        one_value_of([0i8, -1, 1]),
-        produce::<bool>(),
-        produce::<bool>(),
+        -1i8..=1,
+        any::<bool>(),
+        any::<bool>(),
     )
-        .map_gen(
+        .prop_map(
             |(len_0, flag, count, limit, pad_mode, delta, good_h0, zero_ht)| {
-                let count = usize::from(count);
-                let limit = usize::from(limit);
                 let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
                 let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
                 let p_0 = match pad_mode {
@@ -271,53 +269,33 @@ fn field_inputs() -> impl ValueGenerator<Output = (u32, u8, u64, usize, usize, b
 }
 
 #[test]
-fn short_inputs_cover_signed_field_boundaries() {
-    let cases = short_cases::<8, _>(field_inputs());
-    let c = CHUNK_SIZE as u32;
-    assert!(cases.iter().any(|&(l, f, p, n, m, g, z)| l == 0
-        && f == 1
-        && p == 0
-        && n == 1
-        && n <= m
-        && g
-        && z));
-    for len in [0, c, c + 1] {
-        assert!(cases.iter().any(|&(l, ..)| l == len), "missing len {len}");
-    }
-    for flag in [0u8, 1, 2] {
-        assert!(
-            cases.iter().any(|&(_, f, ..)| f == flag),
-            "missing flag {flag}"
-        );
-    }
-    for count in [0, 1, PROP_MAX_RECIPIENTS, PROP_MAX_RECIPIENTS + 1] {
-        assert!(
-            cases.iter().any(|&(_, _, _, n, ..)| n == count),
-            "missing count {count}"
-        );
-    }
-    assert!(cases.iter().any(|&(_, _, _, n, m, ..)| n > m));
-}
-
-#[test]
 fn signed_field_combinations() {
     let check = signed_field_check();
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(field_inputs())
-        .cloned()
-        .for_each(|(len_0, flag, p_0, count, limit, good_h0, zero_ht)| {
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((len_0, flag, p_0, count, limit, good_h0, zero_ht) in field_inputs())| {
             check(len_0, flag, p_0, count, limit, good_h0, zero_ht);
-        });
+        }
+    );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DiscoveryScenario {
     Normal,
     MultipleSenders,
     SkipDecoyWithWrongSender,
     TruncatedRegion,
     ExceedsMaxRecipients,
+}
+
+fn discovery_scenario_strategy() -> impl Strategy<Value = DiscoveryScenario> {
+    prop_oneof![
+        Just(DiscoveryScenario::Normal),
+        Just(DiscoveryScenario::MultipleSenders),
+        Just(DiscoveryScenario::SkipDecoyWithWrongSender),
+        Just(DiscoveryScenario::TruncatedRegion),
+        Just(DiscoveryScenario::ExceedsMaxRecipients),
+    ]
 }
 
 struct DiscoveryFixture {
@@ -490,63 +468,34 @@ const DISCOVERY_POSITIONS: [u16; 16] = [
     1, 2, 8, 9, 10, 32, 33, 41, 42, 128, 129, 169, 170, 1023, 1024, 1025,
 ];
 
-fn discovery_inputs() -> impl ValueGenerator<Output = (usize, usize, bool, bool, DiscoveryScenario)>
-{
-    let pos = one_of((
-        one_value_of(DISCOVERY_POSITIONS),
-        1u16..=(PROP_MAX_RECIPIENTS as u16 + 1),
-    ));
-    let chunk = one_of((
-        one_value_of([
-            1u32,
-            RECIPIENT_ENTRY_SIZE as u32 - 1,
-            RECIPIENT_ENTRY_SIZE as u32,
-            RECIPIENT_ENTRY_SIZE as u32 + 1,
-            (8 * RECIPIENT_ENTRY_SIZE) as u32,
-            (128 * RECIPIENT_ENTRY_SIZE) as u32,
-        ]),
-        1u32..=(128 * RECIPIENT_ENTRY_SIZE) as u32,
-    ));
+fn discovery_inputs() -> impl Strategy<Value = (usize, usize, bool, bool, DiscoveryScenario)> {
+    let pos = prop_oneof![
+        prop::sample::select(&DISCOVERY_POSITIONS[..]).prop_map(usize::from),
+        1usize..=(PROP_MAX_RECIPIENTS + 1),
+    ];
+    let chunk = prop_oneof![
+        prop::sample::select(
+            &[
+                1usize,
+                RECIPIENT_ENTRY_SIZE - 1,
+                RECIPIENT_ENTRY_SIZE,
+                RECIPIENT_ENTRY_SIZE + 1,
+                8 * RECIPIENT_ENTRY_SIZE,
+                128 * RECIPIENT_ENTRY_SIZE,
+            ][..],
+        ),
+        1usize..=(128 * RECIPIENT_ENTRY_SIZE),
+    ];
     (
-        produce::<DiscoveryScenario>(),
-        produce::<bool>(),
-        produce::<bool>(),
+        discovery_scenario_strategy(),
+        any::<bool>(),
+        any::<bool>(),
         pos,
         chunk,
     )
-        .map_gen(|(scenario, reverse, parallel, pos, chunk)| {
-            (
-                usize::from(pos),
-                chunk as usize,
-                reverse,
-                parallel,
-                scenario,
-            )
+        .prop_map(|(scenario, reverse, parallel, pos, chunk)| {
+            (pos, chunk, reverse, parallel, scenario)
         })
-}
-
-#[test]
-fn short_inputs_cover_discovery_options() {
-    let cases = short_cases::<6, _>(discovery_inputs());
-    use DiscoveryScenario::*;
-    for scenario in [
-        Normal,
-        MultipleSenders,
-        SkipDecoyWithWrongSender,
-        TruncatedRegion,
-        ExceedsMaxRecipients,
-    ] {
-        assert!(
-            cases.iter().any(|&(.., s)| s == scenario),
-            "missing scenario {scenario:?}"
-        );
-    }
-    for reverse in [false, true] {
-        assert!(cases.iter().any(|&(_, _, r, ..)| r == reverse));
-    }
-    for parallel in [false, true] {
-        assert!(cases.iter().any(|&(_, _, _, p, _)| p == parallel));
-    }
 }
 
 #[test]
@@ -595,11 +544,10 @@ fn discovery_wire_order_boundaries() {
 
 #[test]
 fn discovery_preserves_wire_order_and_body() {
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(discovery_inputs())
-        .cloned()
-        .for_each(|(position, chunk, reverse, parallel, scenario)| {
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((position, chunk, reverse, parallel, scenario) in discovery_inputs())| {
             check_discovery(position, chunk, reverse, parallel, scenario);
-        });
+        }
+    );
 }

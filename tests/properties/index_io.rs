@@ -62,30 +62,12 @@ fn check_indexed_io(at: usize, field: usize) {
     }
 }
 
-fn indexed_io_inputs() -> impl ValueGenerator<Output = (usize, usize)> {
+fn indexed_io_inputs() -> impl Strategy<Value = (usize, usize)> {
     let (_, sig) = indexed_io_fixture();
     (
         boundary_offset(INDEXED_FILE_LEN, &INDEXED_FILE_EDGES),
         boundary_offset(sig.len(), &INDEXED_SIG_EDGES),
     )
-}
-
-#[test]
-fn short_inputs_cover_indexed_io_boundaries() {
-    let (_, sig) = indexed_io_fixture();
-    let cases = short_cases::<4, _>(indexed_io_inputs());
-    for at in [0, SEGMENT, INDEXED_FILE_LEN] {
-        assert!(
-            cases.iter().any(|&(a, _)| a == at),
-            "missing file offset {at}"
-        );
-    }
-    for field in [0, FLAT, OUTBOARD, sig.len()] {
-        assert!(
-            cases.iter().any(|&(_, f)| f == field),
-            "missing sig offset {field}"
-        );
-    }
 }
 
 #[test]
@@ -108,7 +90,9 @@ fn indexed_io_failure_boundaries() {
 
 #[test]
 fn indexed_io_failures_preserve_the_error_and_written_prefix() {
-    signing_property!(indexed_io_inputs()).for_each(|(at, field)| check_indexed_io(at, field));
+    proptest!(proptest_config(16, file!()), |((at, field) in indexed_io_inputs())| {
+        check_indexed_io(at, field);
+    });
 }
 
 #[test]
@@ -261,28 +245,14 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
     });
 }
 
-fn staging_inputs() -> impl ValueGenerator<Output = (io::ErrorKind, bool, usize, usize)> {
+fn staging_inputs() -> impl Strategy<Value = (io::ErrorKind, bool, usize, usize)> {
     let (_, sig) = staging_fixture();
     (
-        one_value_of([Other, UnexpectedEof]),
-        produce::<bool>(),
+        prop::sample::select(&[Other, UnexpectedEof][..]),
+        any::<bool>(),
         boundary_offset(STAGING_FILE_LEN, &STAGING_FILE_EDGES),
         boundary_offset(sig.len(), &STAGING_SIG_EDGES),
     )
-}
-
-#[test]
-fn short_inputs_cover_conversion_and_staging_boundaries() {
-    let cases = short_cases::<5, _>(staging_inputs());
-    for kind in [Other, UnexpectedEof] {
-        assert!(cases.iter().any(|&(k, ..)| k == kind));
-    }
-    for parallel in [false, true] {
-        assert!(cases.iter().any(|&(_, p, ..)| p == parallel));
-    }
-    for at in [0, SEGMENT, STAGING_FILE_LEN] {
-        assert!(cases.iter().any(|&(_, _, a, _)| a == at));
-    }
 }
 
 #[test]
@@ -315,9 +285,12 @@ fn conversion_and_staging_boundaries() {
 
 #[test]
 fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
-    property!(staging_inputs()).for_each(|(kind, parallel, at, field)| {
-        check_conversion_and_staging(at, field, kind, parallel)
-    });
+    proptest!(
+        proptest_config(64, file!()),
+        |((kind, parallel, at, field) in staging_inputs())| {
+            check_conversion_and_staging(at, field, kind, parallel);
+        }
+    );
 }
 
 #[test]

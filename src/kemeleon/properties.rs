@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use super::*;
-use bolero::{ValueGenerator, one_of, one_value_of, produce};
+use proptest::prelude::*;
 
 // Divide the little-endian byte string by q once per coefficient. Pack the
 // rounded values one bit at a time, independently of the limb conversion.
@@ -111,12 +111,21 @@ fn scalar_encode_digits(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Pattern {
     Sparse,
     LimbCarryRun,
     LimbBoundary,
     Raw,
+}
+
+fn pattern_strategy() -> impl Strategy<Value = Pattern> {
+    prop_oneof![
+        Just(Pattern::Sparse),
+        Just(Pattern::LimbCarryRun),
+        Just(Pattern::LimbBoundary),
+        Just(Pattern::Raw),
+    ]
 }
 
 #[test]
@@ -147,56 +156,37 @@ fn ciphertext_decoding_boundaries() {
     }
 }
 
-fn decode_inputs() -> impl ValueGenerator<
-    Output = (
-        Pattern,
-        u8,
-        u8,
-        [(u16, u8); WIDTHS.len()],
-        [u8; ENCODED_SIZE],
-    ),
-> {
+fn decode_inputs() -> impl Strategy<Value = (Pattern, u8, u8, [(u16, u8); WIDTHS.len()], Vec<u8>)> {
     let edits = [const { (0u16..VECTOR_SIZE as u16, 1u8..=255) }; WIDTHS.len()];
     (
-        produce::<Pattern>(),
-        produce::<u8>(),
-        produce::<u8>(),
+        pattern_strategy(),
+        any::<u8>(),
+        any::<u8>(),
         edits,
-        produce::<[u8; ENCODED_SIZE]>(),
+        prop::collection::vec(any::<u8>(), ENCODED_SIZE),
     )
-}
-
-#[test]
-fn short_inputs_cover_kemeleon_patterns() {
-    use crate::short_cases::short_cases;
-    let cases = short_cases::<4, _>((produce::<Pattern>(), produce::<u8>(), produce::<u8>()));
-    use Pattern::*;
-    for p in [Sparse, LimbCarryRun, LimbBoundary, Raw] {
-        assert!(cases.iter().any(|&(pat, ..)| pat == p), "missing {p:?}");
-    }
 }
 
 #[test]
 fn ciphertext_decoding_matches_scalar_reference() {
     let check = |encoded: &[u8; ENCODED_SIZE]| assert_eq!(decode(encoded), scalar_decode(encoded));
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(decode_inputs())
-        .for_each(|(pattern, a, b, edits, raw)| {
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((pattern, a, b, edits, raw) in decode_inputs())| {
             let mut buf = [0u8; ENCODED_SIZE];
             match pattern {
                 Pattern::Sparse => {
                     let (vectors, _) = buf.as_chunks_mut::<VECTOR_SIZE>();
-                    for (vector, &(at, byte)) in vectors.iter_mut().zip(edits) {
+                    for (vector, &(at, byte)) in vectors.iter_mut().zip(&edits) {
                         vector[usize::from(at)] = byte;
                     }
                     check(&buf);
                 }
                 Pattern::LimbCarryRun => {
                     // Alternating 0xff/0x00/byte runs to trigger multi-limb carries across 64-bit limbs.
-                    let fill = if a & 1 == 0 { 0xff } else { *a };
-                    let start = (usize::from(*b) * 4) % VECTOR_SIZE;
-                    let len = (usize::from(*a) % 64) + 1;
+                    let fill = if a & 1 == 0 { 0xff } else { a };
+                    let start = (usize::from(b) * 4) % VECTOR_SIZE;
+                    let len = (usize::from(a) % 64) + 1;
                     for vector in buf.as_chunks_mut::<VECTOR_SIZE>().0 {
                         for i in 0..len {
                             vector[(start + i) % VECTOR_SIZE] = fill;
@@ -207,43 +197,45 @@ fn ciphertext_decoding_matches_scalar_reference() {
                 Pattern::LimbBoundary => {
                     // Stress 32-bit and 64-bit limb boundaries across the 392-byte vector.
                     let lane =
-                        [0usize, 15, 16, 31, 32, 48, 64, 80, 95, 96, 97][usize::from(*a) % 11];
-                    let word = u32::from_le_bytes([*b, !*b, 0xff, *a]);
+                        [0usize, 15, 16, 31, 32, 48, 64, 80, 95, 96, 97][usize::from(a) % 11];
+                    let word = u32::from_le_bytes([b, !b, 0xff, a]);
                     for vector in buf.as_chunks_mut::<VECTOR_SIZE>().0 {
                         vector[lane * 4..lane * 4 + 4].copy_from_slice(&word.to_le_bytes());
                     }
                     check(&buf);
                 }
-                Pattern::Raw => check(raw),
+                Pattern::Raw => check(raw.as_slice().try_into().unwrap()),
             }
-        });
+        }
+    );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DrawMode {
     LowZero,
     ForceMultiplierRetry,
     Patterned,
 }
 
-fn encode_inputs() -> impl ValueGenerator<Output = (DrawMode, u8, u8, u8, [u8; 32])> {
-    (
-        produce::<DrawMode>(),
-        one_of((one_value_of([0u8, 0xff, 0x55, 0xaa]), produce::<u8>())),
-        produce::<u8>(),
-        produce::<u8>(),
-        produce::<[u8; 32]>(),
-    )
+fn draw_mode_strategy() -> impl Strategy<Value = DrawMode> {
+    prop_oneof![
+        Just(DrawMode::LowZero),
+        Just(DrawMode::ForceMultiplierRetry),
+        Just(DrawMode::Patterned),
+    ]
 }
 
-#[test]
-fn short_inputs_cover_kemeleon_encoding() {
-    use crate::short_cases::short_cases;
-    let cases = short_cases::<4, _>((produce::<DrawMode>(), produce::<u8>(), produce::<u8>()));
-    use DrawMode::*;
-    for mode in [LowZero, ForceMultiplierRetry, Patterned] {
-        assert!(cases.iter().any(|&(m, ..)| m == mode), "missing {mode:?}");
-    }
+fn encode_inputs() -> impl Strategy<Value = (DrawMode, u8, u8, u8, [u8; 32])> {
+    (
+        draw_mode_strategy(),
+        prop_oneof![
+            prop::sample::select(&[0u8, 0xff, 0x55, 0xaa][..]),
+            any::<u8>(),
+        ],
+        any::<u8>(),
+        any::<u8>(),
+        any::<[u8; 32]>(),
+    )
 }
 
 #[test]
@@ -251,11 +243,9 @@ fn ciphertext_encoding_matches_scalar_and_round_trips() {
     // Overflow boundary multiplier just above floor((2^3136 - 1) / q^256): forces retry.
     const HIGH_M: [u8; MULTIPLIER_BYTES] = [0xff; MULTIPLIER_BYTES];
 
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(encode_inputs())
-        .cloned()
-        .for_each(|(mode, fill, a, b, seed)| {
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((mode, fill, a, b, seed) in encode_inputs())| {
             // 1. Test `encode_digits` against independent scalar big-integer reference.
             let mut digits = [0u32; 128];
             for (i, d) in digits.iter_mut().enumerate() {
@@ -331,5 +321,6 @@ fn ciphertext_encoding_matches_scalar_and_round_trips() {
             })
             .unwrap();
             assert_eq!(decode(&encoded), ct);
-        });
+        }
+    );
 }

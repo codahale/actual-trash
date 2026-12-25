@@ -18,18 +18,18 @@ enum Task {
         #[arg(long)]
         release: bool,
     },
-    /// Run only the property tests.
+    /// Run only the property and fuzz tests.
     Properties {
         /// Use the release profile.
         #[arg(long)]
         release: bool,
-        /// Override BOLERO_RANDOM_ITERATIONS (default 64, or 16 for signing properties).
+        /// Override PROPTEST_CASES and BOLERO_RANDOM_ITERATIONS (default 64, or 16 for signing properties).
         #[arg(long)]
         iterations: Option<usize>,
-        /// Replay a specific BOLERO_RANDOM_SEED.
+        /// Replay a specific BOLERO_RANDOM_SEED for Bolero fuzz targets.
         #[arg(long)]
         seed: Option<u64>,
-        /// Run only the short_inputs generator reachability tests.
+        /// Run only the short_inputs Bolero generator reachability tests.
         #[arg(long)]
         short_inputs: bool,
     },
@@ -92,7 +92,9 @@ fn property_command(
     }
     command.args(extra);
     if let Some(n) = iterations {
-        command.env("BOLERO_RANDOM_ITERATIONS", n.to_string());
+        let count = n.to_string();
+        command.env("PROPTEST_CASES", &count);
+        command.env("BOLERO_RANDOM_ITERATIONS", count);
     }
     if let Some(s) = seed {
         command.env("BOLERO_RANDOM_SEED", s.to_string());
@@ -231,6 +233,10 @@ mod test {
                 .eq(["test", "--locked", "--release", "--test", "properties"])
         );
         let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("PROPTEST_CASES"),
+            Some(std::ffi::OsStr::new("128"))
+        )));
         assert!(envs.contains(&(
             std::ffi::OsStr::new("BOLERO_RANDOM_ITERATIONS"),
             Some(std::ffi::OsStr::new("128"))

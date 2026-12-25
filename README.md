@@ -551,14 +551,14 @@ actual-trash verify -S dist.mtree.sig -o verified.mtree dist.mtree &&
 
 The workspace uses `#![forbid(unsafe_code)]`, cross-checks all wire formats
 against independent Python + OpenSSL 4.1.0 reference vectors, and exercises
-parsers, chunk/tree boundaries, and I/O fault schedules with 28 Bolero
-property/fuzz targets. Run `cargo xtask --help` for the local development
+parsers, chunk/tree boundaries, and I/O fault schedules with 23 `proptest`
+property tests and 5 Bolero fuzz targets. Run `cargo xtask --help` for the local development
 commands:
 
 | Command | Purpose |
 |---|---|
 | `cargo xtask test [--release]` | Run workspace tests |
-| `cargo xtask properties [--release] [--iterations N] [--seed S] [--short-inputs]` | Run only the Bolero property tests |
+| `cargo xtask properties [--release] [--iterations N] [--seed S] [--short-inputs]` | Run only the `proptest` property tests and Bolero fuzz targets |
 | `cargo xtask fmt` | Check formatting with `rustfmt` |
 | `cargo xtask clippy` | Lint all workspace targets with `-D warnings` |
 | `cargo xtask doc` | Build library API docs with `RUSTDOCFLAGS="-D warnings"` |
@@ -567,18 +567,20 @@ commands:
 | `cargo xtask msrv` | Test all workspace targets with Rust 1.95.0 via rustup |
 | `cargo xtask vectors [--output DIR]` | Reproduce the [reference vectors](vectors/README.md) with Python and OpenSSL |
 
-Bolero generates 64 cases per property by default (16 for properties that run
-`SLH-DSA` signing on every iteration; override with `--iterations N`). Run
-`cargo xtask properties --short-inputs` (or `cargo test short_inputs`) to
-check that structured generators reach their modes and boundaries with a few
-bytes.
+Both `proptest` and Bolero generate 64 cases per test by default (16 for
+properties that run `SLH-DSA` signing on every iteration; override with
+`--iterations N`, which sets `PROPTEST_CASES` and `BOLERO_RANDOM_ITERATIONS`).
+`proptest` saves failing seeds to `proptest-regressions/` alongside the source
+file for automatic replay. Run `cargo xtask properties --short-inputs` (or
+`cargo test short_inputs`) to check that structured Bolero fuzz generators reach
+their modes and boundaries with a few bytes.
 
-To replay a failure without generating additional cases, substitute the
+To replay a Bolero failure without generating additional cases, substitute the
 reported seed and test name below.
 
 ```sh
 BOLERO_RANDOM_SEED=123 BOLERO_RANDOM_ITERATIONS=0 \
-  cargo test --locked -p actual-trash --lib --test properties public_key_encoding_is_canonical
+  cargo test --locked -p actual-trash --test properties parsers::arbitrary_frames_and_signatures_fail_opaquely
 ```
 
 Use `cargo +stable xtask ci` to select the same toolchain as CI. `msrv` and
@@ -608,7 +610,7 @@ requests to compare the matrix with `cargo bolero list` across the workspace.
 
 GitHub Actions schedules one job per target with a 30-minute timeout.
 A local trial runs every entry in sequence. Use `--seconds` to override
-the budgets and add `--target actual-trash public_key_encoding_is_canonical`
+the budgets and add `--target actual-trash parsers::arbitrary_frames_and_signatures_fail_opaquely`
 to the trial command to run a single target.
 
 The generation timer starts when libFuzzer finishes replaying the saved

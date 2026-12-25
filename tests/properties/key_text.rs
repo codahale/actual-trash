@@ -210,7 +210,7 @@ fn check_stored_params(
     }
 }
 
-fn param_inputs() -> impl ValueGenerator<Output = (u8, u32, u32, u32)> {
+fn param_inputs() -> impl Strategy<Value = (u8, u32, u32, u32)> {
     const MEMORY: [u32; 8] = [
         0,
         32_767,
@@ -225,36 +225,14 @@ fn param_inputs() -> impl ValueGenerator<Output = (u8, u32, u32, u32)> {
     const LANES: [u32; 8] = [0, 1, 2, 15, 16, 17, 18, u32::MAX];
     const VERSIONS: [u8; 4] = [1, 0, 2, 255];
 
-    // Branch 0 picks all four parameters from boundary tables in 4 bytes total;
-    // branch 1 allows arbitrary full-width u8/u32 values.
-    let bounded = (0u8..4, 0u8..8, 0u8..8, 0u8..8).map_gen(|(v, m, t, p)| {
-        (
-            VERSIONS[usize::from(v)],
-            MEMORY[usize::from(m)],
-            PASSES[usize::from(t)],
-            LANES[usize::from(p)],
-        )
-    });
-    let arbitrary = (
-        produce::<u8>(),
-        produce::<u32>(),
-        produce::<u32>(),
-        produce::<u32>(),
+    let bounded = (
+        prop::sample::select(&VERSIONS[..]),
+        prop::sample::select(&MEMORY[..]),
+        prop::sample::select(&PASSES[..]),
+        prop::sample::select(&LANES[..]),
     );
-    one_of((bounded, arbitrary))
-}
-
-#[test]
-fn short_inputs_cover_stored_parameter_bounds() {
-    let cases = short_cases::<5, _>(param_inputs());
-    assert!(cases.iter().any(|&(v, ..)| v != 1));
-    assert!(cases.iter().any(|&(v, ..)| v == 1));
-    assert!(cases.iter().any(|&(_, m, ..)| m < 32_768));
-    assert!(cases.iter().any(|&(_, m, ..)| m > 524_288));
-    assert!(cases.iter().any(|&(_, _, t, _)| t < 2));
-    assert!(cases.iter().any(|&(_, _, t, _)| t > 8));
-    assert!(cases.iter().any(|&(_, _, _, p)| p == 0));
-    assert!(cases.iter().any(|&(_, _, _, p)| p > 16));
+    let arbitrary = (any::<u8>(), any::<u32>(), any::<u32>(), any::<u32>());
+    prop_oneof![bounded, arbitrary]
 }
 
 #[test]
@@ -303,6 +281,7 @@ fn stored_parameters_and_field_authentication_boundaries() {
 fn stored_parameters_are_checked_before_derivation() {
     let (_, password, _, stored, _) = key_text_fixture();
     let raw = URL_SAFE_NO_PAD.decode(stored).unwrap();
-    property!(param_inputs())
-        .for_each(|(v, m, t, p)| check_stored_params(&raw, password, v, m, t, p));
+    proptest!(proptest_config(64, file!()), |((v, m, t, p) in param_inputs())| {
+        check_stored_params(&raw, password, v, m, t, p);
+    });
 }

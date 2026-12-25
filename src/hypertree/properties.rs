@@ -3,46 +3,36 @@ use crate::layout::{
     L1_STRIDE, L2_STRIDE, L3_STRIDE, cert_offset, certs_at, certs_before, chunk_hdr_offset,
     chunk_record_offset, total_certs,
 };
-use crate::short_cases::short_cases;
-use bolero::{ValueGenerator, one_of, one_value_of, produce};
+use proptest::prelude::*;
 
-fn hypertree_inputs() -> impl ValueGenerator<Output = ([u8; 32], u8, u8, u8, u8, u64)> {
-    let j_gen = one_of((
-        one_value_of([
-            0u64,
-            1,
-            63,
-            64,
-            65,
-            4_095,
-            4_096,
-            4_097,
-            262_143,
-            262_144,
-            262_145,
-            (1 << 24) - 2,
-        ]),
+fn hypertree_inputs() -> impl Strategy<Value = ([u8; 32], u8, u8, u8, u8, u64)> {
+    let j_gen = prop_oneof![
+        prop::sample::select(
+            &[
+                0u64,
+                1,
+                63,
+                64,
+                65,
+                4_095,
+                4_096,
+                4_097,
+                262_143,
+                262_144,
+                262_145,
+                (1 << 24) - 2,
+            ][..],
+        ),
         0u64..((1 << 24) - 1),
-    ));
+    ];
     (
-        produce::<[u8; 32]>(),
+        any::<[u8; 32]>(),
         0u8..64,
         0u8..4,
         0u8..32,
         1u8..=255,
         j_gen,
     )
-}
-
-#[test]
-fn short_inputs_cover_hypertree_cases() {
-    let cases = short_cases::<4, _>((0u8..4, 0u8..64, 1u8..=255));
-    for mode in 0u8..4 {
-        assert!(
-            cases.iter().any(|&(m, ..)| m == mode),
-            "missing tamper mode {mode}"
-        );
-    }
 }
 
 #[test]
@@ -73,11 +63,9 @@ fn wots_and_hypertree_proofs_and_layout() {
     } = &*FIXTURE;
     let pub_seed = pub_seed_of(cm);
 
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(hypertree_inputs())
-        .cloned()
-        .for_each(|(digest, leaf, mode, byte_sel, mask, j)| {
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((digest, leaf, mode, byte_sel, mask, j) in hypertree_inputs())| {
             // 1. Base-16 checksum invariants.
             let nibbles = encode_nibbles(&digest);
             assert!(nibbles.iter().all(|&n| n < 16));
@@ -159,5 +147,6 @@ fn wots_and_hypertree_proofs_and_layout() {
             assert!(cert_offset(h, 1, t1) < cert_offset(h, 2, t2));
             assert!(cert_offset(h, 2, t2) < cert_offset(h, 3, t3));
             assert!(cert_offset(h, 3, t3) + SUBTREE_CERT_SIZE as u64 <= hdr);
-        });
+        }
+    );
 }

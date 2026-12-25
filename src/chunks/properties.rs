@@ -15,9 +15,7 @@ use crate::{
     signcryption::FrameReader,
     vectors::ENCRYPTION,
 };
-use bolero::{ValueGenerator, one_value_of, produce};
-
-use crate::short_cases::short_cases;
+use proptest::prelude::*;
 
 struct ChunkTestFixture {
     sender_id: Identity,
@@ -188,11 +186,19 @@ impl Seek for SparseFrame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ValidationTarget {
     SubsequentChunkMeta,
     SeekableTrailer,
     SeekableChunkMismatch,
+}
+
+fn validation_target_strategy() -> impl Strategy<Value = ValidationTarget> {
+    prop_oneof![
+        Just(ValidationTarget::SubsequentChunkMeta),
+        Just(ValidationTarget::SeekableTrailer),
+        Just(ValidationTarget::SeekableChunkMismatch),
+    ]
 }
 
 fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_byte: u8, p_i: u64) {
@@ -347,35 +353,16 @@ fn check_seekable_chunk_mismatch(len_i: u32, is_final_byte: u8, p_i: u64, pad: u
     }
 }
 
-fn chunk_and_trailer_inputs()
--> impl ValueGenerator<Output = (ValidationTarget, u8, u8, u8, u8, i8, i8)> {
+fn chunk_and_trailer_inputs() -> impl Strategy<Value = (ValidationTarget, u8, u8, u8, u8, i8, i8)> {
     (
-        produce::<ValidationTarget>(),
-        produce::<u8>(),
-        produce::<u8>(),
-        one_value_of([0u8, 1, 2, 255]),
-        produce::<u8>(),
-        one_value_of([0i8, -1, 1]),
-        one_value_of([0i8, -1, 1]),
+        validation_target_strategy(),
+        any::<u8>(),
+        any::<u8>(),
+        prop::sample::select(&[0u8, 1, 2, 255][..]),
+        any::<u8>(),
+        -1i8..=1,
+        -1i8..=1,
     )
-}
-
-#[test]
-fn short_inputs_cover_signed_chunk_and_trailer() {
-    let cases = short_cases::<5, _>(chunk_and_trailer_inputs());
-    use ValidationTarget::*;
-    for target in [SubsequentChunkMeta, SeekableTrailer, SeekableChunkMismatch] {
-        assert!(
-            cases.iter().any(|&(t, ..)| t == target),
-            "missing target {target:?}"
-        );
-    }
-    for flag in [0u8, 1, 2, 255] {
-        assert!(
-            cases.iter().any(|&(_, _, _, f, ..)| f == flag),
-            "missing flag {flag}"
-        );
-    }
 }
 
 #[test]
@@ -441,11 +428,10 @@ fn signed_chunk_and_trailer_validation() {
     let max_chunks = MAX_PAYLOAD_LEN / CHUNK_SIZE as u64;
     let min_multi = min_multi_chunk_frame_len(h);
 
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(chunk_and_trailer_inputs())
-        .cloned()
-        .for_each(|(target, a, b, flag, pad_sel, d1, d2)| match target {
+    proptest!(
+        crate::proptest_config(64, file!()),
+        |((target, a, b, flag, pad_sel, d1, d2) in chunk_and_trailer_inputs())| {
+            match target {
             ValidationTarget::SubsequentChunkMeta => {
                 let (l_seen, n_seen) = match a % 5 {
                     0 => (CHUNK_SIZE as u64, 1),
@@ -530,5 +516,7 @@ fn signed_chunk_and_trailer_validation() {
                 };
                 check_seekable_chunk_mismatch(len_i, flag, p_i, pad);
             }
-        });
+        }
+        }
+    );
 }

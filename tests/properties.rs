@@ -11,6 +11,7 @@ use actual_trash::{
     verify_stream,
 };
 use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
+use proptest::prelude::*;
 use verified_garbage::hashes::sha3::Shake256;
 
 #[path = "support/fail_read_after.rs"]
@@ -32,28 +33,32 @@ use scheduled::Scheduled;
 mod short_cases;
 use short_cases::short_cases;
 
-fn lengths() -> impl ValueGenerator<Output = usize> {
-    let boundary = (one_value_of([1u8, 1, 2, 4, 8]), 0u8..=2).map_gen(|(n, delta)| {
-        let len = usize::from(n) * SEGMENT;
-        len - 1 + usize::from(delta)
-    });
-    one_of((
-        produce::<u16>().map_gen(usize::from),
-        one_value_of([0usize, 1, 15, 16, 17, 31, 32, 33, 65536]),
-        boundary,
-    ))
+fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
+    let mut config = proptest::test_runner::Config::with_source_file(source_file);
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = default_cases;
+    }
+    config
 }
 
-fn chunk_lengths() -> impl ValueGenerator<Output = usize> {
-    let boundary = (one_value_of([1u8, 1, 2]), 0u8..=2).map_gen(|(n, delta)| {
-        let len = usize::from(n) * CHUNK;
-        len - 1 + usize::from(delta)
-    });
-    one_of((
-        produce::<u16>().map_gen(usize::from),
-        one_value_of([0usize, 1, 15, 16, 17, 31, 32, 33, 65536]),
+fn lengths() -> impl Strategy<Value = usize> {
+    let boundary = (prop::sample::select(&[1usize, 1, 2, 4, 8][..]), 0usize..=2)
+        .prop_map(|(n, delta)| n * SEGMENT - 1 + delta);
+    prop_oneof![
+        0usize..=usize::from(u16::MAX),
+        prop::sample::select(&[0usize, 1, 15, 16, 17, 31, 32, 33, 65536][..]),
         boundary,
-    ))
+    ]
+}
+
+fn chunk_lengths() -> impl Strategy<Value = usize> {
+    let boundary = (prop::sample::select(&[1usize, 1, 2][..]), 0usize..=2)
+        .prop_map(|(n, delta)| n * CHUNK - 1 + delta);
+    prop_oneof![
+        0usize..=usize::from(u16::MAX),
+        prop::sample::select(&[0usize, 1, 15, 16, 17, 31, 32, 33, 65536][..]),
+        boundary,
+    ]
 }
 
 // Map the same relative position into buffers of different lengths.
@@ -67,20 +72,18 @@ fn positions() -> impl ValueGenerator<Output = usize> {
     produce::<u32>().map_gen(|n| (n as usize).swap_bytes())
 }
 
-// Biased compact offset generator in 0..=max: hits exact edges (2 bytes),
-// edge ± 1 (2 bytes), and interior offsets (5 bytes).
-fn boundary_offset(max: usize, edges: &'static [usize]) -> impl ValueGenerator<Output = usize> {
-    let exact = produce::<u8>().map_gen(move |sel| edges[usize::from(sel) % edges.len()].min(max));
-    let near = produce::<u8>().map_gen(move |sel| {
-        let base = edges[usize::from(sel / 2) % edges.len()].min(max);
-        if sel & 1 == 0 {
-            base.saturating_sub(1)
-        } else {
+// Biased offset strategy in 0..=max: hits exact edges, edge ± 1, and interior offsets.
+fn boundary_offset(max: usize, edges: &'static [usize]) -> impl Strategy<Value = usize> {
+    let exact = prop::sample::select(edges).prop_map(move |e| e.min(max));
+    let near = (prop::sample::select(edges), any::<bool>()).prop_map(move |(e, up)| {
+        let base = e.min(max);
+        if up {
             base.saturating_add(1).min(max)
+        } else {
+            base.saturating_sub(1)
         }
     });
-    let interior = positions().map_gen(move |pos| index(pos, max + 1));
-    one_of((exact, near, interior))
+    prop_oneof![exact, near, 0..=max]
 }
 
 // Keep the generated input small enough to shrink and print even for large bodies.
@@ -90,34 +93,25 @@ fn payload(seed: u64, len: usize) -> Vec<u8> {
     body
 }
 
-// Choose compact schedules together so an early stream cannot consume
-// the bytes needed by the others. Each preset takes one byte per stream.
-fn schedules<const N: usize>() -> impl ValueGenerator<Output = [Vec<usize>; N]> {
-    let short = std::array::from_fn(|_| {
-        one_value_of([
-            vec![0, 307],
-            vec![1, 4096],
-            vec![16, 0, 17],
-            vec![4096],
-            vec![0, 0, 1, 257],
-            vec![4096, 0, 1],
-        ])
-    });
-    one_of((short, std::array::from_fn(|_| schedule())))
+fn schedules<const N: usize>() -> impl Strategy<Value = [Vec<usize>; N]> {
+    let presets: &'static [&'static [usize]] = &[
+        &[0, 307],
+        &[1, 4096],
+        &[16, 0, 17],
+        &[4096],
+        &[0, 0, 1, 257],
+        &[4096, 0, 1],
+    ];
+    let short = std::array::from_fn(|_| prop::sample::select(presets).prop_map(<[usize]>::to_vec));
+    prop_oneof![short, std::array::from_fn(|_| schedule())]
 }
 
 // Zero means Interrupted. Each cycle must allow at least one transfer.
-fn schedule() -> impl ValueGenerator<Output = Vec<usize>> {
-    let steps = produce_with::<Vec<(u8, u16)>>()
-        .len(1..=8)
-        .values((0u8..4, 1u16..=4096));
-    (steps, 1u16..=4096).map_gen(|(raw, transfer)| {
-        let mut steps: Vec<usize> = raw
-            .into_iter()
-            .map(|(tag, n)| if tag == 0 { 0 } else { usize::from(n) })
-            .collect();
+fn schedule() -> impl Strategy<Value = Vec<usize>> {
+    let step = prop_oneof![1 => Just(0usize), 3 => 1usize..=4096];
+    (prop::collection::vec(step, 1..=8), 1usize..=4096).prop_map(|(mut steps, transfer)| {
         if steps.iter().all(|&n| n == 0) {
-            steps[0] = usize::from(transfer);
+            steps[0] = transfer;
         }
         steps
     })
@@ -432,18 +426,6 @@ macro_rules! property {
     };
 }
 
-// Properties that run hedged SLH-DSA-SHAKE-256s signing on every iteration use
-// fewer default `cargo test` cases; `BOLERO_RANDOM_ITERATIONS` overrides this
-// and weekly libFuzzer runs ignore `.with_iterations(...)`.
-macro_rules! signing_property {
-    ($inputs:expr) => {
-        bolero::check!()
-            .with_iterations(16)
-            .with_generator($inputs)
-            .cloned()
-    };
-}
-
 #[path = "properties/index_io.rs"]
 mod index_io;
 #[path = "properties/key_text.rs"]
@@ -457,45 +439,39 @@ mod ranges;
 #[path = "properties/signatures.rs"]
 mod signatures;
 
-fn public_key_inputs() -> impl ValueGenerator<Output = (usize, u8, u8, [u8; 96])> {
-    // Select edit position, replacement byte, and key mode before the 96-byte seed.
-    (positions(), produce::<u8>(), 0u8..8, produce::<[u8; 96]>())
-}
-
-#[test]
-fn short_inputs_cover_public_key_encoding() {
-    let cases = short_cases::<6, _>((positions(), produce::<u8>(), 0u8..8));
-    assert!(cases.iter().any(|&(_, _, mode)| mode == 0));
-    assert!(cases.iter().any(|&(_, _, mode)| mode > 0));
-    assert!(
-        cases
-            .iter()
-            .any(|&(pos, ..)| index(pos, PublicKeySet::MIN_ENCODED_LEN) > 1000)
-    );
-    assert!(cases.iter().any(|&(_, rep, _)| rep != 0));
+fn public_key_inputs() -> impl Strategy<Value = (usize, u8, u8, [u8; 96])> {
+    (
+        any::<usize>(),
+        any::<u8>(),
+        0u8..8,
+        prop::collection::vec(any::<u8>(), 96).prop_map(|v| v.try_into().unwrap()),
+    )
 }
 
 #[test]
 fn public_key_encoding_is_canonical() {
-    property!(public_key_inputs()).for_each(|(position, replacement, mode, seed)| {
-        let key = if mode == 0 {
-            SecretKey::from_slh_seed(&seed).public_key_set().unwrap()
-        } else {
-            pub_set(usize::from(mode)).clone()
-        };
-        let mut encoded = key.encode().into_bytes();
-        assert!(PublicKeySet::decode(&encoded).unwrap() == key);
-        let i = index(position, encoded.len());
-        encoded[i] = replacement;
-        if let Ok(decoded) = PublicKeySet::decode(&encoded) {
-            assert!(decoded.encode().as_bytes() == encoded);
+    proptest!(
+        proptest_config(64, file!()),
+        |((position, replacement, mode, seed) in public_key_inputs())| {
+            let key = if mode == 0 {
+                SecretKey::from_slh_seed(&seed).public_key_set().unwrap()
+            } else {
+                pub_set(usize::from(mode)).clone()
+            };
+            let mut encoded = key.encode().into_bytes();
+            assert!(PublicKeySet::decode(&encoded).unwrap() == key);
+            let i = position % encoded.len();
+            encoded[i] = replacement;
+            if let Ok(decoded) = PublicKeySet::decode(&encoded) {
+                assert!(decoded.encode().as_bytes() == encoded);
+            }
+            encoded[i] = b'=';
+            assert!(matches!(
+                PublicKeySet::decode(&encoded),
+                Err(Error::InvalidKey)
+            ));
         }
-        encoded[i] = b'=';
-        assert!(matches!(
-            PublicKeySet::decode(&encoded),
-            Err(Error::InvalidKey)
-        ));
-    });
+    );
 }
 
 #[test]
@@ -503,42 +479,41 @@ fn first_acceptable_signer() {
     let ring = key_ring();
     let flat_sig = ring.secret[0].sign(io::empty()).unwrap();
     let idx_sig = indexed(&ring.secret[0], b"abc");
-    let inputs = (
-        positions(),
-        positions(),
-        produce::<bool>(),
-        produce_with::<Vec<u8>>().len(1..=6).values(1u8..=4),
-    );
-    property!(inputs).for_each(|(first, second, use_indexed, others)| {
-        let (file, sig): (&[u8], &[u8]) = if use_indexed {
-            (b"abc", &idx_sig)
-        } else {
-            (b"", flat_sig.as_slice())
-        };
-        let mut signers: Vec<_> = others
-            .into_iter()
-            .map(|id| ring.identities[usize::from(id)])
-            .collect();
-        assert!(matches!(
-            verify::<Identity>(&[], file, sig),
-            Err(Error::InvalidKey)
-        ));
-        assert!(matches!(
-            verify(&signers, file, sig),
-            Err(Error::InvalidSignature)
-        ));
-
-        let i = index(first, signers.len() + 1);
-        signers.insert(i, ring.identities[0]);
-        let j = index(second, signers.len() + 1);
-        signers.insert(j, ring.identities[0]);
-        let matched = verify(&signers, file, sig).unwrap();
-        assert!(std::ptr::eq(matched, &signers[i.min(j)]));
-        let mut out = Vec::new();
-        let staged = verify_reader(&signers, file, sig, &mut out).unwrap();
-        assert!(std::ptr::eq(staged, &signers[i.min(j)]));
-        assert_eq!(out, file);
+    let inputs = prop::collection::vec(1u8..=4, 1..=6).prop_flat_map(|others| {
+        let len = others.len();
+        (0..=len, 0..=len + 1, any::<bool>(), Just(others))
     });
+    proptest!(
+        proptest_config(64, file!()),
+        |((i, j, use_indexed, others) in inputs)| {
+            let (file, sig): (&[u8], &[u8]) = if use_indexed {
+                (b"abc", &idx_sig)
+            } else {
+                (b"", flat_sig.as_slice())
+            };
+            let mut signers: Vec<_> = others
+                .into_iter()
+                .map(|id| ring.identities[usize::from(id)])
+                .collect();
+            assert!(matches!(
+                verify::<Identity>(&[], file, sig),
+                Err(Error::InvalidKey)
+            ));
+            assert!(matches!(
+                verify(&signers, file, sig),
+                Err(Error::InvalidSignature)
+            ));
+
+            signers.insert(i, ring.identities[0]);
+            signers.insert(j, ring.identities[0]);
+            let matched = verify(&signers, file, sig).unwrap();
+            assert!(std::ptr::eq(matched, &signers[i.min(j)]));
+            let mut out = Vec::new();
+            let staged = verify_reader(&signers, file, sig, &mut out).unwrap();
+            assert!(std::ptr::eq(staged, &signers[i.min(j)]));
+            assert_eq!(out, file);
+        }
+    );
 }
 
 const SIGNED_FIXTURE_LENGTHS: [usize; 12] = [
@@ -583,61 +558,71 @@ fn signed_fixtures() -> &'static SignedFixtures {
 fn rejects_changed_signatures_and_files() {
     let (_, senders, _) = keys();
     let fixtures = signed_fixtures();
-    let inputs = (
-        1u8..SIGNED_FIXTURE_LENGTHS.len() as u8,
-        0u8..8,
-        positions(),
-        produce::<bool>(),
-        produce_with::<Vec<u8>>().len(1..=16),
-    );
-    property!(inputs).for_each(|(case, bit, position, use_indexed, suffix)| {
-        let case = usize::from(case);
-        let len = SIGNED_FIXTURE_LENGTHS[case];
-        let mut body = fixtures.bytes[..len].to_vec();
-        let mut sig = if use_indexed {
-            fixtures.indexed[case].clone()
-        } else {
-            fixtures.flat[case].clone()
-        };
-        let rejected = |file: &[u8], signature: &[u8]| {
-            matches!(
-                verify(senders, file, signature),
-                Err(Error::InvalidSignature)
+    let inputs = (1..SIGNED_FIXTURE_LENGTHS.len(), any::<bool>()).prop_flat_map(
+        move |(case, use_indexed)| {
+            let body_len = SIGNED_FIXTURE_LENGTHS[case];
+            let sig_len = if use_indexed {
+                fixtures.indexed[case].len()
+            } else {
+                fixtures.flat[case].len()
+            };
+            (
+                Just(case),
+                Just(use_indexed),
+                0u8..8,
+                0..sig_len,
+                0..body_len,
+                prop::collection::vec(any::<u8>(), 1..=16),
             )
-        };
+        },
+    );
+    proptest!(
+        proptest_config(64, file!()),
+        |((case, use_indexed, bit, sig_i, body_i, suffix) in inputs)| {
+            let len = SIGNED_FIXTURE_LENGTHS[case];
+            let mut body = fixtures.bytes[..len].to_vec();
+            let mut sig = if use_indexed {
+                fixtures.indexed[case].clone()
+            } else {
+                fixtures.flat[case].clone()
+            };
+            let rejected = |file: &[u8], signature: &[u8]| {
+                matches!(
+                    verify(senders, file, signature),
+                    Err(Error::InvalidSignature)
+                )
+            };
 
-        let i = index(position, sig.len());
-        sig[i] ^= 1 << bit;
-        assert!(rejected(&body, &sig));
-        sig[i] ^= 1 << bit;
-        // Truncating an indexed signature at FLAT leaves leading tag 1, so every prefix rejects.
-        assert!(rejected(&body, &sig[..i]));
-        assert!(rejected(&body, &sig[..FLAT - 1]));
-        let extended = [sig.as_slice(), &suffix].concat();
-        assert!(rejected(&body, &extended[..sig.len() + 1]));
-        assert!(rejected(&body, &extended));
+            sig[sig_i] ^= 1 << bit;
+            assert!(rejected(&body, &sig));
+            sig[sig_i] ^= 1 << bit;
+            // Truncating an indexed signature at FLAT leaves leading tag 1, so every prefix rejects.
+            assert!(rejected(&body, &sig[..sig_i]));
+            assert!(rejected(&body, &sig[..FLAT - 1]));
+            let extended = [sig.as_slice(), &suffix].concat();
+            assert!(rejected(&body, &extended[..sig.len() + 1]));
+            assert!(rejected(&body, &extended));
 
-        let i = index(position, body.len());
-        body[i] ^= 1 << bit;
-        assert!(rejected(&body, &sig));
-        body[i] ^= 1 << bit;
-        assert!(rejected(&body[..i], &sig));
-        body.extend_from_slice(&suffix);
-        assert!(rejected(&body, &sig));
-    });
+            body[body_i] ^= 1 << bit;
+            assert!(rejected(&body, &sig));
+            body[body_i] ^= 1 << bit;
+            assert!(rejected(&body[..body_i], &sig));
+            body.extend_from_slice(&suffix);
+            assert!(rejected(&body, &sig));
+        }
+    );
 }
 
 #[test]
 fn io_errors_never_sign_or_verify_a_prefix() {
     let (keys, senders, _) = keys();
     let fixtures = signed_fixtures();
-    let inputs = (0u8..SIGNED_FIXTURE_LENGTHS.len() as u8, positions());
-    property!(inputs).for_each(|(case, pos)| {
-        let case = usize::from(case);
+    let inputs = (0..SIGNED_FIXTURE_LENGTHS.len())
+        .prop_flat_map(|case| (Just(case), 0..=SIGNED_FIXTURE_LENGTHS[case]));
+    proptest!(proptest_config(64, file!()), |((case, mid) in inputs)| {
         let len = SIGNED_FIXTURE_LENGTHS[case];
         let prefix = &fixtures.bytes[..len];
         let sig = fixtures.flat[case].as_slice();
-        let mid = index(pos, len + 1);
         for at in [mid, len] {
             let input = || FailReadAfter::new(prefix, at);
             assert_io_error(keys[0].sign(input()));
@@ -670,101 +655,107 @@ fn signcryption_propagates_io_failures() {
             .collect()
     });
     let (keys, senders, recipients) = keys();
-    let inputs = (0u8..6, produce::<bool>(), positions(), positions());
-    signing_property!(inputs).for_each(|(case, parallel, body_pos, wire_pos)| {
-        let (body, msg) = &FIXTURES[usize::from(case)];
-        let offset = index(body_pos, body.len() + 1);
-        let cut = index(wire_pos, msg.len());
-        let pool = if parallel { &pools().1 } else { &pools().0 };
-
-        pool.install(|| {
-            // Test encrypt read & write I/O failures (keep encrypt failure checks fast on
-            // large bodies by exercising read failure up to `offset` and write failure at `cut`).
-            let input = FailReadAfter::new(body, offset);
-            assert_io_error(encrypt(
-                &keys[0],
-                recipients,
-                Padding::none(),
-                input,
-                io::sink(),
-            ));
-            assert_io_error(encrypt(
-                &keys[0],
-                recipients,
-                Padding::none(),
-                body.as_slice(),
-                Fail::new(Vec::new(), Fault::Write(cut)),
-            ));
-
-            if !body.is_empty() {
-                let write_at = offset.min(body.len() - 1);
-                let mut output = Fail::new(Vec::new(), Fault::Write(write_at));
-                assert_io_error(decrypt(keys, senders, msg.as_slice(), &mut output));
-                assert!(output.inner == body[..write_at]);
-            }
-
-            // The final EOF probe can fail after the last chunk was written.
-            for at in [cut, msg.len()] {
-                let mut out = Vec::new();
-                let input = FailReadAfter::new(msg, at);
-                assert_io_error(decrypt(keys, senders, input, &mut out));
-                assert!(
-                    out == verified_prefix(body, 1, at),
-                    "read failed at byte {at}"
-                );
-                let input = FailReadAfter::new(msg, at);
-                assert_io_error(authenticate(keys, senders, input));
-            }
-
-            // Exercise `Pipeline` `deferred_err` wire-order precedence on 3-chunk messages:
-            // corrupt chunk 1 and simultaneously fail the read inside chunk 2.
-            if body.len() > 2 * CHUNK {
-                let mut bad = msg.clone();
-                let chunk1_ct = header_len(1) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
-                let chunk2_start = chunk1_ct + CHUNK;
-                bad[chunk1_ct] ^= 1;
-                let mut out = Vec::new();
-                let res = decrypt(
-                    keys,
-                    senders,
-                    FailReadAfter::new(&bad, chunk2_start + 7),
-                    &mut out,
-                );
-                assert!(matches!(res, Err(Error::InvalidMessage)));
-                assert!(out == body[..CHUNK]);
-            }
-        });
+    let inputs = (0..FIXTURES.len()).prop_flat_map(|case| {
+        let (body, msg) = &FIXTURES[case];
+        (Just(case), any::<bool>(), 0..=body.len(), 0..msg.len())
     });
+    proptest!(
+        proptest_config(16, file!()),
+        |((case, parallel, offset, cut) in inputs)| {
+            let (body, msg) = &FIXTURES[case];
+            let pool = if parallel { &pools().1 } else { &pools().0 };
+
+            pool.install(|| {
+                // Test encrypt read & write I/O failures (keep encrypt failure checks fast on
+                // large bodies by exercising read failure up to `offset` and write failure at `cut`).
+                let input = FailReadAfter::new(body, offset);
+                assert_io_error(encrypt(
+                    &keys[0],
+                    recipients,
+                    Padding::none(),
+                    input,
+                    io::sink(),
+                ));
+                assert_io_error(encrypt(
+                    &keys[0],
+                    recipients,
+                    Padding::none(),
+                    body.as_slice(),
+                    Fail::new(Vec::new(), Fault::Write(cut)),
+                ));
+
+                if !body.is_empty() {
+                    let write_at = offset.min(body.len() - 1);
+                    let mut output = Fail::new(Vec::new(), Fault::Write(write_at));
+                    assert_io_error(decrypt(keys, senders, msg.as_slice(), &mut output));
+                    assert!(output.inner == body[..write_at]);
+                }
+
+                // The final EOF probe can fail after the last chunk was written.
+                for at in [cut, msg.len()] {
+                    let mut out = Vec::new();
+                    let input = FailReadAfter::new(msg, at);
+                    assert_io_error(decrypt(keys, senders, input, &mut out));
+                    assert!(
+                        out == verified_prefix(body, 1, at),
+                        "read failed at byte {at}"
+                    );
+                    let input = FailReadAfter::new(msg, at);
+                    assert_io_error(authenticate(keys, senders, input));
+                }
+
+                // Exercise `Pipeline` `deferred_err` wire-order precedence on 3-chunk messages:
+                // corrupt chunk 1 and simultaneously fail the read inside chunk 2.
+                if body.len() > 2 * CHUNK {
+                    let mut bad = msg.clone();
+                    let chunk1_ct = header_len(1) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
+                    let chunk2_start = chunk1_ct + CHUNK;
+                    bad[chunk1_ct] ^= 1;
+                    let mut out = Vec::new();
+                    let res = decrypt(
+                        keys,
+                        senders,
+                        FailReadAfter::new(&bad, chunk2_start + 7),
+                        &mut out,
+                    );
+                    assert!(matches!(res, Err(Error::InvalidMessage)));
+                    assert!(out == body[..CHUNK]);
+                }
+            });
+        }
+    );
 }
 
-// The byte driver zero-fills exhausted inputs. Select the behavior before
-// spending eight bytes on a seed that only changes the payload contents.
 #[test]
 fn signatures_survive_short_and_interrupted_io() {
     let inputs = (
-        produce::<bool>(),
-        produce::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
         lengths(),
         schedules::<2>(),
-        produce::<u64>(),
+        any::<u64>(),
     );
-    signing_property!(inputs).for_each(|(indexed_mode, parallel, len, [sign, check], seed)| {
-        let pool = if parallel { &pools().1 } else { &pools().0 };
-        pool.install(|| check_signature(&payload(seed, len), &sign, &check, indexed_mode));
-    });
+    proptest!(
+        proptest_config(16, file!()),
+        |((indexed_mode, parallel, len, [sign, check], seed) in inputs)| {
+            let pool = if parallel { &pools().1 } else { &pools().0 };
+            pool.install(|| check_signature(&payload(seed, len), &sign, &check, indexed_mode));
+        }
+    );
 }
 
 #[test]
 fn encryption_survives_short_and_interrupted_io() {
     let inputs = (
-        produce::<bool>(),
-        produce::<u8>(),
+        any::<bool>(),
+        any::<u8>(),
         chunk_lengths(),
         schedules::<4>(),
-        produce::<u64>(),
+        any::<u64>(),
     );
-    signing_property!(inputs).for_each(
-        |(parallel, offset, len, [read, write, ciphertext_read, output], seed)| {
+    proptest!(
+        proptest_config(16, file!()),
+        |((parallel, offset, len, [read, write, ciphertext_read, output], seed) in inputs)| {
             let pool = if parallel { &pools().1 } else { &pools().0 };
             pool.install(|| {
                 check_encryption(
@@ -776,34 +767,33 @@ fn encryption_survives_short_and_interrupted_io() {
                     &output,
                 );
             });
-        },
+        }
     );
 }
 
 #[test]
 fn padded_multirecipient_frames_match_an_independent_layout() {
     let ring = key_ring();
-    let len = (0u8..8, produce::<u8>()).map_gen(|(case, raw)| match case {
-        0..=5 => usize::from(raw % 65),
-        6 => CHUNK - 1 + usize::from(raw % 3),
-        _ => 2 * CHUNK - 1 + usize::from(raw % 3),
-    });
-    let padding = (0u8..8, produce::<u8>()).map_gen(|(case, raw)| match case {
-        0..=6 => usize::from(raw % 129),
-        _ => CHUNK - 1 + usize::from(raw % 3),
-    });
+    let len = prop_oneof![
+        6 => 0usize..=64,
+        1 => (CHUNK - 1)..=(CHUNK + 1),
+        1 => (2 * CHUNK - 1)..=(2 * CHUNK + 1),
+    ];
+    let padding = prop_oneof![
+        7 => 0usize..=128,
+        1 => (CHUNK - 1)..=(CHUNK + 1),
+    ];
     let inputs = (
-        1u8..=3,
-        0u8..=3,
-        produce::<bool>(),
+        1usize..=3,
+        0usize..=3,
+        any::<bool>(),
         len,
         padding,
-        produce::<u64>(),
+        any::<u64>(),
     );
-    signing_property!(inputs).for_each(
-        |(recipients, dummy_recipients, parallel, len, padding, seed)| {
-            let recipients = usize::from(recipients);
-            let dummy_recipients = usize::from(dummy_recipients);
+    proptest!(
+        proptest_config(16, file!()),
+        |((recipients, dummy_recipients, parallel, len, padding, seed) in inputs)| {
             let sender = &ring.secret[0];
             let keys = &ring.secret[1..=recipients];
             let rec_targets = &ring.recipients[1..=recipients];
@@ -882,72 +872,6 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 ));
                 assert!(out == body);
             });
-        },
-    );
-}
-
-#[test]
-fn short_inputs_cover_top_level_properties() {
-    // first_acceptable_signer
-    let cases = short_cases::<9, _>((positions(), positions(), produce::<bool>()));
-    assert!(cases.iter().any(|&(_, _, idx)| !idx));
-    assert!(cases.iter().any(|&(_, _, idx)| idx));
-    assert!(cases.iter().any(|&(a, b, _)| index(a, 5) < index(b, 5)));
-    assert!(cases.iter().any(|&(a, b, _)| index(a, 5) > index(b, 5)));
-
-    // rejects_changed_signatures_and_files
-    let cases = short_cases::<9, _>((
-        1u8..SIGNED_FIXTURE_LENGTHS.len() as u8,
-        0u8..8,
-        positions(),
-        produce::<bool>(),
-    ));
-    assert!(
-        cases
-            .iter()
-            .any(|&(case, ..)| SIGNED_FIXTURE_LENGTHS[usize::from(case)] >= SEGMENT - 1)
-    );
-    assert!(cases.iter().any(|&(.., idx)| !idx));
-    assert!(cases.iter().any(|&(.., idx)| idx));
-
-    // signcryption_propagates_io_failures
-    let cases = short_cases::<4, _>((0u8..6, produce::<bool>()));
-    for c in 0u8..6 {
-        assert!(cases.iter().any(|&(case, _)| case == c));
-    }
-    assert!(cases.iter().any(|&(_, p)| !p));
-    assert!(cases.iter().any(|&(_, p)| p));
-
-    // signatures_survive_short_and_interrupted_io
-    let cases = short_cases::<5, _>((produce::<bool>(), produce::<bool>(), lengths()));
-    for idx in [false, true] {
-        for par in [false, true] {
-            assert!(cases.iter().any(|&(i, p, _)| i == idx && p == par));
         }
-    }
-    assert!(cases.iter().any(|&(.., len)| len >= SEGMENT - 1));
-
-    // encryption_survives_short_and_interrupted_io
-    let cases = short_cases::<5, _>((produce::<bool>(), produce::<u8>(), chunk_lengths()));
-    assert!(cases.iter().any(|&(p, ..)| !p));
-    assert!(cases.iter().any(|&(p, ..)| p));
-    assert!(cases.iter().any(|&(.., len)| len >= CHUNK - 1));
-
-    // padded_multirecipient_frames_match_an_independent_layout
-    let len = (0u8..8, produce::<u8>()).map_gen(|(case, raw)| match case {
-        0..=5 => usize::from(raw % 65),
-        6 => CHUNK - 1 + usize::from(raw % 3),
-        _ => 2 * CHUNK - 1 + usize::from(raw % 3),
-    });
-    let padding = (0u8..8, produce::<u8>()).map_gen(|(case, raw)| match case {
-        0..=6 => usize::from(raw % 129),
-        _ => CHUNK - 1 + usize::from(raw % 3),
-    });
-    let cases = short_cases::<7, _>((1u8..=3, 0u8..=3, produce::<bool>(), len, padding));
-    for r in 1u8..=3 {
-        assert!(cases.iter().any(|&(rec, ..)| rec == r));
-    }
-    assert!(cases.iter().any(|&(_, d, ..)| d > 0));
-    assert!(cases.iter().any(|&(_, _, _, l, _)| l >= CHUNK - 1));
-    assert!(cases.iter().any(|&(_, _, _, _, p)| p >= CHUNK - 1));
+    );
 }

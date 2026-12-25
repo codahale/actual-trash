@@ -13,6 +13,7 @@ publish = false
 bolero = "0.13"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
+proptest = { version = "1", default-features = false, features = ["std"] }
 subtle = "2"
 tempfile = "3"
 verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
@@ -36,6 +37,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 bolero.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 
 [[bench]]

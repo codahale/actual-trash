@@ -1,14 +1,18 @@
 use std::path::{Path, PathBuf};
 
 use actual_trash::{MAX_PASSPHRASE_LEN, Passphrase};
-use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
+use proptest::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::{args::DecryptArgs, io::check_stdin, keys::parse_passphrase_bytes};
 
-#[path = "../../tests/support/short_cases.rs"]
-mod short_cases;
-use short_cases::short_cases;
+fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
+    let mut config = proptest::test_runner::Config::with_source_file(source_file);
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = default_cases;
+    }
+    config
+}
 
 fn check_passphrase_model(raw: &[u8]) {
     let mut buf = Zeroizing::new(raw.to_vec());
@@ -42,37 +46,22 @@ fn check_passphrase_model(raw: &[u8]) {
     }
 }
 
-fn unit_inputs() -> impl ValueGenerator<Output = (u8, u8, u8, u64, u64, Option<u64>, Vec<u8>)> {
+fn unit_inputs() -> impl Strategy<Value = (u8, u8, u8, u64, u64, Option<u64>, Vec<u8>)> {
     let bound = || {
-        one_of((
-            one_value_of([0u64, 1, 9, 10, 11, u64::MAX - 1, u64::MAX]),
-            produce::<u64>(),
-        ))
+        prop_oneof![
+            prop::sample::select(&[0u64, 1, 9, 10, 11, u64::MAX - 1, u64::MAX][..]),
+            any::<u64>(),
+        ]
     };
     (
         0u8..6,
         0u8..6,
-        produce::<u8>(),
+        any::<u8>(),
         bound(),
         bound(),
-        one_of((one_value_of([None]), bound().map_gen(Some))),
-        produce_with::<Vec<u8>>().len(0..=32),
+        prop_oneof![Just(None), bound().prop_map(Some)],
+        prop::collection::vec(any::<u8>(), 0..=32),
     )
-}
-
-#[test]
-fn short_inputs_cover_cli_unit_rules() {
-    let cases = short_cases::<4, _>((0u8..6, 0u8..6, produce::<u8>()));
-    for mode in 0u8..6 {
-        assert!(
-            cases.iter().any(|&(m, ..)| m == mode),
-            "missing mode {mode}"
-        );
-        assert!(
-            cases.iter().any(|&(_, s, _)| s == mode),
-            "missing suffix {mode}"
-        );
-    }
 }
 
 #[test]
@@ -80,12 +69,9 @@ fn passphrase_stdin_and_range_rules() {
     const SUFFIXES: [&[u8]; 6] = [b"", b"\n", b"\r", b"\r\n", b"\r\r\n", b"\n\n"];
     const PATHS: [&str; 6] = ["-", "-/", "-/.", "file", "", "--"];
 
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(unit_inputs())
-        .cloned()
-        .for_each(
-            |(mode, suffix_i, path_mask, file_size, offset, length, raw)| {
+    proptest!(
+        proptest_config(64, file!()),
+        |((mode, suffix_i, path_mask, file_size, offset, length, raw) in unit_inputs())| {
                 let suffix = SUFFIXES[usize::from(suffix_i)];
                 let candidate: Vec<u8> = match mode {
                     0 => raw.clone(),
@@ -143,6 +129,6 @@ fn passphrase_stdin_and_range_rules() {
                     (Err(actual_trash::Error::InvalidLength), None) => {}
                     (got, want) => panic!("mismatch: got={got:?}, want={want:?}"),
                 }
-            },
-        );
+            }
+    );
 }

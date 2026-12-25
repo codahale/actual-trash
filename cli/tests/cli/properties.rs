@@ -1,9 +1,13 @@
 use super::{encrypt, fs, keypair_dir, run};
-use bolero::{ValueGenerator, one_value_of, produce};
+use proptest::prelude::*;
 
-#[path = "../../../tests/support/short_cases.rs"]
-mod short_cases;
-use short_cases::short_cases;
+fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
+    let mut config = proptest::test_runner::Config::with_source_file(source_file);
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = default_cases;
+    }
+    config
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Input {
@@ -13,7 +17,7 @@ enum Input {
 }
 use Input::*;
 
-#[derive(Clone, Copy, PartialEq, Debug, bolero::TypeGenerator)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Decrypt,
     DecryptCheck,
@@ -22,81 +26,36 @@ enum Action {
 
 type CliInput = (Action, Input, bool, bool, bool, Option<u64>, Option<u64>);
 
-fn cli_inputs() -> impl ValueGenerator<Output = CliInput> {
+fn cli_inputs() -> impl Strategy<Value = CliInput> {
+    let action = prop_oneof![
+        Just(Action::Decrypt),
+        Just(Action::DecryptCheck),
+        Just(Action::Verify),
+    ];
+    let input = prop_oneof![3 => Just(File), 1 => Just(Pipe), 1 => Just(Conflict)];
     let bound = || {
-        one_value_of([
-            None,
-            None,
-            Some(0),
-            Some(2),
-            Some(9),
-            Some(10),
-            Some(11),
-            Some(u64::MAX),
-        ])
+        prop::sample::select(
+            &[
+                None,
+                None,
+                Some(0),
+                Some(2),
+                Some(9),
+                Some(10),
+                Some(11),
+                Some(u64::MAX),
+            ][..],
+        )
     };
     (
-        produce::<Action>(),
-        one_value_of([File, File, File, Pipe, Conflict]),
-        produce::<u8>(),
+        action,
+        input,
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
         bound(),
         bound(),
     )
-        .map_gen(|(action, input, flags, offset, length)| {
-            (
-                action,
-                input,
-                flags & 1 != 0,
-                flags & 2 != 0,
-                flags & 4 != 0,
-                offset,
-                length,
-            )
-        })
-}
-
-#[test]
-fn short_inputs_cover_commands_and_ranges() {
-    let cases = short_cases::<5, _>(cli_inputs());
-    for action in [Action::Decrypt, Action::DecryptCheck, Action::Verify] {
-        for input in [File, Pipe, Conflict] {
-            assert!(
-                cases.iter().any(|&(a, i, ..)| a == action && i == input),
-                "missing action={action:?}, input={input:?}"
-            );
-        }
-    }
-    for quiet in [false, true] {
-        assert!(
-            cases.iter().any(|&(_, _, _, _, q, ..)| q == quiet),
-            "missing quiet={quiet}"
-        );
-    }
-    for indexed in [false, true] {
-        assert!(
-            cases.iter().any(
-                |&(action, input, _, idx, _, offset, _)| action == Action::Verify
-                    && input == File
-                    && idx == indexed
-                    && offset.is_some()
-            ),
-            "missing range verification with indexed={indexed}"
-        );
-    }
-    for bound in [Some(0), Some(10), Some(11), Some(u64::MAX)] {
-        assert!(
-            cases
-                .iter()
-                .any(|&(_, input, _, _, _, offset, _)| input == File && offset == bound),
-            "missing offset {bound:?}"
-        );
-        assert!(
-            cases
-                .iter()
-                .any(|&(_, input, _, _, _, _, len)| input == File && len == bound),
-            "missing length {bound:?}"
-        );
-    }
 }
 
 struct CliFixture {
@@ -293,11 +252,7 @@ fn range_options_and_publication_boundaries() {
 #[test]
 fn range_options_and_publication() {
     let fixture = cli_fixture();
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(cli_inputs())
-        .cloned()
-        .for_each(|case| {
-            check_cli(&fixture, case);
-        });
+    proptest!(proptest_config(64, file!()), |(case in cli_inputs())| {
+        check_cli(&fixture, case);
+    });
 }

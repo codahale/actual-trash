@@ -2,9 +2,7 @@ use std::io::{self, Read};
 
 use super::batch;
 use crate::{Error, LEAF_SIZE};
-use bolero::{ValueGenerator, one_value_of};
-
-use crate::short_cases::short_cases;
+use proptest::prelude::*;
 
 struct FaultyScheduled {
     len: usize,
@@ -125,13 +123,18 @@ const LENGTHS: [usize; 12] = [
     4 * LEAF_SIZE + 1,
 ];
 
-fn batch_inputs() -> impl ValueGenerator<Output = (usize, usize, usize, usize, Option<usize>)> {
-    let workers = one_value_of([1u8, 2, 4, 8]);
-    let step = one_value_of([7001usize, 65536, LEAF_SIZE / 2, LEAF_SIZE + 17]);
-    let interrupt = one_value_of([0u8, 3, 7]);
-    (0u8..LENGTHS.len() as u8, workers, 0u8..6, interrupt, step).map_gen(
-        |(len_i, w, fault_mode, interrupt, step)| {
-            let len = LENGTHS[usize::from(len_i)];
+fn batch_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, Option<usize>)> {
+    let workers = prop::sample::select(&[1usize, 2, 4, 8][..]);
+    let step = prop::sample::select(&[7001usize, 65536, LEAF_SIZE / 2, LEAF_SIZE + 17][..]);
+    let interrupt = prop::sample::select(&[0usize, 3, 7][..]);
+    (
+        prop::sample::select(&LENGTHS[..]),
+        workers,
+        0u8..6,
+        interrupt,
+        step,
+    )
+        .prop_map(|(len, w, fault_mode, interrupt, step)| {
             let fail_at = match fault_mode {
                 0 | 1 => None,
                 2 => Some(0),
@@ -139,21 +142,8 @@ fn batch_inputs() -> impl ValueGenerator<Output = (usize, usize, usize, usize, O
                 4 => Some((2 * LEAF_SIZE).min(len)),
                 _ => Some(len),
             };
-            (len, usize::from(w), step, usize::from(interrupt), fail_at)
-        },
-    )
-}
-
-#[test]
-fn short_inputs_cover_digest_batches() {
-    let cases = short_cases::<4, _>(batch_inputs());
-    assert!(cases.iter().any(|&(len, ..)| len == 0));
-    assert!(cases.iter().any(|&(len, ..)| len == LEAF_SIZE));
-    assert!(cases.iter().any(|&(len, ..)| len > 2 * LEAF_SIZE));
-    assert!(cases.iter().any(|&(_, w, ..)| w == 1));
-    assert!(cases.iter().any(|&(_, w, ..)| w > 1));
-    assert!(cases.iter().any(|&(.., f)| f.is_none()));
-    assert!(cases.iter().any(|&(.., f)| f.is_some()));
+            (len, w, step, interrupt, fail_at)
+        })
 }
 
 #[test]
@@ -170,11 +160,7 @@ fn digest_batch_boundaries() {
 
 #[test]
 fn batches_preserve_bytes_and_error_boundaries() {
-    bolero::check!()
-        .with_iterations(64)
-        .with_generator(batch_inputs())
-        .cloned()
-        .for_each(|(len, workers, step, interrupt, fail_at)| {
-            check_batches(len, workers, step, interrupt, fail_at);
-        });
+    proptest!(crate::proptest_config(64, file!()), |((len, workers, step, interrupt, fail_at) in batch_inputs())| {
+        check_batches(len, workers, step, interrupt, fail_at);
+    });
 }
