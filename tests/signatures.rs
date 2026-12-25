@@ -4,23 +4,26 @@ use actual_trash::{
     Error, SecretKey, strip_index, verify, verify_range, verify_reader, verify_stream,
 };
 
-#[path = "support/scheduled.rs"]
-mod scheduled;
-use scheduled::Scheduled;
 #[path = "support/fail_read_after.rs"]
 mod fail_read_after;
 use fail_read_after::FailReadAfter;
-
+#[path = "support/fault.rs"]
+mod fault;
+use fault::{Fail, Fault};
+#[path = "support/fixtures.rs"]
+mod fixtures;
+use fixtures::{indexed, keys};
+#[path = "support/keys.rs"]
+mod keys;
 #[path = "support/layout.rs"]
 pub mod layout;
-use layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S, TAG, VK};
-
-fn indexed(key: &SecretKey, file: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    key.sign_indexed(file, Cursor::new(Vec::new()), &mut out)
-        .unwrap();
-    out
-}
+use layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S, TAG, VK, indexed_len};
+#[path = "support/scheduled.rs"]
+mod scheduled;
+use scheduled::Scheduled;
+#[path = "support/signatures.rs"]
+mod signatures_support;
+use signatures_support::{SIG_LENGTHS, SigMutation, check_sig_mutation};
 
 #[test]
 fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
@@ -318,4 +321,52 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
         Err(Error::InvalidSignature)
     ));
     assert_eq!(out, [17]);
+}
+
+#[test]
+fn verification_propagates_staging_failures() {
+    let (keys, senders, _) = keys();
+    let body = b"payload".as_slice();
+    let signature = keys[0].sign(body).unwrap();
+    let result = verify_reader(
+        senders,
+        body,
+        signature.as_slice(),
+        Fail::new(Cursor::new(Vec::new()), Fault::Write(3)),
+    );
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+}
+
+#[test]
+fn damaged_signatures_boundaries() {
+    for case in 0..SIG_LENGTHS.len() {
+        check_sig_mutation(case, SigMutation::Intact, 0);
+    }
+    let case = 15; // 8 * SEGMENT + 1
+    let len = SIG_LENGTHS[case];
+    let size = indexed_len(len);
+    for at in [
+        0,
+        TAG,
+        TAG + VK,
+        TAG + VK + SALT,
+        FLAT - 1,
+        FLAT,
+        INDEX_ROOT,
+        OUTBOARD - 1,
+        OUTBOARD,
+        size - 1,
+        size,
+    ] {
+        check_sig_mutation(case, SigMutation::SigTruncate, at);
+        check_sig_mutation(case, SigMutation::SigFlip, at);
+    }
+    for at in [0, S - 1, S, 4 * S, len - 1] {
+        check_sig_mutation(case, SigMutation::FileFlip, at);
+        check_sig_mutation(case, SigMutation::FileTruncate, at);
+    }
+    check_sig_mutation(case, SigMutation::FileAppend, 0);
+    check_sig_mutation(0, SigMutation::SigTruncate, FLAT);
+    check_sig_mutation(0, SigMutation::SigFlip, OUTBOARD);
+    check_sig_mutation(0, SigMutation::FileAppend, 0);
 }

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 // Model the wire format from DESIGN.md independently of the library.
 pub const CHUNK: usize = 1 << 24;
 pub const SEGMENT: usize = 1 << 20;

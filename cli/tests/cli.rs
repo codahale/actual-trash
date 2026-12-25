@@ -6,7 +6,6 @@ use std::{
     thread,
 };
 
-#[allow(dead_code)]
 #[path = "../../tests/support/layout.rs"]
 mod layout;
 #[path = "cli/properties.rs"]

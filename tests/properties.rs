@@ -28,13 +28,9 @@ use keys::seeded_key;
 #[path = "support/layout.rs"]
 mod layout;
 use layout::*;
-#[path = "support/messages.rs"]
-mod messages_support;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
-#[path = "support/signatures.rs"]
-mod signatures_support;
 
 fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
     let mut config = proptest::test_runner::Config::with_source_file(source_file);
@@ -192,168 +188,12 @@ fn check_encryption(
     assert!(matched.recipient == recipients[0]);
 }
 
-#[test]
-fn reader_recovers_after_a_partial_chunk_read() {
-    let (keys, senders, recipients) = keys();
-    let body = payload(42, CHUNK + 17);
-    let mut msg = Vec::new();
-    encrypt(&keys[0], recipients, Padding::none(), &body[..], &mut msg).unwrap();
-
-    for rewind in [false, true] {
-        let (input, arm) = FailReadAfter::controlled(&msg);
-        let input = Scheduled::new(input, &[0, 307, 4096]);
-        let (_, mut reader) = decrypt_reader(keys, senders, input).unwrap();
-        assert!(reader.fill_buf().unwrap() == &body[..CHUNK]);
-        reader.consume(CHUNK);
-        arm(3 * SUBTREE_CERT + CHUNK_HEADER + 7);
-        assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
-        assert_eq!(reader.stream_position().unwrap(), CHUNK as u64);
-
-        // Retry in place or revisit the chunk whose cache was partially overwritten.
-        if rewind {
-            reader.rewind().unwrap();
-        }
-        let mut out = Vec::new();
-        reader.read_to_end(&mut out).unwrap();
-        let start = if rewind { 0 } else { CHUNK };
-        assert!(out == body[start..]);
-        assert_eq!(reader.stream_position().unwrap(), body.len() as u64);
-    }
-}
-
-#[test]
-fn verification_propagates_staging_failures() {
-    let (keys, senders, _) = keys();
-    let body = b"payload".as_slice();
-    let signature = keys[0].sign(body).unwrap();
-    assert_io_error(verify_reader(
-        senders,
-        body,
-        signature.as_slice(),
-        Fail::new(Cursor::new(Vec::new()), Fault::Write(3)),
-    ));
-}
-
-#[test]
-fn output_operations_propagate_flush_failures() {
-    let (keys, senders, recipients) = keys();
-    let body = b"payload".as_slice();
-    let signature = keys[0].sign(body).unwrap();
-    let fail = || Fail::new(Vec::new(), Fault::Flush);
-    assert_io_error(verify_reader(senders, body, signature.as_slice(), fail()));
-    assert_io_error(encrypt(&keys[0], recipients, Padding::none(), body, fail()));
-    let mut msg = Vec::new();
-    encrypt(&keys[0], recipients, Padding::none(), body, &mut msg).unwrap();
-    assert_io_error(decrypt(keys, senders, msg.as_slice(), fail()));
-}
-
-#[test]
-fn multichunk_messages_and_signatures_work_across_worker_counts() {
-    let (one, four) = pools();
-    let (keys, senders, recipients) = keys();
-    let enc_body = payload(42, 2 * CHUNK + 17);
-    let sig_body = &enc_body[..9 * SEGMENT + 17];
-    for (writer, reader) in [(one, four), (four, one)] {
-        let mut msg = Vec::new();
-        let sig = writer.install(|| {
-            encrypt(
-                &keys[0],
-                recipients,
-                Padding::none(),
-                &enc_body[..],
-                &mut msg,
-            )
-            .unwrap();
-            keys[0].sign(sig_body).unwrap()
-        });
-        reader.install(|| {
-            verify(senders, sig_body, sig.as_slice()).unwrap();
-            let mut out = Vec::new();
-            decrypt(keys, senders, msg.as_slice(), &mut out).unwrap();
-            assert!(out == enc_body);
-        });
-    }
-}
-
-#[test]
-fn streaming_round_trips_survive_different_chunk_and_io_boundaries() {
-    let body = payload(17, 2 * CHUNK + 1);
-    let small = &[0, 307, 17];
-    let large = &[CHUNK - 1, 0, CHUNK + 1];
-    for workers in [1, 3, 4] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .unwrap();
-        pool.install(|| {
-            check_encryption(&body, 0, small, large, large, small);
-            check_encryption(&body, 0, large, small, small, large);
-        });
-    }
-}
-
-#[test]
-fn encryption_preserves_lookahead_bytes_and_read_errors() {
-    let (keys, senders, recipients) = keys();
-    let body = payload(42, 2 * CHUNK + 1);
-    pools().1.install(|| {
-        for boundary in [CHUNK, 2 * CHUNK] {
-            for n in [boundary, boundary + 1] {
-                let bytes = &body[..n];
-                let input = FailReadAfter::new(bytes, n);
-                assert_io_error(encrypt(
-                    &keys[0],
-                    recipients,
-                    Padding::none(),
-                    input,
-                    io::sink(),
-                ));
-
-                // Interrupt the lookahead byte or the following read, then resume.
-                let steps = [CHUNK, 0, 1, 0, CHUNK - 1];
-                let mut frame = Vec::new();
-                encrypt(
-                    &keys[0],
-                    recipients,
-                    Padding::none(),
-                    Scheduled::new(bytes, &steps),
-                    &mut frame,
-                )
-                .unwrap();
-                let mut out = Vec::new();
-                decrypt(keys, senders, frame.as_slice(), &mut out).unwrap();
-                assert!(out == bytes);
-            }
-        }
-    });
-}
-
-#[test]
-fn block_and_chunk_boundaries() {
-    let steps = &[0, 307];
-    for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
-        let body = payload(2, len);
-        check_signature(&body, steps, steps, false);
-        check_signature(&body, steps, steps, true);
-    }
-    for len in [0, 1, 15, 16, 17, CHUNK - 1, CHUNK, CHUNK + 1] {
-        let body = payload(2, len);
-        for offset in [0, 17] {
-            check_encryption(&body, offset, steps, steps, steps, steps);
-        }
-    }
-}
-
 #[path = "properties/index_io.rs"]
 mod index_io;
 #[path = "properties/key_text.rs"]
 mod key_text;
-#[path = "properties/messages.rs"]
-mod messages;
 #[path = "properties/ranges.rs"]
 mod ranges;
-#[path = "properties/signatures.rs"]
-mod signatures;
 
 fn public_key_inputs() -> impl Strategy<Value = (usize, u8, u8, [u8; 96])> {
     (

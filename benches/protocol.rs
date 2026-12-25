@@ -24,7 +24,6 @@ use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
 mod kemeleon;
 #[path = "../tests/support/keys.rs"]
 mod keys;
-#[allow(dead_code)]
 #[path = "../tests/support/layout.rs"]
 mod layout;
 

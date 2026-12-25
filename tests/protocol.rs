@@ -2,18 +2,31 @@ use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
     Error, Identity, Padding, PaddingPolicy, Passphrase, PublicKeySet, SecretKey, authenticate,
-    decrypt, decrypt_reader, encrypt, verify,
+    decrypt, decrypt_reader, encrypt, index_signature, strip_index, verify, verify_reader,
+    verify_stream,
 };
 
+#[path = "support/fail_read_after.rs"]
+mod fail_read_after;
+use fail_read_after::FailReadAfter;
+#[path = "support/fault.rs"]
+mod fault;
+use fault::{Fail, Fault};
+#[path = "support/fixtures.rs"]
+mod fixtures;
+use fixtures::{keys, payload, pools};
 #[path = "support/keys.rs"]
 mod keys;
 use keys::{EXP, NOW, first_recipient, seeded_key};
 #[path = "support/layout.rs"]
 pub mod layout;
 use layout::{
-    CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, PREFIX, SUBTREE_CERT, TRAILER, header_len,
-    message_len,
+    CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, PREFIX, SEGMENT, SUBTREE_CERT, TRAILER, body_end,
+    header_len, message_len,
 };
+#[path = "support/messages.rs"]
+mod messages_support;
+use messages_support::{check_damaged_message, message_fixtures};
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
@@ -782,4 +795,260 @@ fn nested_rayon_calls_do_not_deadlock() {
             assert_eq!(out, body);
         });
     });
+}
+
+#[track_caller]
+fn assert_io_error<T>(result: Result<T, Error>) {
+    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+}
+
+fn check_encryption_scheduled(
+    body: &[u8],
+    offset: usize,
+    read: &[usize],
+    write: &[usize],
+    ciphertext_read: &[usize],
+    output: &[usize],
+) {
+    let (keys, senders, recipients) = keys();
+    let mut msg = vec![0; offset];
+    encrypt(
+        &keys[0],
+        recipients,
+        Padding::none(),
+        Scheduled::new(body, read),
+        Scheduled::new(&mut msg, write),
+    )
+    .unwrap();
+    let mut input = Cursor::new(msg);
+    input.set_position(offset as u64);
+    let mut out = Vec::new();
+    let matched = decrypt(
+        keys,
+        senders,
+        Scheduled::new(&mut input, ciphertext_read),
+        Scheduled::new(&mut out, output),
+    )
+    .unwrap();
+    assert_eq!(input.position(), input.get_ref().len() as u64);
+    assert!(out == body);
+    assert!(matched.sender == senders[0]);
+    assert!(matched.recipient == recipients[0]);
+}
+
+#[test]
+fn reader_recovers_after_a_partial_chunk_read() {
+    let (keys, senders, recipients) = keys();
+    let body = payload(42, CHUNK + 17);
+    let mut msg = Vec::new();
+    encrypt(&keys[0], recipients, Padding::none(), &body[..], &mut msg).unwrap();
+
+    for rewind in [false, true] {
+        let (input, arm) = FailReadAfter::controlled(&msg);
+        let input = Scheduled::new(input, &[0, 307, 4096]);
+        let (_, mut reader) = decrypt_reader(keys, senders, input).unwrap();
+        assert!(reader.fill_buf().unwrap() == &body[..CHUNK]);
+        reader.consume(CHUNK);
+        arm(3 * SUBTREE_CERT + CHUNK_HEADER + 7);
+        assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(reader.stream_position().unwrap(), CHUNK as u64);
+
+        // Retry in place or revisit the chunk whose cache was partially overwritten.
+        if rewind {
+            reader.rewind().unwrap();
+        }
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let start = if rewind { 0 } else { CHUNK };
+        assert!(out == body[start..]);
+        assert_eq!(reader.stream_position().unwrap(), body.len() as u64);
+    }
+}
+
+#[test]
+fn output_operations_propagate_flush_failures() {
+    let (keys, senders, recipients) = keys();
+    let body = b"payload".as_slice();
+    let signature = keys[0].sign(body).unwrap();
+    let fail = || Fail::new(Vec::new(), Fault::Flush);
+    assert_io_error(verify_reader(senders, body, signature.as_slice(), fail()));
+    assert_io_error(encrypt(&keys[0], recipients, Padding::none(), body, fail()));
+    let mut msg = Vec::new();
+    encrypt(&keys[0], recipients, Padding::none(), body, &mut msg).unwrap();
+    assert_io_error(decrypt(keys, senders, msg.as_slice(), fail()));
+}
+
+#[test]
+fn multichunk_messages_and_signatures_work_across_worker_counts() {
+    let (one, four) = pools();
+    let (keys, senders, recipients) = keys();
+    let enc_body = payload(42, 2 * CHUNK + 17);
+    let sig_body = &enc_body[..9 * SEGMENT + 17];
+    for (writer, reader) in [(one, four), (four, one)] {
+        let mut msg = Vec::new();
+        let sig = writer.install(|| {
+            encrypt(
+                &keys[0],
+                recipients,
+                Padding::none(),
+                &enc_body[..],
+                &mut msg,
+            )
+            .unwrap();
+            keys[0].sign(sig_body).unwrap()
+        });
+        reader.install(|| {
+            verify(senders, sig_body, sig.as_slice()).unwrap();
+            let mut out = Vec::new();
+            decrypt(keys, senders, msg.as_slice(), &mut out).unwrap();
+            assert!(out == enc_body);
+        });
+    }
+}
+
+#[test]
+fn streaming_round_trips_survive_different_chunk_and_io_boundaries() {
+    let body = payload(17, 2 * CHUNK + 1);
+    let small = &[0, 307, 17];
+    let large = &[CHUNK - 1, 0, CHUNK + 1];
+    for workers in [1, 3, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            check_encryption_scheduled(&body, 0, small, large, large, small);
+            check_encryption_scheduled(&body, 0, large, small, small, large);
+        });
+    }
+}
+
+#[test]
+fn encryption_preserves_lookahead_bytes_and_read_errors() {
+    let (keys, senders, recipients) = keys();
+    let body = payload(42, 2 * CHUNK + 1);
+    pools().1.install(|| {
+        for boundary in [CHUNK, 2 * CHUNK] {
+            for n in [boundary, boundary + 1] {
+                let bytes = &body[..n];
+                let input = FailReadAfter::new(bytes, n);
+                assert_io_error(encrypt(
+                    &keys[0],
+                    recipients,
+                    Padding::none(),
+                    input,
+                    io::sink(),
+                ));
+
+                // Interrupt the lookahead byte or the following read, then resume.
+                let steps = [CHUNK, 0, 1, 0, CHUNK - 1];
+                let mut frame = Vec::new();
+                encrypt(
+                    &keys[0],
+                    recipients,
+                    Padding::none(),
+                    Scheduled::new(bytes, &steps),
+                    &mut frame,
+                )
+                .unwrap();
+                let mut out = Vec::new();
+                decrypt(keys, senders, frame.as_slice(), &mut out).unwrap();
+                assert!(out == bytes);
+            }
+        }
+    });
+}
+
+#[test]
+fn block_and_chunk_boundaries() {
+    let (keys, senders, _) = keys();
+    let steps = &[0, 307];
+    for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
+        let body = payload(2, len);
+        let sig = keys[0].sign(Scheduled::new(&body[..], steps)).unwrap();
+        verify(senders, Scheduled::new(&body[..], steps), sig.as_slice()).unwrap();
+        verify(senders, &body[..], sig.as_slice()).unwrap();
+
+        let mut idx_sig = Vec::new();
+        keys[0]
+            .sign_indexed(
+                Scheduled::new(&body[..], steps),
+                Cursor::new(Vec::new()),
+                Scheduled::new(&mut idx_sig, steps),
+            )
+            .unwrap();
+        let flat = strip_index(Scheduled::new(idx_sig.as_slice(), steps)).unwrap();
+        let mut rebuilt = Vec::new();
+        index_signature(
+            &flat,
+            Scheduled::new(&body[..], steps),
+            Cursor::new(Vec::new()),
+            Scheduled::new(&mut rebuilt, steps),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, idx_sig);
+        let mut out = Vec::new();
+        verify_stream(
+            senders,
+            Scheduled::new(&body[..], steps),
+            Scheduled::new(idx_sig.as_slice(), steps),
+            Scheduled::new(&mut out, steps),
+        )
+        .unwrap();
+        assert!(out == body);
+        out.clear();
+        verify_reader(
+            senders,
+            Scheduled::new(&body[..], steps),
+            Scheduled::new(idx_sig.as_slice(), steps),
+            Scheduled::new(&mut out, steps),
+        )
+        .unwrap();
+        assert!(out == body);
+    }
+    for len in [0, 1, 15, 16, 17, CHUNK - 1, CHUNK, CHUNK + 1] {
+        let body = payload(2, len);
+        for offset in [0, 17] {
+            check_encryption_scheduled(&body, offset, steps, steps, steps, steps);
+        }
+    }
+}
+
+#[test]
+fn damaged_messages_boundaries() {
+    for (case, fixture) in message_fixtures().iter().enumerate() {
+        let end = fixture.frame.len();
+        let small = fixture.body.len() < CHUNK;
+        for (idx, region) in fixture.boundaries.windows(2).enumerate() {
+            let check_reader = small || idx == 0 || region[1] == end;
+            let boundary = |at| {
+                check_damaged_message(case, &[], 1, at, false, check_reader);
+                check_damaged_message(case, &[at], 1, end, false, check_reader);
+            };
+            boundary(region[0]);
+            // On smaller fixtures (< 1 chunk), also test the last byte of every region;
+            // on 16-32 MiB fixtures, test the final byte of the last region (trailer/EOF) here
+            // and let the cargo-fuzz target explore interior region offsets.
+            if region[1] - region[0] > 1 && (small || region[1] == end) {
+                boundary(region[1] - 1);
+            }
+        }
+        check_damaged_message(case, &[], 1, end + 1, false, true);
+    }
+    let case = 9; // Two full chunks, a partial chunk, padding, and trailer.
+    let end = message_fixtures()[case].frame.len();
+    for parallel in [false, true] {
+        check_damaged_message(case, &[], 1, end, parallel, true);
+        check_damaged_message(case, &[], 1, end + 17, parallel, true);
+        check_damaged_message(case, &[COMMITMENT, PREFIX], 1, end, parallel, true);
+        check_damaged_message(
+            case,
+            &[end - 1, header_len(2) + CHUNK],
+            1,
+            end,
+            parallel,
+            true,
+        );
+        check_damaged_message(case, &[body_end(2, 2 * CHUNK)], 1, end - 1, parallel, true);
+    }
 }

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub enum Fault {
