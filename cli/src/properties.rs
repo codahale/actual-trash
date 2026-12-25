@@ -8,7 +8,7 @@ use crate::{args::DecryptArgs, io::check_stdin, keys::parse_passphrase_bytes};
 
 #[path = "../../tests/support/proptest.rs"]
 mod proptest_support;
-use proptest_support::proptest_config;
+pub(crate) use proptest_support::proptest_config;
 
 fn check_passphrase_model(raw: &[u8]) {
     let mut buf = Zeroizing::new(raw.to_vec());

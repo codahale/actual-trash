@@ -651,6 +651,13 @@ fn encrypt_db_bytes(
     Ok(out)
 }
 
+fn deserialize_db(plain: &[u8], read_only: bool) -> Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    conn.deserialize_read_exact(MAIN_DB, plain, plain.len(), read_only)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(conn)
+}
+
 fn decrypt_to_memory(
     ciphertext: &[u8],
     passphrase: &Passphrase,
@@ -670,10 +677,7 @@ fn decrypt_to_memory(
         .decrypt_in_place(&[0u8; 12], &ciphertext[AD], &mut plain, tag)
         .map_err(|_| "could not unlock secret keyring. Check the keyring file and passphrase")?;
 
-    let mut conn = Connection::open_in_memory()?;
-    conn.deserialize_read_exact(MAIN_DB, &plain[..], plain.len(), read_only)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    Ok(conn)
+    deserialize_db(&plain, read_only)
 }
 
 fn write_atomic_private(dir: &DataDir, data: &[u8]) -> Result<()> {
@@ -825,5 +829,168 @@ mod tests {
                 "byte {flip_pos} should fail authentication"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use std::sync::LazyLock;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::properties::proptest_config;
+
+    struct EnvelopeFixture {
+        password: Passphrase,
+        params: Argon2Params,
+        db_bytes: Vec<u8>,
+        encrypted: Vec<u8>,
+    }
+
+    fn envelope_fixture() -> &'static EnvelopeFixture {
+        static FIXTURE: LazyLock<EnvelopeFixture> = LazyLock::new(|| {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SECRET_SCHEMA).unwrap();
+            let db_bytes = conn.serialize(MAIN_DB).unwrap().to_vec();
+            let password = Passphrase::new("test-keyring-pw").unwrap();
+            let params = Argon2Params::new(32_768, 2, 1).unwrap();
+            let encrypted = encrypt_db_bytes(&db_bytes, &password, params, &[0x42; 16]).unwrap();
+            EnvelopeFixture {
+                password,
+                params,
+                db_bytes,
+                encrypted,
+            }
+        });
+        &FIXTURE
+    }
+
+    #[test]
+    fn secret_keyring_header_params_match_bounds() {
+        const MEMORY_VALS: [u32; 8] = [
+            0,
+            32_767,
+            32_768,
+            32_769,
+            524_287,
+            524_288,
+            524_289,
+            u32::MAX,
+        ];
+        const PASS_VALS: [u32; 8] = [0, 1, 2, 3, 7, 8, 9, u32::MAX];
+        const LANE_VALS: [u32; 8] = [0, 1, 2, 15, 16, 17, 18, u32::MAX];
+
+        let structured = (
+            prop_oneof![Just(*MAGIC), any::<[u8; 7]>()],
+            prop_oneof![prop::sample::select(&MEMORY_VALS[..]), any::<u32>()],
+            prop_oneof![prop::sample::select(&PASS_VALS[..]), any::<u32>()],
+            prop_oneof![prop::sample::select(&LANE_VALS[..]), any::<u32>()],
+            prop_oneof![
+                prop::sample::select(
+                    &[0usize, MIN_FILE_SIZE - 1, MIN_FILE_SIZE, MIN_FILE_SIZE + 1][..]
+                ),
+                0usize..=(MIN_FILE_SIZE + 32),
+            ],
+        )
+            .prop_map(|(magic, m, t, p, len)| {
+                let mut buf = vec![0u8; len];
+                let header = [
+                    magic.as_slice(),
+                    &m.to_be_bytes(),
+                    &t.to_be_bytes(),
+                    &p.to_be_bytes(),
+                ]
+                .concat();
+                let n = buf.len().min(header.len());
+                buf[..n].copy_from_slice(&header[..n]);
+                buf
+            });
+        let inputs = prop_oneof![structured, prop::collection::vec(any::<u8>(), 0..=256)];
+
+        proptest!(proptest_config(64, file!()), |(bytes in inputs)| {
+            let res = parse_header_params(&bytes);
+            let expected = if bytes.len() >= MIN_FILE_SIZE && &bytes[MAGIC_RANGE] == MAGIC {
+                let m = u32::from_be_bytes(bytes[MEMORY_KIB].try_into().unwrap());
+                let t = u32::from_be_bytes(bytes[ITERATIONS].try_into().unwrap());
+                let p = u32::from_be_bytes(bytes[LANES].try_into().unwrap());
+                Argon2Params::new(m, t, p).ok()
+            } else {
+                None
+            };
+            match (res, expected) {
+                (Ok(got), Some(want)) => assert_eq!(
+                    (got.memory_kib(), got.iterations(), got.lanes()),
+                    (want.memory_kib(), want.iterations(), want.lanes())
+                ),
+                (Err(_), None) => {}
+                (got, want) => panic!("mismatch: got={got:?}, want={want:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn secret_keyring_envelope_rejects_any_mutation_or_truncation() {
+        let f = envelope_fixture();
+        let len = f.encrypted.len();
+        // Mutate bytes from SALT onwards (keeping fast Argon2 params in HEADER[7..19] intact
+        // so every case reaches KCM / AES-GCM authentication without running a 512 MiB KDF).
+        let inputs = (
+            prop_oneof![
+                (SALT.start..len, 1u8..=255).prop_map(|(pos, mask)| (0u8, pos, mask)),
+                (MIN_FILE_SIZE..len).prop_map(|cut| (1u8, cut, 0u8)),
+                (1usize..=16, any::<u8>()).prop_map(|(extra, byte)| (2u8, extra, byte)),
+            ],
+            any::<bool>(),
+        );
+
+        proptest!(
+            proptest_config(16, file!()),
+            |(((kind, arg, byte), read_only) in inputs)| {
+                let mut bad = f.encrypted.clone();
+                match kind {
+                    0 => bad[arg] ^= byte,
+                    1 => bad.truncate(arg),
+                    _ => bad.extend(std::iter::repeat_n(byte, arg)),
+                }
+                assert!(decrypt_to_memory(&bad, &f.password, f.params, read_only).is_err());
+            }
+        );
+    }
+
+    #[test]
+    fn secret_keyring_corrupt_sqlite_payload_never_panics() {
+        let f = envelope_fixture();
+        let db_len = f.db_bytes.len();
+        let mutated_db = (
+            0..db_len,
+            prop::collection::vec(any::<u8>(), 1..=64),
+            prop_oneof![Just(None), (0..db_len).prop_map(Some)],
+        )
+            .prop_map(move |(start, patch, cut)| {
+                let mut v = f.db_bytes.clone();
+                for (i, &b) in patch.iter().enumerate() {
+                    if start + i < v.len() {
+                        v[start + i] ^= b;
+                    }
+                }
+                if let Some(n) = cut {
+                    v.truncate(n);
+                }
+                v
+            });
+        let inputs = (
+            prop_oneof![mutated_db, prop::collection::vec(any::<u8>(), 0..=4096)],
+            any::<bool>(),
+        );
+
+        proptest!(proptest_config(64, file!()), |((plain, read_only) in inputs)| {
+            // Corrupt or arbitrary SQLite payloads must never panic during deserialization
+            // or subsequent schema inspection.
+            if let Ok(conn) = deserialize_db(&plain, read_only) {
+                let _ = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0));
+                let _ = conn.prepare("SELECT vk FROM secret_identities");
+            }
+        });
     }
 }
