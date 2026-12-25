@@ -27,12 +27,17 @@ class WeeklyFuzz(unittest.TestCase):
         for entries in (
             [], [target, target], [dict(target, target="bad/name")],
             [dict(target, seconds=0)], [dict(target, seconds=True)],
+            [dict(target, max_len=0)], [dict(target, max_len=True)],
         ):
             with self.subTest(entries=entries), self.assertRaises(SystemExit):
                 weekly.targets_by_name(entries)
+        self.assertEqual(
+            weekly.targets_by_name([target, {"target": "wide", "seconds": 60, "max_len": 65536}]),
+            {"sample": (120, 4096), "wide": (60, 65536)},
+        )
 
     def test_discovery_requires_exact_names(self):
-        targets = {"first": 120, "second": 60}
+        targets = {"first": (120, 4096), "second": (60, 65536)}
 
         def run(command, log, stdout):
             self.assertEqual(command, ["cargo", "+nightly", "fuzz", "list"])
@@ -57,13 +62,15 @@ class WeeklyFuzz(unittest.TestCase):
                     weekly.check_discovery(Path(tmp), targets)
 
     def test_matrix_merges_only_complete_passing_targets(self):
-        targets = {"long_target": 180, "short": 60}
+        targets = {"long_target": (180, 4096), "short": (60, 65536)}
 
         def run(command, log, progress=None, timer=None):
             name = command[command.index("run") + 1]
-            seconds = targets[name]
+            seconds, max_len = targets[name]
             if "-merge=1" in command:
+                self.assertIn(f"-max_len={max_len}", command)
                 return "passed"
+            self.assertIn(f"-max_len={max_len}", command)
             self.assertIn("-reload=0", command)
             self.assertIn("-timeout=10", command)
             self.assertEqual(timer.interval, seconds)
@@ -102,7 +109,7 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertFalse((first / "report/summary.md").exists())
                 self.assertFalse((first / "report/targets.jsonl").exists())
                 if scenario != "missing":
-                    code = invoke(second, "--target", "short", "--seconds", "60")
+                    code = invoke(second, "--target", "short", "--seconds", "60", "--max-len", "65536")
                     self.assertEqual(code, int(scenario == "failed"))
                 if scenario == "truncated":
                     (second / "snapshot/short/input").unlink()
@@ -216,7 +223,7 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertEqual(out, corpus)
 
     def test_failed_run_saves_only_passing_targets(self):
-        targets = {name: 2 for name in ("crash", "slow", "ok_target")}
+        targets = {name: (2, 4096) for name in ("crash", "slow", "ok_target")}
 
         def run(command, log, progress=None, timer=None):
             name = command[command.index("run") + 1]
@@ -320,7 +327,7 @@ class WeeklyFuzz(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp,
                 patch("sys.argv", ["weekly-fuzz.py", tmp]),
                 patch("sys.stdout", new_callable=io.StringIO),
-                patch.object(weekly, "matrix", return_value={"sample": 180}),
+                patch.object(weekly, "matrix", return_value={"sample": (180, 4096)}),
                 patch.object(weekly, "run", side_effect=run) as runner,
             ):
                 corpus = Path(tmp) / "corpus/sample"

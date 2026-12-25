@@ -95,13 +95,16 @@ def targets_by_name(entries):
     targets = {}
     for entry in entries:
         name, seconds = entry["target"], entry["seconds"]
+        max_len = entry.get("max_len", MAX_BYTES)
         if not isinstance(name, str) or not re.fullmatch(r"\w+", name):
             raise SystemExit(f"Unexpected target: {entry}")
         if type(seconds) is not int or seconds <= 0:
             raise SystemExit(f"Invalid budget for {name}: {seconds}")
+        if type(max_len) is not int or max_len <= 0:
+            raise SystemExit(f"Invalid max_len for {name}: {max_len}")
         if name in targets:
             raise SystemExit(f"Duplicate target: {name}")
-        targets[name] = seconds
+        targets[name] = (seconds, max_len)
     if not targets:
         raise SystemExit("Empty weekly fuzz matrix")
     return targets
@@ -135,7 +138,7 @@ def check_discovery(report, targets):
     print(f"Weekly matrix matches all {len(found)} discovered fuzz targets.")
 
 
-def seed_committed_corpus(target, corpus, repo_root=REPO_ROOT):
+def seed_committed_corpus(target, corpus, max_bytes=MAX_BYTES, repo_root=REPO_ROOT):
     """Copy any committed fuzz/corpus/<target>/ regressions into the run corpus."""
     committed = repo_root / "fuzz" / "corpus" / target
     if not committed.is_dir():
@@ -147,7 +150,7 @@ def seed_committed_corpus(target, corpus, repo_root=REPO_ROOT):
     }
     seeded = 0
     for path in committed.iterdir():
-        if not path.is_file() or path.stat().st_size > MAX_BYTES:
+        if not path.is_file() or path.stat().st_size > max_bytes:
             continue
         data = path.read_bytes()
         digest = hashlib.sha256(data).digest()
@@ -162,7 +165,7 @@ def seed_committed_corpus(target, corpus, repo_root=REPO_ROOT):
     return seeded
 
 
-def minimize_corpus(target, corpus, failures, log, tmp_root):
+def minimize_corpus(target, corpus, failures, log, tmp_root, max_bytes=MAX_BYTES):
     """Minimize the corpus with libFuzzer -merge=1 while preserving coverage."""
     files = [p for p in corpus.iterdir() if p.is_file()]
     if len(files) < 2:
@@ -174,7 +177,7 @@ def minimize_corpus(target, corpus, failures, log, tmp_root):
         *FUZZ, "run", target, str(minimized), str(corpus), "--",
         "-merge=1",
         f"-merge_control_file={control}",
-        f"-max_len={MAX_BYTES}",
+        f"-max_len={max_bytes}",
         "-timeout=10",
         f"-artifact_prefix={failures}/",
     ]
@@ -184,13 +187,13 @@ def minimize_corpus(target, corpus, failures, log, tmp_root):
     return corpus
 
 
-def snapshot(corpus, destination):
+def snapshot(corpus, destination, max_bytes=MAX_BYTES):
     # Keep every bounded input from the (minimized) corpus.
     destination.mkdir(parents=True)
     files = [p for p in corpus.iterdir() if p.is_file()]
     saved = 0
     for path in files:
-        if path.stat().st_size <= MAX_BYTES:
+        if path.stat().st_size <= max_bytes:
             (destination / path.name).write_bytes(path.read_bytes())
             saved += 1
     return len(files), saved
@@ -253,7 +256,7 @@ def merge(root, targets):
     passed = 0
     errors = []
     warnings = []
-    for name, seconds in targets.items():
+    for name, (seconds, _max_len) in targets.items():
         artifact = root / "targets" / f"fuzz-target-{name}"
         logs = report / name
         try:
@@ -283,22 +286,28 @@ def main():
         "directory", type=Path, help="fresh run directory, optionally containing corpus/"
     )
     parser.add_argument("--seconds", type=int, help="override the generation budget for every target")
+    parser.add_argument("--max-len", type=int, help="override the maximum input length in bytes")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="compare the matrix with cargo +nightly fuzz list")
     mode.add_argument("--merge", action="store_true", help="combine weekly target artifacts")
     mode.add_argument("--target", metavar="TARGET", help="run one matrix entry")
     args = parser.parse_args()
     root = args.directory.resolve()
-    if (args.seconds is not None and args.seconds <= 0) or " " in str(root):
-        parser.error("use a positive duration and a path without spaces")
-    if args.seconds is not None and (args.check or args.merge):
-        parser.error("--seconds is only for test runs")
+    if (args.seconds is not None and args.seconds <= 0) or (
+        args.max_len is not None and args.max_len <= 0
+    ) or " " in str(root):
+        parser.error("use positive durations/lengths and a path without spaces")
+    if (args.seconds is not None or args.max_len is not None) and (args.check or args.merge):
+        parser.error("--seconds and --max-len are only for test runs")
     report = root / "report"
     report.mkdir(parents=True, exist_ok=True)
     if args.target:
         if args.seconds is None:
             parser.error("--target requires --seconds")
-        targets = targets_by_name([{"target": args.target, "seconds": args.seconds}])
+        entry = {"target": args.target, "seconds": args.seconds}
+        if args.max_len is not None:
+            entry["max_len"] = args.max_len
+        targets = targets_by_name([entry])
     else:
         targets = matrix()
     if args.check:
@@ -308,15 +317,16 @@ def main():
     rows = {}
     passed = 0
     warnings = []
-    for name, budget in targets.items():
+    for name, (budget, default_max_len) in targets.items():
         seconds = args.seconds or budget
+        max_len = args.max_len or default_max_len
         corpus = root / "corpus" / name
         failures = (report if args.target else report / name) / "failures"
         log = failures.parent / "run.log"
         merge_log = failures.parent / "merge.log"
         corpus.mkdir(parents=True, exist_ok=True)
         failures.mkdir(parents=True)
-        seed_committed_corpus(name, corpus)
+        seed_committed_corpus(name, corpus, max_bytes=max_len)
         before = sum(p.is_file() for p in corpus.iterdir())
         start = time.monotonic()
         progress = Progress()
@@ -325,7 +335,7 @@ def main():
             stop_file = tmp_path / "stop"
             command = [
                 *FUZZ, "run", name, str(corpus), "--",
-                f"-max_len={MAX_BYTES}",
+                f"-max_len={max_len}",
                 "-timeout=10",
                 # No other worker writes this corpus. Reload would replay seeds after INITED.
                 "-reload=0",
@@ -346,8 +356,8 @@ def main():
                 status = progress.result(seconds, before)
             if status == "passed":
                 after = sum(p.is_file() for p in corpus.iterdir())
-                source = minimize_corpus(name, corpus, failures, merge_log, tmp_path)
-                _, saved = snapshot(source, root / "snapshot" / name)
+                source = minimize_corpus(name, corpus, failures, merge_log, tmp_path, max_bytes=max_len)
+                _, saved = snapshot(source, root / "snapshot" / name, max_bytes=max_len)
                 passed += 1
             else:
                 after = sum(p.is_file() for p in corpus.iterdir())

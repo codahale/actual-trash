@@ -23,8 +23,8 @@ jobs:
         include:
           - {target: "damaged_messages", seconds: 180}
           - {target: "damaged_signatures", seconds: 180}
-          - {target: "arbitrary_frames_and_signatures", seconds: 120}
-          - {target: "arbitrary_key_and_passphrase", seconds: 120}
+          - {target: "arbitrary_frames_and_signatures", seconds: 120, max_len: 65536}
+          - {target: "arbitrary_key_and_passphrase", seconds: 120, max_len: 65536}
           - {target: "key_text_canonical", seconds: 60}
     defaults:
       run:
@@ -32,6 +32,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       BUDGET: ${{ matrix.seconds }}
+      MAX_LEN: ${{ matrix.max_len || 4096 }}
     steps:
       - name: Prepare target directories
         run: |
@@ -88,7 +89,7 @@ jobs:
           done <<< "$previous"
 
       - name: Fuzz the selected target
-        run: python3 .github/weekly-fuzz.py "$WORK" --target "$TARGET" --seconds "$BUDGET"
+        run: python3 .github/weekly-fuzz.py "$WORK" --target "$TARGET" --seconds "$BUDGET" --max-len "$MAX_LEN"
 
       - name: Check for lockfile changes
         if: ${{ !cancelled() }}
