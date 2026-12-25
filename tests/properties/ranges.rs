@@ -503,38 +503,21 @@ fn check_encrypted_range(
     assert!(out == body[start as usize..stop]);
 }
 
-fn select_range_bound(size: usize, unit: usize, mode: u8, pos: usize) -> u64 {
-    match mode % 8 {
-        0 => 0,
-        1 => 1,
-        2 => unit.saturating_sub(1) as u64,
-        3 => unit as u64,
-        4 => size.saturating_sub(1) as u64,
-        5 => size as u64,
-        6 => size as u64 + 1,
-        _ => {
-            if pos & 1 == 0 {
-                index(pos, size + 2) as u64
-            } else {
-                u64::MAX
-            }
-        }
-    }
-}
-
-fn range_inputs()
--> impl Strategy<Value = (usize, RangeDamage, bool, bool, u8, u8, u8, usize, usize)> {
-    (
-        0..RANGE_SIG_LENGTHS.len(),
-        range_damage_strategy(),
-        any::<bool>(),
-        any::<bool>(),
-        0u8..8,
-        0u8..8,
-        any::<u8>(),
-        any::<usize>(),
-        any::<usize>(),
-    )
+fn range_bound(size: usize, unit: usize) -> impl Strategy<Value = u64> {
+    let edges = vec![
+        0u64,
+        1,
+        unit.saturating_sub(1) as u64,
+        unit as u64,
+        size.saturating_sub(1) as u64,
+        size as u64,
+        size as u64 + 1,
+        u64::MAX,
+    ];
+    prop_oneof![
+        7 => prop::sample::select(edges),
+        1 => 0u64..=(size as u64 + 1),
+    ]
 }
 
 #[test]
@@ -567,31 +550,48 @@ fn encrypted_and_signed_ranges_boundaries() {
 }
 
 #[test]
-fn encrypted_and_signed_ranges_match_the_requested_slice() {
+fn signed_ranges_match_the_requested_slice() {
     let _ = range_fixtures();
+    let inputs = (0..RANGE_SIG_LENGTHS.len()).prop_flat_map(|case| {
+        let size = RANGE_SIG_LENGTHS[case];
+        let start = range_bound(size, SEGMENT);
+        let len = prop_oneof![Just(None), range_bound(size, SEGMENT).prop_map(Some)];
+        (
+            Just(case),
+            start,
+            len,
+            range_damage_strategy(),
+            any::<bool>(),
+            any::<u8>(),
+        )
+    });
     proptest!(
         proptest_config(64, file!()),
-        |((
-            s_case,
-            damage,
-            to_end,
-            base_offset,
-            start_mode,
-            len_mode,
-            node_choice,
-            start_pos,
-            len_pos,
-        ) in range_inputs())| {
-            let s_size = RANGE_SIG_LENGTHS[s_case];
-            let s_start = select_range_bound(s_size, SEGMENT, start_mode, start_pos);
-            let s_len = (!to_end).then(|| select_range_bound(s_size, SEGMENT, len_mode, len_pos));
-            check_signed_range(s_case, s_start, s_len, damage, base_offset, node_choice);
+        |((case, start, len, damage, base_offset, node_choice) in inputs)| {
+            check_signed_range(case, start, len, damage, base_offset, node_choice);
+        }
+    );
+}
 
-            let e_case = s_case % RANGE_ENC_SPECS.len();
-            let e_size = RANGE_ENC_SPECS[e_case].0;
-            let e_start = select_range_bound(e_size, CHUNK, start_mode, start_pos);
-            let e_len = (!to_end).then(|| select_range_bound(e_size, CHUNK, len_mode, len_pos));
-            check_encrypted_range(e_case, e_start, e_len, damage, base_offset);
+#[test]
+fn encrypted_ranges_match_the_requested_slice() {
+    let _ = range_fixtures();
+    let inputs = (0..RANGE_ENC_SPECS.len()).prop_flat_map(|case| {
+        let size = RANGE_ENC_SPECS[case].0;
+        let start = range_bound(size, CHUNK);
+        let len = prop_oneof![Just(None), range_bound(size, CHUNK).prop_map(Some)];
+        (
+            Just(case),
+            start,
+            len,
+            range_damage_strategy(),
+            any::<bool>(),
+        )
+    });
+    proptest!(
+        proptest_config(64, file!()),
+        |((case, start, len, damage, base_offset) in inputs)| {
+            check_encrypted_range(case, start, len, damage, base_offset);
         }
     );
 }

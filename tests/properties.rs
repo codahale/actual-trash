@@ -64,11 +64,6 @@ fn chunk_lengths() -> impl Strategy<Value = usize> {
     ]
 }
 
-// Map the same relative position into buffers of different lengths.
-fn index(position: usize, len: usize) -> usize {
-    ((position as u128 * len as u128) >> usize::BITS) as usize
-}
-
 // Biased offset strategy in 0..=max: hits exact edges, edge ± 1, and interior offsets.
 fn boundary_offset(max: usize, edges: &'static [usize]) -> impl Strategy<Value = usize> {
     let exact = prop::sample::select(edges).prop_map(move |e| e.min(max));

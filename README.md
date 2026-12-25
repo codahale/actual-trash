@@ -551,7 +551,7 @@ actual-trash verify -S dist.mtree.sig -o verified.mtree dist.mtree &&
 
 The workspace uses `#![forbid(unsafe_code)]`, cross-checks all wire formats
 against independent Python + OpenSSL 4.1.0 reference vectors, and exercises
-parsers, chunk/tree boundaries, and I/O fault schedules with 23 `proptest`
+parsers, chunk/tree boundaries, and I/O fault schedules with 30 `proptest`
 property tests and 5 standalone `cargo-fuzz` targets in [`fuzz/`](fuzz/Cargo.toml).
 Run `cargo xtask --help` for the local development commands:
 
