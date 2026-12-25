@@ -2,17 +2,14 @@
 
 use std::{
     io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
-    sync::{LazyLock, OnceLock},
+    sync::LazyLock,
 };
 
 use actual_trash::{
-    Error, Identity, Padding, PaddingPolicy, PublicKeySet, Recipient, SecretKey, authenticate,
-    decrypt, decrypt_reader, encrypt, index_signature, strip_index, verify, verify_reader,
-    verify_stream,
+    Error, Identity, Padding, PaddingPolicy, PublicKeySet, SecretKey, authenticate, decrypt,
+    decrypt_reader, encrypt, index_signature, strip_index, verify, verify_reader, verify_stream,
 };
-use bolero::{ValueGenerator, one_of, one_value_of, produce, produce_with};
 use proptest::prelude::*;
-use verified_garbage::hashes::sha3::Shake256;
 
 #[path = "support/fail_read_after.rs"]
 mod fail_read_after;
@@ -20,18 +17,24 @@ use fail_read_after::FailReadAfter;
 #[path = "support/fault.rs"]
 mod fault;
 use fault::{Fail, Fault};
+#[path = "support/fixtures.rs"]
+mod fixtures;
+use fixtures::{indexed, key_ring, keys, payload, pools, pub_set};
+#[path = "support/key_text.rs"]
+mod key_text_support;
 #[path = "support/keys.rs"]
 mod keys;
-use keys::{first_recipient, seeded_key};
+use keys::seeded_key;
 #[path = "support/layout.rs"]
 mod layout;
 use layout::*;
+#[path = "support/messages.rs"]
+mod messages_support;
 #[path = "support/scheduled.rs"]
 mod scheduled;
 use scheduled::Scheduled;
-#[path = "support/short_cases.rs"]
-mod short_cases;
-use short_cases::short_cases;
+#[path = "support/signatures.rs"]
+mod signatures_support;
 
 fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
     let mut config = proptest::test_runner::Config::with_source_file(source_file);
@@ -66,12 +69,6 @@ fn index(position: usize, len: usize) -> usize {
     ((position as u128 * len as u128) >> usize::BITS) as usize
 }
 
-// index uses the high bits. Put the first byte there so even a one-byte
-// suffix can select positions throughout the buffer.
-fn positions() -> impl ValueGenerator<Output = usize> {
-    produce::<u32>().map_gen(|n| (n as usize).swap_bytes())
-}
-
 // Biased offset strategy in 0..=max: hits exact edges, edge ± 1, and interior offsets.
 fn boundary_offset(max: usize, edges: &'static [usize]) -> impl Strategy<Value = usize> {
     let exact = prop::sample::select(edges).prop_map(move |e| e.min(max));
@@ -84,13 +81,6 @@ fn boundary_offset(max: usize, edges: &'static [usize]) -> impl Strategy<Value =
         }
     });
     prop_oneof![exact, near, 0..=max]
-}
-
-// Keep the generated input small enough to shrink and print even for large bodies.
-fn payload(seed: u64, len: usize) -> Vec<u8> {
-    let mut body = vec![0; len];
-    Shake256::digest(&seed.to_le_bytes(), &mut body);
-    body
 }
 
 fn schedules<const N: usize>() -> impl Strategy<Value = [Vec<usize>; N]> {
@@ -125,64 +115,6 @@ fn assert_io_kind<T>(result: Result<T, Error>, kind: io::ErrorKind) {
 #[track_caller]
 fn assert_io_error<T>(result: Result<T, Error>) {
     assert_io_kind(result, io::ErrorKind::Other);
-}
-
-struct KeyRing {
-    secret: [SecretKey; 10],
-    identities: [Identity; 10],
-    recipients: [Recipient; 10],
-}
-
-fn key_ring() -> &'static KeyRing {
-    static RING: LazyLock<KeyRing> = LazyLock::new(|| {
-        let secret = std::array::from_fn(|i| seeded_key(i as u8));
-        let identities = secret.each_ref().map(SecretKey::identity);
-        let recipients = secret.each_ref().map(first_recipient);
-        KeyRing {
-            secret,
-            identities,
-            recipients,
-        }
-    });
-    &RING
-}
-
-fn pub_set(index: usize) -> &'static PublicKeySet {
-    static SETS: [OnceLock<PublicKeySet>; 10] = [const { OnceLock::new() }; 10];
-    SETS[index].get_or_init(|| key_ring().secret[index].public_key_set().unwrap())
-}
-
-fn keys() -> (
-    &'static [SecretKey; 1],
-    &'static [Identity; 1],
-    &'static [Recipient; 1],
-) {
-    let ring = key_ring();
-    (
-        ring.secret[1..2].try_into().unwrap(),
-        ring.identities[1..2].try_into().unwrap(),
-        ring.recipients[1..2].try_into().unwrap(),
-    )
-}
-
-fn pools() -> &'static (rayon::ThreadPool, rayon::ThreadPool) {
-    static POOLS: LazyLock<(rayon::ThreadPool, rayon::ThreadPool)> = LazyLock::new(|| {
-        let make = |n| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build()
-                .unwrap()
-        };
-        (make(1), make(4))
-    });
-    &POOLS
-}
-
-fn indexed(key: &SecretKey, file: &[u8]) -> Vec<u8> {
-    let mut signature = Vec::new();
-    key.sign_indexed(file, Cursor::new(Vec::new()), &mut signature)
-        .unwrap();
-    signature
 }
 
 fn check_signature(body: &[u8], sign: &[usize], check: &[usize], indexed_mode: bool) {
@@ -417,23 +349,12 @@ fn block_and_chunk_boundaries() {
     }
 }
 
-macro_rules! property {
-    ($inputs:expr) => {
-        bolero::check!()
-            .with_iterations(64)
-            .with_generator($inputs)
-            .cloned()
-    };
-}
-
 #[path = "properties/index_io.rs"]
 mod index_io;
 #[path = "properties/key_text.rs"]
 mod key_text;
 #[path = "properties/messages.rs"]
 mod messages;
-#[path = "properties/parsers.rs"]
-mod parsers;
 #[path = "properties/ranges.rs"]
 mod ranges;
 #[path = "properties/signatures.rs"]

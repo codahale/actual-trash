@@ -18,20 +18,14 @@ enum Task {
         #[arg(long)]
         release: bool,
     },
-    /// Run only the property and fuzz tests.
+    /// Run only the property tests.
     Properties {
         /// Use the release profile.
         #[arg(long)]
         release: bool,
-        /// Override PROPTEST_CASES and BOLERO_RANDOM_ITERATIONS (default 64, or 16 for signing properties).
+        /// Override PROPTEST_CASES (default 64, or 16 for signing properties).
         #[arg(long)]
         iterations: Option<usize>,
-        /// Replay a specific BOLERO_RANDOM_SEED for Bolero fuzz targets.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Run only the short_inputs Bolero generator reachability tests.
-        #[arg(long)]
-        short_inputs: bool,
     },
     /// Run the protocol benchmarks.
     Bench,
@@ -80,24 +74,14 @@ fn tests(release: bool) -> Command {
     command
 }
 
-fn property_command(
-    extra: &[&str],
-    release: bool,
-    iterations: Option<usize>,
-    seed: Option<u64>,
-) -> Command {
+fn property_command(extra: &[&str], release: bool, iterations: Option<usize>) -> Command {
     let mut command = cargo(&["test", "--locked"]);
     if release {
         command.arg("--release");
     }
     command.args(extra);
     if let Some(n) = iterations {
-        let count = n.to_string();
-        command.env("PROPTEST_CASES", &count);
-        command.env("BOLERO_RANDOM_ITERATIONS", count);
-    }
-    if let Some(s) = seed {
-        command.env("BOLERO_RANDOM_SEED", s.to_string());
+        command.env("PROPTEST_CASES", n.to_string());
     }
     command
 }
@@ -128,7 +112,14 @@ fn vectors(output: Option<PathBuf>) -> io::Result<()> {
 }
 
 fn fmt() -> io::Result<()> {
-    run(&mut cargo(&["fmt", "--all", "--check"]))
+    run(&mut cargo(&["fmt", "--all", "--check"]))?;
+    run(&mut cargo(&[
+        "fmt",
+        "--manifest-path",
+        "fuzz/Cargo.toml",
+        "--all",
+        "--check",
+    ]))
 }
 
 fn clippy() -> io::Result<()> {
@@ -156,17 +147,7 @@ fn execute(task: Task) -> io::Result<()> {
         Task::Properties {
             release,
             iterations,
-            seed,
-            short_inputs,
         } => {
-            if short_inputs {
-                return run(&mut property_command(
-                    &["--workspace", "short_inputs"],
-                    release,
-                    iterations,
-                    seed,
-                ));
-            }
             for extra in [
                 &["-p", "actual-trash", "--lib", "properties::"][..],
                 &["--test", "properties"][..],
@@ -179,7 +160,7 @@ fn execute(task: Task) -> io::Result<()> {
                 ][..],
                 &["--test", "cli", "properties::"][..],
             ] {
-                run(&mut property_command(extra, release, iterations, seed))?;
+                run(&mut property_command(extra, release, iterations))?;
             }
             Ok(())
         }
@@ -227,7 +208,7 @@ mod test {
 
     #[test]
     fn property_command_flags() {
-        let cmd = property_command(&["--test", "properties"], true, Some(128), Some(42));
+        let cmd = property_command(&["--test", "properties"], true, Some(128));
         assert!(
             cmd.get_args()
                 .eq(["test", "--locked", "--release", "--test", "properties"])
@@ -236,14 +217,6 @@ mod test {
         assert!(envs.contains(&(
             std::ffi::OsStr::new("PROPTEST_CASES"),
             Some(std::ffi::OsStr::new("128"))
-        )));
-        assert!(envs.contains(&(
-            std::ffi::OsStr::new("BOLERO_RANDOM_ITERATIONS"),
-            Some(std::ffi::OsStr::new("128"))
-        )));
-        assert!(envs.contains(&(
-            std::ffi::OsStr::new("BOLERO_RANDOM_SEED"),
-            Some(std::ffi::OsStr::new("42"))
         )));
     }
 }

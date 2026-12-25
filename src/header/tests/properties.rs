@@ -98,7 +98,7 @@ fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool, bool) {
             };
 
         // Metadata bounds reject before verifying σ_0; only sign valid combinations
-        // so fuzzing throughput is not bottlenecked by SLH-DSA signing on invalid headers.
+        // so test throughput is not bottlenecked by SLH-DSA signing on invalid headers.
         let frame = signed_frame(&sender, &keys, &fields, &region, &[], valid);
         let mut input = Bounded {
             bytes: &frame,

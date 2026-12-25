@@ -552,14 +552,14 @@ actual-trash verify -S dist.mtree.sig -o verified.mtree dist.mtree &&
 The workspace uses `#![forbid(unsafe_code)]`, cross-checks all wire formats
 against independent Python + OpenSSL 4.1.0 reference vectors, and exercises
 parsers, chunk/tree boundaries, and I/O fault schedules with 23 `proptest`
-property tests and 5 Bolero fuzz targets. Run `cargo xtask --help` for the local development
-commands:
+property tests and 5 standalone `cargo-fuzz` targets in [`fuzz/`](fuzz/Cargo.toml).
+Run `cargo xtask --help` for the local development commands:
 
 | Command | Purpose |
 |---|---|
 | `cargo xtask test [--release]` | Run workspace tests |
-| `cargo xtask properties [--release] [--iterations N] [--seed S] [--short-inputs]` | Run only the `proptest` property tests and Bolero fuzz targets |
-| `cargo xtask fmt` | Check formatting with `rustfmt` |
+| `cargo xtask properties [--release] [--iterations N]` | Run only the `proptest` property tests |
+| `cargo xtask fmt` | Check formatting with `rustfmt` (including `fuzz/`) |
 | `cargo xtask clippy` | Lint all workspace targets with `-D warnings` |
 | `cargo xtask doc` | Build library API docs with `RUSTDOCFLAGS="-D warnings"` |
 | `cargo xtask ci` | Run `fmt`, `clippy`, `doc`, then debug (1 worker) and release (4 workers) tests |
@@ -567,51 +567,41 @@ commands:
 | `cargo xtask msrv` | Test all workspace targets with Rust 1.95.0 via rustup |
 | `cargo xtask vectors [--output DIR]` | Reproduce the [reference vectors](vectors/README.md) with Python and OpenSSL |
 
-Both `proptest` and Bolero generate 64 cases per test by default (16 for
-properties that run `SLH-DSA` signing on every iteration; override with
-`--iterations N`, which sets `PROPTEST_CASES` and `BOLERO_RANDOM_ITERATIONS`).
-`proptest` saves failing seeds to `proptest-regressions/` alongside the source
-file for automatic replay. Run `cargo xtask properties --short-inputs` (or
-`cargo test short_inputs`) to check that structured Bolero fuzz generators reach
-their modes and boundaries with a few bytes.
-
-To replay a Bolero failure without generating additional cases, substitute the
-reported seed and test name below.
-
-```sh
-BOLERO_RANDOM_SEED=123 BOLERO_RANDOM_ITERATIONS=0 \
-  cargo test --locked -p actual-trash --test properties parsers::arbitrary_frames_and_signatures_fail_opaquely
-```
+`proptest` generates 64 cases per property by default (16 for properties that
+run `SLH-DSA` signing on every iteration; override with `--iterations N`, which
+sets `PROPTEST_CASES`) and saves failing seeds to `proptest-regressions/`
+alongside the source file for automatic replay.
 
 Use `cargo +stable xtask ci` to select the same toolchain as CI. `msrv` and
 `vectors` have separate prerequisites (Rust 1.95.0 via rustup and Python with
 OpenSSL 4.1.0, respectively).
 
-### Longer Bolero runs
+### Longer fuzz runs
 
 Run a short trial on Linux or macOS with the same CLI and engine as the
-Weekly Bolero workflow. The local install leaves your global CLI unchanged.
+Weekly Fuzz workflow. Fuzzing requires a Rust `nightly` toolchain. The local
+install leaves your global CLI unchanged.
 
 ```sh
-cargo +stable install cargo-bolero --version '=0.13.5' --locked \
-  --no-default-features --features libfuzzer --root target/weekly-cli
-python3 -m venv target/bolero-venv
-target/bolero-venv/bin/pip install PyYAML==6.0.3
-export PATH="$PWD/target/weekly-cli/bin:$PWD/target/bolero-venv/bin:$PATH"
-trial=$(mktemp -d "$PWD/target/bolero.XXXXXX")
-python3 .github/weekly-bolero.py "$trial" --check
-python3 .github/weekly-bolero.py "$trial" --seconds 3
+rustup toolchain install nightly --profile minimal
+cargo +stable install cargo-fuzz --version '=0.13.2' --locked --root target/fuzz-cli
+python3 -m venv target/fuzz-venv
+target/fuzz-venv/bin/pip install PyYAML==6.0.3
+export PATH="$PWD/target/fuzz-cli/bin:$PWD/target/fuzz-venv/bin:$PATH"
+trial=$(mktemp -d "$PWD/target/fuzz.XXXXXX")
+python3 .github/weekly-fuzz.py "$trial" --check
+python3 .github/weekly-fuzz.py "$trial" --seconds 3
 ```
 
-The [weekly matrix](.github/workflows/weekly-bolero.yml) lists each target's
-package, test name, and generation budget in seconds. Update it whenever
-a target changes. Regular CI runs `--check` on pushes and pull
-requests to compare the matrix with `cargo bolero list` across the workspace.
+The [weekly matrix](.github/workflows/weekly-fuzz.yml) lists each target's
+name and generation budget in seconds. Update it whenever a target changes.
+Regular CI runs `--check` and `cargo +nightly fuzz build` on pushes and pull
+requests to keep the matrix and fuzz targets in sync.
 
 GitHub Actions schedules one job per target with a 30-minute timeout.
 A local trial runs every entry in sequence. Use `--seconds` to override
-the budgets and add `--target actual-trash parsers::arbitrary_frames_and_signatures_fail_opaquely`
-to the trial command to run a single target.
+the budgets and add `--target arbitrary_frames_and_signatures` to the trial
+command to run a single target.
 
 The generation timer starts when libFuzzer finishes replaying the saved
 inputs (`INITED`). Each worker has its own corpus, so periodic reloads are
@@ -623,25 +613,29 @@ The runner checks that every saved input was replayed, generation lasted
 at least half the budget, and the target ran at least one new input per
 budgeted second, with a minimum of two.
 
-Each target job writes JSON metrics, logs, and failure inputs to `report/`.
+Each target job writes JSON metrics, logs, and failure artifacts to `report/`.
 The runner also seeds each target from any committed
-`__fuzz__/<target>/corpus/` directory and minimizes passing corpora with
+`fuzz/corpus/<target>/` directory and minimizes passing corpora with
 libFuzzer `-merge=1` before saving inputs up to 4,096 bytes per file.
 The final job matches each result to its matrix entry, checks the number
 of saved inputs, and writes the target list and Markdown summary. Only a
-complete, successful run publishes `bolero-corpus-v1` for automatic replay.
+complete, successful run publishes `fuzz-corpus-v1` for automatic replay.
 GitHub Actions merges the two most recent successful default branch
-snapshots by target and content hash. A compact input can select a message
-many chunks long.
+snapshots by target and content hash.
 
 If a run fails, GitHub keeps inputs from passing targets in
-`bolero-recovery-<attempt>` for 21 days. To replay them locally, extract
+`fuzz-recovery-<attempt>` for 21 days. To replay them locally, extract
 the artifact into `$trial/corpus/` before starting a fresh trial.
 Weekly runs only restore snapshots from successful runs.
 
-To keep a regression after review, copy its
-input into `__fuzz__/<target>/corpus/` next to the Rust source containing the
-property, replacing `::` with `__`. Verify replay with `cargo xtask properties`.
+To reproduce a crash locally or keep a regression after review, run:
+
+```sh
+cargo +nightly fuzz run arbitrary_frames_and_signatures path/to/crash-file
+```
+
+Copy verified regression inputs into `fuzz/corpus/<target>/` so weekly runs
+always seed from them.
 
 ### Measuring performance
 

@@ -1,4 +1,4 @@
-name: Weekly Bolero
+name: Weekly Fuzz
 
 on:
   workflow_dispatch:
@@ -10,45 +10,43 @@ permissions:
   actions: read
 
 env:
-  CORPUS: bolero-corpus-v1
+  CORPUS: fuzz-corpus-v1
 
 jobs:
-  properties:
-    name: ${{ matrix.test }}
+  fuzz:
+    name: ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {package: actual-trash, test: "messages::damaged_messages_release_only_complete_verified_chunks", seconds: 180}
-          - {package: actual-trash, test: "signatures::damaged_signatures_release_only_verified_leaves", seconds: 180}
-          - {package: actual-trash, test: "parsers::arbitrary_frames_and_signatures_fail_opaquely", seconds: 120}
-          - {package: actual-trash, test: "parsers::arbitrary_key_and_passphrase_text", seconds: 120}
-          - {package: actual-trash, test: "key_text::key_text_accepts_only_canonical_encoding_and_optional_lf", seconds: 60}
+          - {target: "damaged_messages", seconds: 180}
+          - {target: "damaged_signatures", seconds: 180}
+          - {target: "arbitrary_frames_and_signatures", seconds: 120}
+          - {target: "arbitrary_key_and_passphrase", seconds: 120}
+          - {target: "key_text_canonical", seconds: 60}
     defaults:
       run:
         shell: bash
     env:
-      PACKAGE: ${{ matrix.package }}
-      TARGET: ${{ matrix.test }}
+      TARGET: ${{ matrix.target }}
       BUDGET: ${{ matrix.seconds }}
     steps:
       - name: Prepare target directories
         run: |
-          echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
-          echo "SLUG=${TARGET//::/__}" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/weekly-bolero/report"
+          echo "WORK=$RUNNER_TEMP/weekly-fuzz" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/weekly-fuzz/report"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install and verify cargo-bolero
+      - name: Install and verify cargo-fuzz
         timeout-minutes: 10
-        run: bash .github/install-bolero.sh | tee "$WORK/report/versions.log"
+        run: bash .github/install-fuzz.sh | tee "$WORK/report/versions.log"
 
-      - run: cargo +stable metadata --locked --format-version 1 > /dev/null
+      - run: cargo +nightly metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
 
       - name: Restore the two latest successful corpora from the default branch
         timeout-minutes: 5
@@ -56,49 +54,48 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          # The old size cap could evict inputs restored from the preceding run.
-          previous=$(gh run list --workflow weekly-bolero.yml --branch "$DEFAULT_BRANCH" \
+          previous=$(gh run list --workflow weekly-fuzz.yml --branch "$DEFAULT_BRANCH" \
             --status success --limit 2 --json databaseId --jq '.[].databaseId')
           if [[ -z "$previous" ]]; then
             echo "No previous successful run"
             exit 0
           fi
-          mkdir -p "$WORK/corpus/$SLUG"
+          mkdir -p "$WORK/corpus/$TARGET"
           while read -r run; do
             available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=$CORPUS" \
               --jq 'any(.artifacts[]; .expired == false)')
             if [[ "$available" == true ]]; then
               gh run download "$run" --name "$CORPUS" --dir "$WORK/$run"
               # libFuzzer names inputs by content hash within each target.
-              if [[ -d "$WORK/$run/$SLUG" ]]; then
-                cp -R "$WORK/$run/$SLUG/." "$WORK/corpus/$SLUG/"
+              if [[ -d "$WORK/$run/$TARGET" ]]; then
+                cp -R "$WORK/$run/$TARGET/." "$WORK/corpus/$TARGET/"
               fi
             else
               echo "::warning::No current $CORPUS artifact in run $run"
             fi
           done <<< "$previous"
 
-      - name: Check the selected Bolero target
-        run: python3 .github/weekly-bolero.py "$WORK" --target "$PACKAGE" "$TARGET" --seconds "$BUDGET"
+      - name: Fuzz the selected target
+        run: python3 .github/weekly-fuzz.py "$WORK" --target "$TARGET" --seconds "$BUDGET"
 
-      - name: Check for Cargo.lock changes
+      - name: Check for lockfile changes
         if: ${{ !cancelled() }}
-        run: git diff --exit-code -- Cargo.lock
+        run: git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
 
       - name: Upload target report and passing inputs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bolero-target-${{ env.SLUG }}
+          name: fuzz-target-${{ env.TARGET }}
           path: |
-            ${{ runner.temp }}/weekly-bolero/report
-            ${{ runner.temp }}/weekly-bolero/snapshot
+            ${{ runner.temp }}/weekly-fuzz/report
+            ${{ runner.temp }}/weekly-fuzz/snapshot
           if-no-files-found: error
           overwrite: true
           retention-days: 21
 
   aggregate:
-    needs: properties
+    needs: fuzz
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -111,16 +108,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "WORK=$RUNNER_TEMP/weekly-bolero" >> "$GITHUB_ENV"
-          gh run download "$GITHUB_RUN_ID" --pattern 'bolero-target-*' \
-            --dir "$RUNNER_TEMP/weekly-bolero/targets"
+          echo "WORK=$RUNNER_TEMP/weekly-fuzz" >> "$GITHUB_ENV"
+          gh run download "$GITHUB_RUN_ID" --pattern 'fuzz-target-*' \
+            --dir "$RUNNER_TEMP/weekly-fuzz/targets"
 
       - name: Combine reports and check every matrix entry
         if: ${{ !cancelled() }}
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes --only-binary=:all: -r .github/requirements-ci.txt
-          "$RUNNER_TEMP/venv/bin/python" .github/weekly-bolero.py "$WORK" --merge
+          "$RUNNER_TEMP/venv/bin/python" .github/weekly-fuzz.py "$WORK" --merge
 
       - name: Summarize results
         if: ${{ !cancelled() }}
@@ -133,26 +130,26 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bolero-report-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/weekly-bolero/report
+          name: fuzz-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-fuzz/report
           if-no-files-found: error
           retention-days: 21
 
       - name: Save successful corpus for the next run
-        if: ${{ success() && needs.properties.result == 'success' }}
+        if: ${{ success() && needs.fuzz.result == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.CORPUS }}
-          path: ${{ runner.temp }}/weekly-bolero/snapshot
+          path: ${{ runner.temp }}/weekly-fuzz/snapshot
           if-no-files-found: error
           overwrite: true
           retention-days: 21
 
       - name: Save passing targets for manual recovery
-        if: ${{ !cancelled() && (failure() || needs.properties.result != 'success') }}
+        if: ${{ !cancelled() && (failure() || needs.fuzz.result != 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bolero-recovery-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/weekly-bolero/snapshot
+          name: fuzz-recovery-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/weekly-fuzz/snapshot
           if-no-files-found: ignore
           retention-days: 21

@@ -4,8 +4,6 @@ use actual_trash::{
     Error, Identity, Padding, PaddingPolicy, Passphrase, PublicKeySet, SecretKey, authenticate,
     decrypt, decrypt_reader, encrypt, verify,
 };
-// cargo bolero instruments all integration binaries, even those without properties.
-use bolero as _;
 
 #[path = "support/keys.rs"]
 mod keys;

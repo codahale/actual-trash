@@ -1,4 +1,4 @@
-"""Run the same bounded Bolero checks locally and in GitHub Actions."""
+"""Run the same bounded cargo-fuzz checks locally and in GitHub Actions."""
 
 import argparse
 import hashlib
@@ -14,8 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Timer
 
-BOLERO = ["cargo", "+stable", "bolero"]
-PACKAGES = ("actual-trash", "actual-trash-cli")
+FUZZ = ["cargo", "+nightly", "fuzz"]
 MAX_BYTES = 4096
 LOW_THROUGHPUT_PER_SEC = 10.0
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -66,6 +65,7 @@ class Progress:
 def run(command, log, stdout=None, progress=None, timer=None):
     with log.open("wb") as output, subprocess.Popen(
         command,
+        cwd=REPO_ROOT,
         stdout=subprocess.PIPE if progress else stdout or output,
         stderr=subprocess.STDOUT if progress else output,
         start_new_session=True,
@@ -86,92 +86,83 @@ def run(command, log, stdout=None, progress=None, timer=None):
 def matrix():
     import yaml
 
-    path = Path(__file__).with_name("workflows") / "weekly-bolero.yml"
-    job = yaml.safe_load(path.read_text())["jobs"]["properties"]
+    path = Path(__file__).with_name("workflows") / "weekly-fuzz.yml"
+    job = yaml.safe_load(path.read_text())["jobs"]["fuzz"]
     return targets_by_name(job["strategy"]["matrix"]["include"])
 
 
 def targets_by_name(entries):
     targets = {}
     for entry in entries:
-        name, package, seconds = entry["test"], entry["package"], entry["seconds"]
-        if package not in PACKAGES or not re.fullmatch(r"\w+(::\w+)*", name):
+        name, seconds = entry["target"], entry["seconds"]
+        if not isinstance(name, str) or not re.fullmatch(r"\w+", name):
             raise SystemExit(f"Unexpected target: {entry}")
         if type(seconds) is not int or seconds <= 0:
             raise SystemExit(f"Invalid budget for {name}: {seconds}")
         if name in targets:
             raise SystemExit(f"Duplicate target: {name}")
-        targets[name] = (package, seconds)
+        targets[name] = seconds
     if not targets:
-        raise SystemExit("Empty weekly Bolero matrix")
-    if len({name.replace("::", "__") for name in targets}) != len(targets):
-        raise SystemExit("Bolero target directories overlap")
+        raise SystemExit("Empty weekly fuzz matrix")
     return targets
 
 
 def check_discovery(report, targets):
-    raw = report / "targets.jsonl"
+    raw = report / "targets.txt"
     log = report / "list.log"
     with raw.open("w") as output:
-        result = run(
-            BOLERO + ["list", "--workspace", "--sanitizer", "NONE"],
-            log, stdout=output,
-        )
+        result = run(FUZZ + ["list"], log, stdout=output)
     if result != "passed":
         if log.exists():
             print(log.read_text())
-        raise SystemExit(f"Bolero discovery failed ({result})")
+        raise SystemExit(f"cargo-fuzz discovery failed ({result})")
 
-    expected = {(package, name) for name, (package, _) in targets.items()}
+    expected = set(targets)
     found = set()
     for line in raw.read_text().splitlines():
-        if not line.strip():
+        name = line.strip()
+        if not name:
             continue
-        entry = json.loads(line)
-        target = (entry["package"], entry["test"])
-        if target in found:
-            raise SystemExit(f"Duplicate discovered target: {target}")
-        found.add(target)
+        if name in found:
+            raise SystemExit(f"Duplicate discovered target: {name}")
+        found.add(name)
     if found != expected:
         raise SystemExit(
-            "Update .github/workflows/weekly-bolero.yml to match cargo bolero list.\n"
+            "Update .github/workflows/weekly-fuzz.yml to match cargo +nightly fuzz list.\n"
             f"Missing from matrix: {sorted(found - expected)}\n"
             f"Not discovered: {sorted(expected - found)}"
         )
-    print(f"Weekly matrix matches all {len(found)} discovered Bolero targets.")
+    print(f"Weekly matrix matches all {len(found)} discovered fuzz targets.")
 
 
-def seed_committed_corpus(slug, corpus, repo_root=REPO_ROOT):
-    """Copy any committed __fuzz__/<slug>/corpus/ regressions into the run corpus."""
+def seed_committed_corpus(target, corpus, repo_root=REPO_ROOT):
+    """Copy any committed fuzz/corpus/<target>/ regressions into the run corpus."""
+    committed = repo_root / "fuzz" / "corpus" / target
+    if not committed.is_dir():
+        return 0
     seen = {
         hashlib.sha256(p.read_bytes()).digest()
         for p in corpus.iterdir()
         if p.is_file()
     }
     seeded = 0
-    for base in (repo_root / "src", repo_root / "tests", repo_root / "cli"):
-        if not base.is_dir():
+    for path in committed.iterdir():
+        if not path.is_file() or path.stat().st_size > MAX_BYTES:
             continue
-        for committed in base.glob(f"**/__fuzz__/{slug}/corpus"):
-            if not committed.is_dir():
-                continue
-            for path in committed.iterdir():
-                if not path.is_file() or path.stat().st_size > MAX_BYTES:
-                    continue
-                data = path.read_bytes()
-                digest = hashlib.sha256(data).digest()
-                if digest in seen:
-                    continue
-                dest = corpus / path.name
-                if dest.exists():
-                    dest = corpus / digest.hex()[:16]
-                dest.write_bytes(data)
-                seen.add(digest)
-                seeded += 1
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).digest()
+        if digest in seen:
+            continue
+        dest = corpus / path.name
+        if dest.exists():
+            dest = corpus / digest.hex()[:16]
+        dest.write_bytes(data)
+        seen.add(digest)
+        seeded += 1
     return seeded
 
 
-def minimize_corpus(package, name, corpus, failures, log, tmp_root):
+def minimize_corpus(target, corpus, failures, log, tmp_root):
     """Minimize the corpus with libFuzzer -merge=1 while preserving coverage."""
     files = [p for p in corpus.iterdir() if p.is_file()]
     if len(files) < 2:
@@ -180,13 +171,12 @@ def minimize_corpus(package, name, corpus, failures, log, tmp_root):
     minimized.mkdir()
     control = tmp_root / "merge.txt"
     command = [
-        *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
-        "--timeout", "10s", "--max-input-length", str(MAX_BYTES),
-        "--engine-args=-merge=1",
-        f"--engine-args=-merge_control_file={control}",
-        "--corpus-dir", minimized,
-        f"--engine-args={corpus}",
-        "--crashes-dir", failures, name,
+        *FUZZ, "run", target, str(minimized), str(corpus), "--",
+        "-merge=1",
+        f"-merge_control_file={control}",
+        f"-max_len={MAX_BYTES}",
+        "-timeout=10",
+        f"-artifact_prefix={failures}/",
     ]
     status = run(command, log)
     if status == "passed" and any(p.is_file() for p in minimized.iterdir()):
@@ -215,7 +205,7 @@ def low_throughput_warning(result):
         return None
     per_sec = result["generated"] / result["generation_seconds"]
     if per_sec < LOW_THROUGHPUT_PER_SEC:
-        return f"`{result['test']}` ran at {per_sec:.1f} new inputs/s (< {LOW_THROUGHPUT_PER_SEC:.0f}/s)"
+        return f"`{result['target']}` ran at {per_sec:.1f} new inputs/s (< {LOW_THROUGHPUT_PER_SEC:.0f}/s)"
     return None
 
 
@@ -223,7 +213,7 @@ def summary_row(result):
     replay_rate = rate(result["replayed"], result["replay_seconds"])
     generation_rate = rate(result["generated"], result["generation_seconds"])
     return (
-        f"| `{result['test']}` | {result['status']} | {result['seconds']} | "
+        f"| `{result['target']}` | {result['status']} | {result['seconds']} | "
         f"{result['elapsed_seconds']:.1f} | {result['runs']} | "
         f"{result['replayed']} | {result['replay_seconds']:.3f} | {replay_rate} | "
         f"{result['generated']} | {result['generation_seconds']:.2f} | {generation_rate} | "
@@ -233,11 +223,11 @@ def summary_row(result):
 
 def summarize(report, targets, rows, passed, errors=(), warnings=()):
     with (report / "targets.jsonl").open("w") as output:
-        for name, (package, _) in targets.items():
-            print(json.dumps({"package": package, "test": name}), file=output)
+        for name in targets:
+            print(json.dumps({"target": name}), file=output)
     count = len(targets)
     lines = [
-        f"### Bolero results for {count} targets",
+        f"### Fuzz results for {count} targets",
         "| Target | Result | Budget (s) | Elapsed (s) | Executions | Replayed | Replay (s) | "
         "Replay/s | After replay | Generation (s) | New/s | Corpus before | After | Saved |",
         "|---|---|" + "---:|" * 12,
@@ -263,22 +253,21 @@ def merge(root, targets):
     passed = 0
     errors = []
     warnings = []
-    for name, (package, seconds) in targets.items():
-        slug = name.replace("::", "__")
-        artifact = root / "targets" / f"bolero-target-{slug}"
-        logs = report / slug
+    for name, seconds in targets.items():
+        artifact = root / "targets" / f"fuzz-target-{name}"
+        logs = report / name
         try:
             (artifact / "report").rename(logs)
             result = json.loads((logs / "result.json").read_text())
-            if (result["package"], result["test"], result["seconds"]) != (package, name, seconds):
+            if (result["target"], result["seconds"]) != (name, seconds):
                 raise ValueError("result does not match the weekly matrix")
             row = summary_row(result)
             if result["status"] == "passed":
-                source = artifact / "snapshot" / slug
+                source = artifact / "snapshot" / name
                 if sum(p.is_file() for p in source.glob("*")) != result["saved"]:
                     raise ValueError("incomplete corpus")
                 if result["saved"]:
-                    source.rename(snapshot_dir / slug)
+                    source.rename(snapshot_dir / name)
                 passed += 1
                 if warning := low_throughput_warning(result):
                     warnings.append(warning)
@@ -295,9 +284,9 @@ def main():
     )
     parser.add_argument("--seconds", type=int, help="override the generation budget for every target")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="compare the matrix with cargo bolero list")
+    mode.add_argument("--check", action="store_true", help="compare the matrix with cargo +nightly fuzz list")
     mode.add_argument("--merge", action="store_true", help="combine weekly target artifacts")
-    mode.add_argument("--target", nargs=2, metavar=("PACKAGE", "TEST"), help="run one matrix entry")
+    mode.add_argument("--target", metavar="TARGET", help="run one matrix entry")
     args = parser.parse_args()
     root = args.directory.resolve()
     if (args.seconds is not None and args.seconds <= 0) or " " in str(root):
@@ -307,10 +296,9 @@ def main():
     report = root / "report"
     report.mkdir(parents=True, exist_ok=True)
     if args.target:
-        package, name = args.target
         if args.seconds is None:
             parser.error("--target requires --seconds")
-        targets = targets_by_name([{"package": package, "test": name, "seconds": args.seconds}])
+        targets = targets_by_name([{"target": args.target, "seconds": args.seconds}])
     else:
         targets = matrix()
     if args.check:
@@ -320,16 +308,15 @@ def main():
     rows = {}
     passed = 0
     warnings = []
-    for name, (package, budget) in targets.items():
+    for name, budget in targets.items():
         seconds = args.seconds or budget
-        slug = name.replace("::", "__")
-        corpus = root / "corpus" / slug
-        failures = (report if args.target else report / slug) / "failures"
+        corpus = root / "corpus" / name
+        failures = (report if args.target else report / name) / "failures"
         log = failures.parent / "run.log"
         merge_log = failures.parent / "merge.log"
         corpus.mkdir(parents=True, exist_ok=True)
         failures.mkdir(parents=True)
-        seed_committed_corpus(slug, corpus)
+        seed_committed_corpus(name, corpus)
         before = sum(p.is_file() for p in corpus.iterdir())
         start = time.monotonic()
         progress = Progress()
@@ -337,12 +324,14 @@ def main():
             tmp_path = Path(tmp)
             stop_file = tmp_path / "stop"
             command = [
-                *BOLERO, "test", "-p", package, "--sanitizer", "NONE", "--engine", "libfuzzer",
-                "--timeout", "10s", "--max-input-length", str(MAX_BYTES),
+                *FUZZ, "run", name, str(corpus), "--",
+                f"-max_len={MAX_BYTES}",
+                "-timeout=10",
                 # No other worker writes this corpus. Reload would replay seeds after INITED.
-                "--engine-args=-reload=0", "--engine-args=-print_final_stats=1",
-                f"--engine-args=-stop_file={stop_file}",
-                "--corpus-dir", corpus, "--crashes-dir", failures, name,
+                "-reload=0",
+                "-print_final_stats=1",
+                f"-stop_file={stop_file}",
+                f"-artifact_prefix={failures}/",
             ]
             # libFuzzer checks for a nonempty file between mutation batches.
             timer = Timer(seconds, stop_file.write_bytes, args=(b"1",))
@@ -357,14 +346,14 @@ def main():
                 status = progress.result(seconds, before)
             if status == "passed":
                 after = sum(p.is_file() for p in corpus.iterdir())
-                source = minimize_corpus(package, name, corpus, failures, merge_log, tmp_path)
-                _, saved = snapshot(source, root / "snapshot" / slug)
+                source = minimize_corpus(name, corpus, failures, merge_log, tmp_path)
+                _, saved = snapshot(source, root / "snapshot" / name)
                 passed += 1
             else:
                 after = sum(p.is_file() for p in corpus.iterdir())
                 saved = 0
         result = {
-            "package": package, "test": name, "seconds": seconds, "status": status,
+            "target": name, "seconds": seconds, "status": status,
             "elapsed_seconds": elapsed, **asdict(progress),
             "before": before, "after": after, "saved": saved,
         }

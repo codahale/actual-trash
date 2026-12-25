@@ -3,8 +3,6 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use actual_trash::{
     Error, SecretKey, strip_index, verify, verify_range, verify_reader, verify_stream,
 };
-// cargo bolero instruments all integration binaries, even those without properties.
-use bolero as _;
 
 #[path = "support/scheduled.rs"]
 mod scheduled;

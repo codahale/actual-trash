@@ -1,108 +1,9 @@
-use super::*;
+use super::{
+    key_text_support::{check_key_text, key_text_fixture},
+    *,
+};
 use actual_trash::{Argon2Params, Passphrase};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-
-fn key_text_fixture() -> (
-    &'static PublicKeySet,
-    &'static Passphrase,
-    &'static str,
-    &'static str,
-    &'static str,
-) {
-    static FIXTURE: std::sync::LazyLock<(Passphrase, String, String, String)> =
-        std::sync::LazyLock::new(|| {
-            let ring = key_ring();
-            let password = Passphrase::new("test").unwrap();
-            let params = Argon2Params::new(32_768, 2, 1).unwrap();
-            let stored = ring.secret[1]
-                .encrypt_with_params(&password, params)
-                .unwrap();
-            let signing_only = SecretKey::from_slh_seed(&[9; 96])
-                .encrypt_with_params(&password, params)
-                .unwrap();
-            let encoded = pub_set(1).encode();
-            assert_eq!(encoded.len(), 41_923);
-            assert_eq!(stored.len(), 424);
-            assert_eq!(signing_only.len(), SecretKey::MIN_ENCRYPTED_LEN);
-            (password, encoded, stored, signing_only)
-        });
-    let (password, encoded, stored, signing_only) = &*FIXTURE;
-    (
-        pub_set(1),
-        password,
-        encoded.as_str(),
-        stored.as_str(),
-        signing_only.as_str(),
-    )
-}
-
-fn check_key_text(drop: usize, suffix: &[u8], replace: Option<(usize, u8)>) {
-    let (public, password, encoded, stored, _) = key_text_fixture();
-    let edit = |text: &str| {
-        let mut bytes = text.as_bytes()[..text.len().saturating_sub(drop)].to_vec();
-        if let Some((position, byte)) = replace
-            && !bytes.is_empty()
-        {
-            let at = index(position, bytes.len());
-            bytes[at] = byte;
-        }
-        bytes.extend_from_slice(suffix);
-        bytes
-    };
-    let pk_bytes = edit(encoded);
-    let sk_bytes = edit(stored);
-    let pk = PublicKeySet::decode(&pk_bytes);
-    let sk = SecretKey::decrypt(&sk_bytes, password);
-    let unchanged_pk = pk_bytes == encoded.as_bytes()
-        || (pk_bytes.len() == encoded.len() + 1
-            && pk_bytes.starts_with(encoded.as_bytes())
-            && pk_bytes.ends_with(b"\n"));
-    let unchanged_sk = sk_bytes == stored.as_bytes()
-        || (sk_bytes.len() == stored.len() + 1
-            && sk_bytes.starts_with(stored.as_bytes())
-            && sk_bytes.ends_with(b"\n"));
-
-    if unchanged_pk {
-        assert_eq!(pk.unwrap(), *public);
-    } else {
-        assert!(matches!(pk, Err(Error::InvalidKey)));
-    }
-    if unchanged_sk {
-        assert_eq!(sk.unwrap().identity(), public.identity());
-    } else {
-        assert!(matches!(sk, Err(Error::InvalidKey)));
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, bolero::TypeGenerator)]
-enum KeyTextEdit {
-    Drop,
-    ReplacePunctuation,
-    ReplaceAny,
-    Suffix,
-}
-
-fn key_text_inputs() -> impl ValueGenerator<Output = (KeyTextEdit, u8, u8, usize, Vec<u8>)> {
-    (
-        produce::<KeyTextEdit>(),
-        1u8..=8,
-        one_of((one_value_of(*b"=+/ \r\n\0\xff"), produce::<u8>())),
-        positions(),
-        produce_with::<Vec<u8>>().len(1..=8),
-    )
-}
-
-#[test]
-fn short_inputs_cover_key_text_edits() {
-    let cases = short_cases::<4, _>((produce::<KeyTextEdit>(), 1u8..=8, produce::<u8>()));
-    use KeyTextEdit::*;
-    for mode in [Drop, ReplacePunctuation, ReplaceAny, Suffix] {
-        assert!(
-            cases.iter().any(|&(m, ..)| m == mode),
-            "short inputs missed {mode:?}"
-        );
-    }
-}
 
 #[test]
 fn key_text_canonical_boundaries() {
@@ -140,41 +41,6 @@ fn key_text_canonical_boundaries() {
         SecretKey::decrypt(&noncanonical(signing_only), password),
         Err(Error::InvalidKey)
     ));
-}
-
-#[test]
-fn key_text_accepts_only_canonical_encoding_and_optional_lf() {
-    property!(key_text_inputs()).for_each(|(mode, drop, byte, position, suffix)| match mode {
-        KeyTextEdit::Drop => check_key_text(usize::from(drop), b"", None),
-        KeyTextEdit::ReplacePunctuation => {
-            let punct = b"=+/ \r\n\0\xff"[usize::from(byte) % 8];
-            check_key_text(0, b"", Some((position, punct)));
-        }
-        KeyTextEdit::ReplaceAny => {
-            // Avoid accidentally triggering an expensive Argon2id derivation with
-            // valid header parameters by checking only PublicKeySet when mutating inside
-            // valid base64url bytes, or check both when the byte is invalid base64.
-            let (_, password, encoded, stored, _) = key_text_fixture();
-            let mut pk_bytes = encoded.as_bytes().to_vec();
-            let at = index(position, pk_bytes.len());
-            pk_bytes[at] = byte;
-            if let Ok(decoded) = PublicKeySet::decode(&pk_bytes) {
-                assert_eq!(decoded.encode().as_bytes(), pk_bytes.as_slice());
-            } else {
-                assert_ne!(pk_bytes.as_slice(), encoded.as_bytes());
-            }
-            if !byte.is_ascii_alphanumeric() && byte != b'-' && byte != b'_' {
-                let mut sk_bytes = stored.as_bytes().to_vec();
-                let sk_at = index(position, sk_bytes.len());
-                sk_bytes[sk_at] = byte;
-                assert!(matches!(
-                    SecretKey::decrypt(&sk_bytes, password),
-                    Err(Error::InvalidKey)
-                ));
-            }
-        }
-        KeyTextEdit::Suffix => check_key_text(0, &suffix, None),
-    });
 }
 
 fn check_stored_params(

@@ -1,0 +1,58 @@
+[package]
+name = "actual-trash-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+actual-trash = { path = ".." }
+base64 = "0.22"
+libfuzzer-sys = "0.4"
+rayon = "1"
+verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arbitrary_frames_and_signatures"
+path = "fuzz_targets/arbitrary_frames_and_signatures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arbitrary_key_and_passphrase"
+path = "fuzz_targets/arbitrary_key_and_passphrase.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "damaged_messages"
+path = "fuzz_targets/damaged_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "damaged_signatures"
+path = "fuzz_targets/damaged_signatures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_text_canonical"
+path = "fuzz_targets/key_text_canonical.rs"
+test = false
+doc = false
+bench = false
