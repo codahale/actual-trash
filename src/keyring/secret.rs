@@ -13,13 +13,12 @@ use rusqlite::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Argon2Params, Error, IdentityRef, KeyringDir, Passphrase, Result,
+    Argon2Params, Error, IdentityRef, KeyringDir, Nickname, Passphrase, Result,
     envelope::{
         HEADER, MAX_ENVELOPE_SIZE, MIN_ENVELOPE_SIZE, open_envelope_with_params,
         parse_envelope_header, parse_header_prefix, seal_envelope,
     },
     public::timestamp_to_i64,
-    validate_nickname,
 };
 use crate::{Identity, MAX_KEM_KEYS, SecretKey};
 
@@ -286,9 +285,9 @@ impl SecretKeyring {
         sk: &SecretKey,
         now: u64,
         set_default: bool,
-        nicknames: &[String],
+        nicknames: &[Nickname],
     ) -> Result<bool> {
-        validate_unique_nickname_batch(nicknames)?;
+        check_unique_nicknames(nicknames)?;
         let id = sk.identity();
         let vk = id.as_bytes().as_slice();
         let now_i64 = timestamp_to_i64(now)?;
@@ -298,13 +297,13 @@ impl SecretKeyring {
             if tx
                 .query_row(
                     "SELECT 1 FROM nicknames WHERE nickname = ?1",
-                    [nick],
+                    [nick.as_str()],
                     |_| Ok(()),
                 )
                 .optional()?
                 .is_some()
             {
-                return Err(Error::NicknameInUse(nick.clone()));
+                return Err(Error::NicknameInUse(nick.as_str().to_owned()));
             }
         }
 
@@ -348,7 +347,7 @@ impl SecretKeyring {
         for nick in nicknames {
             tx.execute(
                 "INSERT INTO nicknames (nickname, vk) VALUES (?1, ?2)",
-                params![nick, vk],
+                params![nick.as_str(), vk],
             )?;
         }
 
@@ -502,13 +501,13 @@ impl SecretKeyring {
         Ok(keys)
     }
 
-    /// Resolve a raw UTF-8 nickname to its [`Identity`].
-    pub fn resolve_nickname(&self, nickname: &str) -> Result<Option<Identity>> {
+    /// Resolve a validated [`Nickname`] to its [`Identity`].
+    pub fn resolve_nickname(&self, nickname: &Nickname) -> Result<Option<Identity>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
                 "SELECT vk FROM nicknames WHERE nickname = ?1",
-                [nickname],
+                [nickname.as_str()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -522,31 +521,32 @@ impl SecretKeyring {
             .transpose()
     }
 
-    /// Resolve an identity reference (128-character hex `vk` or raw UTF-8 nickname).
-    pub fn resolve_identity_ref(&self, raw: &str) -> Result<Identity> {
-        match IdentityRef::parse(raw)? {
-            IdentityRef::Hex(id) => Ok(id),
+    /// Resolve a parsed [`IdentityRef`] (128-character hex `vk` or [`Nickname`]).
+    pub fn resolve_identity_ref(&self, reference: &IdentityRef) -> Result<Identity> {
+        match reference {
+            IdentityRef::Hex(id) => Ok(*id),
             IdentityRef::Nickname(nick) => self
                 .resolve_nickname(nick)?
-                .ok_or_else(|| Error::UnknownNickname(nick.to_owned())),
+                .ok_or_else(|| Error::UnknownNickname(nick.as_str().to_owned())),
         }
     }
 
     /// Return all nicknames bound to `id`, sorted by raw UTF-8 bytes.
-    pub fn nicknames_for(&self, id: Identity) -> Result<Vec<String>> {
+    pub fn nicknames_for(&self, id: Identity) -> Result<Vec<Nickname>> {
         let mut stmt = self
             .conn
             .prepare("SELECT nickname FROM nicknames WHERE vk = ?1 ORDER BY nickname ASC")?;
         let rows = stmt.query_map([id.as_bytes().as_slice()], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let nick = Nickname::new(row?).map_err(|_| Error::Corrupt("invalid nickname"))?;
+            out.push(nick);
         }
         Ok(out)
     }
 
     /// Return all `(nickname, vk)` entries sorted by raw UTF-8 nickname bytes.
-    pub fn all_nicknames(&self) -> Result<Vec<(String, Identity)>> {
+    pub fn all_nicknames(&self) -> Result<Vec<(Nickname, Identity)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT nickname, vk FROM nicknames ORDER BY nickname ASC")?;
@@ -556,6 +556,7 @@ impl SecretKeyring {
         let mut out = Vec::new();
         for row in rows {
             let (nick, bytes) = row?;
+            let nick = Nickname::new(nick).map_err(|_| Error::Corrupt("invalid nickname"))?;
             let arr: [u8; Identity::SIZE] = bytes
                 .try_into()
                 .map_err(|_| Error::Corrupt("invalid identity length"))?;
@@ -565,9 +566,9 @@ impl SecretKeyring {
     }
 
     /// Bind one or more unique nicknames to `id`. Fails atomically if any
-    /// nickname is invalid, duplicated in the batch, or already in use.
-    pub fn add_nicknames(&mut self, id: Identity, nicknames: &[String]) -> Result<()> {
-        validate_unique_nickname_batch(nicknames)?;
+    /// nickname is duplicated in the batch or already in use.
+    pub fn add_nicknames(&mut self, id: Identity, nicknames: &[Nickname]) -> Result<()> {
+        check_unique_nicknames(nicknames)?;
         if nicknames.is_empty() {
             return Ok(());
         }
@@ -577,17 +578,17 @@ impl SecretKeyring {
             if tx
                 .query_row(
                     "SELECT 1 FROM nicknames WHERE nickname = ?1",
-                    [nick],
+                    [nick.as_str()],
                     |_| Ok(()),
                 )
                 .optional()?
                 .is_some()
             {
-                return Err(Error::NicknameInUse(nick.clone()));
+                return Err(Error::NicknameInUse(nick.as_str().to_owned()));
             }
             tx.execute(
                 "INSERT INTO nicknames (nickname, vk) VALUES (?1, ?2)",
-                params![nick, vk],
+                params![nick.as_str(), vk],
             )?;
         }
         tx.commit()?;
@@ -595,34 +596,35 @@ impl SecretKeyring {
     }
 
     /// Remove a nickname, returning the [`Identity`] it belonged to.
-    pub fn remove_nickname(&mut self, nickname: &str) -> Result<Identity> {
-        validate_nickname(nickname)?;
+    pub fn remove_nickname(&mut self, nickname: &Nickname) -> Result<Identity> {
         let tx = self.conn.transaction()?;
         let bytes: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT vk FROM nicknames WHERE nickname = ?1",
-                [nickname],
+                [nickname.as_str()],
                 |row| row.get(0),
             )
             .optional()?;
         let Some(bytes) = bytes else {
-            return Err(Error::UnknownNickname(nickname.to_owned()));
+            return Err(Error::UnknownNickname(nickname.as_str().to_owned()));
         };
         let arr: [u8; Identity::SIZE] = bytes
             .try_into()
             .map_err(|_| Error::Corrupt("invalid identity length"))?;
-        tx.execute("DELETE FROM nicknames WHERE nickname = ?1", [nickname])?;
+        tx.execute(
+            "DELETE FROM nicknames WHERE nickname = ?1",
+            [nickname.as_str()],
+        )?;
         tx.commit()?;
         Ok(Identity::from_bytes(arr))
     }
 }
 
-fn validate_unique_nickname_batch(nicknames: &[String]) -> Result<()> {
+fn check_unique_nicknames(nicknames: &[Nickname]) -> Result<()> {
     let mut seen = HashSet::with_capacity(nicknames.len());
     for nick in nicknames {
-        validate_nickname(nick)?;
         if !seen.insert(nick.as_str()) {
-            return Err(Error::DuplicateNickname(nick.clone()));
+            return Err(Error::DuplicateNickname(nick.as_str().to_owned()));
         }
     }
     Ok(())
@@ -720,7 +722,7 @@ mod tests {
             assert!(created);
             assert_eq!(ring.params(), fast_params());
             assert!(
-                ring.insert_secret_key(&sk1, 100, false, &["alice".to_string()])
+                ring.insert_secret_key(&sk1, 100, false, &[Nickname::new("alice").unwrap()])
                     .unwrap()
             );
             ring.save().unwrap();
@@ -739,7 +741,15 @@ mod tests {
             assert!(!created);
             assert!(
                 !ring
-                    .insert_secret_key(&sk2, 101, false, &["bob".to_string(), "work".to_string()])
+                    .insert_secret_key(
+                        &sk2,
+                        101,
+                        false,
+                        &[
+                            Nickname::new("bob").unwrap(),
+                            Nickname::new("work").unwrap()
+                        ]
+                    )
                     .unwrap()
             );
             ring.save().unwrap();
@@ -796,9 +806,17 @@ mod tests {
             assert_eq!(all.len(), 2);
             assert_eq!(all[0].identity(), sk1.identity());
             assert_eq!(all[1].identity(), sk2.identity());
-            assert_eq!(ring.resolve_nickname("work").unwrap(), Some(sk2.identity()));
+            assert_eq!(
+                ring.resolve_nickname(&Nickname::new("work").unwrap())
+                    .unwrap(),
+                Some(sk2.identity())
+            );
             // Raw UTF-8: case-sensitive.
-            assert_eq!(ring.resolve_nickname("Work").unwrap(), None);
+            assert_eq!(
+                ring.resolve_nickname(&Nickname::new("Work").unwrap())
+                    .unwrap(),
+                None
+            );
         }
 
         {
@@ -839,19 +857,23 @@ mod tests {
             Some(fast_params()),
         )
         .unwrap();
-        ring.insert_secret_key(&sk, 100, false, &["café".to_string()])
+        let nfc = Nickname::new("café").unwrap();
+        let nfd = Nickname::new("cafe\u{301}").unwrap();
+        let peer = Nickname::new("peer").unwrap();
+
+        ring.insert_secret_key(&sk, 100, false, std::slice::from_ref(&nfc))
             .unwrap();
         // Raw UTF-8: NFD "cafe\u{301}" is distinct from NFC "café", whereas exact duplicate fails.
         assert!(matches!(
-            ring.add_nicknames(peer_id, &["café".to_string()]),
+            ring.add_nicknames(peer_id, std::slice::from_ref(&nfc)),
             Err(Error::NicknameInUse(_))
         ));
-        ring.add_nicknames(peer_id, &["cafe\u{301}".to_string(), "peer".to_string()])
+        ring.add_nicknames(peer_id, &[nfd.clone(), peer.clone()])
             .unwrap();
-        assert_eq!(ring.resolve_nickname("café").unwrap(), Some(sk.identity()));
-        assert_eq!(ring.resolve_nickname("cafe\u{301}").unwrap(), Some(peer_id));
-        assert_eq!(ring.remove_nickname("peer").unwrap(), peer_id);
-        assert_eq!(ring.resolve_nickname("peer").unwrap(), None);
+        assert_eq!(ring.resolve_nickname(&nfc).unwrap(), Some(sk.identity()));
+        assert_eq!(ring.resolve_nickname(&nfd).unwrap(), Some(peer_id));
+        assert_eq!(ring.remove_nickname(&peer).unwrap(), peer_id);
+        assert_eq!(ring.resolve_nickname(&peer).unwrap(), None);
     }
 
     #[test]

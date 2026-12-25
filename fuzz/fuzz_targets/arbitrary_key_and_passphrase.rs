@@ -4,7 +4,10 @@ use std::sync::LazyLock;
 
 use actual_trash::{
     Error, Identity, PublicKeySet, SecretKey,
-    keyring::{Argon2Params, Error as KeyringError, MAX_PASSPHRASE_LEN, Passphrase, SecretKeyring},
+    keyring::{
+        Argon2Params, Error as KeyringError, IdentityRef, MAX_NICKNAME_LEN, MAX_PASSPHRASE_LEN,
+        Nickname, Passphrase, SecretKeyring, is_hex_identity,
+    },
 };
 use actual_trash_fuzz::{
     Cursor,
@@ -157,22 +160,35 @@ fuzz_target!(
         };
         assert_eq!(env_res.ok(), expected_env);
 
-        // 2. Identity::from_hex & FromStr round-trip invariant.
+        // 3. Identity::from_hex, Nickname::new, and IdentityRef::parse invariants.
         if let Ok(text) = std::str::from_utf8(&candidate) {
             let id_res = Identity::from_hex(text);
             assert_eq!(text.parse::<Identity>().is_ok(), id_res.is_ok());
-            let should_accept =
-                text.len() == Identity::SIZE * 2 && text.bytes().all(|b| b.is_ascii_hexdigit());
-            assert_eq!(id_res.is_ok(), should_accept);
+            let is_hex = is_hex_identity(text);
+            assert_eq!(id_res.is_ok(), is_hex);
             if let Ok(id) = id_res {
                 assert_eq!(id.to_hex(), text.to_ascii_lowercase());
                 assert_eq!(Identity::from_hex(&id.to_hex()).unwrap(), id);
             } else {
                 assert!(matches!(id_res, Err(Error::InvalidKey)));
             }
+
+            let nick_res = Nickname::new(text);
+            let should_be_nick = !text.is_empty()
+                && text.len() <= MAX_NICKNAME_LEN
+                && !text.starts_with('\u{feff}')
+                && text.trim() == text
+                && !text.chars().any(char::is_control)
+                && !is_hex;
+            assert_eq!(nick_res.is_ok(), should_be_nick);
+            if !should_be_nick {
+                assert!(matches!(nick_res, Err(KeyringError::InvalidNickname(_))));
+            }
+            let ref_res = IdentityRef::parse(text);
+            assert_eq!(ref_res.is_ok(), is_hex || should_be_nick);
         }
 
-        // 3. PublicKeySet::decode & FromStr canonical round-trip invariant.
+        // 4. PublicKeySet::decode & FromStr canonical round-trip invariant.
         let pk_res = PublicKeySet::decode(&candidate);
         if let Ok(text) = std::str::from_utf8(&candidate) {
             assert_eq!(text.parse::<PublicKeySet>().is_ok(), pk_res.is_ok());

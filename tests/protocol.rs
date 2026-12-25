@@ -48,7 +48,7 @@ fn generated_key_round_trip() {
 #[test]
 fn keyring_end_to_end_round_trip() {
     use actual_trash::keyring::{
-        Argon2Params, KeyringDir, Passphrase, PublicKeyring, SecretKeyring,
+        Argon2Params, IdentityRef, KeyringDir, Nickname, Passphrase, PublicKeyring, SecretKeyring,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -62,7 +62,7 @@ fn keyring_end_to_end_round_trip() {
                 .unwrap();
         assert!(created);
         secret
-            .insert_secret_key(&key, NOW, true, &["alice".to_string()])
+            .insert_secret_key(&key, NOW, true, &[Nickname::new("alice").unwrap()])
             .unwrap();
         secret.save().unwrap();
     }
@@ -74,7 +74,8 @@ fn keyring_end_to_end_round_trip() {
 
     assert_eq!(SecretKeyring::encrypted_params(&dir).unwrap(), params);
     let secret = SecretKeyring::open_read_only(&dir, Passphrase::new("café").unwrap()).unwrap();
-    let alice_id = secret.resolve_identity_ref("alice").unwrap();
+    let alice_ref = IdentityRef::parse("alice").unwrap();
+    let alice_id = secret.resolve_identity_ref(&alice_ref).unwrap();
     assert_eq!(alice_id, key.identity());
     let restored = secret.load_secret_key(alice_id).unwrap();
     assert_eq!(restored.kem_key_count(), 1);

@@ -10,8 +10,8 @@ use std::{
 use actual_trash::{
     DecryptOptions, Identity, Padding, Recipient, SecretKey,
     keyring::{
-        self, Argon2Params, IdentityRef, KeyringDir, PublicKeyring, SecretKeyring, format_identity,
-        validate_nickname,
+        self, Argon2Params, IdentityRef, KeyringDir, Nickname, PublicKeyring, SecretKeyring,
+        format_identity,
     },
 };
 
@@ -65,9 +65,12 @@ fn open_or_create_secret_rw(
     )
 }
 
-fn resolve_acting_secret_key(secret: &SecretKeyring, explicit: Option<&str>) -> Result<SecretKey> {
+fn resolve_acting_secret_key(
+    secret: &SecretKeyring,
+    explicit: Option<&IdentityRef>,
+) -> Result<SecretKey> {
     let id = match explicit {
-        Some(raw) => secret.resolve_identity_ref(raw)?,
+        Some(reference) => secret.resolve_identity_ref(reference)?,
         None => secret
             .default_identity()?
             .ok_or("no default secret identity; run `actual-trash keygen` or pass -i")?,
@@ -98,7 +101,7 @@ impl VerifyArgs {
     }
 
     fn run(self, data_dir: &KeyringDir) -> Result<()> {
-        let parsed: Vec<IdentityRef<'_>> = self
+        let parsed: Vec<IdentityRef> = self
             .signer
             .iter()
             .map(|s| IdentityRef::parse(s).map_err(Into::into))
@@ -137,14 +140,14 @@ impl VerifyArgs {
         } else {
             let mut out = Vec::with_capacity(parsed.len());
             let mut seen = HashSet::with_capacity(parsed.len());
-            for item in parsed {
+            for item in &parsed {
                 let id = match item {
-                    IdentityRef::Hex(id) => id,
+                    IdentityRef::Hex(id) => *id,
                     IdentityRef::Nickname(nick) => secret
                         .as_ref()
                         .unwrap()
                         .resolve_nickname(nick)?
-                        .ok_or_else(|| format!("unknown nickname {nick:?}"))?,
+                        .ok_or_else(|| format!("unknown nickname {:?}", nick.as_str()))?,
                 };
                 if !public.contains_identity(id)? {
                     return Err(format!("identity {id} is not in the public keyring").into());
@@ -195,9 +198,16 @@ impl VerifyArgs {
 
 impl DecryptArgs {
     fn run(self, data_dir: &KeyringDir) -> Result<()> {
-        for raw in self.identity.iter().chain(&self.sender) {
-            IdentityRef::parse(raw)?;
-        }
+        let parsed_identities: Vec<IdentityRef> = self
+            .identity
+            .iter()
+            .map(|s| IdentityRef::parse(s).map_err(Into::into))
+            .collect::<Result<_>>()?;
+        let parsed_senders: Vec<IdentityRef> = self
+            .sender
+            .iter()
+            .map(|s| IdentityRef::parse(s).map_err(Into::into))
+            .collect::<Result<_>>()?;
         check_stdin(self.password.passphrase_file.iter().chain([&self.input]))?;
         let output = self.output.map(|output| Output { output });
         if let Some(out) = &output {
@@ -209,8 +219,8 @@ impl DecryptArgs {
         let (matched, original_size, secret) = if range {
             let file = open_input_file(&self.input, true)?;
             let secret = open_secret_ro(data_dir, &self.password)?;
-            let identities = Self::load_identities(&secret, &self.identity)?;
-            let senders = Self::load_senders(data_dir, &secret, &self.sender)?;
+            let identities = Self::load_identities(&secret, &parsed_identities)?;
+            let senders = Self::load_senders(data_dir, &secret, &parsed_senders)?;
             let (matched, reader) =
                 actual_trash::decrypt_reader_with_options(&identities, &senders, options, file)?;
             Self::copy_range(
@@ -223,8 +233,8 @@ impl DecryptArgs {
         } else {
             let file = open_input(&self.input)?;
             let secret = open_secret_ro(data_dir, &self.password)?;
-            let identities = Self::load_identities(&secret, &self.identity)?;
-            let senders = Self::load_senders(data_dir, &secret, &self.sender)?;
+            let identities = Self::load_identities(&secret, &parsed_identities)?;
+            let senders = Self::load_senders(data_dir, &secret, &parsed_senders)?;
             match output {
                 None => {
                     let result = actual_trash::authenticate_with_options(
@@ -263,7 +273,7 @@ impl DecryptArgs {
         Ok(())
     }
 
-    fn load_identities(secret: &SecretKeyring, explicit: &[String]) -> Result<Vec<SecretKey>> {
+    fn load_identities(secret: &SecretKeyring, explicit: &[IdentityRef]) -> Result<Vec<SecretKey>> {
         if explicit.is_empty() {
             let keys = secret.load_all_secret_keys_default_first()?;
             if keys.is_empty() {
@@ -275,8 +285,8 @@ impl DecryptArgs {
         }
         let mut keys = Vec::with_capacity(explicit.len());
         let mut seen = HashSet::with_capacity(explicit.len());
-        for raw in explicit {
-            let id = secret.resolve_identity_ref(raw)?;
+        for reference in explicit {
+            let id = secret.resolve_identity_ref(reference)?;
             if seen.insert(id) {
                 keys.push(secret.load_secret_key(id)?);
             }
@@ -287,7 +297,7 @@ impl DecryptArgs {
     fn load_senders(
         data_dir: &KeyringDir,
         secret: &SecretKeyring,
-        explicit: &[String],
+        explicit: &[IdentityRef],
     ) -> Result<Vec<Identity>> {
         let public = PublicKeyring::open_existing(data_dir)?;
         if explicit.is_empty() {
@@ -308,8 +318,8 @@ impl DecryptArgs {
         }
         let mut out = Vec::with_capacity(explicit.len());
         let mut seen = HashSet::with_capacity(explicit.len());
-        for raw in explicit {
-            let id = secret.resolve_identity_ref(raw)?;
+        for reference in explicit {
+            let id = secret.resolve_identity_ref(reference)?;
             let known_public = public
                 .as_ref()
                 .is_some_and(|ring| ring.contains_identity(id).unwrap_or(false));
@@ -377,13 +387,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             password,
         } => {
             let custom_params = parse_custom_argon2(memory_kib, iterations, lanes)?;
-            let mut seen = HashSet::with_capacity(nicknames.len());
-            for nick in &nicknames {
-                validate_nickname(nick)?;
-                if !seen.insert(nick.as_str()) {
-                    return Err(format!("duplicate nickname {nick:?}").into());
-                }
-            }
+            let nicknames = Nickname::parse_unique(&nicknames)?;
             let (mut secret, _) = open_or_create_secret_rw(&data_dir, &password, custom_params)?;
             let mut public = PublicKeyring::open_or_create(&data_dir)?;
             let now = current_unix_secs()?;
@@ -402,13 +406,11 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             password,
             output,
         } => {
-            if let Some(raw) = &identity {
-                IdentityRef::parse(raw)?;
-            }
+            let identity = identity.as_deref().map(IdentityRef::parse).transpose()?;
             check_stdin(password.passphrase_file.iter())?;
             output.check()?;
             let secret = open_secret_ro(&data_dir, &password)?;
-            let sk = resolve_acting_secret_key(&secret, identity.as_deref())?;
+            let sk = resolve_acting_secret_key(&secret, identity.as_ref())?;
             let pk = sk.public_key_set()?;
             output.write(|out| writeln!(out, "{pk}"))
         }
@@ -417,13 +419,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             password,
             input,
         } => {
-            let mut seen = HashSet::with_capacity(nicknames.len());
-            for nick in &nicknames {
-                validate_nickname(nick)?;
-                if !seen.insert(nick.as_str()) {
-                    return Err(format!("duplicate nickname {nick:?}").into());
-                }
-            }
+            let nicknames = Nickname::parse_unique(&nicknames)?;
             check_stdin([&input].into_iter().chain(&password.passphrase_file))?;
             let set = read_public_key_set(&input)?;
             let now = current_unix_secs()?;
@@ -458,10 +454,10 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 nickname,
                 password,
             } => {
-                IdentityRef::parse(&identity)?;
-                validate_nickname(&nickname)?;
+                let target = IdentityRef::parse(&identity)?;
+                let nickname = Nickname::new(nickname)?;
                 let (mut secret, _) = open_or_create_secret_rw(&data_dir, &password, None)?;
-                let id = secret.resolve_identity_ref(&identity)?;
+                let id = secret.resolve_identity_ref(&target)?;
                 let known_secret = secret.contains_secret_identity(id)?;
                 let known_public = PublicKeyring::open_existing(&data_dir)?
                     .is_some_and(|ring| ring.contains_identity(id).unwrap_or(false));
@@ -472,19 +468,17 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 Ok(secret.save()?)
             }
             NicknameCommand::Remove { nickname, password } => {
-                validate_nickname(&nickname)?;
+                let nickname = Nickname::new(nickname)?;
                 let mut secret = open_secret_rw(&data_dir, &password)?;
                 secret.remove_nickname(&nickname)?;
                 Ok(secret.save()?)
             }
             NicknameCommand::List { identity, password } => {
-                if let Some(raw) = &identity {
-                    IdentityRef::parse(raw)?;
-                }
+                let target = identity.as_deref().map(IdentityRef::parse).transpose()?;
                 let secret = open_secret_ro(&data_dir, &password)?;
                 let mut stdout = io::stdout().lock();
-                if let Some(raw) = &identity {
-                    let id = secret.resolve_identity_ref(raw)?;
+                if let Some(target) = &target {
+                    let id = secret.resolve_identity_ref(target)?;
                     for nick in secret.nicknames_for(id)? {
                         writeln!(stdout, "{nick}")?;
                     }
@@ -507,9 +501,9 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 Ok(())
             }
             Some(raw) => {
-                IdentityRef::parse(&raw)?;
+                let target = IdentityRef::parse(&raw)?;
                 let mut secret = open_secret_rw(&data_dir, &password)?;
-                let id = secret.resolve_identity_ref(&raw)?;
+                let id = secret.resolve_identity_ref(&target)?;
                 secret.set_default_identity(id)?;
                 Ok(secret.save()?)
             }
@@ -524,29 +518,34 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             output,
             input,
         } => {
-            if let Some(raw) = &identity {
-                IdentityRef::parse(raw)?;
-            }
-            for raw in &recipient {
-                IdentityRef::parse(raw)?;
-            }
+            let identity = identity.as_deref().map(IdentityRef::parse).transpose()?;
+            let parsed_recipients: Vec<(String, IdentityRef)> = recipient
+                .into_iter()
+                .map(|raw| {
+                    let parsed = IdentityRef::parse(&raw)?;
+                    Ok((raw, parsed))
+                })
+                .collect::<Result<_>>()?;
             check_stdin(password.passphrase_file.iter().chain([&input]))?;
             check_message_padding(&pad)?;
-            check_recipient_padding(recipient.len() + usize::from(to_self), &pad_recipients)?;
+            check_recipient_padding(
+                parsed_recipients.len() + usize::from(to_self),
+                &pad_recipients,
+            )?;
             let output = Output { output };
             output.check()?;
             let body = open_input(&input)?;
 
             let now = current_unix_secs()?;
             let secret = open_secret_ro(&data_dir, &password)?;
-            let sk = resolve_acting_secret_key(&secret, identity.as_deref())?;
+            let sk = resolve_acting_secret_key(&secret, identity.as_ref())?;
 
-            let mut recipients: Vec<Recipient> = Vec::with_capacity(recipient.len() + 1);
+            let mut recipients: Vec<Recipient> = Vec::with_capacity(parsed_recipients.len() + 1);
             let mut seen_kem: HashMap<[u8; 64], String> = HashMap::new();
-            if !recipient.is_empty() {
+            if !parsed_recipients.is_empty() {
                 let public = load_public_or_err(&data_dir)?;
-                for raw in &recipient {
-                    let id = secret.resolve_identity_ref(raw)?;
+                for (raw, reference) in &parsed_recipients {
+                    let id = secret.resolve_identity_ref(reference)?;
                     let active = public.active_recipients(id, now)?;
                     if active.is_empty() {
                         return Err(
@@ -595,14 +594,12 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             output,
             input,
         } => {
-            if let Some(raw) = &identity {
-                IdentityRef::parse(raw)?;
-            }
+            let identity = identity.as_deref().map(IdentityRef::parse).transpose()?;
             check_stdin(password.passphrase_file.iter().chain([&input]))?;
             output.check()?;
             let body = open_input(&input)?;
             let secret = open_secret_ro(&data_dir, &password)?;
-            let key = resolve_acting_secret_key(&secret, identity.as_deref())?;
+            let key = resolve_acting_secret_key(&secret, identity.as_ref())?;
             if indexed {
                 let scratch = tempfile::spooled_tempfile(128 * 1024);
                 output.write(|out| key.sign_indexed(body, scratch, io::BufWriter::new(out)))

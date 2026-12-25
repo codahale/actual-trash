@@ -14,7 +14,7 @@
 //! ```
 //! use actual_trash::{
 //!     SecretKey,
-//!     keyring::{Argon2Params, KeyringDir, Passphrase, PublicKeyring, SecretKeyring},
+//!     keyring::{Argon2Params, KeyringDir, Nickname, Passphrase, PublicKeyring, SecretKeyring},
 //! };
 //!
 //! let tmp = tempfile::tempdir().unwrap();
@@ -26,7 +26,7 @@
 //!
 //! let (mut secret, created) = SecretKeyring::open_or_create(&dir, pw, Some(params))?;
 //! assert!(created);
-//! secret.insert_secret_key(&sk, now, true, &["alice".to_string()])?;
+//! secret.insert_secret_key(&sk, now, true, &[Nickname::new("alice")?])?;
 //! secret.save()?;
 //!
 //! let mut public = PublicKeyring::open_or_create(&dir)?;
@@ -40,8 +40,11 @@ mod public;
 mod secret;
 
 use std::{
-    env, fs,
+    borrow::Borrow,
+    collections::HashSet,
+    env, fmt, fs,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use crate::Identity;
@@ -202,16 +205,99 @@ pub fn is_hex_identity(s: &str) -> bool {
     s.len() == Identity::SIZE * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Validate a raw UTF-8 nickname.
+/// A validated raw UTF-8 nickname stored in [`SecretKeyring`].
 ///
 /// Nicknames are matched as raw UTF-8 bytes without case folding or Unicode
-/// normalization. They must be `1..=128` bytes, have no leading UTF-8 BOM, no
-/// leading/trailing whitespace, no control characters, and must not be a
-/// 128-character ASCII hex string (which is reserved for raw identity keys).
-///
-/// # Errors
-/// Returns [`Error::InvalidNickname`] if `s` violates any rule above.
-pub fn validate_nickname(s: &str) -> Result<()> {
+/// normalization. They are guaranteed to be `1..=128` bytes, have no leading
+/// UTF-8 BOM, no leading/trailing whitespace, no control characters, and not
+/// be a 128-character ASCII hex string (reserved for raw identity keys).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Nickname(String);
+
+impl Nickname {
+    /// Validate and construct a [`Nickname`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidNickname`] if `text` violates any nickname rule.
+    pub fn new(text: impl Into<String>) -> Result<Self> {
+        let s = text.into();
+        validate_nickname_str(&s)?;
+        Ok(Self(s))
+    }
+
+    /// Validate a batch of raw nickname strings and reject duplicates.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidNickname`] if any entry is invalid or
+    /// [`Error::DuplicateNickname`] if the same nickname appears more than once.
+    pub fn parse_unique<S: AsRef<str>>(raw: &[S]) -> Result<Vec<Self>> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut seen = HashSet::with_capacity(raw.len());
+        for item in raw {
+            let s = item.as_ref();
+            validate_nickname_str(s)?;
+            if !seen.insert(s) {
+                return Err(Error::DuplicateNickname(s.to_owned()));
+            }
+            out.push(Self(s.to_owned()));
+        }
+        Ok(out)
+    }
+
+    /// Return the raw UTF-8 string slice of this nickname.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this [`Nickname`] and return its inner `String`.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Nickname {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Nickname {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Nickname {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for Nickname {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for Nickname {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<&str> for Nickname {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+fn validate_nickname_str(s: &str) -> Result<()> {
     if s.is_empty() {
         return Err(Error::InvalidNickname("nickname must not be empty"));
     }
@@ -241,39 +327,53 @@ pub fn validate_nickname(s: &str) -> Result<()> {
     Ok(())
 }
 
-/// A parsed identity reference: either a 128-character hex `vk` or a raw
-/// UTF-8 nickname.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdentityRef<'a> {
+/// A parsed identity reference: either a 128-character hex `vk` or a validated
+/// [`Nickname`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IdentityRef {
     /// A literal 64-byte identity parsed from 128 ASCII hex characters.
     Hex(Identity),
     /// A validated raw UTF-8 nickname to resolve via [`SecretKeyring`].
-    Nickname(&'a str),
+    Nickname(Nickname),
 }
 
-impl<'a> IdentityRef<'a> {
+impl IdentityRef {
     /// Parse a string as either a 128-character hex [`Identity`] or a valid
-    /// raw UTF-8 nickname.
+    /// [`Nickname`].
     ///
     /// # Errors
     /// Returns [`Error::InvalidNickname`] if `s` is neither a valid 128-char
     /// hex identity nor a valid nickname.
-    pub fn parse(s: &'a str) -> Result<Self> {
+    pub fn parse(s: &str) -> Result<Self> {
         if let Ok(id) = Identity::from_hex(s) {
             return Ok(Self::Hex(id));
         }
-        validate_nickname(s)?;
-        Ok(Self::Nickname(s))
+        Ok(Self::Nickname(Nickname::new(s)?))
+    }
+}
+
+impl FromStr for IdentityRef {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
     }
 }
 
 /// Format an identity for human-readable output using its nicknames (if
 /// available) or its lowercase 128-character hex public key.
-pub fn format_identity(id: Identity, nicknames: &[String]) -> String {
+pub fn format_identity(id: Identity, nicknames: &[Nickname]) -> String {
     if nicknames.is_empty() {
         id.to_hex()
     } else {
-        nicknames.join(", ")
+        let mut out = String::new();
+        for (i, nick) in nicknames.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(nick.as_str());
+        }
+        out
     }
 }
 
@@ -298,14 +398,20 @@ mod tests {
     }
 
     #[test]
-    fn nickname_validation_rules() {
-        assert!(validate_nickname("alice").is_ok());
-        assert!(validate_nickname("Alice").is_ok());
-        assert!(validate_nickname("café").is_ok());
-        assert!(validate_nickname("alice work").is_ok());
-        assert!(validate_nickname(&"a".repeat(127)).is_ok());
-        // 128 bytes of non-hex is valid.
-        assert!(validate_nickname(&"z".repeat(128)).is_ok());
+    fn nickname_validation_and_batch_rules() {
+        for ok in [
+            "alice",
+            "Alice",
+            "café",
+            "alice work",
+            &"a".repeat(127),
+            // 128 bytes of non-hex is valid.
+            &"z".repeat(128),
+        ] {
+            let nick = Nickname::new(ok).unwrap();
+            assert_eq!(nick.as_str(), ok);
+            assert_eq!(ok.parse::<Nickname>().unwrap(), nick);
+        }
 
         for bad in [
             "",
@@ -320,9 +426,16 @@ mod tests {
             &"A0".repeat(64),
         ] {
             assert!(
-                matches!(validate_nickname(bad), Err(Error::InvalidNickname(_))),
+                matches!(Nickname::new(bad), Err(Error::InvalidNickname(_))),
                 "{bad:?}"
             );
         }
+
+        let batch = Nickname::parse_unique(&["alice", "Alice"]).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(
+            Nickname::parse_unique(&["alice", "alice"]),
+            Err(Error::DuplicateNickname(_))
+        ));
     }
 }
