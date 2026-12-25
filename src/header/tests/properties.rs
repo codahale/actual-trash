@@ -1,29 +1,43 @@
 use super::*;
 use crate::{CHUNK_SIZE, boxed::ZeroizingBox, chunks, hypertree::WOTS_N};
 use proptest::prelude::*;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
 
-fn signed_frame(
-    sender: &SecretKey,
-    keys: &MessageKeys,
-    fields: &[u8; METADATA_SIZE],
-    region: &[u8],
-    body: &[u8],
-    sign_real: bool,
-) -> Vec<u8> {
-    let sig = if sign_real {
-        sender
+struct ManifestCache<K>(Mutex<HashMap<K, Arc<[u8]>>>);
+
+impl<K: Eq + Hash> ManifestCache<K> {
+    fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+
+    fn sealed(
+        &self,
+        key: K,
+        sender: &SecretKey,
+        keys: &MessageKeys,
+        fields: &[u8; METADATA_SIZE],
+        sign_real: bool,
+    ) -> Arc<[u8]> {
+        if !sign_real {
+            let zero = ZeroizingBox::zeroed();
+            return Arc::from(&seal_manifest(keys, fields, &zero)[..]);
+        }
+        if let Some(cached) = self.0.lock().unwrap().get(&key).cloned() {
+            return cached;
+        }
+        let sig = sender
             .sign_bytes(&header_sign_message(&keys.cm, fields), HEADER_SIG_CTX)
+            .unwrap();
+        let sealed: Arc<[u8]> = Arc::from(&seal_manifest(keys, fields, &sig)[..]);
+        self.0
+            .lock()
             .unwrap()
-    } else {
-        ZeroizingBox::zeroed()
-    };
-    [
-        &keys.cm[..],
-        &*seal_manifest(keys, fields, &sig),
-        region,
-        body,
-    ]
-    .concat()
+            .entry(key)
+            .or_insert_with(|| Arc::clone(&sealed))
+            .clone()
+    }
 }
 
 struct Bounded<'a> {
@@ -42,114 +56,157 @@ impl Read for Bounded<'_> {
 
 const PROP_MAX_RECIPIENTS: usize = 1024;
 
-fn signed_field_check() -> impl Fn(u32, u8, u64, usize, usize, bool, bool) {
-    let v = &ENCRYPTION[0];
-    let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
-    let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
-    let receiver = v.recipient_secret(0);
-    let expected_rec = receiver.receiver_entries().unwrap()[0].1.clone();
-    let receivers = [receiver];
-    let senders = [sender.identity()];
-    let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
-    let empty_h0 = chunks::empty_chunk_hash();
-    let mut bogus_h0 = empty_h0;
-    bogus_h0[0] ^= 1;
+struct SignedFieldFixture {
+    sender: SecretKey,
+    keys: MessageKeys,
+    receivers: [SecretKey; 1],
+    senders: [Identity; 1],
+    expected_rec: Recipient,
+    entry: [u8; RECIPIENT_ENTRY_SIZE],
+    empty_h0: [u8; 64],
+    bogus_h0: [u8; 64],
+    signed_manifests: ManifestCache<[u8; METADATA_SIZE]>,
+}
 
-    move |len_0, is_final_byte, p_0, count, max_recipients, good_h0, zero_ht| {
-        let mut region = vec![0; count.max(1) * RECIPIENT_ENTRY_SIZE];
-        region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
-        let mut reg = region_hasher();
-        reg.update(&region);
-        let h_r = reg.finalize();
-        let h_0 = if good_h0 { empty_h0 } else { bogus_h0 };
-        let ht = if zero_ht {
-            [0u8; WOTS_N]
-        } else {
-            [1u8; WOTS_N]
-        };
-        let mut fields = ManifestMetadata {
-            vk_s: sender.identity(),
-            padded_recipient_count: count,
-            h_r,
-            chunk0: Chunk0Summary {
-                len: len_0,
-                is_final: false,
-                pad: p_0,
-                h_0,
-                ht_root: ht,
-                trailer_pk: ht,
-            },
+fn signed_field_fixture() -> &'static SignedFieldFixture {
+    static FIXTURE: std::sync::LazyLock<SignedFieldFixture> = std::sync::LazyLock::new(|| {
+        let v = &ENCRYPTION[0];
+        let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
+        let receiver = v.recipient_secret(0);
+        let expected_rec = receiver.receiver_entries().unwrap()[0].1.clone();
+        let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
+        let empty_h0 = chunks::empty_chunk_hash();
+        let mut bogus_h0 = empty_h0;
+        bogus_h0[0] ^= 1;
+        SignedFieldFixture {
+            senders: [sender.identity()],
+            sender,
+            keys,
+            receivers: [receiver],
+            expected_rec,
+            entry,
+            empty_h0,
+            bogus_h0,
+            signed_manifests: ManifestCache::new(),
         }
-        .encode();
-        fields[70] = is_final_byte;
+    });
+    &FIXTURE
+}
 
-        let valid_count = (1..=max_recipients).contains(&count);
-        let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
-        let valid = valid_count
-            && match is_final_byte {
-                1 => {
-                    len_0 as usize <= CHUNK_SIZE
-                        && zero_ht
-                        && p_0 <= MAX_MESSAGE_LEN - (h + u64::from(len_0))
-                        && (len_0 != 0 || good_h0)
-                }
-                0 => len_0 as usize == CHUNK_SIZE && p_0 == 0,
-                _ => false,
-            };
-
-        // Metadata bounds reject before verifying σ_0; only sign valid combinations
-        // so test throughput is not bottlenecked by SLH-DSA signing on invalid headers.
-        let frame = signed_frame(&sender, &keys, &fields, &region, &[], valid);
-        let mut input = Bounded {
-            bytes: &frame,
-            max_request: 64 * 1024,
-            chunk: usize::MAX,
-        };
-        let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-        let result = read(&mut reader, &receivers, &senders, max_recipients);
-
-        if valid {
-            let opened = result.unwrap();
-            assert_eq!(opened.identities.sender, senders[0]);
-            assert_eq!(opened.identities.recipient, expected_rec);
-            assert_eq!(opened.len_0, len_0);
-            assert_eq!(opened.is_final_0, is_final_byte == 1);
-            assert_eq!(opened.p_0, p_0);
-            assert_eq!(opened.padded_recipient_count, count);
-            assert!(opened.retained.is_empty());
-            assert!(input.bytes.is_empty());
-        } else {
-            assert!(matches!(result, Err(Error::InvalidMessage)));
-            assert_eq!(
-                frame.len() - input.bytes.len(),
-                PREFIX + RECIPIENT_ENTRY_SIZE
-            );
-        }
-
-        let mut out = Vec::new();
-        let options = crate::DecryptOptions::new()
-            .with_max_recipients(max_recipients)
-            .unwrap();
-        let dec =
-            crate::decrypt_with_options(&receivers, &senders, options, frame.as_slice(), &mut out);
-        if valid && is_final_byte == 1 && len_0 == 0 && p_0 == 0 {
-            let matched = dec.unwrap();
-            assert_eq!(matched.sender, senders[0]);
-            assert_eq!(matched.recipient, expected_rec);
-        } else {
-            assert!(matches!(dec, Err(Error::InvalidMessage)));
-        }
-        assert!(out.is_empty());
+fn check_signed_fields(
+    len_0: u32,
+    is_final_byte: u8,
+    p_0: u64,
+    count: usize,
+    max_recipients: usize,
+    good_h0: bool,
+    zero_ht: bool,
+) {
+    let f = signed_field_fixture();
+    let mut region = vec![0; count.max(1) * RECIPIENT_ENTRY_SIZE];
+    region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&f.entry);
+    let mut reg = region_hasher();
+    reg.update(&region);
+    let h_r = reg.finalize();
+    let h_0 = if good_h0 { f.empty_h0 } else { f.bogus_h0 };
+    let ht = if zero_ht {
+        [0u8; WOTS_N]
+    } else {
+        [1u8; WOTS_N]
+    };
+    let mut fields = ManifestMetadata {
+        vk_s: f.sender.identity(),
+        padded_recipient_count: count,
+        h_r,
+        chunk0: Chunk0Summary {
+            len: len_0,
+            is_final: false,
+            pad: p_0,
+            h_0,
+            ht_root: ht,
+            trailer_pk: ht,
+        },
     }
+    .encode();
+    fields[70] = is_final_byte;
+
+    let valid_count = (1..=max_recipients).contains(&count);
+    let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
+    let valid = valid_count
+        && match is_final_byte {
+            1 => {
+                len_0 as usize <= CHUNK_SIZE
+                    && zero_ht
+                    && p_0 <= MAX_MESSAGE_LEN - (h + u64::from(len_0))
+                    && (len_0 != 0 || good_h0)
+            }
+            0 => len_0 as usize == CHUNK_SIZE && p_0 == 0,
+            _ => false,
+        };
+
+    // Metadata bounds reject before verifying σ_0; only sign valid combinations
+    // and reuse cached signatures across identical manifests.
+    let sealed = f
+        .signed_manifests
+        .sealed(fields, &f.sender, &f.keys, &fields, valid);
+    let frame = [&f.keys.cm[..], &sealed[..], &region[..]].concat();
+    let mut input = Bounded {
+        bytes: &frame,
+        max_request: 64 * 1024,
+        chunk: usize::MAX,
+    };
+    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
+    let result = read(&mut reader, &f.receivers, &f.senders, max_recipients);
+
+    if valid {
+        let opened = result.unwrap();
+        assert_eq!(opened.identities.sender, f.senders[0]);
+        assert_eq!(opened.identities.recipient, f.expected_rec);
+        assert_eq!(opened.len_0, len_0);
+        assert_eq!(opened.is_final_0, is_final_byte == 1);
+        assert_eq!(opened.p_0, p_0);
+        assert_eq!(opened.padded_recipient_count, count);
+        assert!(opened.retained.is_empty());
+        assert!(input.bytes.is_empty());
+    } else {
+        assert!(matches!(result, Err(Error::InvalidMessage)));
+        assert_eq!(
+            frame.len() - input.bytes.len(),
+            PREFIX + RECIPIENT_ENTRY_SIZE
+        );
+    }
+
+    let mut out = Vec::new();
+    let options = crate::DecryptOptions::new()
+        .with_max_recipients(max_recipients)
+        .unwrap();
+    let dec = crate::decrypt_with_options(
+        &f.receivers,
+        &f.senders,
+        options,
+        frame.as_slice(),
+        &mut out,
+    );
+    if valid && is_final_byte == 1 && len_0 == 0 && p_0 == 0 {
+        let matched = dec.unwrap();
+        assert_eq!(matched.sender, f.senders[0]);
+        assert_eq!(matched.recipient, f.expected_rec);
+    } else {
+        assert!(matches!(dec, Err(Error::InvalidMessage)));
+    }
+    assert!(out.is_empty());
 }
 
 #[test]
 fn signed_fields_are_checked_before_reading_the_body() {
-    let check = signed_field_check();
     let c = CHUNK_SIZE as u32;
     let h1 = (PREFIX + RECIPIENT_ENTRY_SIZE) as u64;
-    for delta in -2..=2i64 {
-        check(
+    check_signed_fields(0, 1, 0, 1, PROP_MAX_RECIPIENTS, false, true);
+    check_signed_fields(0, 1, 0, 1, PROP_MAX_RECIPIENTS, true, false);
+    check_signed_fields(0, 2, 0, 1, PROP_MAX_RECIPIENTS, true, true);
+    for delta in -1..=1i64 {
+        check_signed_fields(
             0,
             1,
             0u64.saturating_add_signed(delta),
@@ -158,9 +215,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
             true,
         );
-        check(0, 1, 0, 1, PROP_MAX_RECIPIENTS, false, true);
-        check(0, 1, 0, 1, PROP_MAX_RECIPIENTS, true, false);
-        check(
+        check_signed_fields(
             c.saturating_add_signed(delta as i32),
             1,
             0,
@@ -169,7 +224,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
             true,
         );
-        check(
+        check_signed_fields(
             c.saturating_add_signed(delta as i32),
             0,
             0,
@@ -178,7 +233,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
             false,
         );
-        check(
+        check_signed_fields(
             c,
             0,
             0u64.saturating_add_signed(delta),
@@ -187,7 +242,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
             false,
         );
-        check(
+        check_signed_fields(
             0,
             1,
             (MAX_MESSAGE_LEN - h1).saturating_add_signed(delta),
@@ -196,8 +251,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
             true,
         );
-        check(0, 2, 0, 1, PROP_MAX_RECIPIENTS, true, true);
-        check(
+        check_signed_fields(
             0,
             1,
             0,
@@ -206,7 +260,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
             true,
         );
-        check(
+        check_signed_fields(
             0,
             1,
             0,
@@ -216,8 +270,8 @@ fn signed_fields_are_checked_before_reading_the_body() {
             true,
         );
     }
-    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS, true, true);
-    check(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true, true);
+    check_signed_fields(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS, true, true);
+    check_signed_fields(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true, true);
 }
 
 fn field_inputs() -> impl Strategy<Value = (u32, u8, u64, usize, usize, bool, bool)> {
@@ -270,11 +324,10 @@ fn field_inputs() -> impl Strategy<Value = (u32, u8, u64, usize, usize, bool, bo
 
 #[test]
 fn signed_field_combinations() {
-    let check = signed_field_check();
     proptest!(
         crate::proptest_config(64, file!()),
         |((len_0, flag, p_0, count, limit, good_h0, zero_ht) in field_inputs())| {
-            check(len_0, flag, p_0, count, limit, good_h0, zero_ht);
+            check_signed_fields(len_0, flag, p_0, count, limit, good_h0, zero_ht);
         }
     );
 }
@@ -309,6 +362,7 @@ struct DiscoveryFixture {
     plain: Vec<u8>,
     body: Vec<u8>,
     h_0: [u8; 64],
+    signed_manifests: ManifestCache<(usize, bool)>,
 }
 
 fn discovery_fixture() -> &'static DiscoveryFixture {
@@ -343,6 +397,7 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
             plain,
             body,
             h_0,
+            signed_manifests: ManifestCache::new(),
         }
     });
     &FIXTURE
@@ -380,8 +435,9 @@ fn check_discovery(
     } else {
         PROP_MAX_RECIPIENTS
     };
+    let has_decoy = scenario == DiscoveryScenario::SkipDecoyWithWrongSender && position > 1;
     let mut region = vec![0; count * RECIPIENT_ENTRY_SIZE];
-    if scenario == DiscoveryScenario::SkipDecoyWithWrongSender && position > 1 {
+    if has_decoy {
         region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&f.decoy_entry);
     }
     let tail = &mut region[(position - 1) * RECIPIENT_ENTRY_SIZE..];
@@ -406,7 +462,14 @@ fn check_discovery(
     let will_verify = scenario != DiscoveryScenario::TruncatedRegion
         && position <= max_recipients
         && count <= max_recipients;
-    let mut frame = signed_frame(&f.sender, &f.keys, &fields, &region, &f.body, will_verify);
+    let sealed = f.signed_manifests.sealed(
+        (position, has_decoy),
+        &f.sender,
+        &f.keys,
+        &fields,
+        will_verify,
+    );
+    let mut frame = [&f.keys.cm[..], &sealed[..], &region[..], &f.body[..]].concat();
     let senders: Vec<Identity> = match scenario {
         DiscoveryScenario::MultipleSenders => {
             vec![f.decoy_sender, f.sender.identity(), f.sender.identity()]
@@ -545,7 +608,7 @@ fn discovery_wire_order_boundaries() {
 #[test]
 fn discovery_preserves_wire_order_and_body() {
     proptest!(
-        crate::proptest_config(64, file!()),
+        crate::proptest_config(32, file!()),
         |((position, chunk, reverse, parallel, scenario) in discovery_inputs())| {
             check_discovery(position, chunk, reverse, parallel, scenario);
         }

@@ -823,6 +823,24 @@ fn check_encryption_scheduled(
     assert!(out == body);
     assert!(matched.sender == senders[0]);
     assert!(matched.recipient == recipients[0]);
+
+    if offset > 0 {
+        let raw = input.into_inner();
+        assert!(raw[..offset].iter().all(|&b| b == 0));
+        let mut zero_based = Cursor::new(&raw[offset..]);
+        out.clear();
+        let matched = decrypt(
+            keys,
+            senders,
+            Scheduled::new(&mut zero_based, ciphertext_read),
+            Scheduled::new(&mut out, output),
+        )
+        .unwrap();
+        assert_eq!(zero_based.position(), (raw.len() - offset) as u64);
+        assert!(out == body);
+        assert!(matched.sender == senders[0]);
+        assert!(matched.recipient == recipients[0]);
+    }
 }
 
 #[test]
@@ -954,10 +972,6 @@ fn block_and_chunk_boundaries() {
     let steps = &[0, 307];
     for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
         let body = payload(2, len);
-        let sig = keys[0].sign(Scheduled::new(&body[..], steps)).unwrap();
-        verify(senders, Scheduled::new(&body[..], steps), sig.as_slice()).unwrap();
-        verify(senders, &body[..], sig.as_slice()).unwrap();
-
         let mut idx_sig = Vec::new();
         keys[0]
             .sign_indexed(
@@ -967,6 +981,13 @@ fn block_and_chunk_boundaries() {
             )
             .unwrap();
         let flat = strip_index(Scheduled::new(idx_sig.as_slice(), steps)).unwrap();
+        verify(senders, Scheduled::new(&body[..], steps), flat.as_slice()).unwrap();
+        verify(senders, &body[..], flat.as_slice()).unwrap();
+        if len == 0 || len == SEGMENT || len == SEGMENT + 1 {
+            let sig = keys[0].sign(Scheduled::new(&body[..], steps)).unwrap();
+            verify(senders, Scheduled::new(&body[..], steps), sig.as_slice()).unwrap();
+            verify(senders, &body[..], sig.as_slice()).unwrap();
+        }
         let mut rebuilt = Vec::new();
         index_signature(
             &flat,
@@ -997,9 +1018,7 @@ fn block_and_chunk_boundaries() {
     }
     for len in [0, 1, 15, 16, 17, CHUNK - 1, CHUNK, CHUNK + 1] {
         let body = payload(2, len);
-        for offset in [0, 17] {
-            check_encryption_scheduled(&body, offset, steps, steps, steps, steps);
-        }
+        check_encryption_scheduled(&body, 17, steps, steps, steps, steps);
     }
 }
 
