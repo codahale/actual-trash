@@ -315,4 +315,154 @@ mod tests {
         let active_260 = ring.active_recipients(sk.identity(), 260).unwrap();
         assert_eq!(active_260.len(), 2);
     }
+
+    #[test]
+    fn open_existing_timestamp_bounds_and_deterministic_ordering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = DataDir::from_path(tmp.path().to_path_buf());
+        assert!(PublicKeyring::open_existing(&dir).unwrap().is_none());
+
+        assert_eq!(timestamp_to_i64(0).unwrap(), 0);
+        assert_eq!(timestamp_to_i64(i64::MAX as u64).unwrap(), i64::MAX);
+        assert!(timestamp_to_i64(i64::MAX as u64 + 1).is_err());
+        assert!(timestamp_to_i64(u64::MAX).is_err());
+
+        let mut ring = PublicKeyring::open_or_create(&dir).unwrap();
+        assert!(PublicKeyring::open_existing(&dir).unwrap().is_some());
+
+        let sk_a = SecretKey::from_slh_seed(&[1u8; 96]);
+        let sk_b = SecretKey::from_slh_seed(&[2u8; 96]);
+        let sk_c = SecretKey::from_slh_seed(&[3u8; 96]);
+
+        // Overflowing timestamps fail before mutating the keyring.
+        assert!(ring.upsert_local_key(&sk_a, u64::MAX, None).is_err());
+        assert!(!ring.contains_identity(sk_a.identity()).unwrap());
+
+        // Tie-break equal created_at by vk ASC, then order by created_at ASC.
+        ring.upsert_local_key(&sk_b, 200, None).unwrap();
+        ring.upsert_local_key(&sk_a, 200, None).unwrap();
+        ring.upsert_local_key(&sk_c, 100, None).unwrap();
+
+        let mut tied = [sk_a.identity(), sk_b.identity()];
+        tied.sort_by(|x, y| x.as_bytes().cmp(y.as_bytes()));
+        assert_eq!(
+            ring.all_identities().unwrap(),
+            vec![sk_c.identity(), tied[0], tied[1]]
+        );
+
+        // Signing-only identity has zero active recipients; unknown identity errors.
+        assert!(
+            ring.active_recipients(sk_c.identity(), 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ring.active_recipients(sk_c.identity(), u64::MAX).is_err());
+        let unknown = SecretKey::from_slh_seed(&[9u8; 96]).identity();
+        let err = ring
+            .active_recipients(unknown, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not in the public keyring"), "{err}");
+    }
+
+    #[test]
+    fn active_recipients_respects_half_open_windows_and_rejects_corrupt_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = DataDir::from_path(tmp.path().to_path_buf());
+        let mut ring = PublicKeyring::open_or_create(&dir).unwrap();
+
+        let mut sk = SecretKey::from_slh_seed(&[4u8; 96]);
+        let kem = sk.add_kem_seed(&[5u8; 64], 100, 200).unwrap();
+        ring.upsert_local_key(&sk, 100, Some((100, 200))).unwrap();
+
+        assert!(
+            ring.active_recipients(sk.identity(), 99)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            ring.active_recipients(sk.identity(), 100).unwrap(),
+            vec![kem.recipient()]
+        );
+        assert_eq!(
+            ring.active_recipients(sk.identity(), 199).unwrap(),
+            vec![kem.recipient()]
+        );
+        assert!(
+            ring.active_recipients(sk.identity(), 200)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A 1568-byte all-0xff key passes SQLite's length CHECK but fails ML-KEM validation.
+        let invalid_ek = [0xffu8; Recipient::ENCAPSULATION_KEY_SIZE];
+        let bogus_pkh = [0x11u8; 64];
+        ring.conn
+            .execute(
+                "INSERT INTO kem_keys (vk, ek, pkh_kem, not_before, not_after) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    sk.identity().as_bytes().as_slice(),
+                    invalid_ek.as_slice(),
+                    bogus_pkh.as_slice(),
+                    150i64,
+                    250i64,
+                ],
+            )
+            .unwrap();
+        let err = ring
+            .active_recipients(sk.identity(), 200)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid encapsulation key"), "{err}");
+
+        // Corrupt schema without length CHECK constraints must still fail cleanly on read.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let dir2 = DataDir::from_path(tmp2.path().to_path_buf());
+        let raw = Connection::open(dir2.public_db_path()).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE identities (vk BLOB PRIMARY KEY, created_at INTEGER NOT NULL);
+             CREATE TABLE kem_keys (
+                 vk BLOB NOT NULL,
+                 ek BLOB NOT NULL,
+                 pkh_kem BLOB NOT NULL,
+                 not_before INTEGER NOT NULL,
+                 not_after INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO identities (vk, created_at) VALUES (?1, 1)",
+            [&[0x42u8; 32][..]],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO identities (vk, created_at) VALUES (?1, 2)",
+            [sk.identity().as_bytes().as_slice()],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO kem_keys (vk, ek, pkh_kem, not_before, not_after) \
+             VALUES (?1, ?2, ?3, 0, 1000)",
+            params![
+                sk.identity().as_bytes().as_slice(),
+                &[0x01u8; 10][..],
+                &[0x02u8; 64][..],
+            ],
+        )
+        .unwrap();
+        drop(raw);
+
+        let corrupt_ring = PublicKeyring::open_existing(&dir2).unwrap().unwrap();
+        let id_err = corrupt_ring.all_identities().unwrap_err().to_string();
+        assert!(id_err.contains("invalid identity length"), "{id_err}");
+        let ek_err = corrupt_ring
+            .active_recipients(sk.identity(), 500)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ek_err.contains("invalid encapsulation key length"),
+            "{ek_err}"
+        );
+    }
 }
