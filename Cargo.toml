@@ -42,6 +42,9 @@ tempfile.workspace = true
 name = "protocol"
 harness = false
 
+[profile.dev.package.verified-garbage]
+opt-level = 3
+
 [profile.fuzz]
 inherits = "dev"
 opt-level = 3
