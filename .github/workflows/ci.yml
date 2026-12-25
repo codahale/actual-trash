@@ -78,6 +78,15 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" .github/weekly-fuzz.py "$RUNNER_TEMP/fuzz" --check
       - name: Build all fuzz targets
         run: cargo +nightly fuzz build
+      - name: Smoke-run all fuzz targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in $(cargo +nightly fuzz list); do
+            dir="$RUNNER_TEMP/smoke/$target"
+            mkdir -p "$dir"
+            cargo +nightly fuzz run "$target" "$dir" -- -runs=16 -artifact_prefix="$dir/"
+          done
       - name: Check for lockfile changes
         if: ${{ !cancelled() }}
         run: git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
