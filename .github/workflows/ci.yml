@@ -69,7 +69,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-fuzz-
       - run: bash .github/install-fuzz.sh
+      - run: rustup component add --toolchain stable clippy
       - run: cargo +nightly metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+      - name: Lint fuzz targets with Clippy
+        run: cargo +stable clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
       - name: Test the runner and compare the matrix with cargo-fuzz discovery
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"

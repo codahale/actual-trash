@@ -131,7 +131,20 @@ fn clippy() -> io::Result<()> {
         "--",
         "-D",
         "warnings",
-    ]))
+    ]))?;
+    if !cfg!(windows) {
+        run(&mut cargo(&[
+            "clippy",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--locked",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ]))?;
+    }
+    Ok(())
 }
 
 fn doc() -> io::Result<()> {
