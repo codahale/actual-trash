@@ -1,13 +1,9 @@
 use super::{encrypt, fs, keypair_dir, run};
 use proptest::prelude::*;
 
-fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
-    let mut config = proptest::test_runner::Config::with_source_file(source_file);
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        config.cases = default_cases;
-    }
-    config
-}
+#[path = "../../../tests/support/proptest.rs"]
+mod proptest_support;
+use proptest_support::proptest_config;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Input {

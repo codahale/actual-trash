@@ -4,26 +4,15 @@ use actual_trash::{
     Error, SecretKey, strip_index, verify, verify_range, verify_reader, verify_stream,
 };
 
-#[path = "support/fail_read_after.rs"]
-mod fail_read_after;
-use fail_read_after::FailReadAfter;
-#[path = "support/fault.rs"]
-mod fault;
-use fault::{Fail, Fault};
-#[path = "support/fixtures.rs"]
-mod fixtures;
-use fixtures::{indexed, keys};
-#[path = "support/keys.rs"]
-mod keys;
-#[path = "support/layout.rs"]
-pub mod layout;
-use layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S, TAG, VK, indexed_len};
-#[path = "support/scheduled.rs"]
-mod scheduled;
-use scheduled::Scheduled;
-#[path = "support/signatures.rs"]
-mod signatures_support;
-use signatures_support::{SIG_LENGTHS, SigMutation, check_sig_mutation};
+mod support;
+use support::{
+    fail_read_after::FailReadAfter,
+    fault::{Fail, Fault},
+    fixtures::{indexed, keys},
+    layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S, TAG, VK, indexed_len},
+    scheduled::Scheduled,
+    signatures::{SIG_LENGTHS, SigMutation, check_sig_mutation},
+};
 
 #[test]
 fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {

@@ -6,13 +6,9 @@ use zeroize::Zeroizing;
 
 use crate::{args::DecryptArgs, io::check_stdin, keys::parse_passphrase_bytes};
 
-fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
-    let mut config = proptest::test_runner::Config::with_source_file(source_file);
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        config.cases = default_cases;
-    }
-    config
-}
+#[path = "../../tests/support/proptest.rs"]
+mod proptest_support;
+use proptest_support::proptest_config;
 
 fn check_passphrase_model(raw: &[u8]) {
     let mut buf = Zeroizing::new(raw.to_vec());

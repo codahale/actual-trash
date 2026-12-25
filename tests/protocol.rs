@@ -6,30 +6,19 @@ use actual_trash::{
     verify_stream,
 };
 
-#[path = "support/fail_read_after.rs"]
-mod fail_read_after;
-use fail_read_after::FailReadAfter;
-#[path = "support/fault.rs"]
-mod fault;
-use fault::{Fail, Fault};
-#[path = "support/fixtures.rs"]
-mod fixtures;
-use fixtures::{keys, payload, pools};
-#[path = "support/keys.rs"]
-mod keys;
-use keys::{EXP, NOW, first_recipient, seeded_key};
-#[path = "support/layout.rs"]
-pub mod layout;
-use layout::{
-    CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, PREFIX, SEGMENT, SUBTREE_CERT, TRAILER, body_end,
-    header_len, message_len,
+mod support;
+use support::{
+    fail_read_after::FailReadAfter,
+    fault::{Fail, Fault},
+    fixtures::{keys, payload, pools},
+    keys::{EXP, NOW, first_recipient, seeded_key},
+    layout::{
+        CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, PREFIX, SEGMENT, SUBTREE_CERT, TRAILER,
+        body_end, header_len, message_len,
+    },
+    messages::{check_damaged_message, message_fixtures},
+    scheduled::Scheduled,
 };
-#[path = "support/messages.rs"]
-mod messages_support;
-use messages_support::{check_damaged_message, message_fixtures};
-#[path = "support/scheduled.rs"]
-mod scheduled;
-use scheduled::Scheduled;
 
 #[test]
 fn generated_key_round_trip() {

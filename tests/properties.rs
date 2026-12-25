@@ -11,34 +11,17 @@ use actual_trash::{
 };
 use proptest::prelude::*;
 
-#[path = "support/fail_read_after.rs"]
-mod fail_read_after;
-use fail_read_after::FailReadAfter;
-#[path = "support/fault.rs"]
-mod fault;
-use fault::{Fail, Fault};
-#[path = "support/fixtures.rs"]
-mod fixtures;
-use fixtures::{indexed, key_ring, keys, payload, pools, pub_set};
-#[path = "support/key_text.rs"]
-mod key_text_support;
-#[path = "support/keys.rs"]
-mod keys;
-use keys::seeded_key;
-#[path = "support/layout.rs"]
-mod layout;
-use layout::*;
-#[path = "support/scheduled.rs"]
-mod scheduled;
-use scheduled::Scheduled;
-
-fn proptest_config(default_cases: u32, source_file: &'static str) -> proptest::test_runner::Config {
-    let mut config = proptest::test_runner::Config::with_source_file(source_file);
-    if std::env::var_os("PROPTEST_CASES").is_none() {
-        config.cases = default_cases;
-    }
-    config
-}
+mod support;
+use support::{
+    fail_read_after::FailReadAfter,
+    fault::{Fail, Fault},
+    fixtures::{indexed, key_ring, keys, payload, pools, pub_set},
+    key_text as key_text_support,
+    keys::seeded_key,
+    layout::*,
+    proptest::proptest_config,
+    scheduled::Scheduled,
+};
 
 fn lengths() -> impl Strategy<Value = usize> {
     let boundary = (prop::sample::select(&[1usize, 1, 2, 4, 8][..]), 0usize..=2)
