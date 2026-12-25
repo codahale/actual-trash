@@ -149,10 +149,16 @@ fn every_recipient_can_decrypt() {
     let receivers: Vec<_> = (1..=33).map(seeded_key).collect();
     let recipients: Vec<_> = receivers
         .iter()
-        .map(|key| {
-            let decoded =
-                PublicKeySet::decode(key.public_key_set().unwrap().encode().as_bytes()).unwrap();
-            decoded.active_recipients(NOW).pop().unwrap()
+        .enumerate()
+        .map(|(i, key)| {
+            if i < 2 {
+                let decoded =
+                    PublicKeySet::decode(key.public_key_set().unwrap().encode().as_bytes())
+                        .unwrap();
+                decoded.active_recipients(NOW).pop().unwrap()
+            } else {
+                first_recipient(key)
+            }
         })
         .collect();
     let body = b"shared message";

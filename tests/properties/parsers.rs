@@ -4,9 +4,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 #[test]
 fn arbitrary_key_and_passphrase_text() {
-    let ring = key_ring();
     let password = Passphrase::new("test").unwrap();
-    let valid_pk = ring.pub_sets[1].encode().into_bytes();
+    let valid_pk = pub_set(1).encode().into_bytes();
 
     // Fuzz raw bytes plus length-extended inputs crossing 4096, MIN_ENCRYPTED_LEN, and encoded .pub length.
     let inputs = (0u8..4, produce_with::<Vec<u8>>().len(0..=512));

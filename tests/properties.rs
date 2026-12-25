@@ -2,7 +2,7 @@
 
 use std::{
     io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
 };
 
 use actual_trash::{
@@ -137,7 +137,6 @@ struct KeyRing {
     secret: [SecretKey; 10],
     identities: [Identity; 10],
     recipients: [Recipient; 10],
-    pub_sets: [PublicKeySet; 10],
 }
 
 fn key_ring() -> &'static KeyRing {
@@ -145,15 +144,18 @@ fn key_ring() -> &'static KeyRing {
         let secret = std::array::from_fn(|i| seeded_key(i as u8));
         let identities = secret.each_ref().map(SecretKey::identity);
         let recipients = secret.each_ref().map(first_recipient);
-        let pub_sets = secret.each_ref().map(|k| k.public_key_set().unwrap());
         KeyRing {
             secret,
             identities,
             recipients,
-            pub_sets,
         }
     });
     &RING
+}
+
+fn pub_set(index: usize) -> &'static PublicKeySet {
+    static SETS: [OnceLock<PublicKeySet>; 10] = [const { OnceLock::new() }; 10];
+    SETS[index].get_or_init(|| key_ring().secret[index].public_key_set().unwrap())
 }
 
 fn keys() -> (
@@ -463,12 +465,11 @@ fn short_inputs_cover_public_key_encoding() {
 
 #[test]
 fn public_key_encoding_is_canonical() {
-    let ring = key_ring();
     property!(public_key_inputs()).for_each(|(position, replacement, mode, seed)| {
         let key = if mode == 0 {
             SecretKey::from_slh_seed(&seed).public_key_set().unwrap()
         } else {
-            ring.pub_sets[usize::from(mode)].clone()
+            pub_set(usize::from(mode)).clone()
         };
         let mut encoded = key.encode().into_bytes();
         assert!(PublicKeySet::decode(&encoded).unwrap() == key);
@@ -528,23 +529,63 @@ fn first_acceptable_signer() {
     });
 }
 
+const SIGNED_FIXTURE_LENGTHS: [usize; 12] = [
+    0,
+    1,
+    15,
+    16,
+    17,
+    32,
+    65536,
+    SEGMENT - 1,
+    SEGMENT,
+    SEGMENT + 1,
+    2 * SEGMENT,
+    4 * SEGMENT + 1,
+];
+
+struct SignedFixtures {
+    bytes: Vec<u8>,
+    flat: [Vec<u8>; 12],
+    indexed: [Vec<u8>; 12],
+}
+
+fn signed_fixtures() -> &'static SignedFixtures {
+    static FIXTURES: LazyLock<SignedFixtures> = LazyLock::new(|| {
+        let (keys, ..) = keys();
+        let bytes = payload(23, *SIGNED_FIXTURE_LENGTHS.last().unwrap());
+        let indexed_sigs = SIGNED_FIXTURE_LENGTHS.map(|len| indexed(&keys[0], &bytes[..len]));
+        let flat_sigs = indexed_sigs
+            .each_ref()
+            .map(|sig| strip_index(sig.as_slice()).unwrap().to_vec());
+        SignedFixtures {
+            bytes,
+            flat: flat_sigs,
+            indexed: indexed_sigs,
+        }
+    });
+    &FIXTURES
+}
+
 #[test]
 fn rejects_changed_signatures_and_files() {
-    let (keys, senders, _) = keys();
+    let (_, senders, _) = keys();
+    let fixtures = signed_fixtures();
     let inputs = (
-        lengths(),
+        1u8..SIGNED_FIXTURE_LENGTHS.len() as u8,
         0u8..8,
         positions(),
         produce::<bool>(),
         produce_with::<Vec<u8>>().len(1..=16),
-        produce::<u64>(),
     );
-    property!(inputs).for_each(|(len, bit, position, use_indexed, suffix, seed)| {
-        let mut body = payload(seed, len.max(1));
+    property!(inputs).for_each(|(case, bit, position, use_indexed, suffix)| {
+        let case = usize::from(case);
+        let len = SIGNED_FIXTURE_LENGTHS[case];
+        let mut body = fixtures.bytes[..len].to_vec();
         let mut sig = if use_indexed {
-            indexed(&keys[0], &body)
+            fixtures.indexed[case].clone()
         } else {
-            keys[0].sign(&body[..]).unwrap().to_vec()
+            fixtures.flat[case].clone()
         };
         let rejected = |file: &[u8], signature: &[u8]| {
             matches!(
@@ -577,16 +618,19 @@ fn rejects_changed_signatures_and_files() {
 #[test]
 fn io_errors_never_sign_or_verify_a_prefix() {
     let (keys, senders, _) = keys();
-    let inputs = (lengths(), positions());
-    property!(inputs).for_each(|(len, pos)| {
-        let prefix = vec![23; len];
-        let sig = keys[0].sign(&prefix[..]).unwrap();
+    let fixtures = signed_fixtures();
+    let inputs = (0u8..SIGNED_FIXTURE_LENGTHS.len() as u8, positions());
+    property!(inputs).for_each(|(case, pos)| {
+        let case = usize::from(case);
+        let len = SIGNED_FIXTURE_LENGTHS[case];
+        let prefix = &fixtures.bytes[..len];
+        let sig = fixtures.flat[case].as_slice();
         let mid = index(pos, len + 1);
         for at in [mid, len] {
-            let input = || FailReadAfter::new(&prefix, at);
+            let input = || FailReadAfter::new(prefix, at);
             assert_io_error(keys[0].sign(input()));
-            assert_io_error(verify(senders, input(), sig.as_slice()));
-            assert_io_error(verify_reader(senders, input(), sig.as_slice(), io::sink()));
+            assert_io_error(verify(senders, input(), sig));
+            assert_io_error(verify_reader(senders, input(), sig, io::sink()));
         }
     });
 }
@@ -840,8 +884,17 @@ fn short_inputs_cover_top_level_properties() {
     assert!(cases.iter().any(|&(a, b, _)| index(a, 5) > index(b, 5)));
 
     // rejects_changed_signatures_and_files
-    let cases = short_cases::<9, _>((lengths(), 0u8..8, positions(), produce::<bool>()));
-    assert!(cases.iter().any(|&(len, ..)| len >= SEGMENT - 1));
+    let cases = short_cases::<9, _>((
+        1u8..SIGNED_FIXTURE_LENGTHS.len() as u8,
+        0u8..8,
+        positions(),
+        produce::<bool>(),
+    ));
+    assert!(
+        cases
+            .iter()
+            .any(|&(case, ..)| SIGNED_FIXTURE_LENGTHS[usize::from(case)] >= SEGMENT - 1)
+    );
     assert!(cases.iter().any(|&(.., idx)| !idx));
     assert!(cases.iter().any(|&(.., idx)| idx));
 

@@ -20,16 +20,15 @@ fn key_text_fixture() -> (
             let signing_only = SecretKey::from_slh_seed(&[9; 96])
                 .encrypt_with_params(&password, params)
                 .unwrap();
-            let encoded = ring.pub_sets[1].encode();
+            let encoded = pub_set(1).encode();
             assert_eq!(encoded.len(), 41_923);
             assert_eq!(stored.len(), 424);
             assert_eq!(signing_only.len(), SecretKey::MIN_ENCRYPTED_LEN);
             (password, encoded, stored, signing_only)
         });
-    let ring = key_ring();
     let (password, encoded, stored, signing_only) = &*FIXTURE;
     (
-        &ring.pub_sets[1],
+        pub_set(1),
         password,
         encoded.as_str(),
         stored.as_str(),
