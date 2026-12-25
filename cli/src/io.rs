@@ -129,34 +129,18 @@ impl Output {
         &self,
         f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
     ) -> Result<T> {
-        self.write_with_mode(false, f)
-    }
-
-    pub(crate) fn write_private<T, E: Error + 'static>(
-        &self,
-        f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
-    ) -> Result<T> {
-        self.write_with_mode(true, f)
-    }
-
-    fn write_with_mode<T, E: Error + 'static>(
-        &self,
-        private: bool,
-        f: impl FnOnce(&mut dyn Write) -> std::result::Result<T, E>,
-    ) -> Result<T> {
         if is_stdio(&self.output) {
             let mut out = open_stdout()?;
             let result = f(&mut out)?;
             out.flush()?;
             Ok(result)
         } else {
-            self.write_file(private, |file| f(file))
+            self.write_file(|file| f(file))
         }
     }
 
     fn write_file<T, E: Error + 'static>(
         &self,
-        private: bool,
         f: impl FnOnce(&mut WithPath<'_, &mut File>) -> std::result::Result<T, E>,
     ) -> Result<T> {
         let path = &self.output;
@@ -164,18 +148,13 @@ impl Output {
         let mut tmp = {
             use std::os::unix::fs::PermissionsExt;
             let mut builder = tempfile::Builder::new();
-            if !private {
-                builder.permissions(std::fs::Permissions::from_mode(0o666));
-            }
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
             builder.tempfile_in(self.parent_dir())
         }
         .map_err(|e| file_error(path, e))?;
         #[cfg(not(unix))]
-        let mut tmp = {
-            let _ = private;
-            tempfile::NamedTempFile::new_in(self.parent_dir())
-        }
-        .map_err(|e| file_error(path, e))?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(self.parent_dir()).map_err(|e| file_error(path, e))?;
         let result = f(&mut WithPath(path, tmp.as_file_mut()))?;
         tmp.as_file().sync_data().map_err(|e| file_error(path, e))?;
         tmp.persist_noclobber(path)

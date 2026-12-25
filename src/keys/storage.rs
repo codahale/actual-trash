@@ -171,6 +171,11 @@ impl Passphrase {
         Ok(Self(Zeroizing::new(text.to_owned())))
     }
 
+    /// Return the raw UTF-8 bytes of the validated passphrase.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
     #[cfg(test)]
     pub(super) fn as_str(&self) -> &str {
         self.0.as_str()

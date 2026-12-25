@@ -164,6 +164,9 @@ impl fmt::Debug for Recipient {
 }
 
 impl Recipient {
+    /// Length of an `ML-KEM-1024` encapsulation key in bytes (`1,568`).
+    pub const ENCAPSULATION_KEY_SIZE: usize = EncapsulationKey1024::SIZE;
+
     pub(crate) fn from_parts(identity: Identity, ek: EncapsulationKey1024) -> Self {
         let pkh = pkh_kem(&ek);
         Self(Arc::new(RecipientInner {
@@ -173,9 +176,28 @@ impl Recipient {
         }))
     }
 
+    /// Construct a recipient target from an [`Identity`] and a raw 1,568-byte
+    /// `ML-KEM-1024` encapsulation key, validating the key per FIPS 203 §7.2.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if `ek_bytes` fails the FIPS 203 §7.2
+    /// encapsulation-key check.
+    pub fn from_bytes(
+        identity: Identity,
+        ek_bytes: &[u8; Self::ENCAPSULATION_KEY_SIZE],
+    ) -> Result<Self, Error> {
+        let ek = EncapsulationKey1024::from_bytes(ek_bytes).map_err(|_| Error::InvalidKey)?;
+        Ok(Self::from_parts(identity, ek))
+    }
+
     /// Return the recipient's 64-byte identity `vk_R`.
     pub fn identity(&self) -> Identity {
         self.0.identity
+    }
+
+    /// Return the raw 1,568-byte `ML-KEM-1024` encapsulation key `ek_R`.
+    pub fn encapsulation_key_bytes(&self) -> &[u8; Self::ENCAPSULATION_KEY_SIZE] {
+        self.0.ek.as_bytes()
     }
 
     /// Return `pkh_kem(ek_R) = SHA-512("actual-trash hash:kem-key" ‖ ek_R)`.
@@ -215,6 +237,11 @@ impl KemPublicKey {
     /// Return `pkh_kem(ek) = SHA-512("actual-trash hash:kem-key" ‖ ek)`.
     pub fn kem_key_hash(&self) -> &[u8; 64] {
         self.recipient.kem_key_hash()
+    }
+
+    /// Return the raw 1,568-byte `ML-KEM-1024` encapsulation key `ek`.
+    pub fn encapsulation_key_bytes(&self) -> &[u8; Recipient::ENCAPSULATION_KEY_SIZE] {
+        self.recipient.encapsulation_key_bytes()
     }
 
     /// Return the [`Recipient`] target `(vk, ek)` for [`crate::encrypt`].

@@ -227,27 +227,45 @@ export PATH="$PWD/target/release:$PATH"
 
 To install the command locally, run `cargo install --locked --path cli`.
 
-### Create keys for Alice and Bob
+### Create keys and manage the local keyrings
 
-Run the examples in an empty directory. The CLI prompts on the terminal
-for a passphrase when creating or unlocking each secret key.
+The CLI stores public keys in a plaintext SQLite database (`public.db`) and
+secret keys, the default secret identity, and nicknames in an encrypted SQLite
+database (`secret.db.enc`) under the data directory (`--data-dir DIR` or
+`ACTUAL_TRASH_DATA_DIR`, defaulting to the platform application-data directory).
+Identities are referenced by unique raw UTF-8 nickname or 128-character hex
+`SLH-DSA-SHAKE-256s` public key.
 
 ```sh
 printf 'Hello, Bob.\n' > note.txt
-actual-trash keygen -o alice.key
-actual-trash public-key -i alice.key -o alice.pub
-actual-trash keygen -o bob.key
-actual-trash public-key -i bob.key -o bob.pub
+
+# Alice generates her default identity and exports her signed public key set
+actual-trash --data-dir ./alice-data keygen alice
+actual-trash --data-dir ./alice-data export -o alice.pub
+
+# Bob generates his default identity and exports his signed public key set
+actual-trash --data-dir ./bob-data keygen bob
+actual-trash --data-dir ./bob-data export -o bob.pub
+
+# Each imports the other's .pub file (confirming the 64-byte hex identity out of band)
+actual-trash --data-dir ./alice-data import --nickname bob bob.pub
+actual-trash --data-dir ./bob-data import --nickname alice alice.pub
 ```
 
-Share the `.pub` files. Keep the `.key` files and their passphrases private.
+Importing a `.pub` without `--nickname` writes only to plaintext `public.db`
+and does not require unlocking `secret.db.enc`. Re-importing an updated `.pub`
+for an existing identity adds any additional `ML-KEM-1024` keys and updates
+validity windows. Manage nicknames with `nickname add <ID> <NAME>`,
+`nickname remove <NAME>`, and `nickname list [ID]`, and inspect or change the
+default secret identity with `default [ID]`.
 
 ### Send a file to Bob
 
-Alice signs with her secret key and encrypts for Bob using his public key.
+Alice signs with her default secret identity (or `-i <ID>`) and encrypts for
+Bob using his nickname or hex identity.
 
 ```sh
-actual-trash encrypt -i alice.key -r bob.pub -o note.at note.txt
+actual-trash --data-dir ./alice-data encrypt -r bob -o note.at note.txt
 ```
 
 Bob is the only recipient. Repeat `-r` for each additional recipient.
@@ -255,7 +273,7 @@ If Alice wants to decrypt the file later, she can include herself with
 `--to-self`. Each recipient encryption key can appear only once, including Alice's.
 
 ```sh
-actual-trash encrypt -i alice.key -r bob.pub --to-self -o shared.at note.txt
+actual-trash --data-dir ./alice-data encrypt -r bob --to-self -o shared.at note.txt
 ```
 
 By default, `encrypt` uses Padmé for both trailing message padding
@@ -265,21 +283,20 @@ to append that many extra padding bytes or dummy recipients.
 
 ### Check or decrypt a file from Alice
 
-Bob needs his own secret key and a trusted copy of Alice's public key for
-both commands. Use `--check` to verify the entire message and report the
-matching key files and original file size without extracting the contents.
-To decrypt, use `-o FILE` to save the file or `-o -` to stream it to stdout.
-Decryption also verifies the message, so there's no need to run `--check`
-first.
+When `-i` is omitted, `decrypt` tries every secret identity in `secret.db.enc`
+starting with the default. When `-s` is omitted, it accepts any identity in
+`public.db` and reports the matched sender and recipient on stderr. Use
+`--check` to verify the entire message and report the original file size
+without extracting the contents.
 
 ```sh
-actual-trash decrypt --check -i bob.key -s alice.pub note.at
-actual-trash decrypt -i bob.key -s alice.pub -o received.txt note.at
+actual-trash --data-dir ./bob-data decrypt --check note.at
+actual-trash --data-dir ./bob-data decrypt -o received.txt note.at
 cmp note.txt received.txt
 ```
 
-Repeat `-i` to try several of your secret keys. Repeat `-s` to accept a
-message from any of several trusted senders. Use `--max-recipients COUNT`
+Pass `-i <ID>` (repeatable) to restrict which secret identities are tried, or
+`-s <ID>` (repeatable) to restrict acceptable senders. Use `--max-recipients COUNT`
 (1–65,535; default 65,535) to bound recipient discovery work and reject
 messages with more than `COUNT` padded recipients.
 
@@ -289,7 +306,7 @@ Use `--offset` to skip bytes from the start of the original file and
 `--length` to limit how many bytes to extract. This prints `Bob`.
 
 ```sh
-actual-trash decrypt -i bob.key -s alice.pub --offset 7 --length 3 -o - note.at
+actual-trash --data-dir ./bob-data decrypt --offset 7 --length 3 -o - note.at
 ```
 
 The encrypted input must support seeking, so a pipe won't work here.
@@ -300,13 +317,14 @@ padding. Use `--check` to verify the whole file.
 
 ### Sign a file that anyone can read
 
-Alice sends `note.txt` and `note.sig` together. Bob needs only Alice's
-public key to check the signature against the file.
+Alice sends `note.txt` and `note.sig` together. Bob can verify against
+`public.db` without unlocking `secret.db.enc` (unless passing a nickname to
+`-s`).
 
 ```sh
-actual-trash sign -i alice.key -o note.sig note.txt
-actual-trash verify -s alice.pub -S note.sig note.txt
-actual-trash verify -s alice.pub -S note.sig -o verified.txt < note.txt
+actual-trash --data-dir ./alice-data sign -o note.sig note.txt
+actual-trash --data-dir ./bob-data verify -S note.sig note.txt
+actual-trash --data-dir ./bob-data verify -S note.sig -o verified.txt < note.txt
 ```
 
 `sign` writes a 29,889-byte flat signature by default. Use `--indexed`
@@ -314,8 +332,9 @@ to append the file length, root, and pairs of child hashes. The indexed
 signature takes 29,961 bytes plus 128 bytes for each 1 MiB leaf after the
 first. For either encoding, `sign` can read from stdin and write to stdout.
 
-Repeat `-s` to accept a signature from any of several trusted signers.
-`-S` accepts a flat or indexed signature file.
+Repeat `-s` to accept only specific signers (by hex public key without
+unlocking `secret.db.enc`, or by nickname with unlock). `-S` accepts a flat or
+indexed signature file.
 
 `verify -o FILE` saves a copy of the exact bytes it checked, even when
 reading from a pipe. It requires a new filename and makes the copy
@@ -325,8 +344,8 @@ signature without saving a copy.
 ### Read part of a signed file
 
 ```sh
-actual-trash sign --indexed -i alice.key -o indexed.sig note.txt
-actual-trash verify -s alice.pub -S indexed.sig --offset 7 --length 3 -o name.txt note.txt
+actual-trash --data-dir ./alice-data sign --indexed -o indexed.sig note.txt
+actual-trash --data-dir ./bob-data verify -S indexed.sig --offset 7 --length 3 -o name.txt note.txt
 ```
 
 Either range option requires a seekable file, a seekable signature, and an
@@ -340,8 +359,8 @@ both options to check the entire file and index.
 
 Use `-` for stdin. Only one input can use it. With `-o FILE`, the CLI creates
 the named file only on success and never overwrites an existing file. On Unix,
-`keygen -o FILE` creates owner-only (`0600`) files; other `-o FILE` outputs
-follow `umask`.
+the data directory (`0700`) and `secret.db.enc` (`0600`) are owner-only; `-o FILE`
+outputs follow `umask`.
 
 - `encrypt` accepts piped input and requires `-o FILE` or `-o -` so binary
   ciphertext is not accidentally dumped to a terminal. Pipe-to-pipe
@@ -350,32 +369,32 @@ follow `umask`.
   With `--check`, omit `-o`.
 - `verify` requires a filename to save a copy. Omit `-o` to check without
   saving.
-- `keygen`, `public-key`, and `sign` write to stdout by default (`-o -`).
+- `export` and `sign` write to stdout by default (`-o -`).
 
 When decrypting to stdout, the CLI writes each 16 MiB chunk after verifying it.
 A later check can still fail, even after the last byte of the original
 file reaches stdout. Discard the output if the command fails.
 
-`decrypt` and `verify` report matching key paths on stderr. Use `--quiet`
+`decrypt` and `verify` report matched identities on stderr. Use `--quiet`
 to suppress success messages, including the `--check` size report.
 Run `actual-trash <command> --help` for the full options.
 
-### Protect a secret key with a passphrase
+### Protect the secret keyring with a passphrase
 
-By default the CLI prompts for each key's passphrase. For unattended use,
-`--passphrase-file FILE` (or `--passphrase-file -` for stdin, subject to the
-single-stdin rule) reads the whole input as raw UTF-8 and uses it for
-every secret key in that command. The input may contain up to 4 KiB of
-UTF-8, excluding one optional trailing LF or CRLF. Embedded newlines and a
-lone trailing CR are preserved; leading UTF-8 BOMs and empty passphrases are
-rejected, and no Unicode normalization is performed.
+By default the CLI prompts for the secret keyring passphrase when creating or
+unlocking `secret.db.enc`. For unattended use, `--passphrase-file FILE` (or
+`--passphrase-file -` for stdin, subject to the single-stdin rule) reads the
+whole input as raw UTF-8. The input may contain up to 4 KiB of UTF-8, excluding
+one optional trailing LF or CRLF. Embedded newlines and a lone trailing CR are
+preserved; leading UTF-8 BOMs and empty passphrases are rejected, and no Unicode
+normalization is performed.
 
 `keygen` generates an `SLH-DSA-SHAKE-256s` identity key together with an
-initial 1-year `ML-KEM-1024` confidentiality key, uses Argon2id to derive key
-material from the passphrase, expands a 64-byte key commitment and 32-byte
-wrap key with HKDF-SHA-512, and encrypts the secret key set with AES-256-GCM. The settings below control how much work it takes
-to try a passphrase. The CLI saves them in the `.key` file and reads them
-automatically when you unlock it.
+initial 1-year `ML-KEM-1024` confidentiality key and stores it in
+`secret.db.enc`, which is encrypted in memory with Argon2id, HKDF-SHA-512 (64-byte
+key commitment + 32-byte wrap key), and AES-256-GCM (fresh 16-byte salt on
+every write). The settings below control the Argon2id cost when creating a new
+`secret.db.enc` and are preserved automatically across updates.
 
 | Option | Default | Accepted range |
 |---|---:|---:|
@@ -493,7 +512,7 @@ It may contain only part of the directory.
 
 ```sh
 set -o pipefail
-tar -cf - -C dist . | actual-trash encrypt -i alice.key -r bob.pub -o dist.at
+tar -cf - -C dist . | actual-trash encrypt -r bob -o dist.at
 ```
 
 Bob can extract into a new directory. Discard the directory if either
@@ -502,7 +521,7 @@ command in the pipeline fails, since extraction starts before verification finis
 ```sh
 set -o pipefail
 mkdir received &&
-    actual-trash decrypt -i bob.key -s alice.pub -o - dist.at | tar -xf - -C received
+    actual-trash decrypt -s alice -o - dist.at | tar -xf - -C received
 ```
 
 ### Sign a directory manifest
@@ -517,14 +536,14 @@ manifest outside `dist/`.
 
 ```sh
 bsdtar -cf dist.mtree --format=mtree-classic --options='!all,type,size,sha256' -C dist . &&
-    actual-trash sign -i alice.key -o dist.mtree.sig dist.mtree
+    actual-trash sign -o dist.mtree.sig dist.mtree
 ```
 
 Verify the manifest first, then compare the local tree against the
 verified copy. `mtree` reports missing, extra, and changed files.
 
 ```sh
-actual-trash verify -s alice.pub -S dist.mtree.sig -o verified.mtree dist.mtree &&
+actual-trash verify -S dist.mtree.sig -o verified.mtree dist.mtree &&
     mtree -p dist -f verified.mtree
 ```
 

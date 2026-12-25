@@ -11,53 +11,97 @@ use crate::Result;
     name = "actual-trash",
     version,
     about = "Encrypt and sign files with Actual Trash (experimental)",
-    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nExisting output files are never overwritten.\nFor encrypt and decrypt (without --check), -o is required; use -o - for stdout.\nFor verify, -o requires a filename; keygen, public-key, and sign default to stdout.\nRun actual-trash <COMMAND> --help for examples."
+    after_help = "Use - for stdin or stdout. Only one input can use stdin.\nExisting output files are never overwritten.\nIdentities are referenced by unique nickname or 128-character hex public key.\nFor encrypt and decrypt (without --check), -o is required; use -o - for stdout.\nFor verify, -o requires a filename; export and sign default to stdout.\nRun actual-trash <COMMAND> --help for examples."
 )]
 pub(crate) struct Cli {
+    /// Directory holding the local public and secret keyrings (or set ACTUAL_TRASH_DATA_DIR).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub(crate) data_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Create a secret key protected by a passphrase.
+    /// Generate a new identity and store it in the local keyrings.
     ///
-    /// On Unix, writing to a file (-o FILE) creates an owner-only (0600) file.
-    #[command(after_help = "Example\n  actual-trash keygen -o alice.key")]
+    /// Prints the new 128-character hex public identity to stdout. The first
+    /// generated identity automatically becomes the default secret identity.
+    #[command(after_help = "Example\n  actual-trash keygen alice")]
     Keygen {
+        /// Optional unique raw UTF-8 nickname(s) for the new identity.
+        #[arg(value_name = "NICKNAME")]
+        nicknames: Vec<String>,
+        /// Set the newly generated identity as the default secret identity.
+        #[arg(long)]
+        default: bool,
         /// Total Argon2id memory in KiB (32768 to 524288; default 64 MiB).
-        #[arg(long, default_value_t = Argon2Params::default().memory_kib())]
-        memory_kib: u32,
-        /// Argon2id passes over memory (2 to 8).
-        #[arg(long, default_value_t = Argon2Params::default().iterations())]
-        iterations: u32,
-        /// Argon2id lanes (1 to 16). Lanes are processed serially.
-        #[arg(long, default_value_t = Argon2Params::default().lanes())]
-        lanes: u32,
+        /// Only valid when creating a new secret keyring.
+        #[arg(long)]
+        memory_kib: Option<u32>,
+        /// Argon2id passes over memory (2 to 8; default 3).
+        /// Only valid when creating a new secret keyring.
+        #[arg(long)]
+        iterations: Option<u32>,
+        /// Argon2id lanes (1 to 16; default 4). Lanes are processed serially.
+        /// Only valid when creating a new secret keyring.
+        #[arg(long)]
+        lanes: Option<u32>,
+        #[command(flatten)]
+        password: Password,
+    },
+    /// Export a signed public key set for an identity you control.
+    #[command(after_help = "Example\n  actual-trash export -i alice -o alice.pub")]
+    Export {
+        /// Identity to export (nickname or hex public key; defaults to default secret identity).
+        #[arg(short, long, value_name = "ID")]
+        identity: Option<String>,
         #[command(flatten)]
         password: Password,
         #[command(flatten)]
         output: Output,
     },
-    /// Export the signed public key set you can share with others.
-    #[command(after_help = "Example\n  actual-trash public-key -i alice.key -o alice.pub")]
-    PublicKey {
+    /// Import a signed public key set into the local public keyring.
+    ///
+    /// If the identity already exists, any additional ML-KEM keys are added
+    /// and existing keys have their validity windows updated. Unlocking the
+    /// secret keyring is only required when assigning --nickname.
+    #[command(after_help = "Example\n  actual-trash import --nickname bob bob.pub")]
+    Import {
+        /// Assign unique raw UTF-8 nickname(s) to the imported identity.
+        #[arg(short, long = "nickname", value_name = "NAME")]
+        nicknames: Vec<String>,
         #[command(flatten)]
-        signer: Signer,
-        #[command(flatten)]
-        output: Output,
+        password: Password,
+        /// Signed public key set file (.pub) or - for stdin.
+        #[arg(default_value = "-")]
+        input: PathBuf,
     },
-    /// Sign and encrypt a file for one or more recipients.
+    /// Manage unique raw UTF-8 nicknames stored in the encrypted secret keyring.
     #[command(
-        after_help = "Example\n  actual-trash encrypt -i alice.key --to-self -r bob.pub -o note.at note.txt"
+        subcommand,
+        after_help = "Example\n  actual-trash nickname add <ID> work"
     )]
-    Encrypt {
+    Nickname(NicknameCommand),
+    /// Show or set the default secret identity used when -i is omitted.
+    #[command(after_help = "Example\n  actual-trash default alice")]
+    Default {
+        /// Secret identity to set as default (nickname or hex public key). Omit to show current default.
+        #[arg(value_name = "ID")]
+        identity: Option<String>,
         #[command(flatten)]
-        signer: Signer,
-        /// A recipient's public key file. Repeat for each recipient.
-        #[arg(short, long, required_unless_present = "to_self", value_name = "FILE")]
-        recipient: Vec<PathBuf>,
-        /// Include yourself so you can decrypt the file later. Can be used without -r.
+        password: Password,
+    },
+    /// Sign and encrypt a file for one or more recipients in the keyring.
+    #[command(after_help = "Example\n  actual-trash encrypt --to-self -r bob -o note.at note.txt")]
+    Encrypt {
+        /// Signing identity (nickname or hex public key; defaults to default secret identity).
+        #[arg(short, long, value_name = "ID")]
+        identity: Option<String>,
+        /// Recipient identity (nickname or hex public key). Repeat for each recipient.
+        #[arg(short, long, required_unless_present = "to_self", value_name = "ID")]
+        recipient: Vec<String>,
+        /// Include your signing identity so you can decrypt the file later. Can be used without -r.
         #[arg(long)]
         to_self: bool,
         /// Trailing padding to append: 'padme', 'none', or a number of bytes.
@@ -74,6 +118,8 @@ pub(crate) enum Command {
         /// appends that many additional dummy recipients, not a target total.
         #[arg(long, default_value = "padme", value_parser = parse_padding, value_name = "MODE")]
         pad_recipients: PaddingPolicy,
+        #[command(flatten)]
+        password: Password,
         /// Write to a new file or use -o - to stream to stdout. Required.
         ///
         /// Existing files are never replaced; file outputs are created only on
@@ -85,18 +131,19 @@ pub(crate) enum Command {
         input: PathBuf,
     },
     /// Verify the sender's signature and decrypt a file.
-    #[command(
-        after_help = "Example\n  actual-trash decrypt -i bob.key -s alice.pub -o note.txt note.at"
-    )]
+    #[command(after_help = "Example\n  actual-trash decrypt -o note.txt note.at")]
     Decrypt(DecryptArgs),
     /// Sign a file without encrypting it.
-    #[command(after_help = "Example\n  actual-trash sign -i alice.key -o note.sig note.txt")]
+    #[command(after_help = "Example\n  actual-trash sign -o note.sig note.txt")]
     Sign {
-        #[command(flatten)]
-        signer: Signer,
+        /// Signing identity (nickname or hex public key; defaults to default secret identity).
+        #[arg(short, long, value_name = "ID")]
+        identity: Option<String>,
         /// Include the file length and tree hashes for incremental and range verification.
         #[arg(long)]
         indexed: bool,
+        #[command(flatten)]
+        password: Password,
         #[command(flatten)]
         output: Output,
         /// File to sign or - for stdin.
@@ -104,25 +151,61 @@ pub(crate) enum Command {
         input: PathBuf,
     },
     /// Check a detached signature on a file.
-    #[command(after_help = "Example\n  actual-trash verify -s alice.pub -S note.sig note.txt")]
+    #[command(after_help = "Example\n  actual-trash verify -S note.sig note.txt")]
     Verify(VerifyArgs),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NicknameCommand {
+    /// Assign a unique nickname to an identity in the keyring.
+    #[command(after_help = "Example\n  actual-trash nickname add alice work")]
+    Add {
+        /// Target identity (existing nickname or 128-character hex public key).
+        #[arg(value_name = "ID")]
+        identity: String,
+        /// New unique raw UTF-8 nickname.
+        #[arg(value_name = "NICKNAME")]
+        nickname: String,
+        #[command(flatten)]
+        password: Password,
+    },
+    /// Remove a nickname from the secret keyring.
+    #[command(after_help = "Example\n  actual-trash nickname remove work")]
+    Remove {
+        /// Nickname to remove.
+        #[arg(value_name = "NICKNAME")]
+        nickname: String,
+        #[command(flatten)]
+        password: Password,
+    },
+    /// List nicknames (all, or for a specific identity).
+    #[command(after_help = "Example\n  actual-trash nickname list")]
+    List {
+        /// Optional identity filter (nickname or 128-character hex public key).
+        #[arg(value_name = "ID")]
+        identity: Option<String>,
+        #[command(flatten)]
+        password: Password,
+    },
 }
 
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("action").required(true).args(["check", "output"])))]
 pub(crate) struct DecryptArgs {
-    /// Your secret key file. Repeat to try more keys.
-    #[arg(short, long, required = true, value_name = "FILE")]
-    pub(crate) identity: Vec<PathBuf>,
-    /// Public key of a sender you trust. Repeat to accept more senders.
-    #[arg(short, long, required = true, value_name = "FILE")]
-    pub(crate) sender: Vec<PathBuf>,
-    /// Suppress success messages on stderr (matching key paths, and file size with --check).
+    /// Secret identity to try (nickname or hex public key). Repeat for more.
+    /// When omitted, tries all secret identities starting with the default.
+    #[arg(short, long, value_name = "ID")]
+    pub(crate) identity: Vec<String>,
+    /// Acceptable sender identity (nickname or hex public key). Repeat for more.
+    /// When omitted, accepts any identity in the public keyring.
+    #[arg(short, long, value_name = "ID")]
+    pub(crate) sender: Vec<String>,
+    /// Suppress success messages on stderr (matched sender/recipient, and file size with --check).
     #[arg(short, long)]
     pub(crate) quiet: bool,
     /// Verify the whole message without extracting the file.
     ///
-    /// Report the matching key paths and the original file size on stderr.
+    /// Report the matched identities and the original file size on stderr.
     #[arg(long, conflicts_with_all = ["offset", "length"])]
     pub(crate) check: bool,
     /// Start decrypting at this byte offset in the original file (default 0).
@@ -159,9 +242,10 @@ pub(crate) struct DecryptArgs {
 
 #[derive(Args)]
 pub(crate) struct VerifyArgs {
-    /// Public key of a signer you trust. Repeat to accept more signers.
-    #[arg(short, long, required = true, value_name = "FILE")]
-    pub(crate) signer: Vec<PathBuf>,
+    /// Acceptable signer identity (nickname or hex public key). Repeat for more.
+    /// When omitted, accepts any identity in the public keyring without unlocking the secret keyring.
+    #[arg(short, long, value_name = "ID")]
+    pub(crate) signer: Vec<String>,
     /// Flat or indexed signature file.
     #[arg(short = 'S', long, value_name = "FILE")]
     pub(crate) signature: PathBuf,
@@ -171,9 +255,11 @@ pub(crate) struct VerifyArgs {
     /// Verify this many bytes (default through the end of the file).
     #[arg(long, value_name = "BYTES")]
     pub(crate) length: Option<u64>,
-    /// Suppress success messages on stderr (matching signer key path).
+    /// Suppress success messages on stderr (matched signer identity).
     #[arg(short, long)]
     pub(crate) quiet: bool,
+    #[command(flatten)]
+    pub(crate) password: Password,
     /// Save a verified copy to a new file. Omit to check without saving. Cannot write to stdout.
     ///
     /// Existing files are never replaced; the copy is created only after
@@ -198,24 +284,31 @@ pub(crate) struct Output {
 
 #[derive(Args)]
 pub(crate) struct Password {
-    /// Read the passphrase from a file (or - for stdin) instead of prompting.
+    /// Read the secret keyring passphrase from a file (or - for stdin) instead of prompting.
     ///
-    /// When -i is repeated (in decrypt), the same passphrase is used for every
-    /// secret key. The input must be 1 byte to 4 KiB of raw UTF-8, excluding
-    /// one optional trailing LF or CRLF. Embedded newlines and a lone trailing
-    /// CR are preserved; leading UTF-8 BOMs are rejected, and no Unicode
+    /// The input must be 1 byte to 4 KiB of raw UTF-8, excluding one optional
+    /// trailing LF or CRLF. Embedded newlines and a lone trailing CR are
+    /// preserved; leading UTF-8 BOMs are rejected, and no Unicode
     /// normalization is performed.
     #[arg(long, value_name = "FILE")]
     pub(crate) passphrase_file: Option<PathBuf>,
 }
 
-#[derive(Args)]
-pub(crate) struct Signer {
-    /// Your secret key file.
-    #[arg(short, long, value_name = "FILE")]
-    pub(crate) identity: PathBuf,
-    #[command(flatten)]
-    pub(crate) password: Password,
+pub(crate) fn parse_custom_argon2(
+    memory_kib: Option<u32>,
+    iterations: Option<u32>,
+    lanes: Option<u32>,
+) -> Result<Option<Argon2Params>> {
+    if memory_kib.is_none() && iterations.is_none() && lanes.is_none() {
+        return Ok(None);
+    }
+    let defaults = Argon2Params::default();
+    let params = Argon2Params::new(
+        memory_kib.unwrap_or_else(|| defaults.memory_kib()),
+        iterations.unwrap_or_else(|| defaults.iterations()),
+        lanes.unwrap_or_else(|| defaults.lanes()),
+    )?;
+    Ok(Some(params))
 }
 
 pub(crate) fn parse_padding(s: &str) -> std::result::Result<PaddingPolicy, String> {

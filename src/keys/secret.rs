@@ -75,6 +75,10 @@ impl AsRef<Identity> for SecretKey {
 }
 
 impl SecretKey {
+    /// Length of a raw `SLH-DSA-SHAKE-256s` secret key in bytes (`128`).
+    pub const SLH_SECRET_KEY_SIZE: usize = SLH_SECRET_KEY_SIZE;
+    /// Length of a FIPS 203 `ML-KEM-1024` seed (`d ‖ z`) in bytes (`64`).
+    pub const KEM_SEED_SIZE: usize = KEM_SEED_SIZE;
     /// Minimum encrypted key encoding length in bytes (`c = 0`, excluding optional LF).
     pub const MIN_ENCRYPTED_LEN: usize = base64::encoded_len(STORED_MIN_SIZE, false).unwrap();
     /// Maximum encrypted key encoding length in bytes (`c = 255`, excluding optional LF).
@@ -129,6 +133,44 @@ impl SecretKey {
         Ok(Self::from_signing_key(derived, Vec::new()))
     }
 
+    /// Reconstruct a secret key set from locally authenticated raw parts
+    /// (`sk = SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root` and `0..=255` timed KEM
+    /// seeds).
+    ///
+    /// Validates `kem_records.len() <= MAX_KEM_KEYS`, `not_before < not_after`,
+    /// and distinct 32-byte `d` prefixes (`seed[0..32]`). Does not recompute
+    /// `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds; callers
+    /// MUST only pass keys loaded from authenticated local storage (use
+    /// [`Self::from_raw_slh_key`] when importing unauthenticated raw keys).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if there are more than
+    /// [`crate::MAX_KEM_KEYS`] records, any window has `not_before >= not_after`,
+    /// or two records share the same 32-byte `d` seed prefix.
+    pub fn from_trusted_parts(
+        sk_bytes: &[u8; SLH_SECRET_KEY_SIZE],
+        kem_records: &[([u8; KEM_SEED_SIZE], u64, u64)],
+    ) -> Result<Self, Error> {
+        if kem_records.len() > MAX_KEM_KEYS {
+            return Err(Error::InvalidKey);
+        }
+        let sk = SigningKey256s::from_bytes(sk_bytes);
+        let mut kem_keys = Vec::with_capacity(kem_records.len());
+        let mut seen_d: HashSet<[u8; 32]> = HashSet::with_capacity(kem_records.len());
+        for &(seed, not_before, not_after) in kem_records {
+            let d: [u8; 32] = seed[..32].try_into().unwrap();
+            if not_before >= not_after || !seen_d.insert(d) {
+                return Err(Error::InvalidKey);
+            }
+            kem_keys.push(SecretKemKey::new(
+                Zeroizing::new(seed),
+                not_before,
+                not_after,
+            ));
+        }
+        Ok(Self::from_signing_key(sk, kem_keys))
+    }
+
     fn from_signing_key(sk: SigningKey256s, kem_keys: Vec<SecretKemKey>) -> Self {
         let identity = Identity::from_bytes(*sk.verifying_key().as_bytes());
         Self(Box::new(SecretKeyInner {
@@ -141,6 +183,23 @@ impl SecretKey {
     #[cfg(test)]
     pub(super) fn raw_slh_bytes(&self) -> &[u8; SLH_SECRET_KEY_SIZE] {
         self.0.sk.as_bytes()
+    }
+
+    /// Return the raw 128-byte `SLH-DSA-SHAKE-256s` secret key
+    /// (`SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`) for authenticated local storage.
+    pub fn slh_secret_key_bytes(&self) -> &[u8; SLH_SECRET_KEY_SIZE] {
+        self.0.sk.as_bytes()
+    }
+
+    /// Iterate over all stored `ML-KEM-1024` confidentiality key records
+    /// `(kem_seed, not_before, not_after)` without expanding them.
+    pub fn kem_key_records(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&[u8; KEM_SEED_SIZE], u64, u64)> {
+        self.0
+            .kem_keys
+            .iter()
+            .map(|record| (&*record.seed, record.not_before, record.not_after))
     }
 
     /// Return the 64-byte `SLH-DSA-SHAKE-256s` identity `vk`.

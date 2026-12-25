@@ -12,7 +12,10 @@ publish = false
 [workspace.dependencies]
 bolero = "0.13"
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+subtle = "2"
 tempfile = "3"
+verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
 zeroize = "1"
 
 [package]
@@ -25,10 +28,10 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.22"
-getrandom = "0.4"
+getrandom.workspace = true
 rayon = "1"
-subtle = "2"
-verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
+subtle.workspace = true
+verified-garbage.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

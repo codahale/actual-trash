@@ -15,8 +15,12 @@ doc = false
 [dependencies]
 actual-trash = { path = ".." }
 clap.workspace = true
+getrandom.workspace = true
 rpassword = "7"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "serialize"] }
+subtle.workspace = true
 tempfile.workspace = true
+verified-garbage.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]

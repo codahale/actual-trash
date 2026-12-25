@@ -1,4 +1,4 @@
-use super::{DECRYPT, encrypt, fs, keypair_dir, run};
+use super::{encrypt, fs, keypair_dir, run};
 use bolero::{ValueGenerator, one_value_of, produce};
 
 #[path = "../../../tests/support/short_cases.rs"]
@@ -102,12 +102,13 @@ fn short_inputs_cover_commands_and_ranges() {
 struct CliFixture {
     _tmp: tempfile::TempDir,
     dir: std::path::PathBuf,
+    alice_hex: String,
     body: &'static [u8],
     message: Vec<u8>,
 }
 
 fn cli_fixture() -> CliFixture {
-    let tmp = keypair_dir();
+    let (tmp, alice_hex) = keypair_dir();
     let dir = tmp.path().to_path_buf();
     let body = b"0123456789".as_slice();
     fs::write(dir.join("body"), body).unwrap();
@@ -116,9 +117,9 @@ fn cli_fixture() -> CliFixture {
     run(
         &dir,
         &[
+            "--data-dir",
+            "data",
             "sign",
-            "-i",
-            "key",
             "--passphrase-file",
             "pw",
             "--indexed",
@@ -132,9 +133,9 @@ fn cli_fixture() -> CliFixture {
     run(
         &dir,
         &[
+            "--data-dir",
+            "data",
             "sign",
-            "-i",
-            "key",
             "--passphrase-file",
             "pw",
             "-o",
@@ -147,6 +148,7 @@ fn cli_fixture() -> CliFixture {
     CliFixture {
         _tmp: tmp,
         dir,
+        alice_hex,
         body,
         message,
     }
@@ -168,18 +170,20 @@ fn check_cli(fixture: &CliFixture, case: CliInput) {
 
     let mut args = if verify {
         let sig = if indexed { "index" } else { "flat" };
-        vec!["verify", "-s", "pub", "-S", sig]
+        let mut a = vec!["--data-dir", "data", "verify", "-S", sig];
+        if input == Conflict {
+            a.extend(["--passphrase-file", "-"]);
+        }
+        a
     } else {
-        DECRYPT.to_vec()
+        let pw_arg = if input == Conflict { "-" } else { "pw" };
+        vec!["--data-dir", "data", "decrypt", "--passphrase-file", pw_arg]
     };
     if check_mode {
         args.push("--check");
     }
     if quiet {
         args.push("--quiet");
-    }
-    if input == Conflict {
-        args.extend(["-s", "-"]);
     }
     let path = if verify { "body" } else { "message" };
     args.push(if input == File { path } else { "-" });
@@ -228,15 +232,15 @@ fn check_cli(fixture: &CliFixture, case: CliInput) {
         return;
     }
     let diagnostic = if quiet {
-        ""
+        String::new()
     } else if check_mode {
-        "Verified message from \"pub\" for \"key\"\nOriginal file size: 10 bytes\n"
+        "Verified message from alice for alice\nOriginal file size: 10 bytes\n".to_owned()
     } else {
         match (verify, range) {
-            (true, true) => "Verified requested range with \"pub\"\n",
-            (true, false) => "Verified signature with \"pub\"\n",
-            (false, true) => "Verified requested range from \"pub\" for \"key\"\n",
-            (false, false) => "Verified message from \"pub\" for \"key\"\n",
+            (true, true) => format!("Verified requested range with {}\n", fixture.alice_hex),
+            (true, false) => format!("Verified signature with {}\n", fixture.alice_hex),
+            (false, true) => "Verified requested range from alice for alice\n".to_owned(),
+            (false, false) => "Verified message from alice for alice\n".to_owned(),
         }
     };
     assert_eq!(result.stderr, diagnostic.as_bytes());
