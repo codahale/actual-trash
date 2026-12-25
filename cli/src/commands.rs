@@ -2,6 +2,7 @@
 //! `encrypt`, `decrypt`, `sign`, `verify`).
 use std::{
     collections::HashMap,
+    env,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -21,6 +22,7 @@ use crate::{
     keys::read_public_key_set,
 };
 
+const APP_DIR_NAME: &str = "actual-trash";
 const ONE_YEAR_SECS: u64 = 365 * 24 * 60 * 60;
 
 fn current_unix_secs() -> Result<u64> {
@@ -42,18 +44,59 @@ fn map_unlock_err(err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error>
     }
 }
 
-fn format_dir_err(err: keyring::Error, using_default: bool) -> Box<dyn std::error::Error> {
-    match err {
-        keyring::Error::InvalidDirectory(msg) if using_default => {
-            format!("{msg} (use --data-dir)").into()
+fn default_data_dir() -> Result<PathBuf> {
+    if let Some(env_dir) = env::var_os("ACTUAL_TRASH_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(env_dir));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(xdg);
+            if path.is_absolute() {
+                return Ok(path.join(APP_DIR_NAME));
+            }
         }
-        other => other.into(),
+        let home = env::var_os("HOME").filter(|v| !v.is_empty()).ok_or(
+            "could not determine default keyring directory: HOME is not set (use --data-dir)",
+        )?;
+        let home = PathBuf::from(home);
+        #[cfg(target_os = "macos")]
+        {
+            Ok(home
+                .join("Library")
+                .join("Application Support")
+                .join(APP_DIR_NAME))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(home.join(".local").join("share").join(APP_DIR_NAME))
+        }
+    }
+    #[cfg(windows)]
+    {
+        let base = env::var_os("LOCALAPPDATA")
+            .or_else(|| env::var_os("APPDATA"))
+            .filter(|v| !v.is_empty())
+            .ok_or(
+                "could not determine default keyring directory: LOCALAPPDATA is not set (use --data-dir)",
+            )?;
+        Ok(PathBuf::from(base).join(APP_DIR_NAME))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(
+            "could not determine default keyring directory on this platform (use --data-dir)"
+                .into(),
+        )
     }
 }
 
 fn resolve_keyring(override_dir: Option<PathBuf>) -> Result<Keyring> {
-    let using_default = override_dir.is_none();
-    Keyring::resolve(override_dir).map_err(|err| format_dir_err(err, using_default))
+    let path = match override_dir {
+        Some(dir) => dir,
+        None => default_data_dir()?,
+    };
+    Ok(Keyring::open(path)?)
 }
 
 fn unlock_ro(keyring: Keyring, password: &Password) -> Result<UnlockedKeyring> {
@@ -645,16 +688,6 @@ mod tests {
         assert!(
             cli_unlock.contains("check the keyring file and passphrase"),
             "{cli_unlock}"
-        );
-
-        let default_dir_err = format_dir_err(
-            keyring::Error::InvalidDirectory("could not determine default keyring directory"),
-            true,
-        )
-        .to_string();
-        assert!(
-            default_dir_err.contains("(use --data-dir)"),
-            "{default_dir_err}"
         );
 
         let explicit_dir_err = resolve_keyring(Some(PathBuf::new()))

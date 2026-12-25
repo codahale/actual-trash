@@ -18,7 +18,7 @@ pub enum Error {
     /// The keyring already exists and custom Argon2id parameters cannot be
     /// applied to an existing keyring.
     AlreadyExists,
-    /// The keyring directory path is empty or could not be resolved on this platform.
+    /// The keyring directory path is empty.
     InvalidDirectory(&'static str),
     /// The passphrase starts with a byte-order mark, is empty, or exceeds
     /// [`super::MAX_PASSPHRASE_LEN`] bytes.

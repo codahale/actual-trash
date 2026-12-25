@@ -62,32 +62,6 @@ impl Keyring {
         })
     }
 
-    /// Instantiate a locked keyring at the default directory
-    /// (`ACTUAL_TRASH_DATA_DIR` or the platform application-data directory).
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidDirectory`] if no platform default directory
-    /// can be determined.
-    pub fn open_default() -> Result<Self> {
-        Ok(Self {
-            dir: KeyringDir::default_dir()?,
-            public: None,
-        })
-    }
-
-    /// Instantiate a locked keyring from an optional override path, falling
-    /// back to [`Self::open_default`].
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidDirectory`] if `override_dir` is empty or the
-    /// platform default directory cannot be determined.
-    pub fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
-        Ok(Self {
-            dir: KeyringDir::resolve(override_dir)?,
-            public: None,
-        })
-    }
-
     /// Return the keyring directory path.
     pub fn path(&self) -> &Path {
         self.dir.path()

@@ -43,7 +43,7 @@ mod store;
 use std::{
     borrow::Borrow,
     collections::HashSet,
-    env, fmt, fs,
+    fmt, fs,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -57,8 +57,6 @@ pub use store::{Keyring, UnlockedKeyring};
 
 pub(crate) use public::PublicKeyring;
 pub(crate) use secret::SecretKeyring;
-
-const APP_DIR_NAME: &str = "actual-trash";
 
 /// Maximum passphrase length in UTF-8 bytes (4 KiB).
 pub const MAX_PASSPHRASE_LEN: usize = 4096;
@@ -87,32 +85,6 @@ impl KeyringDir {
             ));
         }
         Ok(Self(path))
-    }
-
-    /// Resolve the default keyring directory from `ACTUAL_TRASH_DATA_DIR` or
-    /// the platform application-data directory.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidDirectory`] if no platform default directory
-    /// can be determined.
-    pub(super) fn default_dir() -> Result<Self> {
-        if let Some(env_dir) = env::var_os("ACTUAL_TRASH_DATA_DIR").filter(|v| !v.is_empty()) {
-            return Ok(Self(PathBuf::from(env_dir)));
-        }
-        Ok(Self(platform_data_dir()?))
-    }
-
-    /// Resolve the keyring directory from an optional override path, falling
-    /// back to [`Self::default_dir`].
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidDirectory`] if `override_dir` is empty or the
-    /// platform default directory cannot be determined.
-    pub(super) fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
-        match override_dir {
-            Some(dir) => Self::new(dir),
-            None => Self::default_dir(),
-        }
     }
 
     /// Return the underlying directory path.
@@ -155,51 +127,6 @@ impl KeyringDir {
             fs::create_dir_all(&self.0).map_err(|e| error::path_io_error(&self.0, e))?;
         }
         Ok(())
-    }
-}
-
-fn platform_data_dir() -> Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            let path = PathBuf::from(xdg);
-            if path.is_absolute() {
-                return Ok(path.join(APP_DIR_NAME));
-            }
-        }
-        let home = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .ok_or(Error::InvalidDirectory(
-                "could not determine default keyring directory: HOME is not set",
-            ))?;
-        let home = PathBuf::from(home);
-        #[cfg(target_os = "macos")]
-        {
-            Ok(home
-                .join("Library")
-                .join("Application Support")
-                .join(APP_DIR_NAME))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Ok(home.join(".local").join("share").join(APP_DIR_NAME))
-        }
-    }
-    #[cfg(windows)]
-    {
-        let base = env::var_os("LOCALAPPDATA")
-            .or_else(|| env::var_os("APPDATA"))
-            .filter(|v| !v.is_empty())
-            .ok_or(Error::InvalidDirectory(
-                "could not determine default keyring directory: LOCALAPPDATA is not set",
-            ))?;
-        Ok(PathBuf::from(base).join(APP_DIR_NAME))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Err(Error::InvalidDirectory(
-            "could not determine default keyring directory on this platform",
-        ))
     }
 }
 
