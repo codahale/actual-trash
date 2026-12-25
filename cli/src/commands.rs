@@ -320,9 +320,10 @@ impl DecryptArgs {
         let mut seen = HashSet::with_capacity(explicit.len());
         for reference in explicit {
             let id = secret.resolve_identity_ref(reference)?;
-            let known_public = public
-                .as_ref()
-                .is_some_and(|ring| ring.contains_identity(id).unwrap_or(false));
+            let known_public = match &public {
+                Some(ring) => ring.contains_identity(id)?,
+                None => false,
+            };
             let known_secret = secret.contains_secret_identity(id)?;
             if !known_public && !known_secret {
                 return Err(format!("identity {id} is not in the public keyring").into());
@@ -459,8 +460,10 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
                 let (mut secret, _) = open_or_create_secret_rw(&data_dir, &password, None)?;
                 let id = secret.resolve_identity_ref(&target)?;
                 let known_secret = secret.contains_secret_identity(id)?;
-                let known_public = PublicKeyring::open_existing(&data_dir)?
-                    .is_some_and(|ring| ring.contains_identity(id).unwrap_or(false));
+                let known_public = match PublicKeyring::open_existing(&data_dir)? {
+                    Some(ring) => ring.contains_identity(id)?,
+                    None => false,
+                };
                 if !known_secret && !known_public {
                     return Err(format!("identity {id} is not in the keyring").into());
                 }

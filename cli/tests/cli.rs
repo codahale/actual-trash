@@ -1175,3 +1175,55 @@ fn data_dir_and_secret_keyring_use_owner_only_permissions() {
     assert_eq!(dir_mode, 0o700);
     assert_eq!(secret_mode, 0o600);
 }
+
+#[test]
+fn corrupt_public_keyring_errors_propagate_on_decrypt_and_nickname_add() {
+    let (tmp, alice_hex) = keypair_dir();
+    let dir = tmp.path();
+    encrypt(dir, b"hello");
+
+    fs::write(dir.join("data").join("public.db"), b"not a sqlite database").unwrap();
+
+    let dec = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "decrypt",
+            "--check",
+            "-s",
+            &alice_hex,
+            "--passphrase-file",
+            "pw",
+            "message",
+        ],
+        b"",
+        false,
+    );
+    let dec_err = String::from_utf8_lossy(&dec.stderr);
+    assert!(
+        !dec_err.contains("is not in the public keyring"),
+        "expected database error, got: {dec_err}"
+    );
+
+    let nick = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "nickname",
+            "add",
+            &alice_hex,
+            "alias",
+            "--passphrase-file",
+            "pw",
+        ],
+        b"",
+        false,
+    );
+    let nick_err = String::from_utf8_lossy(&nick.stderr);
+    assert!(
+        !nick_err.contains("is not in the keyring"),
+        "expected database error, got: {nick_err}"
+    );
+}
