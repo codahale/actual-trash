@@ -1,5 +1,5 @@
 //! Secret key set (`.key`) management, lazy ML-KEM expansion, and encryption/decryption (§§4.1, 4.3).
-use std::{collections::HashSet, fmt, sync::OnceLock};
+use std::{fmt, sync::OnceLock};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use subtle::ConstantTimeEq;
@@ -18,7 +18,7 @@ use super::{
         STORED_MIN_SIZE, decode_stored_bytes,
     },
 };
-use crate::{Error, MAX_KEM_KEYS, boxed::ZeroizingBox};
+use crate::{Error, MAX_KEM_KEYS};
 
 struct SecretKemKey {
     seed: Zeroizing<[u8; KEM_SEED_SIZE]>,
@@ -155,18 +155,15 @@ impl SecretKey {
             return Err(Error::InvalidKey);
         }
         let sk = SigningKey256s::from_bytes(sk_bytes);
-        let mut kem_keys = Vec::with_capacity(kem_records.len());
-        let mut seen_d: HashSet<[u8; 32]> = HashSet::with_capacity(kem_records.len());
-        for &(seed, not_before, not_after) in kem_records {
-            let d: [u8; 32] = seed[..32].try_into().unwrap();
-            if not_before >= not_after || !seen_d.insert(d) {
+        let mut kem_keys: Vec<SecretKemKey> = Vec::with_capacity(kem_records.len());
+        for (seed, not_before, not_after) in kem_records {
+            let d = &seed[..32];
+            if *not_before >= *not_after || kem_keys.iter().any(|k| &k.seed[..32] == d) {
                 return Err(Error::InvalidKey);
             }
-            kem_keys.push(SecretKemKey::new(
-                Zeroizing::new(seed),
-                not_before,
-                not_after,
-            ));
+            let mut stored_seed = Zeroizing::new([0u8; KEM_SEED_SIZE]);
+            stored_seed.copy_from_slice(seed);
+            kem_keys.push(SecretKemKey::new(stored_seed, *not_before, *not_after));
         }
         Ok(Self::from_signing_key(sk, kem_keys))
     }
@@ -340,12 +337,12 @@ impl SecretKey {
         }
 
         let sig = match test_rnd {
-            Some(rnd) => ZeroizingBox::from_boxed(Box::new(
+            Some(rnd) => Box::new(
                 self.0
                     .sk
                     .sign_with_randomness(&raw, PUB_SIG_CTX, rnd)
                     .map_err(|_| Error::Cryptography)?,
-            )),
+            ),
             None => self.sign_bytes(&raw, PUB_SIG_CTX)?,
         };
         raw.extend_from_slice(&*sig);
@@ -372,12 +369,12 @@ impl SecretKey {
         &self,
         message: &[u8],
         context: &[u8],
-    ) -> Result<ZeroizingBox<SLH_SIGNATURE_SIZE>, Error> {
+    ) -> Result<Box<[u8; SLH_SIGNATURE_SIZE]>, Error> {
         debug_assert!(context.len() <= u8::MAX as usize);
         self.0
             .sk
             .sign(message, context)
-            .map(|sig| ZeroizingBox::from_boxed(Box::new(sig)))
+            .map(Box::new)
             .map_err(|err| match err {
                 SlhDsaError::Randomness => Error::Randomness,
                 SlhDsaError::ContextTooLong => Error::Cryptography,
@@ -432,11 +429,11 @@ impl SecretKey {
         let count = self.0.kem_keys.len();
         let plain_len = STORED_MIN_PLAIN + count * KEM_RECORD_SIZE;
         let total_len = AD.end + plain_len + AesGcm::TAG_SIZE;
-        let mut bytes = Zeroizing::new(vec![0u8; total_len]);
+        let mut bytes = vec![0u8; total_len];
         params.write_to(&mut bytes[HEADER]);
         bytes[SALT].copy_from_slice(salt);
         let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
-        bytes[KEY_COMMITMENT].copy_from_slice(&*kcm);
+        bytes[KEY_COMMITMENT].copy_from_slice(&kcm);
         let (ad, body) = bytes.split_at_mut(AD.end);
         let (plain, tag_bytes) = body.split_at_mut(plain_len);
         plain[..SLH_SECRET_KEY_SIZE].copy_from_slice(self.0.sk.as_bytes());
@@ -452,7 +449,7 @@ impl SecretKey {
         }
         let tag = cipher.encrypt_in_place(&[0; 12], ad, plain).unwrap();
         tag_bytes.copy_from_slice(&tag);
-        Ok(URL_SAFE_NO_PAD.encode(&*bytes))
+        Ok(URL_SAFE_NO_PAD.encode(&bytes))
     }
 
     /// Validate a stored secret key set's framing and return its Argon2id
@@ -500,12 +497,11 @@ impl SecretKey {
         let sk_bytes: &[u8; SLH_SECRET_KEY_SIZE] = plain[..SLH_SECRET_KEY_SIZE].try_into().unwrap();
         let sk = SigningKey256s::from_bytes(sk_bytes);
 
-        let mut kem_keys = Vec::with_capacity(count);
-        let mut seen_d: HashSet<[u8; 32]> = HashSet::with_capacity(count);
+        let mut kem_keys: Vec<SecretKemKey> = Vec::with_capacity(count);
         for chunk in plain[STORED_MIN_PLAIN..].as_chunks::<KEM_RECORD_SIZE>().0 {
-            let seed: [u8; KEM_SEED_SIZE] = chunk[..KEM_SEED_SIZE].try_into().unwrap();
-            let d: [u8; 32] = seed[..32].try_into().unwrap();
-            if !seen_d.insert(d) {
+            let seed_slice = &chunk[..KEM_SEED_SIZE];
+            let d = &seed_slice[..32];
+            if kem_keys.iter().any(|k| &k.seed[..32] == d) {
                 return Err(Error::InvalidKey);
             }
             let not_before =
@@ -514,11 +510,9 @@ impl SecretKey {
             if not_before >= not_after {
                 return Err(Error::InvalidKey);
             }
-            kem_keys.push(SecretKemKey::new(
-                Zeroizing::new(seed),
-                not_before,
-                not_after,
-            ));
+            let mut seed = Zeroizing::new([0u8; KEM_SEED_SIZE]);
+            seed.copy_from_slice(seed_slice);
+            kem_keys.push(SecretKemKey::new(seed, not_before, not_after));
         }
 
         Ok(Self::from_signing_key(sk, kem_keys))

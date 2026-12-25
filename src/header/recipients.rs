@@ -11,8 +11,7 @@ use zeroize::Zeroizing;
 
 use super::{MANIFEST_SIZE, METADATA_SIZE, MessageKeys, open_gcm, region_hasher, seal_gcm};
 use crate::{
-    Error, Identities, Identity, Recipient,
-    boxed::ZeroizingBox,
+    Error, Identities, Identity, Recipient, boxed,
     dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
     keys::{SLH_SIGNATURE_SIZE, hkdf_expand},
@@ -26,7 +25,7 @@ pub(super) struct Matched {
     pub(super) identities: Identities,
     pub(super) dem: Dem,
     pub(super) metadata_0: [u8; METADATA_SIZE],
-    pub(super) signature_0: ZeroizingBox<SLH_SIGNATURE_SIZE>,
+    pub(super) signature_0: Box<[u8; SLH_SIGNATURE_SIZE]>,
 }
 
 /// Compact recipient region storing only real entries and an ephemeral CSPRNG
@@ -261,7 +260,7 @@ pub(super) fn find(
         let z: &[u8; 64] = z_slice.try_into().unwrap();
         let z_hkdf = Hkdf::<Sha512>::new(None, z);
         let (stream_key, manifest_key) = MessageKeys::derive_keys_from(&z_hkdf);
-        let mut manifest_buf = Zeroizing::new(manifest_sealed.to_vec());
+        let mut manifest_buf = manifest_sealed.to_vec();
         let Ok(plain) = open_gcm(&manifest_key, cm, &mut manifest_buf) else {
             continue;
         };
@@ -279,7 +278,7 @@ pub(super) fn find(
                 },
                 dem: Dem::new(&stream_key),
                 metadata_0: *metadata_0,
-                signature_0: ZeroizingBox::from_slice(sig_slice),
+                signature_0: boxed::from_slice(sig_slice),
             })));
         }
     }

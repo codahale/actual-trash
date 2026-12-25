@@ -14,8 +14,7 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    CHUNK_SIZE, Error,
-    boxed::{self, ZeroizingBox},
+    CHUNK_SIZE, Error, boxed,
     dem::Dem,
     header::{open_gcm, seal_gcm},
     hypertree::{
@@ -168,7 +167,7 @@ pub(crate) fn seal_chunk_header(
 }
 
 pub(super) struct ParsedChunkHeader {
-    plain: ZeroizingBox<CHUNK_HEADER_SIZE>,
+    plain: Box<[u8; CHUNK_HEADER_SIZE]>,
     meta: ChunkMeta,
     body_key: Zeroizing<[u8; 32]>,
 }
@@ -209,7 +208,7 @@ fn open_chunk_header(
     dem: &Dem,
     cm: &[u8; 64],
     i: u64,
-    mut bytes: ZeroizingBox<CHUNK_HEADER_SIZE>,
+    mut bytes: Box<[u8; CHUNK_HEADER_SIZE]>,
 ) -> Result<ParsedChunkHeader, Error> {
     let (hdr_key, body_key) = dem.chunk_keys(i);
     let meta = {
@@ -267,7 +266,7 @@ fn read_and_verify_trailer(
     trailer_pk: &[u8; WOTS_N],
     input: &mut impl Read,
 ) -> Result<(u64, u64), Error> {
-    let mut trailer_bytes = ZeroizingBox::<TRAILER_SIZE>::zeroed();
+    let mut trailer_bytes = boxed::zeroed::<TRAILER_SIZE>();
     read_exact(input, &mut *trailer_bytes)?;
     let key = dem.trailer_key();
     let plain = open_gcm(&key, cm, &mut *trailer_bytes)?;

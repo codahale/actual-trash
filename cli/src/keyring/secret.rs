@@ -6,8 +6,11 @@ use std::{
     ops::Range,
 };
 
-use actual_trash::{Argon2Params, Identity, Passphrase, SecretKey};
-use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
+use actual_trash::{Argon2Params, Identity, MAX_KEM_KEYS, Passphrase, SecretKey};
+use rusqlite::{
+    Connection, MAIN_DB, OptionalExtension, params,
+    serialize::{Data, OwnedData},
+};
 use subtle::ConstantTimeEq;
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
@@ -15,7 +18,7 @@ use verified_garbage::{
     hashes::sha512::Sha512,
     kdf::{argon2, hkdf::Hkdf},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     DataDir, IdentityRef, encode_identity_hex, public::timestamp_to_i64, validate_nickname,
@@ -65,6 +68,14 @@ CREATE INDEX IF NOT EXISTS idx_nicknames_vk
     ON nicknames (vk);
 ";
 
+struct ZeroizingOwnedData(OwnedData);
+
+impl Drop for ZeroizingOwnedData {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// An unlocked in-memory handle to `secret.db.enc`.
 pub(crate) struct SecretKeyring {
     dir: DataDir,
@@ -73,6 +84,18 @@ pub(crate) struct SecretKeyring {
     params: Argon2Params,
     passphrase: Passphrase,
     read_only: bool,
+}
+
+impl Drop for SecretKeyring {
+    fn drop(&mut self) {
+        if !self.read_only {
+            let _ = self.conn.execute_batch(
+                "PRAGMA secure_delete = ON; \
+                 DELETE FROM secret_kem_keys; \
+                 DELETE FROM secret_identities;",
+            );
+        }
+    }
 }
 
 impl SecretKeyring {
@@ -184,13 +207,17 @@ impl SecretKeyring {
         if self.read_only {
             return Err("internal error: cannot save read-only secret keyring".into());
         }
-        let plain = {
-            let data = self.conn.serialize(MAIN_DB)?;
-            Zeroizing::new(data.to_vec())
-        };
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|_| "operating system randomness failed")?;
-        let sealed = encrypt_db_bytes(&plain, &self.passphrase, self.params, &salt)?;
+        let sealed = match self.conn.serialize(MAIN_DB)? {
+            Data::Owned(owned) => {
+                let data = ZeroizingOwnedData(owned);
+                encrypt_db_bytes(&data.0, &self.passphrase, self.params, &salt)?
+            }
+            Data::Shared(shared) => {
+                encrypt_db_bytes(&shared, &self.passphrase, self.params, &salt)?
+            }
+        };
         write_atomic_private(&self.dir, &sealed)?;
         Ok(())
     }
@@ -352,6 +379,19 @@ impl SecretKeyring {
                 .map_err(|_| "corrupt secret keyring: invalid signing key length")?,
         );
 
+        let kem_count: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM secret_kem_keys WHERE vk = ?1",
+                [vk],
+                |row| row.get::<_, i64>(0),
+            )?
+            .try_into()
+            .map_err(|_| "corrupt secret keyring: invalid KEM key count")?;
+        if kem_count > MAX_KEM_KEYS {
+            return Err("corrupt secret keyring: too many KEM keys".into());
+        }
+
         let mut stmt = self.conn.prepare(
             "SELECT kem_seed, not_before, not_after FROM secret_kem_keys \
              WHERE vk = ?1 ORDER BY rowid ASC",
@@ -363,17 +403,17 @@ impl SecretKeyring {
                 row.get::<_, i64>(2)?,
             ))
         })?;
-        let mut records = Zeroizing::new(Vec::new());
+        let mut records = Zeroizing::new(Vec::with_capacity(kem_count));
         for row in rows {
             let (seed_vec, nb, na) = row?;
             let seed_vec = Zeroizing::new(seed_vec);
-            let seed: [u8; SecretKey::KEM_SEED_SIZE] = seed_vec
-                .as_slice()
-                .try_into()
-                .map_err(|_| "corrupt secret keyring: invalid KEM seed length")?;
+            if seed_vec.len() != SecretKey::KEM_SEED_SIZE {
+                return Err("corrupt secret keyring: invalid KEM seed length".into());
+            }
             let nb = u64::try_from(nb).map_err(|_| "corrupt secret keyring: negative timestamp")?;
             let na = u64::try_from(na).map_err(|_| "corrupt secret keyring: negative timestamp")?;
-            records.push((seed, nb, na));
+            records.push(([0u8; SecretKey::KEM_SEED_SIZE], nb, na));
+            records.last_mut().unwrap().0.copy_from_slice(&seed_vec);
         }
 
         let key = SecretKey::from_trusted_parts(&sk_arr, &records)
@@ -582,7 +622,7 @@ fn derive_keyring_keys(
     passphrase: &Passphrase,
     params: Argon2Params,
     header: &[u8],
-) -> Result<(Zeroizing<[u8; 64]>, AesGcm)> {
+) -> Result<([u8; 64], AesGcm)> {
     let salt: &[u8; 16] = header[SALT].try_into().unwrap();
     let argon_params = argon2::Params {
         variant: argon2::Variant::Argon2id,
@@ -611,9 +651,9 @@ fn derive_keyring_keys(
         .expand(&info, &mut *derived)
         .map_err(|_| "HKDF expansion failed")?;
 
-    let kcm = Zeroizing::new(derived[..64].try_into().unwrap());
-    let kw: [u8; 32] = derived[64..].try_into().unwrap();
-    let cipher = AesGcm::new(&kw).unwrap();
+    let kcm: [u8; 64] = derived[..64].try_into().unwrap();
+    let kw: &[u8; 32] = derived[64..].try_into().unwrap();
+    let cipher = AesGcm::new(kw).unwrap();
     Ok((kcm, cipher))
 }
 
@@ -639,7 +679,7 @@ fn encrypt_db_bytes(
     out[SALT].copy_from_slice(salt);
 
     let (kcm, cipher) = derive_keyring_keys(passphrase, params, &out[HEADER])?;
-    out[KEY_COMMITMENT].copy_from_slice(&*kcm);
+    out[KEY_COMMITMENT].copy_from_slice(&kcm);
 
     let (ad, body) = out.split_at_mut(AD.end);
     let (ct, tag_slot) = body.split_at_mut(plain.len());

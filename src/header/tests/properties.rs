@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CHUNK_SIZE, boxed::ZeroizingBox, chunks, hypertree::WOTS_N};
+use crate::{CHUNK_SIZE, boxed, chunks, hypertree::WOTS_N};
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -21,7 +21,7 @@ impl<K: Eq + Hash> ManifestCache<K> {
         sign_real: bool,
     ) -> Arc<[u8]> {
         if !sign_real {
-            let zero = ZeroizingBox::zeroed();
+            let zero = boxed::zeroed();
             return Arc::from(&seal_manifest(keys, fields, &zero)[..]);
         }
         if let Some(cached) = self.0.lock().unwrap().get(&key).cloned() {

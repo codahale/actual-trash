@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     Error, boxed,
@@ -113,9 +113,9 @@ impl WotsSkBuf {
     }
 
     #[inline]
-    fn eval(&mut self, chain: u8) -> [u8; WOTS_N] {
+    fn eval(&mut self, chain: u8) -> Zeroizing<[u8; WOTS_N]> {
         self.0[Self::CHAIN_IDX] = chain;
-        sha512_256t(&*self.0)
+        Zeroizing::new(sha512_256t(&*self.0))
     }
 }
 
@@ -151,6 +151,31 @@ impl WotsChainBuf {
             y = sha512_256t(&self.0);
         }
         y
+    }
+}
+
+struct SecretWotsChainBuf(WotsChainBuf);
+
+impl SecretWotsChainBuf {
+    fn new(pub_seed: &[u8; WOTS_N], addr: WotsAddr) -> Self {
+        Self(WotsChainBuf::new(pub_seed, addr))
+    }
+
+    #[inline]
+    fn step(&mut self, chain: u8, mut y: Zeroizing<[u8; WOTS_N]>, steps: u8) -> [u8; WOTS_N] {
+        self.0.0[WotsChainBuf::CHAIN_IDX] = chain;
+        for r in 0..steps {
+            self.0.0[WotsChainBuf::STEP_IDX] = r;
+            self.0.0[WotsChainBuf::VAL_IDX..].copy_from_slice(&*y);
+            *y = sha512_256t(&self.0.0);
+        }
+        *y
+    }
+}
+
+impl Drop for SecretWotsChainBuf {
+    fn drop(&mut self) {
+        self.0.0[WotsChainBuf::VAL_IDX..].zeroize();
     }
 }
 
@@ -194,11 +219,11 @@ pub(crate) fn wots_pk(
     addr: WotsAddr,
 ) -> [u8; WOTS_N] {
     let mut sk = WotsSkBuf::new(tree_seed, pub_seed, addr);
-    let mut chain = WotsChainBuf::new(pub_seed, addr);
+    let mut chain = SecretWotsChainBuf::new(pub_seed, addr);
     let mut tips = [[0u8; WOTS_N]; WOTS_LEN];
     for (c, tip) in tips.iter_mut().enumerate() {
         let sk_c = sk.eval(c as u8);
-        *tip = chain.step(c as u8, sk_c, 0, 15);
+        *tip = chain.step(c as u8, sk_c, 15);
     }
     compress_wots_pk(pub_seed, addr, &tips)
 }
@@ -212,11 +237,11 @@ pub(crate) fn wots_sign_into(
 ) {
     let nibbles = encode_nibbles(msg);
     let mut sk = WotsSkBuf::new(tree_seed, pub_seed, addr);
-    let mut chain = WotsChainBuf::new(pub_seed, addr);
+    let mut chain = SecretWotsChainBuf::new(pub_seed, addr);
     let (slots, _) = out.as_chunks_mut::<WOTS_N>();
     for (c, (&steps, slot)) in nibbles.iter().zip(slots).enumerate() {
         let sk_c = sk.eval(c as u8);
-        *slot = chain.step(c as u8, sk_c, 0, steps);
+        *slot = chain.step(c as u8, sk_c, steps);
     }
 }
 
@@ -585,9 +610,9 @@ mod tests {
 
         let origin = WotsAddr::new(0, 0, 0);
         let sk0 = WotsSkBuf::new(&tree_seed, pub_seed, origin).eval(0);
-        assert_eq!(sk0, HYPERTREE.bytes("prf_sk_0_0_0_0"));
+        assert_eq!(*sk0, HYPERTREE.bytes("prf_sk_0_0_0_0"));
         assert_eq!(
-            WotsChainBuf::new(pub_seed, origin).step(0, sk0, 0, 1),
+            WotsChainBuf::new(pub_seed, origin).step(0, *sk0, 0, 1),
             HYPERTREE.bytes("f_0_0_0_0_0")
         );
         assert_eq!(

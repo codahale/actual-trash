@@ -185,7 +185,7 @@ impl Passphrase {
         &self,
         params: Argon2Params,
         header: &[u8],
-    ) -> Result<(Zeroizing<[u8; 64]>, AesGcm), Error> {
+    ) -> Result<([u8; 64], AesGcm), Error> {
         let salt: &[u8; 16] = header[SALT].try_into().unwrap();
         let mut ikm = Zeroizing::new([0; 32]);
         argon2::derive(
@@ -203,7 +203,7 @@ impl Passphrase {
         info[..STORED_KEY_LABEL.len()].copy_from_slice(STORED_KEY_LABEL);
         info[STORED_KEY_LABEL.len()..].copy_from_slice(header);
         let derived = hkdf_expand::<96>(&Hkdf::<Sha512>::new(None, &*ikm), &info);
-        let kcm = Zeroizing::new(derived[..64].try_into().unwrap());
+        let kcm: [u8; 64] = derived[..64].try_into().unwrap();
         let kw: &[u8; 32] = derived[64..].try_into().unwrap();
         Ok((kcm, AesGcm::new(kw).unwrap()))
     }

@@ -14,8 +14,7 @@ use super::{
     seal_chunk_header_with_key, seal_trailer_with, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy,
-    boxed::ZeroizingBox,
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy, boxed,
     dem::Dem,
     header::{Chunk0Summary, MANIFEST_SIZE, Opened, Region},
     hypertree::{
@@ -324,7 +323,7 @@ pub(super) fn read_subsequent_chunk<R: Read>(
     data: &mut ChunkBuf,
 ) -> Result<(u32, bool, u64, VerifyKind), Error> {
     let j = i - 1;
-    let mut cert_buf = ZeroizingBox::<SUBTREE_CERT_SIZE>::zeroed();
+    let mut cert_buf = boxed::zeroed::<SUBTREE_CERT_SIZE>();
     for (layer, stride) in LAYER_STRIDES {
         if j.is_multiple_of(stride) {
             let t_l = (j / stride) as u32;
@@ -341,7 +340,7 @@ pub(super) fn read_subsequent_chunk<R: Read>(
         }
     }
 
-    let mut hdr_bytes = ZeroizingBox::<CHUNK_HEADER_SIZE>::zeroed();
+    let mut hdr_bytes = boxed::zeroed::<CHUNK_HEADER_SIZE>();
     read_exact(stream, &mut *hdr_bytes)?;
     let hdr = open_chunk_header(&opened.dem, &opened.cm, i, hdr_bytes)?;
     let ChunkMeta {
