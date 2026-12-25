@@ -1,5 +1,8 @@
 //! Error types for local public and secret keyring operations.
-use std::{fmt, io};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+};
 
 use crate::Identity;
 
@@ -127,4 +130,32 @@ impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
     }
+}
+
+#[derive(Debug)]
+struct PathIoError {
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl fmt::Display for PathIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.path, self.source)
+    }
+}
+
+impl std::error::Error for PathIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+pub(super) fn path_io_error(path: &Path, source: io::Error) -> Error {
+    Error::Io(io::Error::new(
+        source.kind(),
+        PathIoError {
+            path: path.to_owned(),
+            source,
+        },
+    ))
 }

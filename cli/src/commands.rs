@@ -141,6 +141,29 @@ impl VerifyArgs {
             out.check()?;
         }
 
+        let range = self.offset.is_some() || self.length.is_some();
+        enum VerifyInputs<'a> {
+            Range {
+                signature: crate::io::WithPath<'a, std::fs::File>,
+                body: crate::io::WithPath<'a, std::fs::File>,
+            },
+            Stream {
+                signature: io::BufReader<Box<dyn Read + 'a>>,
+                body: Box<dyn Read + 'a>,
+            },
+        }
+        let inputs = if range {
+            VerifyInputs::Range {
+                signature: open_input_file(&self.signature, true)?,
+                body: open_input_file(&self.input, true)?,
+            }
+        } else {
+            VerifyInputs::Stream {
+                signature: io::BufReader::new(open_input(&self.signature)?),
+                body: open_input(&self.input)?,
+            }
+        };
+
         let public = load_public_or_err(data_dir)?;
         let secret = if needs_secret {
             Some(open_secret_ro(data_dir, &self.password)?)
@@ -176,11 +199,8 @@ impl VerifyArgs {
             out
         };
 
-        let range = self.offset.is_some() || self.length.is_some();
-        let matched = if range {
-            let signature = open_input_file(&self.signature, true)?;
-            let body = open_input_file(&self.input, true)?;
-            Self::verify_to(output, |out| {
+        let matched = match inputs {
+            VerifyInputs::Range { signature, body } => Self::verify_to(output, |out| {
                 actual_trash::verify_range(
                     &signers,
                     body,
@@ -189,13 +209,10 @@ impl VerifyArgs {
                     self.length,
                     out,
                 )
-            })?
-        } else {
-            let signature = io::BufReader::new(open_input(&self.signature)?);
-            let body = open_input(&self.input)?;
-            Self::verify_to(output, |out| {
+            })?,
+            VerifyInputs::Stream { signature, body } => Self::verify_to(output, |out| {
                 actual_trash::verify_reader(&signers, body, signature, out)
-            })?
+            })?,
         };
         if self.quiet {
             return Ok(());
@@ -407,13 +424,17 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             let custom_params = parse_custom_argon2(memory_kib, iterations, lanes)?;
             let nicknames = Nickname::parse_unique(&nicknames)?;
             let (mut secret, _) = open_or_create_secret_rw(&data_dir, &password, custom_params)?;
-            let mut public = PublicKeyring::open_or_create(&data_dir)?;
+            for nick in &nicknames {
+                if secret.resolve_nickname(nick)?.is_some() {
+                    return Err(keyring::Error::NicknameInUse(nick.as_str().to_owned()).into());
+                }
+            }
             let now = current_unix_secs()?;
             let not_after = now.saturating_add(ONE_YEAR_SECS);
             let key = SecretKey::generate(now, not_after)?;
             secret.insert_secret_key(&key, now, default, &nicknames)?;
-            secret.save()?;
-            public.upsert_local_key(&key, now)?;
+            let mut public = PublicKeyring::open_or_create(&data_dir)?;
+            public.upsert_local_key_then(&key, now, || secret.save())?;
 
             let mut stdout = io::stdout().lock();
             writeln!(stdout, "{}", key.identity())?;
@@ -441,20 +462,22 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             check_stdin([&input].into_iter().chain(&password.passphrase_file))?;
             let set = read_public_key_set(&input)?;
             let now = current_unix_secs()?;
-            let mut public = PublicKeyring::open_or_create(&data_dir)?;
 
             let mut secret = if !nicknames.is_empty() {
-                let (mut sec, _) = open_or_create_secret_rw(&data_dir, &password, None)?;
+                let mut sec = open_secret_rw(&data_dir, &password)?;
                 sec.add_nicknames(set.identity(), &nicknames)?;
                 Some(sec)
             } else {
                 None
             };
 
-            let stats = public.import_public_key_set(&set, now)?;
-            if let Some(sec) = &mut secret {
-                sec.save()?;
-            }
+            let mut public = PublicKeyring::open_or_create(&data_dir)?;
+            let stats = public.import_public_key_set_then(&set, now, |_| {
+                if let Some(sec) = &mut secret {
+                    sec.save()?;
+                }
+                Ok::<_, keyring::Error>(())
+            })?;
             let action = if stats.is_new_identity {
                 "Imported"
             } else {
@@ -474,7 +497,7 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             } => {
                 let target = IdentityRef::parse(&identity)?;
                 let nickname = Nickname::new(nickname)?;
-                let (mut secret, _) = open_or_create_secret_rw(&data_dir, &password, None)?;
+                let mut secret = open_secret_rw(&data_dir, &password)?;
                 let id = secret.resolve_identity_ref(&target)?;
                 let known_secret = secret.contains_secret_identity(id)?;
                 let known_public = match PublicKeyring::open_existing(&data_dir)? {

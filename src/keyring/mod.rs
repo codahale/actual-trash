@@ -145,11 +145,13 @@ impl KeyringDir {
             use std::os::unix::fs::DirBuilderExt;
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
-            builder.create(&self.0)?;
+            builder
+                .create(&self.0)
+                .map_err(|e| error::path_io_error(&self.0, e))?;
         }
         #[cfg(not(unix))]
         {
-            fs::create_dir_all(&self.0)?;
+            fs::create_dir_all(&self.0).map_err(|e| error::path_io_error(&self.0, e))?;
         }
         Ok(())
     }

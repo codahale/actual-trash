@@ -1227,3 +1227,183 @@ fn corrupt_public_keyring_errors_propagate_on_decrypt_and_nickname_add() {
         "expected database error, got: {nick_err}"
     );
 }
+
+#[test]
+fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_keyring() {
+    let (tmp, alice_hex) = keypair_dir();
+    let dir = tmp.path();
+
+    // Missing signature/body must fail BEFORE reading passphrase on `verify -s <nickname>`.
+    let missing_sig = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "verify",
+            "-s",
+            "alice",
+            "-S",
+            "no-such-sig",
+            "--passphrase-file",
+            "no-such-passphrase",
+            "no-such-body",
+        ],
+        b"",
+        false,
+    );
+    let missing_err = String::from_utf8_lossy(&missing_sig.stderr);
+    assert!(missing_err.contains("no-such-sig"), "{missing_err}");
+
+    // Non-seekable range input on `verify -s <nickname>` must fail BEFORE reading passphrase.
+    fs::write(dir.join("dummy.sig"), b"x").unwrap();
+    let nonseek = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "verify",
+            "-s",
+            "alice",
+            "-S",
+            "dummy.sig",
+            "--offset",
+            "0",
+            "--passphrase-file",
+            "no-such-passphrase",
+            "-",
+        ],
+        b"piped",
+        false,
+    );
+    let nonseek_err = String::from_utf8_lossy(&nonseek.stderr);
+    assert!(nonseek_err.contains("seekable"), "{nonseek_err}");
+
+    // Export alice's .pub to test `import --nickname` and `nickname add` on a fresh data dir.
+    let alice_pub = run(
+        dir,
+        &["--data-dir", "data", "export", "--passphrase-file", "pw"],
+        b"",
+        true,
+    )
+    .stdout;
+    fs::write(dir.join("alice.pub"), &alice_pub).unwrap();
+
+    // `import --nickname` on a fresh dir must fail without creating secret.db.enc or public.db.
+    let imp = run(
+        dir,
+        &[
+            "--data-dir",
+            "fresh",
+            "import",
+            "--nickname",
+            "alice",
+            "--passphrase-file",
+            "pw",
+            "alice.pub",
+        ],
+        b"",
+        false,
+    );
+    assert!(
+        String::from_utf8_lossy(&imp.stderr).contains("actual-trash keygen"),
+        "{}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    assert!(!dir.join("fresh").exists());
+
+    // `nickname add` on a fresh dir must fail without creating secret.db.enc or the dir.
+    let nick_add = run(
+        dir,
+        &[
+            "--data-dir",
+            "fresh",
+            "nickname",
+            "add",
+            &alice_hex,
+            "alice",
+            "--passphrase-file",
+            "pw",
+        ],
+        b"",
+        false,
+    );
+    assert!(
+        String::from_utf8_lossy(&nick_add.stderr).contains("actual-trash keygen"),
+        "{}",
+        String::from_utf8_lossy(&nick_add.stderr)
+    );
+    assert!(!dir.join("fresh").exists());
+
+    // Custom Argon2id parameters still work on the subsequent first `keygen` in `fresh`.
+    let mut kg_args = vec![
+        "--data-dir",
+        "fresh",
+        "keygen",
+        "me",
+        "--passphrase-file",
+        "pw",
+    ];
+    kg_args.extend_from_slice(&FAST_ARGON2);
+    run(dir, &kg_args, b"", true);
+
+    // `import --nickname` with an already-used nickname must NOT mutate `public.db`.
+    let dup = run(
+        dir,
+        &[
+            "--data-dir",
+            "fresh",
+            "import",
+            "--nickname",
+            "me",
+            "--passphrase-file",
+            "pw",
+            "alice.pub",
+        ],
+        b"",
+        false,
+    );
+    assert!(
+        String::from_utf8_lossy(&dup.stderr).contains("already in use"),
+        "{}",
+        String::from_utf8_lossy(&dup.stderr)
+    );
+    // `alice` should NOT have been added to `fresh/public.db`.
+    let verify_unimported = run(
+        dir,
+        &[
+            "--data-dir",
+            "fresh",
+            "verify",
+            "-s",
+            &alice_hex,
+            "-S",
+            "dummy.sig",
+            "dummy.sig",
+        ],
+        b"",
+        false,
+    );
+    assert!(
+        String::from_utf8_lossy(&verify_unimported.stderr).contains("not in the public keyring"),
+        "{}",
+        String::from_utf8_lossy(&verify_unimported.stderr)
+    );
+
+    // Keyring filesystem errors include the offending path (e.g. --data-dir pointing to a file).
+    let file_as_dir = dir.join("not-a-dir");
+    fs::write(&file_as_dir, b"file").unwrap();
+    let bad_dir = run(
+        dir,
+        &[
+            "--data-dir",
+            "not-a-dir",
+            "keygen",
+            "--passphrase-file",
+            "pw",
+        ],
+        b"",
+        false,
+    );
+    let bad_dir_err = String::from_utf8_lossy(&bad_dir.stderr);
+    assert!(bad_dir_err.contains("not-a-dir"), "{bad_dir_err}");
+}

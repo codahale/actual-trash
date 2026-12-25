@@ -72,20 +72,37 @@ impl PublicKeyring {
     /// adding any additional KEM keys (updating validity windows if an existing
     /// `(vk, ek)` reappears).
     pub fn import_public_key_set(&mut self, set: &PublicKeySet, now: u64) -> Result<ImportStats> {
+        self.import_public_key_set_then(set, now, |_| Ok::<_, Error>(()))
+    }
+
+    /// Like [`Self::import_public_key_set`], but invokes `before_commit` inside
+    /// the SQLite transaction before committing. If `before_commit` returns an
+    /// error, all changes to `public.db` are rolled back.
+    pub fn import_public_key_set_then<E>(
+        &mut self,
+        set: &PublicKeySet,
+        now: u64,
+        before_commit: impl FnOnce(&ImportStats) -> std::result::Result<(), E>,
+    ) -> std::result::Result<ImportStats, E>
+    where
+        E: From<Error>,
+    {
         let id = set.identity();
         let vk = id.as_bytes().as_slice();
         let now_i64 = timestamp_to_i64(now)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction().map_err(Error::from)?;
 
         let existed: bool = tx
             .query_row("SELECT 1 FROM identities WHERE vk = ?1", [vk], |_| Ok(()))
-            .optional()?
+            .optional()
+            .map_err(Error::from)?
             .is_some();
         if !existed {
             tx.execute(
                 "INSERT INTO identities (vk, created_at) VALUES (?1, ?2)",
                 params![vk, now_i64],
-            )?;
+            )
+            .map_err(Error::from)?;
         }
 
         let mut kem_keys_added = 0usize;
@@ -102,7 +119,8 @@ impl PublicKeyring {
                     params![vk, ek],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?;
+                .optional()
+                .map_err(Error::from)?;
 
             match prev {
                 None => {
@@ -110,7 +128,8 @@ impl PublicKeyring {
                         "INSERT INTO kem_keys (vk, ek, pkh_kem, not_before, not_after) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![vk, ek, pkh, not_before, not_after],
-                    )?;
+                    )
+                    .map_err(Error::from)?;
                     kem_keys_added += 1;
                 }
                 Some((old_nb, old_na)) => {
@@ -119,35 +138,54 @@ impl PublicKeyring {
                             "UPDATE kem_keys SET not_before = ?3, not_after = ?4 \
                              WHERE vk = ?1 AND ek = ?2",
                             params![vk, ek, not_before, not_after],
-                        )?;
+                        )
+                        .map_err(Error::from)?;
                         kem_keys_updated += 1;
                     }
                 }
             }
         }
 
-        let total_kem_keys: usize =
-            tx.query_row("SELECT COUNT(*) FROM kem_keys WHERE vk = ?1", [vk], |row| {
+        let total_kem_keys: usize = tx
+            .query_row("SELECT COUNT(*) FROM kem_keys WHERE vk = ?1", [vk], |row| {
                 row.get::<_, i64>(0)
-            })? as usize;
+            })
+            .map_err(Error::from)? as usize;
 
-        tx.commit()?;
-        Ok(ImportStats {
+        let stats = ImportStats {
             identity: id,
             is_new_identity: !existed,
             kem_keys_added,
             kem_keys_updated,
             total_kem_keys,
-        })
+        };
+        before_commit(&stats)?;
+        tx.commit().map_err(Error::from)?;
+        Ok(stats)
     }
 
     /// Mirror a local [`SecretKey`]'s identity and all of its timed KEM keys
     /// into `public.db`.
     pub fn upsert_local_key(&mut self, sk: &SecretKey, now: u64) -> Result<()> {
+        self.upsert_local_key_then(sk, now, || Ok::<_, Error>(()))
+    }
+
+    /// Like [`Self::upsert_local_key`], but invokes `before_commit` inside the
+    /// SQLite transaction before committing. If `before_commit` returns an
+    /// error, all changes to `public.db` are rolled back.
+    pub fn upsert_local_key_then<E>(
+        &mut self,
+        sk: &SecretKey,
+        now: u64,
+        before_commit: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<Error>,
+    {
         let id = sk.identity();
         let vk = id.as_bytes().as_slice();
         let now_i64 = timestamp_to_i64(now)?;
-        let kem_keys = sk.kem_public_keys()?;
+        let kem_keys = sk.kem_public_keys().map_err(Error::from)?;
         let mut prepared = Vec::with_capacity(kem_keys.len());
         for kem in &kem_keys {
             prepared.push((
@@ -156,11 +194,12 @@ impl PublicKeyring {
                 timestamp_to_i64(kem.not_after())?,
             ));
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction().map_err(Error::from)?;
         tx.execute(
             "INSERT OR IGNORE INTO identities (vk, created_at) VALUES (?1, ?2)",
             params![vk, now_i64],
-        )?;
+        )
+        .map_err(Error::from)?;
         for (kem, nb_i64, na_i64) in prepared {
             tx.execute(
                 "INSERT INTO kem_keys (vk, ek, pkh_kem, not_before, not_after) \
@@ -175,9 +214,11 @@ impl PublicKeyring {
                     nb_i64,
                     na_i64,
                 ],
-            )?;
+            )
+            .map_err(Error::from)?;
         }
-        tx.commit()?;
+        before_commit()?;
+        tx.commit().map_err(Error::from)?;
         Ok(())
     }
 
@@ -468,5 +509,30 @@ mod tests {
             ek_err.contains("invalid encapsulation key length"),
             "{ek_err}"
         );
+    }
+
+    #[test]
+    fn transactional_hooks_roll_back_on_callback_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = KeyringDir::new(tmp.path()).unwrap();
+        let mut ring = PublicKeyring::open_or_create(&dir).unwrap();
+
+        let mut sk1 = SecretKey::from_slh_seed(&[10u8; 96]);
+        sk1.add_kem_seed(&[11u8; 64], 100, 200).unwrap();
+        let pub1 = sk1.public_key_set().unwrap();
+
+        let err = ring
+            .import_public_key_set_then(&pub1, 150, |_| Err::<(), Error>(Error::ReadOnly))
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+        assert!(!ring.contains_identity(sk1.identity()).unwrap());
+
+        let mut sk2 = SecretKey::from_slh_seed(&[12u8; 96]);
+        sk2.add_kem_seed(&[13u8; 64], 100, 200).unwrap();
+        let err = ring
+            .upsert_local_key_then(&sk2, 150, || Err::<(), Error>(Error::ReadOnly))
+            .unwrap_err();
+        assert!(matches!(err, Error::ReadOnly));
+        assert!(!ring.contains_identity(sk2.identity()).unwrap());
     }
 }

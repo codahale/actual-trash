@@ -18,6 +18,7 @@ use super::{
         HEADER, MAX_ENVELOPE_SIZE, MIN_ENVELOPE_SIZE, open_envelope_with_params,
         parse_envelope_header, parse_header_prefix, seal_envelope,
     },
+    error::path_io_error,
     public::timestamp_to_i64,
 };
 use crate::{Identity, MAX_KEM_KEYS, SecretKey};
@@ -109,8 +110,8 @@ impl SecretKeyring {
         if !path.exists() {
             return Err(Error::NotFound);
         }
-        let mut file = File::open(&path)?;
-        let len = file.metadata()?.len();
+        let mut file = File::open(&path).map_err(|e| path_io_error(&path, e))?;
+        let len = file.metadata().map_err(|e| path_io_error(&path, e))?.len();
         if len > MAX_ENVELOPE_SIZE as u64 {
             return Err(Error::TooLarge);
         }
@@ -639,21 +640,24 @@ fn acquire_lock(dir: &KeyringDir, exclusive: bool) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(&lock_path)?;
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| path_io_error(&lock_path, e))?;
     if exclusive {
-        file.lock()?;
+        file.lock().map_err(|e| path_io_error(&lock_path, e))?;
     } else {
-        file.lock_shared()?;
+        file.lock_shared()
+            .map_err(|e| path_io_error(&lock_path, e))?;
     }
     Ok(file)
 }
 
 fn read_secret_file(path: &Path) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::metadata(path).map_err(|e| path_io_error(path, e))?;
     if meta.len() > MAX_ENVELOPE_SIZE as u64 {
         return Err(Error::TooLarge);
     }
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(path).map_err(|e| path_io_error(path, e))?;
     if bytes.len() > MAX_ENVELOPE_SIZE {
         return Err(Error::TooLarge);
     }
@@ -684,10 +688,16 @@ fn write_atomic_private(dir: &KeyringDir, data: &[u8]) -> Result<()> {
     let target = dir.secret_db_path();
     let mut tmp = tempfile::Builder::new()
         .prefix(".secret.db.enc.")
-        .tempfile_in(dir.path())?;
-    tmp.as_file_mut().write_all(data)?;
-    tmp.as_file().sync_data()?;
-    tmp.persist(&target).map_err(|e| e.error)?;
+        .tempfile_in(dir.path())
+        .map_err(|e| path_io_error(dir.path(), e))?;
+    tmp.as_file_mut()
+        .write_all(data)
+        .map_err(|e| path_io_error(&target, e))?;
+    tmp.as_file()
+        .sync_data()
+        .map_err(|e| path_io_error(&target, e))?;
+    tmp.persist(&target)
+        .map_err(|e| path_io_error(&target, e.error))?;
     Ok(())
 }
 
