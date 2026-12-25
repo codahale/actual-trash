@@ -6,9 +6,11 @@ use verified_garbage::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(any(test, feature = "keyring"))]
+use super::SLH_SECRET_KEY_SIZE;
 use super::{
-    Identity, KEM_SEED_SIZE, KemPublicKey, PublicKeySet, Recipient, SLH_SECRET_KEY_SIZE,
-    SLH_SEED_SIZE, SLH_SIGNATURE_SIZE,
+    Identity, KEM_SEED_SIZE, KemPublicKey, PublicKeySet, Recipient, SLH_SEED_SIZE,
+    SLH_SIGNATURE_SIZE,
     public::{PUB_ENTRY_SIZE, PUB_SIG_CTX, PUB_VERSION},
 };
 use crate::{Error, MAX_KEM_KEYS};
@@ -68,11 +70,6 @@ impl AsRef<Identity> for SecretKey {
 }
 
 impl SecretKey {
-    /// Length of a raw `SLH-DSA-SHAKE-256s` secret key in bytes (`128`).
-    pub const SLH_SECRET_KEY_SIZE: usize = SLH_SECRET_KEY_SIZE;
-    /// Length of a FIPS 203 `ML-KEM-1024` seed (`d ‖ z`) in bytes (`64`).
-    pub const KEM_SEED_SIZE: usize = KEM_SEED_SIZE;
-
     /// Generate a new signing-only identity key (`c = 0` confidentiality keys)
     /// using operating system randomness (§4.1).
     ///
@@ -104,22 +101,6 @@ impl SecretKey {
     pub fn from_slh_seed(seed: &[u8; SLH_SEED_SIZE]) -> Self {
         let sk = SigningKey256s::from_seed(seed);
         Self::from_signing_key(sk, Vec::new())
-    }
-
-    /// Import a raw 128-byte FIPS 205 `SLH-DSA-SHAKE-256s` secret key
-    /// (`SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`), verifying that `PK.root` is
-    /// consistent with `(SK.seed, PK.seed)` (§4.3).
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidKey`] if `PK.root` does not match the key
-    /// derived from `sk[0..96]`.
-    pub fn from_raw_slh_key(sk_bytes: &[u8; SLH_SECRET_KEY_SIZE]) -> Result<Self, Error> {
-        let seed: &[u8; SLH_SEED_SIZE] = sk_bytes[..SLH_SEED_SIZE].try_into().unwrap();
-        let derived = SigningKey256s::from_seed(seed);
-        if derived.as_bytes() != sk_bytes {
-            return Err(Error::InvalidKey);
-        }
-        Ok(Self::from_signing_key(derived, Vec::new()))
     }
 
     /// Reconstruct a secret key set from locally authenticated raw parts
@@ -160,20 +141,17 @@ impl SecretKey {
         }))
     }
 
-    #[cfg(test)]
-    pub(super) fn raw_slh_bytes(&self) -> &[u8; SLH_SECRET_KEY_SIZE] {
-        self.0.sk.as_bytes()
-    }
-
     /// Return the raw 128-byte `SLH-DSA-SHAKE-256s` secret key
     /// (`SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`) for authenticated local storage.
-    pub fn slh_secret_key_bytes(&self) -> &[u8; SLH_SECRET_KEY_SIZE] {
+    #[cfg(any(test, feature = "keyring"))]
+    pub(crate) fn slh_secret_key_bytes(&self) -> &[u8; SLH_SECRET_KEY_SIZE] {
         self.0.sk.as_bytes()
     }
 
     /// Iterate over all stored `ML-KEM-1024` confidentiality key records
     /// `(kem_seed, not_before, not_after)` without expanding them.
-    pub fn kem_key_records(
+    #[cfg(feature = "keyring")]
+    pub(crate) fn kem_key_records(
         &self,
     ) -> impl ExactSizeIterator<Item = (&[u8; KEM_SEED_SIZE], u64, u64)> {
         self.0

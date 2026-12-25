@@ -13,21 +13,8 @@ use crate::{
 #[test]
 fn key_vectors() {
     let mut key = SecretKey::from_slh_seed(&KEYS.bytes("slh_seed"));
-    assert_eq!(key.raw_slh_bytes(), &KEYS.bytes::<128>("sk"));
+    assert_eq!(key.slh_secret_key_bytes(), &KEYS.bytes::<128>("sk"));
     assert_eq!(key.identity().as_bytes(), &KEYS.bytes::<64>("vk"));
-    assert_eq!(
-        SecretKey::from_raw_slh_key(&KEYS.bytes("sk"))
-            .unwrap()
-            .identity(),
-        key.identity()
-    );
-
-    let mut bad_sk = KEYS.bytes::<128>("sk");
-    bad_sk[127] ^= 1;
-    assert!(matches!(
-        SecretKey::from_raw_slh_key(&bad_sk),
-        Err(Error::InvalidKey)
-    ));
 
     // Signing-only (c = 0) public key set vector.
     let pub_so = key

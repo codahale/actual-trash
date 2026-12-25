@@ -21,7 +21,10 @@ use super::{
     error::path_io_error,
     public::timestamp_to_i64,
 };
-use crate::{Identity, MAX_KEM_KEYS, SecretKey};
+use crate::{
+    Identity, MAX_KEM_KEYS, SecretKey,
+    keys::{KEM_SEED_SIZE, SLH_SECRET_KEY_SIZE},
+};
 
 const SECRET_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS secret_identities (
@@ -443,7 +446,7 @@ impl SecretKeyring {
         };
         let sk_vec = Zeroizing::new(sk_vec);
         let sk_arr = Zeroizing::new(
-            <[u8; SecretKey::SLH_SECRET_KEY_SIZE]>::try_from(sk_vec.as_slice())
+            <[u8; SLH_SECRET_KEY_SIZE]>::try_from(sk_vec.as_slice())
                 .map_err(|_| Error::Corrupt("invalid signing key length"))?,
         );
 
@@ -475,12 +478,12 @@ impl SecretKeyring {
         for row in rows {
             let (seed_vec, nb, na) = row?;
             let seed_vec = Zeroizing::new(seed_vec);
-            if seed_vec.len() != SecretKey::KEM_SEED_SIZE {
+            if seed_vec.len() != KEM_SEED_SIZE {
                 return Err(Error::Corrupt("invalid KEM seed length"));
             }
             let nb = u64::try_from(nb).map_err(|_| Error::Corrupt("negative timestamp"))?;
             let na = u64::try_from(na).map_err(|_| Error::Corrupt("negative timestamp"))?;
-            records.push(([0u8; SecretKey::KEM_SEED_SIZE], nb, na));
+            records.push(([0u8; KEM_SEED_SIZE], nb, na));
             records.last_mut().unwrap().0.copy_from_slice(&seed_vec);
         }
 
