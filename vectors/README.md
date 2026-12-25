@@ -37,11 +37,11 @@ holds the complete frame, including header, body, padding, and trailer.
   128-byte `sk` and 64-byte identity `vk`, two independent 64-byte `ML-KEM-1024`
   seeds (`kem_seed_0`, `kem_seed_1`) with validity windows and `pkh_kem` digests,
   the signed `.pub` public key sets (`public` with 2 KEM keys sorted in ascending
-  `ek` byte order, and `public_signing_only` with `c = 0`), and encrypted `.key`
-  secret key sets (`stored` with default Argon2id 65536 KiB / 3 passes / 4 lanes,
-  `stored_custom` with 81921 KiB / 2 passes / 3 lanes, and `stored_signing_only`
-  with `c = 0`). The two KEM records are intentionally stored in reverse `ek`
-  order inside `.key` while sorted canonically inside `.pub`.
+  `ek` byte order, and `public_signing_only` with `c = 0`), and encrypted secret
+  keyring envelopes (`keyring_envelope` with default Argon2id 65536 KiB / 3
+  passes / 4 lanes, `keyring_envelope_custom` with 81921 KiB / 2 passes / 3
+  lanes, and `keyring_envelope_empty` for an empty payload over
+  `keyring_payload`).
 - `sign-<n>.txt` uses the `keys.txt` identity key and a file of `n` bytes
   (1 MiB leaves). It records the public salt, `SLH-DSA` signing randomness
   `rnd`, leaf hashes, root, and both encodings. Leaf, internal node, and

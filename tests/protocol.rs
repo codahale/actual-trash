@@ -1,9 +1,8 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, Identity, Padding, PaddingPolicy, Passphrase, PublicKeySet, SecretKey, authenticate,
-    decrypt, decrypt_reader, encrypt, index_signature, strip_index, verify, verify_reader,
-    verify_stream,
+    Error, Identity, Padding, PaddingPolicy, PublicKeySet, SecretKey, authenticate, decrypt,
+    decrypt_reader, encrypt, index_signature, strip_index, verify, verify_reader, verify_stream,
 };
 
 mod support;
@@ -32,31 +31,69 @@ fn generated_key_round_trip() {
         pks
     );
 
-    let passphrase = Passphrase::new("café").unwrap();
-    let first = key.encrypt(&passphrase).unwrap();
-    let second = key.encrypt(&passphrase).unwrap();
-    // 238 + 80 = 318 raw bytes -> 424 base64url chars.
-    assert_eq!(first.len(), 424);
-    assert_ne!(first, second);
-    // Raw UTF-8: NFD does not match NFC.
-    let nfd = Passphrase::new("cafe\u{301}").unwrap();
-    assert!(matches!(
-        SecretKey::decrypt(first.as_bytes(), &nfd),
-        Err(Error::InvalidKey)
-    ));
-    let restored = SecretKey::decrypt(format!("{first}\n").as_bytes(), &passphrase).unwrap();
-    assert_eq!(restored.identity(), key.identity());
-    assert_eq!(restored.kem_key_count(), 1);
-    assert_eq!(
-        restored.active_recipients(NOW).unwrap(),
-        key.active_recipients(NOW).unwrap()
-    );
+    let hex = key.identity().to_hex();
+    assert_eq!(hex.len(), 128);
+    assert_eq!(Identity::from_hex(&hex).unwrap(), key.identity());
+    assert_eq!(key.identity().to_string(), hex);
+
     let file = b"some contents".as_slice();
-    let sig = restored.sign(file).unwrap();
+    let sig = key.sign(file).unwrap();
     assert_eq!(sig.len(), FLAT);
     assert_ne!(sig, key.sign(file).unwrap());
     verify(&[pks], file, sig.as_slice()).unwrap();
     verify(&[key.identity()], file, sig.as_slice()).unwrap();
+}
+
+#[cfg(feature = "keyring")]
+#[test]
+fn keyring_end_to_end_round_trip() {
+    use actual_trash::{
+        Argon2Params, Passphrase,
+        keyring::{KeyringDir, PublicKeyring, SecretKeyring},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = KeyringDir::new(tmp.path()).unwrap();
+    let params = Argon2Params::new(32_768, 2, 1).unwrap();
+    let key = SecretKey::generate(NOW, EXP).unwrap();
+
+    {
+        let (mut secret, created) =
+            SecretKeyring::open_or_create(&dir, Passphrase::new("café").unwrap(), Some(params))
+                .unwrap();
+        assert!(created);
+        secret
+            .insert_secret_key(&key, NOW, true, &["alice".to_string()])
+            .unwrap();
+        secret.save().unwrap();
+    }
+    let mut public = PublicKeyring::open_or_create(&dir).unwrap();
+    public.upsert_local_key(&key, NOW).unwrap();
+
+    // Raw UTF-8: NFD does not match NFC.
+    assert!(SecretKeyring::open_read_only(&dir, Passphrase::new("cafe\u{301}").unwrap()).is_err());
+
+    assert_eq!(SecretKeyring::encrypted_params(&dir).unwrap(), params);
+    let secret = SecretKeyring::open_read_only(&dir, Passphrase::new("café").unwrap()).unwrap();
+    let alice_id = secret.resolve_identity_ref("alice").unwrap();
+    assert_eq!(alice_id, key.identity());
+    let restored = secret.load_secret_key(alice_id).unwrap();
+    assert_eq!(restored.kem_key_count(), 1);
+
+    let recipients = public.active_recipients(alice_id, NOW).unwrap();
+    let mut message = Vec::new();
+    encrypt(
+        &restored,
+        &recipients,
+        Padding::none(),
+        b"keyring payload".as_slice(),
+        &mut message,
+    )
+    .unwrap();
+    let mut plain = Vec::new();
+    let matched = decrypt(&[restored], &[alice_id], message.as_slice(), &mut plain).unwrap();
+    assert_eq!(matched.sender, alice_id);
+    assert_eq!(plain, b"keyring payload");
 }
 
 #[test]

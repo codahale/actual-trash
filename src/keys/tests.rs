@@ -5,8 +5,8 @@ use super::{
     Argon2Params, Passphrase, PublicKeySet, SLH_SIGNATURE_SIZE, SecretKey, decode_base64_variable,
     public::{PUB_ENTRY_SIZE, PUB_MAX_SIZE, PUB_MIN_SIZE, PUB_SIG_CTX},
     storage::{
-        AD, HEADER, ITERATIONS, KEY_COMMITMENT, LANES, MEMORY_KIB, SALT, STORED_KEY_VERSION,
-        STORED_MAX_SIZE, STORED_MIN_SIZE, VERSION, decode_stored_bytes,
+        AD, ENVELOPE_MAGIC, ITERATIONS, KEY_COMMITMENT, LANES, MAGIC_RANGE, MEMORY_KIB,
+        MIN_ENVELOPE_SIZE, SALT, open_envelope, parse_envelope_header, seal_envelope_with_salt,
     },
 };
 use crate::{
@@ -57,7 +57,7 @@ fn key_vectors() {
     let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
     let salt = KEYS.bytes("salt");
 
-    // Signing-only (c = 0) vectors.
+    // Signing-only (c = 0) public key set vector.
     let pub_so = key
         .build_public_key_set(Some(&KEYS.bytes("pub_signing_only_rnd")))
         .unwrap();
@@ -65,13 +65,8 @@ fn key_vectors() {
     let decoded_so = PublicKeySet::decode(KEYS.field("public_signing_only").as_bytes()).unwrap();
     assert_eq!(decoded_so, pub_so);
     assert!(decoded_so.kem_keys().is_empty());
-    assert_eq!(
-        key.encrypt_with_salt(&pw, Argon2Params::default(), &salt)
-            .unwrap(),
-        KEYS.field("stored_signing_only")
-    );
 
-    // Two KEM keys stored in reverse ek order inside .key, sorted ascending in .pub.
+    // Two KEM keys added in reverse ek order, sorted ascending in .pub.
     let ek_0 = KEYS.bytes::<1568>("ek_0");
     let ek_1 = KEYS.bytes::<1568>("ek_1");
     let nb0 = KEYS.u64("not_before_0");
@@ -130,23 +125,27 @@ fn key_vectors() {
     assert_eq!(decoded.active_recipients(na0).len(), 1);
     assert_eq!(decoded.active_recipients(na1).len(), 0);
 
-    for (field, params) in [
-        ("stored", Argon2Params::default()),
-        ("stored_custom", Argon2Params::new(81921, 2, 3).unwrap()),
+    // Secret keyring envelope vectors (§4.3).
+    let payload = KEYS.bytes_vec("keyring_payload");
+    for (field, expected_plain, params) in [
+        (
+            "keyring_envelope",
+            payload.as_slice(),
+            Argon2Params::default(),
+        ),
+        (
+            "keyring_envelope_custom",
+            payload.as_slice(),
+            Argon2Params::new(81_921, 2, 3).unwrap(),
+        ),
+        ("keyring_envelope_empty", &[][..], Argon2Params::default()),
     ] {
-        let stored = key.encrypt_with_salt(&pw, params, &salt).unwrap();
-        assert_eq!(stored, KEYS.field(field));
-        assert_eq!(
-            SecretKey::encrypted_params(stored.as_bytes()).unwrap(),
-            params
-        );
-        let restored = SecretKey::decrypt(stored.as_bytes(), &pw).unwrap();
-        assert_eq!(restored.identity(), key.identity());
-        assert_eq!(restored.kem_key_count(), 2);
-        let re_pub = restored
-            .build_public_key_set(Some(&KEYS.bytes("pub_rnd")))
-            .unwrap();
-        assert_eq!(re_pub, pub_set);
+        let sealed = seal_envelope_with_salt(expected_plain, &pw, params, &salt).unwrap();
+        assert_eq!(sealed, KEYS.bytes_vec(field));
+        assert_eq!(parse_envelope_header(&sealed).unwrap(), params);
+        let (got_params, plain) = open_envelope(&sealed, &pw).unwrap();
+        assert_eq!(got_params, params);
+        assert_eq!(plain.as_slice(), expected_plain);
     }
 
     // Context separation rejections on .pub.
@@ -159,7 +158,7 @@ fn key_vectors() {
 }
 
 #[test]
-fn argon2_cost_bounds_and_stored_key_lengths() {
+fn argon2_cost_bounds_and_envelope_lengths() {
     for (m, t, p) in [(32_768, 2, 1), (524_288, 8, 16)] {
         let params = Argon2Params::new(m, t, p).unwrap();
         assert_eq!(
@@ -181,36 +180,28 @@ fn argon2_cost_bounds_and_stored_key_lengths() {
             Argon2Params::new(m, t, p),
             Err(Error::InvalidArgon2Params)
         ));
-        let mut bytes = [0u8; STORED_MIN_SIZE];
-        bytes[VERSION] = STORED_KEY_VERSION;
+        let mut bytes = [0u8; MIN_ENVELOPE_SIZE];
+        bytes[MAGIC_RANGE].copy_from_slice(ENVELOPE_MAGIC);
         bytes[MEMORY_KIB].copy_from_slice(&m.to_be_bytes());
         bytes[ITERATIONS].copy_from_slice(&t.to_be_bytes());
         bytes[LANES].copy_from_slice(&p.to_be_bytes());
-        let encoded = URL_SAFE_NO_PAD.encode(bytes);
         assert!(matches!(
-            SecretKey::decrypt(encoded.as_bytes(), &pw),
+            parse_envelope_header(&bytes),
             Err(Error::InvalidKey)
         ));
+        assert!(matches!(open_envelope(&bytes, &pw), Err(Error::InvalidKey)));
     }
 
-    // Lengths not matching 238 + 80*c must reject before Argon2id.
-    for bad_len in [
-        STORED_MIN_SIZE - 1,
-        STORED_MIN_SIZE + 1,
-        STORED_MIN_SIZE + 79,
-        STORED_MAX_SIZE + 80,
-    ] {
+    // Truncated envelopes reject before Argon2id.
+    for bad_len in [0, 7, 35, MIN_ENVELOPE_SIZE - 1] {
         let mut bytes = vec![0u8; bad_len];
-        Argon2Params::default().write_to(&mut bytes[HEADER]);
-        let encoded = URL_SAFE_NO_PAD.encode(&bytes);
+        let copy = bad_len.min(ENVELOPE_MAGIC.len());
+        bytes[..copy].copy_from_slice(&ENVELOPE_MAGIC[..copy]);
         assert!(matches!(
-            SecretKey::encrypted_params(encoded.as_bytes()),
+            parse_envelope_header(&bytes),
             Err(Error::InvalidKey)
         ));
-        assert!(matches!(
-            SecretKey::decrypt(encoded.as_bytes(), &pw),
-            Err(Error::InvalidKey)
-        ));
+        assert!(matches!(open_envelope(&bytes, &pw), Err(Error::InvalidKey)));
     }
 }
 
@@ -335,32 +326,20 @@ fn canonical_encodings() {
         PUB_MAX_SIZE,
         PublicKeySet::decode,
     );
-    check(
-        KEYS.field("stored"),
-        STORED_MIN_SIZE,
-        STORED_MAX_SIZE,
-        decode_stored_bytes,
-    );
-    check(
-        KEYS.field("stored_signing_only"),
-        STORED_MIN_SIZE,
-        STORED_MAX_SIZE,
-        decode_stored_bytes,
-    );
 }
 
 #[test]
-fn stored_key_rejection() {
+fn envelope_rejection() {
     let pw = Passphrase::new(KEYS.field("passphrase")).unwrap();
     let wrong = Passphrase::new("different").unwrap();
-    let stored = KEYS.field("stored").as_bytes();
+    let bytes = KEYS.bytes_vec("keyring_envelope");
     assert!(matches!(
-        SecretKey::decrypt(stored, &wrong),
+        open_envelope(&bytes, &wrong),
         Err(Error::InvalidKey)
     ));
-    let bytes = decode_stored_bytes(stored).unwrap();
     for index in [
-        VERSION,
+        MAGIC_RANGE.start,
+        MAGIC_RANGE.end - 1,
         MEMORY_KIB.end - 1,
         ITERATIONS.end - 1,
         LANES.end - 1,
@@ -372,11 +351,10 @@ fn stored_key_rejection() {
     ] {
         let mut mutated = bytes.clone();
         mutated[index] ^= 1;
-        let encoded = URL_SAFE_NO_PAD.encode(mutated);
-        assert!(matches!(
-            SecretKey::decrypt(encoded.as_bytes(), &pw),
-            Err(Error::InvalidKey)
-        ));
+        assert!(
+            matches!(open_envelope(&mutated, &pw), Err(Error::InvalidKey)),
+            "byte {index} should fail authentication"
+        );
     }
     assert!(Passphrase::new("\u{feff}sample").is_err());
 }

@@ -141,6 +141,16 @@ fn clippy() -> io::Result<()> {
         "-D",
         "warnings",
     ]))?;
+    run(&mut cargo(&[
+        "clippy",
+        "--locked",
+        "-p",
+        "actual-trash",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]))?;
     if !cfg!(windows) {
         run(&mut cargo(&[
             "clippy",
@@ -173,10 +183,15 @@ fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
 }
 
 fn doc() -> io::Result<()> {
-    run(
-        cargo(&["doc", "--locked", "-p", "actual-trash", "--no-deps"])
-            .env("RUSTDOCFLAGS", "-D warnings"),
-    )
+    run(cargo(&[
+        "doc",
+        "--locked",
+        "-p",
+        "actual-trash",
+        "--all-features",
+        "--no-deps",
+    ])
+    .env("RUSTDOCFLAGS", "-D warnings"))
 }
 
 fn execute(task: Task) -> io::Result<()> {
@@ -187,7 +202,14 @@ fn execute(task: Task) -> io::Result<()> {
             iterations,
         } => {
             for extra in [
-                &["-p", "actual-trash", "--lib", "properties::"][..],
+                &[
+                    "-p",
+                    "actual-trash",
+                    "--features",
+                    "keyring",
+                    "--lib",
+                    "properties::",
+                ][..],
                 &["--test", "properties"][..],
                 &[
                     "-p",
@@ -202,7 +224,14 @@ fn execute(task: Task) -> io::Result<()> {
             }
             Ok(())
         }
-        Task::Bench => run(&mut cargo(&["bench", "--locked", "--bench", "protocol"])),
+        Task::Bench => run(&mut cargo(&[
+            "bench",
+            "--locked",
+            "--features",
+            "keyring",
+            "--bench",
+            "protocol",
+        ])),
         Task::Vectors { output } => vectors(output),
         Task::Fmt => fmt(),
         Task::Clippy => clippy(),
@@ -220,6 +249,10 @@ fn execute(task: Task) -> io::Result<()> {
             clippy()?;
             doc()?;
             run(&mut weekly_fuzz_tests())?;
+            run(cargo(&["test", "--locked", "-p", "actual-trash", "--lib"])
+                .env("RAYON_NUM_THREADS", "1"))?;
+            run(cargo(&["test", "--locked", "-p", "actual-trash", "--doc"])
+                .env("RAYON_NUM_THREADS", "1"))?;
             run(tests(false).env("RAYON_NUM_THREADS", "1"))?;
             run(tests(true).env("RAYON_NUM_THREADS", "4"))
         }

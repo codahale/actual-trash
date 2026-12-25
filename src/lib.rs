@@ -13,7 +13,8 @@
 //!
 //! | Goal | API |
 //! |---|---|
-//! | Generate, store, and reload keys | [`SecretKey`], [`PublicKeySet`], [`Identity`], [`KemPublicKey`], [`Recipient`], [`Passphrase`], [`Argon2Params`] |
+//! | Generate and exchange keys | [`SecretKey`], [`PublicKeySet`], [`Identity`], [`KemPublicKey`], [`Recipient`] |
+//! | Store keys in local SQLite keyrings (`keyring` feature) | `keyring::{KeyringDir, PublicKeyring, SecretKeyring}`, [`Passphrase`], [`Argon2Params`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
 //! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
@@ -96,22 +97,25 @@
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! # Store and reload keys
+//! # Share and store keys
+//!
+//! Export a signed [`PublicKeySet`] to share an identity and its active
+//! confidentiality keys:
 //!
 //! ```
-//! use actual_trash::{Passphrase, PublicKeySet, SecretKey};
+//! use actual_trash::{PublicKeySet, SecretKey};
 //!
 //! let now = 1_750_000_000;
-//! let passphrase = Passphrase::new("example only")?;
 //! let key = SecretKey::generate(now, now + 86_400)?;
 //! let public = key.public_key_set()?.encode();
-//! let stored = key.encrypt(&passphrase)?;
-//!
-//! let restored = SecretKey::decrypt(stored.as_bytes(), &passphrase)?;
-//! let decoded_pub = PublicKeySet::decode(public.as_bytes())?;
-//! assert_eq!(restored.identity(), decoded_pub.identity());
+//! let decoded = PublicKeySet::decode(public.as_bytes())?;
+//! assert_eq!(decoded.identity(), key.identity());
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
+//!
+//! Enable the optional `keyring` feature for SQLite-backed local public
+//! (`public.db`) and passphrase-encrypted secret (`secret.db.enc`) keyrings in
+//! `actual_trash::keyring`.
 //!
 //! # Security notes
 //!
@@ -147,6 +151,8 @@ mod header;
 mod hypertree;
 mod io_util;
 mod kemeleon;
+#[cfg(feature = "keyring")]
+pub mod keyring;
 mod keys;
 mod layout;
 mod signature;

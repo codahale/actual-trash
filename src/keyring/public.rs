@@ -1,11 +1,10 @@
 //! Plaintext SQLite public keyring (`public.db`).
 use std::collections::HashSet;
 
-use actual_trash::{Identity, PublicKeySet, Recipient, SecretKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{DataDir, encode_identity_hex};
-use crate::Result;
+use super::{Error, KeyringDir, Result};
+use crate::{Identity, PublicKeySet, Recipient, SecretKey};
 
 const PUBLIC_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS identities (
@@ -29,22 +28,27 @@ CREATE INDEX IF NOT EXISTS idx_kem_keys_vk_window
 
 /// Summary of importing a signed [`PublicKeySet`] into `public.db`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ImportStats {
-    pub(crate) identity: Identity,
-    pub(crate) is_new_identity: bool,
-    pub(crate) kem_keys_added: usize,
-    pub(crate) kem_keys_updated: usize,
-    pub(crate) total_kem_keys: usize,
+pub struct ImportStats {
+    /// The imported participant's 64-byte identity.
+    pub identity: Identity,
+    /// `true` if the identity was newly added to the public keyring.
+    pub is_new_identity: bool,
+    /// Number of newly inserted `ML-KEM-1024` encapsulation keys.
+    pub kem_keys_added: usize,
+    /// Number of existing encapsulation keys whose validity window changed.
+    pub kem_keys_updated: usize,
+    /// Total number of stored encapsulation keys for this identity after import.
+    pub total_kem_keys: usize,
 }
 
 /// Handle to the plaintext SQLite public keyring (`public.db`).
-pub(crate) struct PublicKeyring {
+pub struct PublicKeyring {
     conn: Connection,
 }
 
 impl PublicKeyring {
-    /// Open `public.db`, creating the data directory and schema if needed.
-    pub(crate) fn open_or_create(dir: &DataDir) -> Result<Self> {
+    /// Open `public.db`, creating the keyring directory and schema if needed.
+    pub fn open_or_create(dir: &KeyringDir) -> Result<Self> {
         dir.ensure_exists()?;
         let conn = Connection::open(dir.public_db_path())?;
         configure_connection(&conn)?;
@@ -53,7 +57,7 @@ impl PublicKeyring {
     }
 
     /// Open `public.db` if it already exists, returning `Ok(None)` if missing.
-    pub(crate) fn open_existing(dir: &DataDir) -> Result<Option<Self>> {
+    pub fn open_existing(dir: &KeyringDir) -> Result<Option<Self>> {
         let path = dir.public_db_path();
         if !path.exists() {
             return Ok(None);
@@ -67,11 +71,7 @@ impl PublicKeyring {
     /// Import a verified [`PublicKeySet`], inserting the identity if new and
     /// adding any additional KEM keys (updating validity windows if an existing
     /// `(vk, ek)` reappears).
-    pub(crate) fn import_public_key_set(
-        &mut self,
-        set: &PublicKeySet,
-        now: u64,
-    ) -> Result<ImportStats> {
+    pub fn import_public_key_set(&mut self, set: &PublicKeySet, now: u64) -> Result<ImportStats> {
         let id = set.identity();
         let vk = id.as_bytes().as_slice();
         let now_i64 = timestamp_to_i64(now)?;
@@ -141,52 +141,48 @@ impl PublicKeyring {
         })
     }
 
-    /// Mirror a locally generated [`SecretKey`]'s identity and initial KEM key
+    /// Mirror a local [`SecretKey`]'s identity and all of its timed KEM keys
     /// into `public.db`.
-    pub(crate) fn upsert_local_key(
-        &mut self,
-        sk: &SecretKey,
-        now: u64,
-        kem_window: Option<(u64, u64)>,
-    ) -> Result<()> {
+    pub fn upsert_local_key(&mut self, sk: &SecretKey, now: u64) -> Result<()> {
         let id = sk.identity();
         let vk = id.as_bytes().as_slice();
         let now_i64 = timestamp_to_i64(now)?;
-        let recipients = match kem_window {
-            Some((nb, _)) => sk.active_recipients(nb)?,
-            None => Vec::new(),
-        };
+        let kem_keys = sk.kem_public_keys()?;
+        let mut prepared = Vec::with_capacity(kem_keys.len());
+        for kem in &kem_keys {
+            prepared.push((
+                kem,
+                timestamp_to_i64(kem.not_before())?,
+                timestamp_to_i64(kem.not_after())?,
+            ));
+        }
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO identities (vk, created_at) VALUES (?1, ?2)",
             params![vk, now_i64],
         )?;
-        if let Some((nb, na)) = kem_window {
-            let nb_i64 = timestamp_to_i64(nb)?;
-            let na_i64 = timestamp_to_i64(na)?;
-            for recipient in recipients {
-                tx.execute(
-                    "INSERT INTO kem_keys (vk, ek, pkh_kem, not_before, not_after) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) \
-                     ON CONFLICT (vk, ek) DO UPDATE SET \
-                       not_before = excluded.not_before, \
-                       not_after = excluded.not_after",
-                    params![
-                        vk,
-                        recipient.encapsulation_key_bytes().as_slice(),
-                        recipient.kem_key_hash().as_slice(),
-                        nb_i64,
-                        na_i64,
-                    ],
-                )?;
-            }
+        for (kem, nb_i64, na_i64) in prepared {
+            tx.execute(
+                "INSERT INTO kem_keys (vk, ek, pkh_kem, not_before, not_after) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (vk, ek) DO UPDATE SET \
+                   not_before = excluded.not_before, \
+                   not_after = excluded.not_after",
+                params![
+                    vk,
+                    kem.encapsulation_key_bytes().as_slice(),
+                    kem.kem_key_hash().as_slice(),
+                    nb_i64,
+                    na_i64,
+                ],
+            )?;
         }
         tx.commit()?;
         Ok(())
     }
 
     /// Return `true` if `id` is stored in `public.db`.
-    pub(crate) fn contains_identity(&self, id: Identity) -> Result<bool> {
+    pub fn contains_identity(&self, id: Identity) -> Result<bool> {
         let exists = self
             .conn
             .query_row(
@@ -200,7 +196,7 @@ impl PublicKeyring {
     }
 
     /// Return all identities in `public.db` in deterministic order.
-    pub(crate) fn all_identities(&self) -> Result<Vec<Identity>> {
+    pub fn all_identities(&self) -> Result<Vec<Identity>> {
         let mut stmt = self
             .conn
             .prepare("SELECT vk FROM identities ORDER BY created_at ASC, vk ASC")?;
@@ -210,20 +206,16 @@ impl PublicKeyring {
             let bytes = row?;
             let arr: [u8; Identity::SIZE] = bytes
                 .try_into()
-                .map_err(|_| "corrupt public keyring: invalid identity length")?;
+                .map_err(|_| Error::Corrupt("invalid identity length"))?;
             out.push(Identity::from_bytes(arr));
         }
         Ok(out)
     }
 
     /// Return all active [`Recipient`] targets for `id` at Unix timestamp `now`.
-    pub(crate) fn active_recipients(&self, id: Identity, now: u64) -> Result<Vec<Recipient>> {
+    pub fn active_recipients(&self, id: Identity, now: u64) -> Result<Vec<Recipient>> {
         if !self.contains_identity(id)? {
-            return Err(format!(
-                "identity {} is not in the public keyring",
-                encode_identity_hex(&id)
-            )
-            .into());
+            return Err(Error::UnknownIdentity(id));
         }
         let now_i64 = timestamp_to_i64(now)?;
         let mut stmt = self.conn.prepare(
@@ -240,9 +232,9 @@ impl PublicKeyring {
             let bytes = row?;
             let ek: [u8; Recipient::ENCAPSULATION_KEY_SIZE] = bytes
                 .try_into()
-                .map_err(|_| "corrupt public keyring: invalid encapsulation key length")?;
+                .map_err(|_| Error::Corrupt("invalid encapsulation key length"))?;
             let recipient = Recipient::from_bytes(id, &ek)
-                .map_err(|_| "corrupt public keyring: invalid encapsulation key")?;
+                .map_err(|_| Error::Corrupt("invalid encapsulation key"))?;
             if seen.insert(*recipient.kem_key_hash()) {
                 out.push(recipient);
             }
@@ -258,8 +250,8 @@ fn configure_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn timestamp_to_i64(ts: u64) -> Result<i64> {
-    i64::try_from(ts).map_err(|_| "timestamp exceeds SQLite signed 64-bit integer range".into())
+pub(super) fn timestamp_to_i64(ts: u64) -> Result<i64> {
+    i64::try_from(ts).map_err(|_| Error::TimestampOutOfRange)
 }
 
 #[cfg(test)]
@@ -269,7 +261,7 @@ mod tests {
     #[test]
     fn import_merges_additional_kem_keys_and_updates_windows() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = DataDir::from_path(tmp.path().to_path_buf());
+        let dir = KeyringDir::new(tmp.path()).unwrap();
         let mut ring = PublicKeyring::open_or_create(&dir).unwrap();
 
         let mut sk = SecretKey::from_slh_seed(&[7u8; 96]);
@@ -319,13 +311,19 @@ mod tests {
     #[test]
     fn open_existing_timestamp_bounds_and_deterministic_ordering() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = DataDir::from_path(tmp.path().to_path_buf());
+        let dir = KeyringDir::new(tmp.path()).unwrap();
         assert!(PublicKeyring::open_existing(&dir).unwrap().is_none());
 
         assert_eq!(timestamp_to_i64(0).unwrap(), 0);
         assert_eq!(timestamp_to_i64(i64::MAX as u64).unwrap(), i64::MAX);
-        assert!(timestamp_to_i64(i64::MAX as u64 + 1).is_err());
-        assert!(timestamp_to_i64(u64::MAX).is_err());
+        assert!(matches!(
+            timestamp_to_i64(i64::MAX as u64 + 1),
+            Err(Error::TimestampOutOfRange)
+        ));
+        assert!(matches!(
+            timestamp_to_i64(u64::MAX),
+            Err(Error::TimestampOutOfRange)
+        ));
 
         let mut ring = PublicKeyring::open_or_create(&dir).unwrap();
         assert!(PublicKeyring::open_existing(&dir).unwrap().is_some());
@@ -335,13 +333,16 @@ mod tests {
         let sk_c = SecretKey::from_slh_seed(&[3u8; 96]);
 
         // Overflowing timestamps fail before mutating the keyring.
-        assert!(ring.upsert_local_key(&sk_a, u64::MAX, None).is_err());
+        assert!(matches!(
+            ring.upsert_local_key(&sk_a, u64::MAX),
+            Err(Error::TimestampOutOfRange)
+        ));
         assert!(!ring.contains_identity(sk_a.identity()).unwrap());
 
         // Tie-break equal created_at by vk ASC, then order by created_at ASC.
-        ring.upsert_local_key(&sk_b, 200, None).unwrap();
-        ring.upsert_local_key(&sk_a, 200, None).unwrap();
-        ring.upsert_local_key(&sk_c, 100, None).unwrap();
+        ring.upsert_local_key(&sk_b, 200).unwrap();
+        ring.upsert_local_key(&sk_a, 200).unwrap();
+        ring.upsert_local_key(&sk_c, 100).unwrap();
 
         let mut tied = [sk_a.identity(), sk_b.identity()];
         tied.sort_by(|x, y| x.as_bytes().cmp(y.as_bytes()));
@@ -356,7 +357,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(ring.active_recipients(sk_c.identity(), u64::MAX).is_err());
+        assert!(matches!(
+            ring.active_recipients(sk_c.identity(), u64::MAX),
+            Err(Error::TimestampOutOfRange)
+        ));
         let unknown = SecretKey::from_slh_seed(&[9u8; 96]).identity();
         let err = ring
             .active_recipients(unknown, 100)
@@ -368,12 +372,12 @@ mod tests {
     #[test]
     fn active_recipients_respects_half_open_windows_and_rejects_corrupt_rows() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = DataDir::from_path(tmp.path().to_path_buf());
+        let dir = KeyringDir::new(tmp.path()).unwrap();
         let mut ring = PublicKeyring::open_or_create(&dir).unwrap();
 
         let mut sk = SecretKey::from_slh_seed(&[4u8; 96]);
         let kem = sk.add_kem_seed(&[5u8; 64], 100, 200).unwrap();
-        ring.upsert_local_key(&sk, 100, Some((100, 200))).unwrap();
+        ring.upsert_local_key(&sk, 100).unwrap();
 
         assert!(
             ring.active_recipients(sk.identity(), 99)
@@ -418,7 +422,7 @@ mod tests {
 
         // Corrupt schema without length CHECK constraints must still fail cleanly on read.
         let tmp2 = tempfile::tempdir().unwrap();
-        let dir2 = DataDir::from_path(tmp2.path().to_path_buf());
+        let dir2 = KeyringDir::new(tmp2.path()).unwrap();
         let raw = Connection::open(dir2.public_db_path()).unwrap();
         raw.execute_batch(
             "CREATE TABLE identities (vk BLOB PRIMARY KEY, created_at INTEGER NOT NULL);

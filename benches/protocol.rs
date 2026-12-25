@@ -13,7 +13,9 @@ use std::{
 
 use actual_trash::{
     Argon2Params, CHUNK_SIZE, Error, MAX_KEM_KEYS, Padding, Passphrase, SecretKey, authenticate,
-    decrypt, decrypt_reader, encrypt, strip_index, verify,
+    decrypt, decrypt_reader, encrypt,
+    keyring::{KeyringDir, SecretKeyring},
+    strip_index, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
@@ -166,9 +168,13 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     let senders = [keys[0].identity()];
     match op {
         "unlock" => {
-            let stored = fs::read(dir.join("key")).unwrap();
-            let pw = Passphrase::new("sample").unwrap();
-            measure(|| SecretKey::decrypt(&stored, &pw).unwrap());
+            let keyring_dir = KeyringDir::new(dir).unwrap();
+            let id = keys[0].identity();
+            measure(|| {
+                let pw = Passphrase::new("sample").unwrap();
+                let ring = SecretKeyring::open_read_only(&keyring_dir, pw).unwrap();
+                ring.load_secret_key(id).unwrap()
+            });
         }
         "sign" => measure(|| keys[0].sign(body(n)).unwrap()),
         "sign-indexed" => measure(|| {
@@ -327,11 +333,17 @@ fn main() {
     let dir = temp.path();
     let key = seeded_key(&SLH_SEED, &KEM_SEED);
     let recipients = key.active_recipients(NOW).unwrap();
+    let keyring_dir = KeyringDir::new(dir).unwrap();
     let params = Argon2Params::default();
-    let stored = key
-        .encrypt_with_params(&Passphrase::new("sample").unwrap(), params)
-        .unwrap();
-    fs::write(dir.join("key"), stored).unwrap();
+    let (mut secret, _) = SecretKeyring::open_or_create(
+        &keyring_dir,
+        Passphrase::new("sample").unwrap(),
+        Some(params),
+    )
+    .unwrap();
+    secret.insert_secret_key(&key, NOW, true, &[]).unwrap();
+    secret.save().unwrap();
+    drop(secret);
     println!(
         "Argon2id unlock with {} KiB, {} iterations, {} lanes",
         params.memory_kib(),

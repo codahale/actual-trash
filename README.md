@@ -403,17 +403,24 @@ every write). The settings below control the Argon2id cost when creating a new
 | `--lanes` | 4 | 1–16 |
 
 `--memory-kib` sets the total memory across all lanes. The implementation
-processes one lane at a time. The CLI validates the version byte and cost
-bounds before running Argon2id, then checks the key commitment in constant
-time before opening GCM. Even so, a bogus key file with valid header bounds
-can make it allocate up to 512 MiB and run 8 passes (library callers can
-inspect and cap costs beforehand with `SecretKey::encrypted_params`).
+processes one lane at a time. The keyring validates the magic, version byte,
+and cost bounds before running Argon2id, then checks the key commitment in
+constant time before opening GCM. Even so, a bogus keyring file with valid
+header bounds can make it allocate up to 512 MiB and run 8 passes (library
+callers can inspect and cap costs beforehand with
+`keyring::SecretKeyring::encrypted_params` or
+`keyring::SecretKeyring::open_read_only_with`).
 
 ## Using the Rust library
 
-Use the repository root as a Cargo path dependency. The [crate examples](src/lib.rs)
-cover key storage, encryption, decryption, and detached signatures. Run
-`cargo doc --locked -p actual-trash --no-deps --open` for the API docs.
+Use the repository root as a Cargo path dependency. The core crate is pure Rust
+with no SQLite dependency; enable the optional `keyring` feature
+(`actual-trash = { path = "...", features = ["keyring"] }`) to use the local
+SQLite-backed `PublicKeyring` and `SecretKeyring` in `actual_trash::keyring`.
+The [crate examples](src/lib.rs) cover key exchange, encryption, decryption,
+and detached signatures. Run
+`cargo doc --locked -p actual-trash --all-features --no-deps --open` for the
+API docs.
 
 ### Disguise the recipient count and file size
 

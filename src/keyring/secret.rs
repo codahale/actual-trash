@@ -1,42 +1,25 @@
-//! Encrypted in-memory SQLite secret keyring (`secret.db.enc`).
+//! Encrypted in-memory SQLite secret keyring (`secret.db.enc`, §4.3).
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::Write,
-    ops::Range,
+    io::{Read, Write},
+    path::Path,
 };
 
-use actual_trash::{Argon2Params, Identity, MAX_KEM_KEYS, Passphrase, SecretKey};
 use rusqlite::{
     Connection, MAIN_DB, OptionalExtension, params,
     serialize::{Data, OwnedData},
 };
-use subtle::ConstantTimeEq;
-use verified_garbage::{
-    aead::aes_gcm::AesGcm,
-    error::PasswordHashError,
-    hashes::sha512::Sha512,
-    kdf::{argon2, hkdf::Hkdf},
-};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{
-    DataDir, IdentityRef, encode_identity_hex, public::timestamp_to_i64, validate_nickname,
+use super::{Error, IdentityRef, KeyringDir, Result, public::timestamp_to_i64, validate_nickname};
+use crate::{
+    Argon2Params, Identity, MAX_KEM_KEYS, Passphrase, SecretKey,
+    keys::storage::{
+        HEADER, MAX_ENVELOPE_SIZE, MIN_ENVELOPE_SIZE, open_envelope_with_params,
+        parse_envelope_header, parse_header_prefix, seal_envelope,
+    },
 };
-use crate::{Result, args::Password};
-
-const MAGIC: &[u8; 7] = b"ATSKDB\x01";
-const MAGIC_RANGE: Range<usize> = 0..7;
-const MEMORY_KIB: Range<usize> = 7..11;
-const ITERATIONS: Range<usize> = 11..15;
-const LANES: Range<usize> = 15..19;
-const SALT: Range<usize> = 19..35;
-const HEADER: Range<usize> = 0..35;
-const KEY_COMMITMENT: Range<usize> = 35..99;
-const AD: Range<usize> = 0..99;
-const MIN_FILE_SIZE: usize = AD.end + AesGcm::TAG_SIZE;
-const MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
-const KEYRING_KDF_LABEL: &[u8] = b"actual-trash kdf:secret-keyring";
 
 const SECRET_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS secret_identities (
@@ -77,8 +60,8 @@ impl Drop for ZeroizingOwnedData {
 }
 
 /// An unlocked in-memory handle to `secret.db.enc`.
-pub(crate) struct SecretKeyring {
-    dir: DataDir,
+pub struct SecretKeyring {
+    dir: KeyringDir,
     _lock: File,
     conn: Connection,
     params: Argon2Params,
@@ -99,16 +82,69 @@ impl Drop for SecretKeyring {
 }
 
 impl SecretKeyring {
-    /// Unlock `secret.db.enc` for read-only operations (shared lock).
-    pub(crate) fn open_read_only(dir: &DataDir, password: &Password) -> Result<Self> {
+    /// Maximum encrypted `secret.db.enc` file size in bytes (64 MiB).
+    pub const MAX_FILE_SIZE: usize = MAX_ENVELOPE_SIZE;
+
+    /// Validate a secret keyring envelope's length bounds, magic/version, and
+    /// Argon2id parameters without running key derivation.
+    ///
+    /// # Errors
+    /// Returns [`Error::TooLarge`] if `bytes` exceeds [`Self::MAX_FILE_SIZE`]
+    /// or [`Error::UnlockFailed`] if the envelope is truncated or has an
+    /// invalid magic, version, or Argon2id parameters.
+    pub fn envelope_params(bytes: &[u8]) -> Result<Argon2Params> {
+        parse_envelope_header(bytes).map_err(map_envelope_error)
+    }
+
+    /// Inspect `secret.db.enc`'s header and return its [`Argon2Params`] without
+    /// unlocking it or allocating Argon2id memory.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] if `secret.db.enc` does not exist,
+    /// [`Error::TooLarge`] if it exceeds [`Self::MAX_FILE_SIZE`], or
+    /// [`Error::UnlockFailed`] if the header is invalid.
+    pub fn encrypted_params(dir: &KeyringDir) -> Result<Argon2Params> {
         let path = dir.secret_db_path();
         if !path.exists() {
-            return Err("secret keyring does not exist; run `actual-trash keygen` first".into());
+            return Err(Error::NotFound);
+        }
+        let mut file = File::open(&path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_ENVELOPE_SIZE as u64 {
+            return Err(Error::TooLarge);
+        }
+        if len < MIN_ENVELOPE_SIZE as u64 {
+            return Err(Error::UnlockFailed);
+        }
+        let mut header = [0u8; HEADER.end];
+        file.read_exact(&mut header)
+            .map_err(|_| Error::UnlockFailed)?;
+        parse_header_prefix(&header).map_err(map_envelope_error)
+    }
+
+    /// Unlock `secret.db.enc` for read-only operations (shared lock).
+    pub fn open_read_only(dir: &KeyringDir, passphrase: Passphrase) -> Result<Self> {
+        Self::open_read_only_with(dir, |_| Ok::<_, Error>(passphrase))
+    }
+
+    /// Unlock `secret.db.enc` for read-only operations, reading the passphrase
+    /// lazily after acquiring the shared lock and validating the header's
+    /// [`Argon2Params`].
+    pub fn open_read_only_with<E>(
+        dir: &KeyringDir,
+        get_passphrase: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
+    ) -> std::result::Result<Self, E>
+    where
+        E: From<Error>,
+    {
+        let path = dir.secret_db_path();
+        if !path.exists() {
+            return Err(Error::NotFound.into());
         }
         let lock = acquire_lock(dir, false)?;
         let ciphertext = read_secret_file(&path)?;
-        let params = parse_header_params(&ciphertext)?;
-        let passphrase = password.read()?;
+        let params = Self::envelope_params(&ciphertext)?;
+        let passphrase = get_passphrase(params)?;
         let conn = decrypt_to_memory(&ciphertext, &passphrase, params, true)?;
         Ok(Self {
             dir: dir.clone(),
@@ -121,18 +157,32 @@ impl SecretKeyring {
     }
 
     /// Unlock an existing `secret.db.enc` for read-write mutations (exclusive lock).
-    pub(crate) fn open_existing_rw(dir: &DataDir, password: &Password) -> Result<Self> {
+    pub fn open_read_write(dir: &KeyringDir, passphrase: Passphrase) -> Result<Self> {
+        Self::open_read_write_with(dir, |_| Ok::<_, Error>(passphrase))
+    }
+
+    /// Unlock an existing `secret.db.enc` for read-write mutations, reading the
+    /// passphrase lazily after acquiring the exclusive lock and validating the
+    /// header's [`Argon2Params`].
+    pub fn open_read_write_with<E>(
+        dir: &KeyringDir,
+        get_passphrase: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
+    ) -> std::result::Result<Self, E>
+    where
+        E: From<Error>,
+    {
         let path = dir.secret_db_path();
         if !path.exists() {
-            return Err("secret keyring does not exist; run `actual-trash keygen` first".into());
+            return Err(Error::NotFound.into());
         }
         let lock = acquire_lock(dir, true)?;
         let ciphertext = read_secret_file(&path)?;
-        let params = parse_header_params(&ciphertext)?;
-        let passphrase = password.read()?;
+        let params = Self::envelope_params(&ciphertext)?;
+        let passphrase = get_passphrase(params)?;
         let conn = decrypt_to_memory(&ciphertext, &passphrase, params, false)?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SECRET_SCHEMA)?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(Error::from)?;
+        conn.execute_batch(SECRET_SCHEMA).map_err(Error::from)?;
         Ok(Self {
             dir: dir.clone(),
             _lock: lock,
@@ -147,29 +197,48 @@ impl SecretKeyring {
     /// in-memory database if `secret.db.enc` does not yet exist.
     ///
     /// Returns `(keyring, created_new)`. If `custom_params` is `Some` and
-    /// `secret.db.enc` already exists, returns an error so Argon2id settings
-    /// are never silently ignored.
-    pub(crate) fn open_or_create_rw(
-        dir: &DataDir,
-        password: &Password,
+    /// `secret.db.enc` already exists, returns [`Error::AlreadyExists`] so
+    /// Argon2id settings are never silently ignored.
+    pub fn open_or_create(
+        dir: &KeyringDir,
+        passphrase: Passphrase,
         custom_params: Option<Argon2Params>,
     ) -> Result<(Self, bool)> {
+        let passphrase = std::cell::Cell::new(Some(passphrase));
+        Self::open_or_create_with(
+            dir,
+            custom_params,
+            |_| Ok::<_, Error>(passphrase.take().unwrap()),
+            |_| Ok::<_, Error>(passphrase.take().unwrap()),
+        )
+    }
+
+    /// Like [`Self::open_or_create`], but reads the passphrase lazily via
+    /// `on_existing` or `on_create` after acquiring the exclusive lock and
+    /// checking whether `secret.db.enc` already exists.
+    pub fn open_or_create_with<E>(
+        dir: &KeyringDir,
+        custom_params: Option<Argon2Params>,
+        on_existing: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
+        on_create: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
+    ) -> std::result::Result<(Self, bool), E>
+    where
+        E: From<Error>,
+    {
         dir.ensure_exists()?;
         let lock = acquire_lock(dir, true)?;
         let path = dir.secret_db_path();
         if path.exists() {
             if custom_params.is_some() {
-                return Err(
-                    "secret keyring already exists; Argon2id parameters can only be set when creating a new keyring"
-                        .into(),
-                );
+                return Err(Error::AlreadyExists.into());
             }
             let ciphertext = read_secret_file(&path)?;
-            let params = parse_header_params(&ciphertext)?;
-            let passphrase = password.read()?;
+            let params = Self::envelope_params(&ciphertext)?;
+            let passphrase = on_existing(params)?;
             let conn = decrypt_to_memory(&ciphertext, &passphrase, params, false)?;
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            conn.execute_batch(SECRET_SCHEMA)?;
+            conn.pragma_update(None, "foreign_keys", "ON")
+                .map_err(Error::from)?;
+            conn.execute_batch(SECRET_SCHEMA).map_err(Error::from)?;
             Ok((
                 Self {
                     dir: dir.clone(),
@@ -183,10 +252,11 @@ impl SecretKeyring {
             ))
         } else {
             let params = custom_params.unwrap_or_default();
-            let passphrase = password.read_new()?;
-            let conn = Connection::open_in_memory()?;
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            conn.execute_batch(SECRET_SCHEMA)?;
+            let passphrase = on_create(params)?;
+            let conn = Connection::open_in_memory().map_err(Error::from)?;
+            conn.pragma_update(None, "foreign_keys", "ON")
+                .map_err(Error::from)?;
+            conn.execute_batch(SECRET_SCHEMA).map_err(Error::from)?;
             Ok((
                 Self {
                     dir: dir.clone(),
@@ -201,21 +271,24 @@ impl SecretKeyring {
         }
     }
 
+    /// Return the Argon2id parameters protecting this secret keyring.
+    pub fn params(&self) -> Argon2Params {
+        self.params
+    }
+
     /// Serialize the in-memory SQLite database, re-encrypt it with a fresh salt,
     /// and atomically replace `secret.db.enc`.
-    pub(crate) fn save(&mut self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
         if self.read_only {
-            return Err("internal error: cannot save read-only secret keyring".into());
+            return Err(Error::ReadOnly);
         }
-        let mut salt = [0u8; 16];
-        getrandom::fill(&mut salt).map_err(|_| "operating system randomness failed")?;
         let sealed = match self.conn.serialize(MAIN_DB)? {
             Data::Owned(owned) => {
                 let data = ZeroizingOwnedData(owned);
-                encrypt_db_bytes(&data.0, &self.passphrase, self.params, &salt)?
+                seal_envelope(&data.0, &self.passphrase, self.params).map_err(map_envelope_error)?
             }
             Data::Shared(shared) => {
-                encrypt_db_bytes(&shared, &self.passphrase, self.params, &salt)?
+                seal_envelope(&shared, &self.passphrase, self.params).map_err(map_envelope_error)?
             }
         };
         write_atomic_private(&self.dir, &sealed)?;
@@ -223,8 +296,8 @@ impl SecretKeyring {
     }
 
     /// Insert a newly generated [`SecretKey`], optional nicknames, and default
-    /// flag into `secret.db`. Returns `true` if the identity is now the default.
-    pub(crate) fn insert_secret_key(
+    /// flag into `secret.db.enc`. Returns `true` if the identity is now the default.
+    pub fn insert_secret_key(
         &mut self,
         sk: &SecretKey,
         now: u64,
@@ -247,7 +320,7 @@ impl SecretKeyring {
                 .optional()?
                 .is_some()
             {
-                return Err(format!("nickname {nick:?} is already in use").into());
+                return Err(Error::NicknameInUse(nick.clone()));
             }
         }
 
@@ -300,7 +373,7 @@ impl SecretKeyring {
     }
 
     /// Return the default secret identity (`is_default = 1`), if any.
-    pub(crate) fn default_identity(&self) -> Result<Option<Identity>> {
+    pub fn default_identity(&self) -> Result<Option<Identity>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
@@ -313,20 +386,16 @@ impl SecretKeyring {
             .map(|b| {
                 let arr: [u8; Identity::SIZE] = b
                     .try_into()
-                    .map_err(|_| "corrupt secret keyring: invalid identity length")?;
+                    .map_err(|_| Error::Corrupt("invalid identity length"))?;
                 Ok(Identity::from_bytes(arr))
             })
             .transpose()
     }
 
     /// Set `id` as the default secret identity (`is_default = 1`).
-    pub(crate) fn set_default_identity(&mut self, id: Identity) -> Result<()> {
+    pub fn set_default_identity(&mut self, id: Identity) -> Result<()> {
         if !self.contains_secret_identity(id)? {
-            return Err(format!(
-                "identity {} does not have a secret key",
-                encode_identity_hex(&id)
-            )
-            .into());
+            return Err(Error::MissingSecretKey(id));
         }
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -342,7 +411,7 @@ impl SecretKeyring {
     }
 
     /// Return `true` if `id` exists in `secret_identities`.
-    pub(crate) fn contains_secret_identity(&self, id: Identity) -> Result<bool> {
+    pub fn contains_secret_identity(&self, id: Identity) -> Result<bool> {
         let exists = self
             .conn
             .query_row(
@@ -356,7 +425,7 @@ impl SecretKeyring {
     }
 
     /// Load a single [`SecretKey`] by identity.
-    pub(crate) fn load_secret_key(&self, id: Identity) -> Result<SecretKey> {
+    pub fn load_secret_key(&self, id: Identity) -> Result<SecretKey> {
         let vk = id.as_bytes().as_slice();
         let sk_vec: Option<Vec<u8>> = self
             .conn
@@ -367,16 +436,12 @@ impl SecretKeyring {
             )
             .optional()?;
         let Some(sk_vec) = sk_vec else {
-            return Err(format!(
-                "identity {} does not have a secret key",
-                encode_identity_hex(&id)
-            )
-            .into());
+            return Err(Error::MissingSecretKey(id));
         };
         let sk_vec = Zeroizing::new(sk_vec);
         let sk_arr = Zeroizing::new(
             <[u8; SecretKey::SLH_SECRET_KEY_SIZE]>::try_from(sk_vec.as_slice())
-                .map_err(|_| "corrupt secret keyring: invalid signing key length")?,
+                .map_err(|_| Error::Corrupt("invalid signing key length"))?,
         );
 
         let kem_count: usize = self
@@ -387,9 +452,9 @@ impl SecretKeyring {
                 |row| row.get::<_, i64>(0),
             )?
             .try_into()
-            .map_err(|_| "corrupt secret keyring: invalid KEM key count")?;
+            .map_err(|_| Error::Corrupt("invalid KEM key count"))?;
         if kem_count > MAX_KEM_KEYS {
-            return Err("corrupt secret keyring: too many KEM keys".into());
+            return Err(Error::Corrupt("too many KEM keys"));
         }
 
         let mut stmt = self.conn.prepare(
@@ -408,25 +473,25 @@ impl SecretKeyring {
             let (seed_vec, nb, na) = row?;
             let seed_vec = Zeroizing::new(seed_vec);
             if seed_vec.len() != SecretKey::KEM_SEED_SIZE {
-                return Err("corrupt secret keyring: invalid KEM seed length".into());
+                return Err(Error::Corrupt("invalid KEM seed length"));
             }
-            let nb = u64::try_from(nb).map_err(|_| "corrupt secret keyring: negative timestamp")?;
-            let na = u64::try_from(na).map_err(|_| "corrupt secret keyring: negative timestamp")?;
+            let nb = u64::try_from(nb).map_err(|_| Error::Corrupt("negative timestamp"))?;
+            let na = u64::try_from(na).map_err(|_| Error::Corrupt("negative timestamp"))?;
             records.push(([0u8; SecretKey::KEM_SEED_SIZE], nb, na));
             records.last_mut().unwrap().0.copy_from_slice(&seed_vec);
         }
 
         let key = SecretKey::from_trusted_parts(&sk_arr, &records)
-            .map_err(|_| "corrupt secret keyring: invalid secret key record")?;
+            .map_err(|_| Error::Corrupt("invalid secret key record"))?;
         if key.identity() != id {
-            return Err("corrupt secret keyring: secret key does not match identity".into());
+            return Err(Error::Corrupt("secret key does not match identity"));
         }
         Ok(key)
     }
 
     /// Load all secret keys, ordered with `is_default = 1` first, then by
     /// creation order and `vk`.
-    pub(crate) fn load_all_secret_keys_default_first(&self) -> Result<Vec<SecretKey>> {
+    pub fn load_all_secret_keys_default_first(&self) -> Result<Vec<SecretKey>> {
         let mut stmt = self.conn.prepare(
             "SELECT vk FROM secret_identities ORDER BY is_default DESC, created_at ASC, vk ASC",
         )?;
@@ -436,7 +501,7 @@ impl SecretKeyring {
             let bytes = row?;
             let arr: [u8; Identity::SIZE] = bytes
                 .try_into()
-                .map_err(|_| "corrupt secret keyring: invalid identity length")?;
+                .map_err(|_| Error::Corrupt("invalid identity length"))?;
             ids.push(Identity::from_bytes(arr));
         }
         let mut keys = Vec::with_capacity(ids.len());
@@ -446,8 +511,8 @@ impl SecretKeyring {
         Ok(keys)
     }
 
-    /// Resolve a raw UTF-8 nickname to its `Identity`.
-    pub(crate) fn resolve_nickname(&self, nickname: &str) -> Result<Option<Identity>> {
+    /// Resolve a raw UTF-8 nickname to its [`Identity`].
+    pub fn resolve_nickname(&self, nickname: &str) -> Result<Option<Identity>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
@@ -460,24 +525,24 @@ impl SecretKeyring {
             .map(|b| {
                 let arr: [u8; Identity::SIZE] = b
                     .try_into()
-                    .map_err(|_| "corrupt secret keyring: invalid identity length")?;
+                    .map_err(|_| Error::Corrupt("invalid identity length"))?;
                 Ok(Identity::from_bytes(arr))
             })
             .transpose()
     }
 
-    /// Resolve a CLI identity argument (128-char hex `vk` or raw UTF-8 nickname).
-    pub(crate) fn resolve_identity_ref(&self, raw: &str) -> Result<Identity> {
+    /// Resolve an identity reference (128-character hex `vk` or raw UTF-8 nickname).
+    pub fn resolve_identity_ref(&self, raw: &str) -> Result<Identity> {
         match IdentityRef::parse(raw)? {
             IdentityRef::Hex(id) => Ok(id),
             IdentityRef::Nickname(nick) => self
                 .resolve_nickname(nick)?
-                .ok_or_else(|| format!("unknown nickname {nick:?}").into()),
+                .ok_or_else(|| Error::UnknownNickname(nick.to_owned())),
         }
     }
 
     /// Return all nicknames bound to `id`, sorted by raw UTF-8 bytes.
-    pub(crate) fn nicknames_for(&self, id: Identity) -> Result<Vec<String>> {
+    pub fn nicknames_for(&self, id: Identity) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
             .prepare("SELECT nickname FROM nicknames WHERE vk = ?1 ORDER BY nickname ASC")?;
@@ -490,7 +555,7 @@ impl SecretKeyring {
     }
 
     /// Return all `(nickname, vk)` entries sorted by raw UTF-8 nickname bytes.
-    pub(crate) fn all_nicknames(&self) -> Result<Vec<(String, Identity)>> {
+    pub fn all_nicknames(&self) -> Result<Vec<(String, Identity)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT nickname, vk FROM nicknames ORDER BY nickname ASC")?;
@@ -502,7 +567,7 @@ impl SecretKeyring {
             let (nick, bytes) = row?;
             let arr: [u8; Identity::SIZE] = bytes
                 .try_into()
-                .map_err(|_| "corrupt secret keyring: invalid identity length")?;
+                .map_err(|_| Error::Corrupt("invalid identity length"))?;
             out.push((nick, Identity::from_bytes(arr)));
         }
         Ok(out)
@@ -510,7 +575,7 @@ impl SecretKeyring {
 
     /// Bind one or more unique nicknames to `id`. Fails atomically if any
     /// nickname is invalid, duplicated in the batch, or already in use.
-    pub(crate) fn add_nicknames(&mut self, id: Identity, nicknames: &[String]) -> Result<()> {
+    pub fn add_nicknames(&mut self, id: Identity, nicknames: &[String]) -> Result<()> {
         validate_unique_nickname_batch(nicknames)?;
         if nicknames.is_empty() {
             return Ok(());
@@ -527,7 +592,7 @@ impl SecretKeyring {
                 .optional()?
                 .is_some()
             {
-                return Err(format!("nickname {nick:?} is already in use").into());
+                return Err(Error::NicknameInUse(nick.clone()));
             }
             tx.execute(
                 "INSERT INTO nicknames (nickname, vk) VALUES (?1, ?2)",
@@ -538,8 +603,8 @@ impl SecretKeyring {
         Ok(())
     }
 
-    /// Remove a nickname, returning the `Identity` it belonged to.
-    pub(crate) fn remove_nickname(&mut self, nickname: &str) -> Result<Identity> {
+    /// Remove a nickname, returning the [`Identity`] it belonged to.
+    pub fn remove_nickname(&mut self, nickname: &str) -> Result<Identity> {
         validate_nickname(nickname)?;
         let tx = self.conn.transaction()?;
         let bytes: Option<Vec<u8>> = tx
@@ -550,14 +615,22 @@ impl SecretKeyring {
             )
             .optional()?;
         let Some(bytes) = bytes else {
-            return Err(format!("unknown nickname {nickname:?}").into());
+            return Err(Error::UnknownNickname(nickname.to_owned()));
         };
         let arr: [u8; Identity::SIZE] = bytes
             .try_into()
-            .map_err(|_| "corrupt secret keyring: invalid identity length")?;
+            .map_err(|_| Error::Corrupt("invalid identity length"))?;
         tx.execute("DELETE FROM nicknames WHERE nickname = ?1", [nickname])?;
         tx.commit()?;
         Ok(Identity::from_bytes(arr))
+    }
+}
+
+fn map_envelope_error(err: crate::Error) -> Error {
+    match err {
+        crate::Error::InvalidKey => Error::UnlockFailed,
+        crate::Error::InvalidLength => Error::TooLarge,
+        other => Error::Protocol(other),
     }
 }
 
@@ -566,13 +639,13 @@ fn validate_unique_nickname_batch(nicknames: &[String]) -> Result<()> {
     for nick in nicknames {
         validate_nickname(nick)?;
         if !seen.insert(nick.as_str()) {
-            return Err(format!("duplicate nickname {nick:?}").into());
+            return Err(Error::DuplicateNickname(nick.clone()));
         }
     }
     Ok(())
 }
 
-fn acquire_lock(dir: &DataDir, exclusive: bool) -> Result<File> {
+fn acquire_lock(dir: &KeyringDir, exclusive: bool) -> Result<File> {
     let lock_path = dir.secret_lock_path();
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
@@ -590,105 +663,19 @@ fn acquire_lock(dir: &DataDir, exclusive: bool) -> Result<File> {
     Ok(file)
 }
 
-fn read_secret_file(path: &std::path::Path) -> Result<Vec<u8>> {
+fn read_secret_file(path: &Path) -> Result<Vec<u8>> {
     let meta = fs::metadata(path)?;
-    if meta.len() > MAX_FILE_SIZE as u64 {
-        return Err("could not unlock secret keyring: file exceeds size limit".into());
+    if meta.len() > MAX_ENVELOPE_SIZE as u64 {
+        return Err(Error::TooLarge);
     }
     let bytes = fs::read(path)?;
-    if bytes.len() < MIN_FILE_SIZE || bytes.len() > MAX_FILE_SIZE {
-        return Err(
-            "could not unlock secret keyring. Check the keyring file and passphrase".into(),
-        );
+    if bytes.len() > MAX_ENVELOPE_SIZE {
+        return Err(Error::TooLarge);
+    }
+    if bytes.len() < MIN_ENVELOPE_SIZE {
+        return Err(Error::UnlockFailed);
     }
     Ok(bytes)
-}
-
-fn parse_header_params(bytes: &[u8]) -> Result<Argon2Params> {
-    if bytes.len() < MIN_FILE_SIZE || &bytes[MAGIC_RANGE] != MAGIC {
-        return Err(
-            "could not unlock secret keyring. Check the keyring file and passphrase".into(),
-        );
-    }
-    let m = u32::from_be_bytes(bytes[MEMORY_KIB].try_into().unwrap());
-    let t = u32::from_be_bytes(bytes[ITERATIONS].try_into().unwrap());
-    let p = u32::from_be_bytes(bytes[LANES].try_into().unwrap());
-    Argon2Params::new(m, t, p).map_err(|_| {
-        "could not unlock secret keyring. Check the keyring file and passphrase".into()
-    })
-}
-
-fn derive_keyring_keys(
-    passphrase: &Passphrase,
-    params: Argon2Params,
-    header: &[u8],
-) -> Result<([u8; 64], AesGcm)> {
-    let salt: &[u8; 16] = header[SALT].try_into().unwrap();
-    let argon_params = argon2::Params {
-        variant: argon2::Variant::Argon2id,
-        memory_kib: params.memory_kib(),
-        iterations: params.iterations(),
-        lanes: params.lanes(),
-    };
-    let mut ikm = Zeroizing::new([0u8; 32]);
-    argon2::derive(
-        &argon_params,
-        passphrase.as_bytes(),
-        salt,
-        params.memory_kib() as usize * 1024,
-        &mut *ikm,
-    )
-    .map_err(|err| {
-        debug_assert_eq!(err, PasswordHashError::AllocationFailed);
-        "Argon2id key derivation failed"
-    })?;
-
-    let mut info = [0u8; KEYRING_KDF_LABEL.len() + HEADER.end];
-    info[..KEYRING_KDF_LABEL.len()].copy_from_slice(KEYRING_KDF_LABEL);
-    info[KEYRING_KDF_LABEL.len()..].copy_from_slice(header);
-    let mut derived = Zeroizing::new([0u8; 96]);
-    Hkdf::<Sha512>::new(None, &*ikm)
-        .expand(&info, &mut *derived)
-        .map_err(|_| "HKDF expansion failed")?;
-
-    let kcm: [u8; 64] = derived[..64].try_into().unwrap();
-    let kw: &[u8; 32] = derived[64..].try_into().unwrap();
-    let cipher = AesGcm::new(kw).unwrap();
-    Ok((kcm, cipher))
-}
-
-fn encrypt_db_bytes(
-    plain: &[u8],
-    passphrase: &Passphrase,
-    params: Argon2Params,
-    salt: &[u8; 16],
-) -> Result<Vec<u8>> {
-    let total_len = AD
-        .end
-        .checked_add(plain.len())
-        .and_then(|n| n.checked_add(AesGcm::TAG_SIZE))
-        .ok_or("secret keyring exceeds size limit")?;
-    if total_len > MAX_FILE_SIZE {
-        return Err("secret keyring exceeds size limit".into());
-    }
-    let mut out = vec![0u8; total_len];
-    out[MAGIC_RANGE].copy_from_slice(MAGIC);
-    out[MEMORY_KIB].copy_from_slice(&params.memory_kib().to_be_bytes());
-    out[ITERATIONS].copy_from_slice(&params.iterations().to_be_bytes());
-    out[LANES].copy_from_slice(&params.lanes().to_be_bytes());
-    out[SALT].copy_from_slice(salt);
-
-    let (kcm, cipher) = derive_keyring_keys(passphrase, params, &out[HEADER])?;
-    out[KEY_COMMITMENT].copy_from_slice(&kcm);
-
-    let (ad, body) = out.split_at_mut(AD.end);
-    let (ct, tag_slot) = body.split_at_mut(plain.len());
-    ct.copy_from_slice(plain);
-    let tag = cipher
-        .encrypt_in_place(&[0u8; 12], ad, ct)
-        .map_err(|_| "AES-GCM encryption failed")?;
-    tag_slot.copy_from_slice(&tag);
-    Ok(out)
 }
 
 fn deserialize_db(plain: &[u8], read_only: bool) -> Result<Connection> {
@@ -704,23 +691,12 @@ fn decrypt_to_memory(
     params: Argon2Params,
     read_only: bool,
 ) -> Result<Connection> {
-    let (kcm, cipher) = derive_keyring_keys(passphrase, params, &ciphertext[HEADER])?;
-    if !bool::from(kcm.ct_eq(&ciphertext[KEY_COMMITMENT])) {
-        return Err(
-            "could not unlock secret keyring. Check the keyring file and passphrase".into(),
-        );
-    }
-    let plain_len = ciphertext.len() - AD.end - AesGcm::TAG_SIZE;
-    let mut plain = Zeroizing::new(ciphertext[AD.end..AD.end + plain_len].to_vec());
-    let tag: &[u8; AesGcm::TAG_SIZE] = ciphertext[AD.end + plain_len..].try_into().unwrap();
-    cipher
-        .decrypt_in_place(&[0u8; 12], &ciphertext[AD], &mut plain, tag)
-        .map_err(|_| "could not unlock secret keyring. Check the keyring file and passphrase")?;
-
+    let plain =
+        open_envelope_with_params(ciphertext, passphrase, params).map_err(map_envelope_error)?;
     deserialize_db(&plain, read_only)
 }
 
-fn write_atomic_private(dir: &DataDir, data: &[u8]) -> Result<()> {
+fn write_atomic_private(dir: &KeyringDir, data: &[u8]) -> Result<()> {
     let target = dir.secret_db_path();
     let mut tmp = tempfile::Builder::new()
         .prefix(".secret.db.enc.")
@@ -734,14 +710,7 @@ fn write_atomic_private(dir: &DataDir, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_password(dir: &std::path::Path, text: &str) -> Password {
-        let p = dir.join("pw");
-        fs::write(&p, text).unwrap();
-        Password {
-            passphrase_file: Some(p),
-        }
-    }
+    use crate::keys::storage::{KEY_COMMITMENT, SALT};
 
     fn fast_params() -> Argon2Params {
         Argon2Params::new(32_768, 2, 1).unwrap()
@@ -750,31 +719,41 @@ mod tests {
     #[test]
     fn secret_keyring_round_trip_default_ordering_and_fresh_salts() {
         let tmp = tempfile::tempdir().unwrap();
-        let data_dir = DataDir::from_path(tmp.path().join("data"));
-        let pw = test_password(tmp.path(), "correct horse");
+        let data_dir = KeyringDir::new(tmp.path().join("data")).unwrap();
 
         let mut sk1 = SecretKey::from_slh_seed(&[1u8; 96]);
         sk1.add_kem_seed(&[11u8; 64], 100, 200).unwrap();
         let mut sk2 = SecretKey::from_slh_seed(&[2u8; 96]);
         sk2.add_kem_seed(&[22u8; 64], 100, 200).unwrap();
 
+        assert!(matches!(
+            SecretKeyring::encrypted_params(&data_dir),
+            Err(Error::NotFound)
+        ));
+
         {
+            let pw = Passphrase::new("correct horse").unwrap();
             let (mut ring, created) =
-                SecretKeyring::open_or_create_rw(&data_dir, &pw, Some(fast_params())).unwrap();
+                SecretKeyring::open_or_create(&data_dir, pw, Some(fast_params())).unwrap();
             assert!(created);
+            assert_eq!(ring.params(), fast_params());
             assert!(
                 ring.insert_secret_key(&sk1, 100, false, &["alice".to_string()])
                     .unwrap()
             );
             ring.save().unwrap();
         }
+        assert_eq!(
+            SecretKeyring::encrypted_params(&data_dir).unwrap(),
+            fast_params()
+        );
         let salt1: [u8; 16] = fs::read(data_dir.secret_db_path()).unwrap()[SALT]
             .try_into()
             .unwrap();
 
         {
-            let (mut ring, created) =
-                SecretKeyring::open_or_create_rw(&data_dir, &pw, None).unwrap();
+            let pw = Passphrase::new("correct horse").unwrap();
+            let (mut ring, created) = SecretKeyring::open_or_create(&data_dir, pw, None).unwrap();
             assert!(!created);
             assert!(
                 !ring
@@ -789,16 +768,43 @@ mod tests {
         assert_ne!(salt1, salt2, "re-encryption must use a fresh salt");
 
         // Reject custom Argon2 params when keyring already exists.
-        assert!(SecretKeyring::open_or_create_rw(&data_dir, &pw, Some(fast_params())).is_err());
+        assert!(matches!(
+            SecretKeyring::open_or_create(
+                &data_dir,
+                Passphrase::new("correct horse").unwrap(),
+                Some(fast_params()),
+            ),
+            Err(Error::AlreadyExists)
+        ));
 
         // Wrong passphrase fails.
-        let wrong_pw = test_password(tmp.path(), "wrong");
-        assert!(SecretKeyring::open_read_only(&data_dir, &wrong_pw).is_err());
+        assert!(matches!(
+            SecretKeyring::open_read_only(&data_dir, Passphrase::new("wrong").unwrap()),
+            Err(Error::UnlockFailed)
+        ));
 
-        // Restore valid passphrase and verify default-first ordering + switching default.
-        let pw = test_password(tmp.path(), "correct horse");
+        // Raw UTF-8: NFD does not match NFC.
         {
-            let ring = SecretKeyring::open_read_only(&data_dir, &pw).unwrap();
+            let nfc_dir = KeyringDir::new(tmp.path().join("nfc")).unwrap();
+            let (mut ring, _) = SecretKeyring::open_or_create(
+                &nfc_dir,
+                Passphrase::new("café").unwrap(),
+                Some(fast_params()),
+            )
+            .unwrap();
+            ring.save().unwrap();
+            drop(ring);
+            assert!(matches!(
+                SecretKeyring::open_read_only(&nfc_dir, Passphrase::new("cafe\u{301}").unwrap()),
+                Err(Error::UnlockFailed)
+            ));
+        }
+
+        // Verify default-first ordering and switching default.
+        {
+            let ring =
+                SecretKeyring::open_read_only(&data_dir, Passphrase::new("correct horse").unwrap())
+                    .unwrap();
             assert_eq!(ring.default_identity().unwrap(), Some(sk1.identity()));
             let all = ring.load_all_secret_keys_default_first().unwrap();
             assert_eq!(all.len(), 2);
@@ -810,12 +816,18 @@ mod tests {
         }
 
         {
-            let mut ring = SecretKeyring::open_existing_rw(&data_dir, &pw).unwrap();
+            let mut ring = SecretKeyring::open_read_write(
+                &data_dir,
+                Passphrase::new("correct horse").unwrap(),
+            )
+            .unwrap();
             ring.set_default_identity(sk2.identity()).unwrap();
             ring.save().unwrap();
         }
         {
-            let ring = SecretKeyring::open_read_only(&data_dir, &pw).unwrap();
+            let ring =
+                SecretKeyring::open_read_only(&data_dir, Passphrase::new("correct horse").unwrap())
+                    .unwrap();
             assert_eq!(ring.default_identity().unwrap(), Some(sk2.identity()));
             let all = ring.load_all_secret_keys_default_first().unwrap();
             assert_eq!(all[0].identity(), sk2.identity());
@@ -826,18 +838,24 @@ mod tests {
     #[test]
     fn nicknames_are_unique_across_secret_and_public_identities_raw_utf8() {
         let tmp = tempfile::tempdir().unwrap();
-        let data_dir = DataDir::from_path(tmp.path().join("data"));
-        let pw = test_password(tmp.path(), "pw");
+        let data_dir = KeyringDir::new(tmp.path().join("data")).unwrap();
 
         let sk = SecretKey::from_slh_seed(&[3u8; 96]);
         let peer_id = Identity::from_bytes([9u8; 64]);
 
-        let (mut ring, _) =
-            SecretKeyring::open_or_create_rw(&data_dir, &pw, Some(fast_params())).unwrap();
+        let (mut ring, _) = SecretKeyring::open_or_create(
+            &data_dir,
+            Passphrase::new("pw").unwrap(),
+            Some(fast_params()),
+        )
+        .unwrap();
         ring.insert_secret_key(&sk, 100, false, &["café".to_string()])
             .unwrap();
         // Raw UTF-8: NFD "cafe\u{301}" is distinct from NFC "café", whereas exact duplicate fails.
-        assert!(ring.add_nicknames(peer_id, &["café".to_string()]).is_err());
+        assert!(matches!(
+            ring.add_nicknames(peer_id, &["café".to_string()]),
+            Err(Error::NicknameInUse(_))
+        ));
         ring.add_nicknames(peer_id, &["cafe\u{301}".to_string(), "peer".to_string()])
             .unwrap();
         assert_eq!(ring.resolve_nickname("café").unwrap(), Some(sk.identity()));
@@ -849,13 +867,16 @@ mod tests {
     #[test]
     fn corrupt_header_kcm_or_tag_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
-        let data_dir = DataDir::from_path(tmp.path().join("data"));
-        let pw = test_password(tmp.path(), "pw");
+        let data_dir = KeyringDir::new(tmp.path().join("data")).unwrap();
 
         let sk = SecretKey::from_slh_seed(&[5u8; 96]);
         {
-            let (mut ring, _) =
-                SecretKeyring::open_or_create_rw(&data_dir, &pw, Some(fast_params())).unwrap();
+            let (mut ring, _) = SecretKeyring::open_or_create(
+                &data_dir,
+                Passphrase::new("pw").unwrap(),
+                Some(fast_params()),
+            )
+            .unwrap();
             ring.insert_secret_key(&sk, 100, false, &[]).unwrap();
             ring.save().unwrap();
         }
@@ -865,7 +886,10 @@ mod tests {
             bad[flip_pos] ^= 1;
             fs::write(data_dir.secret_db_path(), &bad).unwrap();
             assert!(
-                SecretKeyring::open_read_only(&data_dir, &pw).is_err(),
+                matches!(
+                    SecretKeyring::open_read_only(&data_dir, Passphrase::new("pw").unwrap()),
+                    Err(Error::UnlockFailed)
+                ),
                 "byte {flip_pos} should fail authentication"
             );
         }
@@ -879,7 +903,13 @@ mod properties {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::properties::proptest_config;
+    use crate::{
+        keys::storage::{
+            ENVELOPE_MAGIC, ITERATIONS, LANES, MAGIC_RANGE, MEMORY_KIB, SALT,
+            seal_envelope_with_salt,
+        },
+        proptest_config,
+    };
 
     struct EnvelopeFixture {
         password: Passphrase,
@@ -895,7 +925,8 @@ mod properties {
             let db_bytes = conn.serialize(MAIN_DB).unwrap().to_vec();
             let password = Passphrase::new("test-keyring-pw").unwrap();
             let params = Argon2Params::new(32_768, 2, 1).unwrap();
-            let encrypted = encrypt_db_bytes(&db_bytes, &password, params, &[0x42; 16]).unwrap();
+            let encrypted =
+                seal_envelope_with_salt(&db_bytes, &password, params, &[0x42; 16]).unwrap();
             EnvelopeFixture {
                 password,
                 params,
@@ -922,15 +953,20 @@ mod properties {
         const LANE_VALS: [u32; 8] = [0, 1, 2, 15, 16, 17, 18, u32::MAX];
 
         let structured = (
-            prop_oneof![Just(*MAGIC), any::<[u8; 7]>()],
+            prop_oneof![Just(*ENVELOPE_MAGIC), any::<[u8; 7]>()],
             prop_oneof![prop::sample::select(&MEMORY_VALS[..]), any::<u32>()],
             prop_oneof![prop::sample::select(&PASS_VALS[..]), any::<u32>()],
             prop_oneof![prop::sample::select(&LANE_VALS[..]), any::<u32>()],
             prop_oneof![
                 prop::sample::select(
-                    &[0usize, MIN_FILE_SIZE - 1, MIN_FILE_SIZE, MIN_FILE_SIZE + 1][..]
+                    &[
+                        0usize,
+                        MIN_ENVELOPE_SIZE - 1,
+                        MIN_ENVELOPE_SIZE,
+                        MIN_ENVELOPE_SIZE + 1,
+                    ][..]
                 ),
-                0usize..=(MIN_FILE_SIZE + 32),
+                0usize..=(MIN_ENVELOPE_SIZE + 32),
             ],
         )
             .prop_map(|(magic, m, t, p, len)| {
@@ -949,8 +985,8 @@ mod properties {
         let inputs = prop_oneof![structured, prop::collection::vec(any::<u8>(), 0..=256)];
 
         proptest!(proptest_config(64, file!()), |(bytes in inputs)| {
-            let res = parse_header_params(&bytes);
-            let expected = if bytes.len() >= MIN_FILE_SIZE && &bytes[MAGIC_RANGE] == MAGIC {
+            let res = SecretKeyring::envelope_params(&bytes);
+            let expected = if bytes.len() >= MIN_ENVELOPE_SIZE && &bytes[MAGIC_RANGE] == ENVELOPE_MAGIC {
                 let m = u32::from_be_bytes(bytes[MEMORY_KIB].try_into().unwrap());
                 let t = u32::from_be_bytes(bytes[ITERATIONS].try_into().unwrap());
                 let p = u32::from_be_bytes(bytes[LANES].try_into().unwrap());
@@ -978,7 +1014,7 @@ mod properties {
         let inputs = (
             prop_oneof![
                 (SALT.start..len, 1u8..=255).prop_map(|(pos, mask)| (0u8, pos, mask)),
-                (MIN_FILE_SIZE..len).prop_map(|cut| (1u8, cut, 0u8)),
+                (MIN_ENVELOPE_SIZE..len).prop_map(|cut| (1u8, cut, 0u8)),
                 (1usize..=16, any::<u8>()).prop_map(|(extra, byte)| (2u8, extra, byte)),
             ],
             any::<bool>(),

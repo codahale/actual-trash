@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use actual_trash::{Argon2Params, Error, MAX_PASSPHRASE_LEN, Passphrase, PublicKeySet, SecretKey};
+use actual_trash::{Error, Identity, MAX_PASSPHRASE_LEN, Passphrase, PublicKeySet, SecretKey};
 use actual_trash_fuzz::{
     Cursor,
     fixtures::pub_set,
@@ -12,14 +12,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use libfuzzer_sys::fuzz_target;
 
 struct KeyFixtures {
-    password: Passphrase,
     pub_encoded: [Vec<u8>; 3],
     pub_raw: [Vec<u8>; 3],
+    identity_hex: Vec<u8>,
 }
 
 fn key_fixtures() -> &'static KeyFixtures {
     static FIXTURE: LazyLock<KeyFixtures> = LazyLock::new(|| {
-        let password = Passphrase::new("test").unwrap();
         let pk_0 = SecretKey::from_slh_seed(&[9; 96]).public_key_set().unwrap();
         let pk_1 = pub_set(1).clone();
         let mut sk_3 = seeded_key(1);
@@ -39,10 +38,11 @@ fn key_fixtures() -> &'static KeyFixtures {
             URL_SAFE_NO_PAD.decode(&pub_encoded[1]).unwrap(),
             URL_SAFE_NO_PAD.decode(&pub_encoded[2]).unwrap(),
         ];
+        let identity_hex = pk_1.identity().to_hex().into_bytes();
         KeyFixtures {
-            password,
             pub_encoded,
             pub_raw,
+            identity_hex,
         }
     });
     &FIXTURE
@@ -101,12 +101,14 @@ fuzz_target!(
                 URL_SAFE_NO_PAD.encode(decoded).into_bytes()
             }
             _ => {
-                // Build a candidate near SecretKey::MIN_ENCRYPTED_LEN (318 chars -> 238 raw bytes).
-                let mut v = vec![b'A'; SecretKey::MIN_ENCRYPTED_LEN];
-                let v_len = v.len();
-                let start = pos % v_len;
-                for (i, &b) in raw.iter().take(v_len).enumerate() {
-                    v[(start + i) % v_len] = b;
+                // Mutate a valid 128-char hex Identity to test case-insensitivity and boundary rejections.
+                let mut v = fixtures.identity_hex.clone();
+                if !raw.is_empty() {
+                    let v_len = v.len();
+                    let start = pos % v_len;
+                    for (i, &b) in raw.iter().take(v_len).enumerate() {
+                        v[(start + i) % v_len] = b;
+                    }
                 }
                 v
             }
@@ -123,7 +125,22 @@ fuzz_target!(
             }
         }
 
-        // 2. PublicKeySet::decode & FromStr canonical round-trip invariant.
+        // 2. Identity::from_hex & FromStr round-trip invariant.
+        if let Ok(text) = std::str::from_utf8(&candidate) {
+            let id_res = Identity::from_hex(text);
+            assert_eq!(text.parse::<Identity>().is_ok(), id_res.is_ok());
+            let should_accept =
+                text.len() == Identity::SIZE * 2 && text.bytes().all(|b| b.is_ascii_hexdigit());
+            assert_eq!(id_res.is_ok(), should_accept);
+            if let Ok(id) = id_res {
+                assert_eq!(id.to_hex(), text.to_ascii_lowercase());
+                assert_eq!(Identity::from_hex(&id.to_hex()).unwrap(), id);
+            } else {
+                assert!(matches!(id_res, Err(Error::InvalidKey)));
+            }
+        }
+
+        // 3. PublicKeySet::decode & FromStr canonical round-trip invariant.
         let pk_res = PublicKeySet::decode(&candidate);
         if let Ok(text) = std::str::from_utf8(&candidate) {
             assert_eq!(text.parse::<PublicKeySet>().is_ok(), pk_res.is_ok());
@@ -134,27 +151,6 @@ fuzz_target!(
             assert_eq!(PublicKeySet::decode(pk.encode().as_bytes()).unwrap(), pk);
         } else {
             assert!(matches!(pk_res, Err(Error::InvalidKey)));
-        }
-
-        // 3. SecretKey::decrypt panic-freedom & pre-Argon2 rejection (guard against
-        // accidentally running a 512 MiB Argon2id derivation if the fuzzer synthesizes
-        // valid version + large cost parameters).
-        let stripped = candidate.strip_suffix(b"\n").unwrap_or(&candidate);
-        let expensive_valid_header = (SecretKey::MIN_ENCRYPTED_LEN..=SecretKey::MAX_ENCRYPTED_LEN)
-            .contains(&stripped.len())
-            && URL_SAFE_NO_PAD.decode(stripped).is_ok_and(|decoded| {
-                decoded.len() >= 238 && (decoded.len() - 238).is_multiple_of(80) && decoded[0] == 1 && {
-                    let m = u32::from_be_bytes(decoded[1..5].try_into().unwrap());
-                    let t = u32::from_be_bytes(decoded[5..9].try_into().unwrap());
-                    let p = u32::from_be_bytes(decoded[9..13].try_into().unwrap());
-                    Argon2Params::new(m, t, p).is_ok()
-                }
-            });
-        if !expensive_valid_header {
-            assert!(matches!(
-                SecretKey::decrypt(&candidate, &fixtures.password),
-                Err(Error::InvalidKey)
-            ));
         }
     }
 );

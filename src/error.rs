@@ -13,9 +13,9 @@ use std::{fmt, io};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// A key or public key set is malformed, a stored key could not be unlocked,
-    /// a KEM key window is invalid or full, or no signer was supplied to a
-    /// detached verification function.
+    /// A key, public key set, or encrypted keyring envelope is malformed, a
+    /// keyring could not be unlocked, a KEM key window is invalid or full, or
+    /// no signer was supplied to a detached verification function.
     InvalidKey,
     /// The encrypted message failed verification, the supplied keys didn't match,
     /// or a receiver or sender list was empty.

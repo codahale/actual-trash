@@ -1,22 +1,15 @@
-//! Secret key set (`.key`) management, lazy ML-KEM expansion, and encryption/decryption (§§4.1, 4.3).
+//! Secret key set management and lazy ML-KEM expansion (§4.1).
 use std::{fmt, sync::OnceLock};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use subtle::ConstantTimeEq;
 use verified_garbage::{
-    aead::aes_gcm::AesGcm, error::SlhDsaError, mlkem1024::DecapsulationKey1024,
-    slhdsa_shake_256s::SigningKey256s,
+    error::SlhDsaError, mlkem1024::DecapsulationKey1024, slhdsa_shake_256s::SigningKey256s,
 };
 use zeroize::Zeroizing;
 
 use super::{
-    Argon2Params, Identity, KEM_SEED_SIZE, KemPublicKey, Passphrase, PublicKeySet, Recipient,
-    SLH_SECRET_KEY_SIZE, SLH_SEED_SIZE, SLH_SIGNATURE_SIZE,
+    Identity, KEM_SEED_SIZE, KemPublicKey, PublicKeySet, Recipient, SLH_SECRET_KEY_SIZE,
+    SLH_SEED_SIZE, SLH_SIGNATURE_SIZE,
     public::{PUB_ENTRY_SIZE, PUB_SIG_CTX, PUB_VERSION},
-    storage::{
-        AD, HEADER, KEM_RECORD_SIZE, KEY_COMMITMENT, SALT, STORED_MAX_SIZE, STORED_MIN_PLAIN,
-        STORED_MIN_SIZE, decode_stored_bytes,
-    },
 };
 use crate::{Error, MAX_KEM_KEYS};
 
@@ -47,9 +40,9 @@ impl SecretKemKey {
     }
 }
 
-/// A participant's secret key set (`.key`): one `SLH-DSA-SHAKE-256s` identity
-/// signing key and `0..=255` independent, timed `ML-KEM-1024` confidentiality
-/// keys (§§4.1, 4.3).
+/// A participant's secret key set: one `SLH-DSA-SHAKE-256s` identity signing
+/// key and `0..=255` independent, timed `ML-KEM-1024` confidentiality keys
+/// (§4.1).
 ///
 /// ML-KEM seeds are expanded lazily on demand so signing operations never pay
 /// for ML-KEM key generation. Secret material is zeroized on drop, and
@@ -79,10 +72,6 @@ impl SecretKey {
     pub const SLH_SECRET_KEY_SIZE: usize = SLH_SECRET_KEY_SIZE;
     /// Length of a FIPS 203 `ML-KEM-1024` seed (`d ‖ z`) in bytes (`64`).
     pub const KEM_SEED_SIZE: usize = KEM_SEED_SIZE;
-    /// Minimum encrypted key encoding length in bytes (`c = 0`, excluding optional LF).
-    pub const MIN_ENCRYPTED_LEN: usize = base64::encoded_len(STORED_MIN_SIZE, false).unwrap();
-    /// Maximum encrypted key encoding length in bytes (`c = 255`, excluding optional LF).
-    pub const MAX_ENCRYPTED_LEN: usize = base64::encoded_len(STORED_MAX_SIZE, false).unwrap();
 
     /// Generate a new signing-only identity key (`c = 0` confidentiality keys)
     /// using operating system randomness (§4.1).
@@ -289,6 +278,21 @@ impl SecretKey {
         Ok(out)
     }
 
+    /// Expand and return all stored confidentiality public keys with their
+    /// validity windows.
+    pub fn kem_public_keys(&self) -> Result<Vec<KemPublicKey>, Error> {
+        let mut out = Vec::with_capacity(self.0.kem_keys.len());
+        for record in &self.0.kem_keys {
+            let (_, recipient) = record.expand(self.0.identity)?;
+            out.push(KemPublicKey {
+                recipient: recipient.clone(),
+                not_before: record.not_before,
+                not_after: record.not_after,
+            });
+        }
+        Ok(out)
+    }
+
     /// Build and sign this participant's [`PublicKeySet`] (`.pub`, §4.2).
     ///
     /// Entries are sorted canonically in ascending lexicographical `ek` byte
@@ -394,127 +398,5 @@ impl SecretKey {
                 .sign_with_randomness(message, context, rnd)
                 .unwrap(),
         )
-    }
-
-    /// Return a passphrase-protected copy of this secret key set as text (§4.3).
-    ///
-    /// # Errors
-    /// Returns [`Error::Randomness`] if salt generation fails or
-    /// [`Error::Cryptography`] if key derivation fails.
-    pub fn encrypt(&self, passphrase: &Passphrase) -> Result<String, Error> {
-        self.encrypt_with_params(passphrase, Argon2Params::default())
-    }
-
-    /// Protect this secret key set with a passphrase and custom Argon2id settings.
-    ///
-    /// # Errors
-    /// Returns [`Error::Randomness`] if salt generation fails or
-    /// [`Error::Cryptography`] if key derivation fails.
-    pub fn encrypt_with_params(
-        &self,
-        passphrase: &Passphrase,
-        params: Argon2Params,
-    ) -> Result<String, Error> {
-        let mut salt = [0; 16];
-        getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
-        self.encrypt_with_salt(passphrase, params, &salt)
-    }
-
-    pub(super) fn encrypt_with_salt(
-        &self,
-        passphrase: &Passphrase,
-        params: Argon2Params,
-        salt: &[u8; 16],
-    ) -> Result<String, Error> {
-        let count = self.0.kem_keys.len();
-        let plain_len = STORED_MIN_PLAIN + count * KEM_RECORD_SIZE;
-        let total_len = AD.end + plain_len + AesGcm::TAG_SIZE;
-        let mut bytes = vec![0u8; total_len];
-        params.write_to(&mut bytes[HEADER]);
-        bytes[SALT].copy_from_slice(salt);
-        let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
-        bytes[KEY_COMMITMENT].copy_from_slice(&kcm);
-        let (ad, body) = bytes.split_at_mut(AD.end);
-        let (plain, tag_bytes) = body.split_at_mut(plain_len);
-        plain[..SLH_SECRET_KEY_SIZE].copy_from_slice(self.0.sk.as_bytes());
-        plain[SLH_SECRET_KEY_SIZE] = count as u8;
-        let mut off = STORED_MIN_PLAIN;
-        for record in &self.0.kem_keys {
-            plain[off..off + KEM_SEED_SIZE].copy_from_slice(&*record.seed);
-            plain[off + KEM_SEED_SIZE..off + KEM_SEED_SIZE + 8]
-                .copy_from_slice(&record.not_before.to_be_bytes());
-            plain[off + KEM_SEED_SIZE + 8..off + KEM_RECORD_SIZE]
-                .copy_from_slice(&record.not_after.to_be_bytes());
-            off += KEM_RECORD_SIZE;
-        }
-        let tag = cipher.encrypt_in_place(&[0; 12], ad, plain).unwrap();
-        tag_bytes.copy_from_slice(&tag);
-        Ok(URL_SAFE_NO_PAD.encode(&bytes))
-    }
-
-    /// Validate a stored secret key set's framing and return its Argon2id
-    /// settings without unlocking it.
-    ///
-    /// Checks canonical base64 encoding, length divisibility
-    /// (`238 + 80·c` for `0 <= c <= 255`), format version, and parameter bounds.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidKey`] if the encoding, length, version, or
-    /// Argon2id parameters are invalid.
-    pub fn encrypted_params(encoded: &[u8]) -> Result<Argon2Params, Error> {
-        let bytes = decode_stored_bytes(encoded)?;
-        Argon2Params::read_from(&bytes[HEADER])
-    }
-
-    /// Unlock a stored secret key set with its passphrase (§4.3).
-    ///
-    /// Checks canonical base64, length divisibility, version, and Argon2id
-    /// bounds before running Argon2id, compares `kcm` in constant time, verifies
-    /// GCM authentication, and validates all KEM record windows and distinct
-    /// `d_j` seeds. Does not expand ML-KEM seeds or recompute `PK.root`.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidKey`] for malformed input or failed
-    /// authentication, including an incorrect passphrase, and
-    /// [`Error::Cryptography`] if key derivation fails.
-    pub fn decrypt(encoded: &[u8], passphrase: &Passphrase) -> Result<Self, Error> {
-        let bytes = decode_stored_bytes(encoded)?;
-        let params = Argon2Params::read_from(&bytes[HEADER])?;
-        let (kcm, cipher) = passphrase.derive_stored_key(params, &bytes[HEADER])?;
-        if !bool::from(kcm.ct_eq(&bytes[KEY_COMMITMENT])) {
-            return Err(Error::InvalidKey);
-        }
-        let plain_len = bytes.len() - AD.end - AesGcm::TAG_SIZE;
-        let mut plain = Zeroizing::new(bytes[AD.end..AD.end + plain_len].to_vec());
-        let tag: &[u8; AesGcm::TAG_SIZE] = bytes[AD.end + plain_len..].try_into().unwrap();
-        cipher
-            .decrypt_in_place(&[0; 12], &bytes[AD], &mut plain, tag)
-            .map_err(|_| Error::InvalidKey)?;
-        let count = usize::from(plain[SLH_SECRET_KEY_SIZE]);
-        if plain.len() != STORED_MIN_PLAIN + count * KEM_RECORD_SIZE {
-            return Err(Error::InvalidKey);
-        }
-        let sk_bytes: &[u8; SLH_SECRET_KEY_SIZE] = plain[..SLH_SECRET_KEY_SIZE].try_into().unwrap();
-        let sk = SigningKey256s::from_bytes(sk_bytes);
-
-        let mut kem_keys: Vec<SecretKemKey> = Vec::with_capacity(count);
-        for chunk in plain[STORED_MIN_PLAIN..].as_chunks::<KEM_RECORD_SIZE>().0 {
-            let seed_slice = &chunk[..KEM_SEED_SIZE];
-            let d = &seed_slice[..32];
-            if kem_keys.iter().any(|k| &k.seed[..32] == d) {
-                return Err(Error::InvalidKey);
-            }
-            let not_before =
-                u64::from_be_bytes(chunk[KEM_SEED_SIZE..KEM_SEED_SIZE + 8].try_into().unwrap());
-            let not_after = u64::from_be_bytes(chunk[KEM_SEED_SIZE + 8..].try_into().unwrap());
-            if not_before >= not_after {
-                return Err(Error::InvalidKey);
-            }
-            let mut seed = Zeroizing::new([0u8; KEM_SEED_SIZE]);
-            seed.copy_from_slice(seed_slice);
-            kem_keys.push(SecretKemKey::new(seed, not_before, not_after));
-        }
-
-        Ok(Self::from_signing_key(sk, kem_keys))
     }
 }

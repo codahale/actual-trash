@@ -1,12 +1,12 @@
-//! Identity keys, timed ML-KEM confidentiality keys, signed public key sets, and
-//! passphrase-protected secret key sets (§§4.1–4.4).
+//! Identity keys, timed ML-KEM confidentiality keys, signed public key sets,
+//! and passphrase/Argon2id primitives for the encrypted secret keyring (§§4.1–4.4).
 mod public;
 mod secret;
-mod storage;
+pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::{fmt, sync::Arc};
+use std::{fmt, str::FromStr, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use verified_garbage::{
@@ -94,6 +94,20 @@ impl AsRef<Identity> for Identity {
     }
 }
 
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl FromStr for Identity {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Error> {
+        Self::from_hex(s)
+    }
+}
+
 impl Identity {
     /// Length of an identity verification key in bytes (`64`).
     pub const SIZE: usize = SLH_PUBLIC_KEY_SIZE;
@@ -109,6 +123,34 @@ impl Identity {
         &self.0
     }
 
+    /// Encode this 64-byte identity as 128 lowercase ASCII hex characters.
+    pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(Self::SIZE * 2);
+        for &byte in &self.0 {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        out
+    }
+
+    /// Parse a 128-character ASCII hex string (case-insensitive) into an [`Identity`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidKey`] if `hex` is not 128 ASCII hex digits.
+    pub fn from_hex(hex: &str) -> Result<Self, Error> {
+        if hex.len() != Self::SIZE * 2 || !hex.is_ascii() {
+            return Err(Error::InvalidKey);
+        }
+        let mut bytes = [0u8; Self::SIZE];
+        for (dst, &[hi_b, lo_b]) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+            let hi = hex_nibble(hi_b).ok_or(Error::InvalidKey)?;
+            let lo = hex_nibble(lo_b).ok_or(Error::InvalidKey)?;
+            *dst = (hi << 4) | lo;
+        }
+        Ok(Self(bytes))
+    }
+
     pub(crate) fn verify(
         &self,
         msg: &[u8],
@@ -118,6 +160,15 @@ impl Identity {
         VerifyingKey256s::from_bytes(&self.0)
             .verify(msg, ctx, sig)
             .map_err(|_| Error::InvalidSignature)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

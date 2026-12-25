@@ -220,47 +220,24 @@ def build_public_key_set(private_pem, vk, kem_entries, rnd, ctx=KEY_PREFIX + b"s
     return raw, pub_sig
 
 
-def stored_key_set(sk, kem_records, password, salt, memory_kib, iterations, lanes):
-    plaintext = bytearray(sk + u8(len(kem_records)))
-    seen_d = set()
-    for kem_seed, not_before, not_after in kem_records:
-        if len(kem_seed) != 64 or not (not_before < not_after):
-            raise ValueError("invalid KEM record")
-        if kem_seed[:32] in seen_d:
-            raise ValueError("duplicate KEM d seed")
-        seen_d.add(kem_seed[:32])
-        plaintext.extend(kem_seed)
-        plaintext.extend(u64(not_before))
-        plaintext.extend(u64(not_after))
-    header = u8(1) + b"".join(u32(n) for n in (memory_kib, iterations, lanes)) + salt
+def secret_keyring_envelope(payload, password, salt, memory_kib, iterations, lanes):
+    header = b"ATSKDB\x01" + b"".join(u32(n) for n in (memory_kib, iterations, lanes)) + salt
     ikm = ssl(
         "kdf", "-binary", "-keylen", "32", "-kdfopt", "pass:" + password,
         "-kdfopt", "hexsalt:" + salt.hex(), "-kdfopt", f"lanes:{lanes}",
         "-kdfopt", f"iter:{iterations}", "-kdfopt", f"memcost:{memory_kib}", "ARGON2ID",
     )
-    derived = hkdf(ikm, KEY_PREFIX + b"kdf:stored-key" + header, 96)
+    derived = hkdf(ikm, KEY_PREFIX + b"kdf:secret-keyring" + header, 96)
     kcm, kw = derived[:64], derived[64:]
-    raw = header + kcm + seal(kw, header + kcm, bytes(plaintext))
-    if len(raw) != 238 + 80 * len(kem_records):
-        raise ValueError("unexpected stored key length")
-    return b64(raw)
+    raw = header + kcm + seal(kw, header + kcm, payload)
+    if len(raw) != 115 + len(payload):
+        raise ValueError("unexpected secret keyring envelope length")
+    return raw
 
 
 def keys(vk, sk, private_pem):
     ek_0, _ = kem_keypair(SENDER_KEM_SEED_0)
     ek_1, _ = kem_keypair(SENDER_KEM_SEED_1)
-    # Intentionally store KEM records in reverse ek order inside .key to test
-    # that .key preserves arbitrary order while .pub enforces ascending ek order.
-    if ek_0 < ek_1:
-        kem_records = [
-            (SENDER_KEM_SEED_1, NOT_BEFORE_1, NOT_AFTER_1),
-            (SENDER_KEM_SEED_0, NOT_BEFORE_0, NOT_AFTER_0),
-        ]
-    else:
-        kem_records = [
-            (SENDER_KEM_SEED_0, NOT_BEFORE_0, NOT_AFTER_0),
-            (SENDER_KEM_SEED_1, NOT_BEFORE_1, NOT_AFTER_1),
-        ]
     pub_rnd = h(b"pub rnd")[:32]
     pub_raw, pub_sig = build_public_key_set(
         private_pem,
@@ -273,6 +250,7 @@ def keys(vk, sk, private_pem):
 
     salt = bytes(range(16))
     password = "sample"
+    keyring_payload = b"SQLite format 3\x00" + bytes(range(64))
     return dict(
         slh_seed=SENDER_SLH_SEED,
         sk=sk,
@@ -295,9 +273,12 @@ def keys(vk, sk, private_pem):
         public_signing_only=b64(pub_so_raw),
         salt=salt,
         passphrase=password,
-        stored=stored_key_set(sk, kem_records, password, salt, 65536, 3, 4),
-        stored_custom=stored_key_set(sk, kem_records, password, salt, 81921, 2, 3),
-        stored_signing_only=stored_key_set(sk, [], password, salt, 65536, 3, 4),
+        keyring_payload=keyring_payload,
+        keyring_envelope=secret_keyring_envelope(keyring_payload, password, salt, 65536, 3, 4),
+        keyring_envelope_custom=secret_keyring_envelope(
+            keyring_payload, password, salt, 81921, 2, 3
+        ),
+        keyring_envelope_empty=secret_keyring_envelope(b"", password, salt, 65536, 3, 4),
     )
 
 

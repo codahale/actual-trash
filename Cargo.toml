@@ -14,6 +14,7 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 proptest = { version = "1", default-features = false, features = ["std"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "serialize"] }
 subtle = "2"
 tempfile = "3"
 verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
@@ -27,11 +28,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+keyring = ["dep:rusqlite", "dep:tempfile"]
+
 [dependencies]
 base64 = "0.22"
 getrandom.workspace = true
 rayon = "1"
+rusqlite = { workspace = true, optional = true }
 subtle.workspace = true
+tempfile = { workspace = true, optional = true }
 verified-garbage.workspace = true
 zeroize.workspace = true
 
@@ -42,6 +48,7 @@ tempfile.workspace = true
 [[bench]]
 name = "protocol"
 harness = false
+required-features = ["keyring"]
 
 [profile.dev.package.verified-garbage]
 opt-level = 3

@@ -4,7 +4,6 @@
 mod args;
 mod commands;
 mod io;
-mod keyring;
 mod keys;
 #[cfg(test)]
 mod properties;

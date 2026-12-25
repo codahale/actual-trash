@@ -175,7 +175,7 @@ All `purpose` strings follow a `<role>:<name>` hierarchy (`kdf:`, `hash:`, or `s
 
 | Scope | Primitive | Label | Purpose |
 |---|---|---|---|
-| `K` | HKDF | `kdf:stored-key` | Stored-key commitment and wrap key `kcm ‖ kw` (§4.3) |
+| `K` | HKDF | `kdf:secret-keyring` | Secret keyring commitment and wrap key `kcm ‖ kw` (§4.3) |
 | `K` | SHA-512 | `hash:kem-key` | Encapsulation key hash `pkh_kem(ek)` (§4.4) |
 | `K` | SLH-DSA | `sig:public-key` | Public key set signature context (§4.2) |
 | `Label` | HKDF | `kdf:commitment` | Message commitment `cm` (§5.2) |
@@ -225,7 +225,7 @@ Quoted strings are ASCII. The `MAX_MESSAGE` limit leaves room to round a maximum
 | ML-KEM-1024 encapsulation key `ek` / ciphertext / shared secret / seed `d ‖ z` | 1,568 / 1,568 / 32 / 64 |
 | Ephemeral hypertree seed `tree_seed` | 32 |
 | Public key set `.pub` with `c` KEM keys (`0 ≤ c ≤ 255`) | `29,858 + 1,584·c` (39,811–578,371 base64 chars) |
-| Encrypted secret key set `.key` with `c` KEM keys (`0 ≤ c ≤ 255`) | `238 + 80·c` (318–27,518 base64 chars) |
+| Encrypted secret keyring `secret.db.enc` (§4.3) | `115 + |plaintext|` (115 B to 64 MiB) |
 | Master secret `Z` | 64 |
 | Key hash `pkh_kem(ek)` / commitments `cm`, `rcm_i`, `kcm` / digests `H_R`, `H_0` | 64 each |
 | WOTS+ digests `d_i`, `d_end` / `ht_root`, `trailer_pk`, subtree roots | 32 each |
@@ -283,9 +283,9 @@ A **well-formed** public key set satisfies all of the following:
 
 **Identity and validity windows.** An identity is authenticated by its complete 64-byte `vk`. Confirming `vk` with its owner over a trusted channel authenticates the entire signed public key set—a verified `pub_sig` binds every `ek_j` and its `[not_before_j, not_after_j)` window to `vk`. An encapsulation key `ek_j` is **active at `now`** if and only if `not_before_j ≤ now < not_after_j`. Verifying signatures (§6.2, §6.4) depends only on `vk` and ignores whether any `ek_j` in the sender's public key set has expired.
 
-### 4.3 Secret key set at rest
+### 4.3 Secret keyring at rest
 
-At-rest format 1 protects the 128-byte `SLH-DSA-SHAKE-256s` secret key and all stored ML-KEM seeds locally under one passphrase and is versioned independently of the protocol.
+At-rest format 1 protects a local secret keyring database (holding one or more 128-byte `SLH-DSA-SHAKE-256s` secret keys, their `0..=255` timed ML-KEM seeds, the default secret identity, and unique raw UTF-8 nicknames) under one passphrase and is versioned independently of the protocol.
 
 | Argon2id parameter | Minimum | Default | Maximum |
 |---|---:|---:|---:|
@@ -293,27 +293,25 @@ At-rest format 1 protects the 128-byte `SLH-DSA-SHAKE-256s` secret key and all s
 | Iterations (`t`) | 2 | 3 | 8 |
 | Lanes (`p`) | 1 | 4 | 16 |
 
-The defaults follow the second recommended option in [RFC9106, §4]. Encryption stores format version `1` and the selected Argon2id parameters in the header. Decryption checks that the version byte equals `1` and reads the parameters from that header. Both operations MUST reject values outside the inclusive bounds above before allocating Argon2id memory or starting key derivation.
+The defaults follow the second recommended option in [RFC9106, §4]. Encryption stores the ASCII magic `"ATSKDB"`, format version `1`, and the selected Argon2id parameters in the header. Decryption checks that the magic equals `"ATSKDB"`, the version byte equals `1`, and reads the parameters from that header. Both operations MUST reject values outside the inclusive bounds above before allocating Argon2id memory or starting key derivation.
 
 Pass the requested `m` to Argon2id even when the algorithm rounds the number of memory blocks down [RFC9106, §3.1].
 
 ```
-kem_record_j = kem_seed_j ‖ u64(not_before_j) ‖ u64(not_after_j)    ; 80 bytes each
-plaintext    = sk ‖ u8(c) ‖ kem_record_0 ‖ … ‖ kem_record_{c−1}
-salt         ← RBG(16)
-header       = u8(1) ‖ u32(m) ‖ u32(t) ‖ u32(p) ‖ salt
-ikm          = Argon2id(password=UTF-8(passphrase), salt, m, t, p, ARGON2)
-kcm ‖ kw     = HKDF(IKM=ikm, info=K("kdf:stored-key") ‖ header, L=96)
-stored_key   = header ‖ kcm ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad=header ‖ kcm, plaintext)
+salt     ← RBG(16)
+header   = "ATSKDB" ‖ u8(1) ‖ u32(m) ‖ u32(t) ‖ u32(p) ‖ salt         ; 35 bytes
+ikm      = Argon2id(password=UTF-8(passphrase), salt, m, t, p, ARGON2)
+kcm ‖ kw = HKDF(IKM=ikm, info=K("kdf:secret-keyring") ‖ header, L=96)
+sealed   = header ‖ kcm ‖ AES-256-GCM.Seal(kw, nonce=u96(0), ad=header ‖ kcm, plaintext)
 ```
 
 **Passphrase input.** For a file or stdin, read up to `MAX_PASSPHRASE + 3` bytes, rejecting immediately if `MAX_PASSPHRASE + 3` bytes are read (since any valid raw input is at most `MAX_PASSPHRASE + 2` bytes including a trailing `\r\n`), and remove at most one trailing `\r\n` or `\n` at EOF (do not strip a lone trailing `\r` without `\n`). Any embedded newlines are preserved verbatim as part of the passphrase.
 
 All passphrase inputs (whether from an API, terminal, file, or stdin) MUST be valid UTF-8, MUST NOT begin with a UTF-8 byte-order mark (`EF BB BF`, `U+FEFF`), and MUST have byte length `1 ≤ |passphrase| ≤ MAX_PASSPHRASE` (4096 bytes). Both encryption and decryption MUST use the raw UTF-8 bytes directly as the Argon2id password without Unicode normalization, trimming, or case folding.
 
-**Stored key validation.** Generate a fresh salt for each encryption. The 29-byte header and 64-byte key commitment `kcm` are public; GCM authenticates `header ‖ kcm` as associated data. Before allocating Argon2id memory or starting key derivation on decryption, verify both the header bounds above and that the decoded `stored_key` length satisfies `238 ≤ |stored_key| ≤ 20,638` and `(|stored_key| − 238) mod 80 = 0`. Compare the derived `kcm` in constant time before opening GCM, and reject the key if either the commitment check or GCM authentication fails. On both encryption and decryption, require `|plaintext| = 129 + 80·c` (matching `u8(c)`), `not_before_j < not_after_j` for every record, and distinct `d_j = kem_seed_j[0..32]` values across all records (since FIPS 203 `ek_j` depends only on `d_j`). Key generation, raw `sk` import, and `.key` encryption MUST ensure `sk` is a valid FIPS 205 `SLH-DSA-SHAKE-256s` secret key (`PK.root` consistent with `SK.seed` and `PK.seed`). Because `.key` is authenticated under the passphrase via AES-256-GCM, `.key` decryption NEED NOT recompute `PK.root` from `(SK.seed, PK.seed)`. Storing the 128-byte `sk` embeds `vk = sk[64..128]` directly, and `.key` imposes no sort order on `kem_record`s, so signing operations need not expand any ML-KEM seeds and message decryption operations need not rerun `SLH-DSA` key generation.
+**Envelope and record validation.** Generate a fresh salt on every write. The 35-byte header and 64-byte key commitment `kcm` are public; GCM authenticates `header ‖ kcm` as associated data. Before allocating Argon2id memory or starting key derivation on decryption, verify both the header magic, version, and Argon2id parameter bounds above and that the sealed envelope length satisfies `115 ≤ |sealed| ≤ 64 MiB`. Compare the derived `kcm` in constant time before opening GCM, and reject the keyring if either the commitment check or GCM authentication fails.
 
-Encode `stored_key` as canonical unpadded URL-safe base64 with zero unused trailing bits [RFC4648, §3.5] using the framing rules of §4.2 (bounding file/stdin reads to at most `27,520` bytes—one byte beyond the maximum encoded length `27,518` plus optional LF). A later at-rest format—or any protocol version that changes the underlying key-generation algorithms (§4)—MUST increment the leading version byte (§8) so keys are never silently reused across suites.
+The authenticated plaintext is the serialized local secret keyring database. Each stored identity holds a 128-byte `SLH-DSA-SHAKE-256s` secret key `sk` (`vk = sk[64..128]`) and `0..=255` timed 64-byte ML-KEM seeds satisfying `not_before_j < not_after_j` and distinct `d_j = kem_seed_j[0..32]` values per identity (since FIPS 203 `ek_j` depends only on `d_j`). Key generation and raw `sk` import MUST ensure `sk` is a valid FIPS 205 `SLH-DSA-SHAKE-256s` secret key (`PK.root` consistent with `SK.seed` and `PK.seed`). Because the secret keyring is authenticated under the passphrase via AES-256-GCM, loading keys from an unlocked keyring NEED NOT recompute `PK.root` from `(SK.seed, PK.seed)` or expand ML-KEM seeds until needed, so signing operations need not expand any ML-KEM seeds and message decryption operations need not rerun `SLH-DSA` key generation. A later at-rest format—or any protocol version that changes the underlying key-generation algorithms (§4)—MUST increment the format version byte (§8) so keyrings are never silently reused across suites.
 
 ### 4.4 Encapsulation key hash
 
@@ -773,7 +771,7 @@ A sender MUST NOT reuse `Z`, `tree_seed`, ephemeral dummy-entry seeds, encapsula
 
 This specification defines version 1 (v1) of the encrypted message and detached signature formats. The sender and receiver select the protocol suite out of band. Neither encrypted frames nor detached signatures carry an in-band version byte (the detached signature's leading byte selects flat vs. indexed encoding only). Version-specific `Label` values (§3.1) distinguish all `kdf:`, `hash:`, and `sig:` domains across encrypted messages and detached signatures. Incompatible formats MUST use distinct version prefixes. Dual-version deployments sharing keys MUST NOT silently accept downgraded protocol versions when deprecating a version for security reasons.
 
-Stored-key derivation, `pkh_kem(ek)`, and `.pub` signing use version-independent `K` labels (§3.1). All `K` and `Label` prefixes are pairwise prefix-free. Both the public key set format (§4.2) and the stored secret key set format (§4.3) are versioned independently via their leading version bytes, which MUST be incremented whenever their formats or underlying key-generation algorithms change.
+Secret-keyring derivation, `pkh_kem(ek)`, and `.pub` signing use version-independent `K` labels (§3.1). All `K` and `Label` prefixes are pairwise prefix-free. Both the public key set format (§4.2) and the encrypted secret keyring format (§4.3) are versioned independently via their format version bytes, which MUST be incremented whenever their formats or underlying key-generation algorithms change.
 
 ## 9. References
 
@@ -813,7 +811,7 @@ Stored-key derivation, `pkh_kem(ek)`, and `.pub` signing use version-independent
 
 ## Appendix A. Test vectors
 
-The [reference vectors](vectors/README.md) cover key generation (§4.1), public key set encoding and signature validation (§4.2), stored secret key sets (§4.3), both encodings of detached signatures (§§6.3–6.4), stream subkeys (`dem.txt`), WOTS+/hypertree proofs, encrypted messages (§§5–6.2), recipient-discovery benchmark fixtures (`discovery.bin`), and context-separation rejections (`reject.txt`).
+The [reference vectors](vectors/README.md) cover key generation (§4.1), public key set encoding and signature validation (§4.2), encrypted secret keyring envelopes (§4.3), both encodings of detached signatures (§§6.3–6.4), stream subkeys (`dem.txt`), WOTS+/hypertree proofs, encrypted messages (§§5–6.2), recipient-discovery benchmark fixtures (`discovery.bin`), and context-separation rejections (`reject.txt`).
 
 For detached signatures, record `sk`, `salt`, `SLH-DSA` `addrnd`, file length, leaf hashes, root, and both encodings. Include empty files, partial and full leaves, and trees with three and five leaves. Check that stripping and rebuilding the index reproduces the exact bytes. Test invalid indexes, wrong file lengths, ranges crossing a subtree boundary, and failure after a verified prefix.
 
@@ -842,7 +840,7 @@ Appendices C–H use four supporting results. Section B.1 covers binding. Sectio
 
 ### B.1 Commitment and signed opening binding
 
-- **Binding with adversarial keys.** With a fixed extract salt, HKDF's first full output block binds the input secret and `info` under collision resistance of the underlying hash [BCFG25, Appendix E.3]. Each of `cm`, `rcm_i`, and `kcm` (§4.3) retains that entire 64-byte block [RFC5869, §2.3]. Since `info` includes raw `vk_S` for `cm`, `cm ‖ vk_R ‖ pkh_kem(ek_R)` for `rcm_i`, and `header` for `kcm`, SHA-512 collision resistance against the §2.2 adversary binds `cm` to `(Z, vk_S)`, `rcm_i` to `(ss_i, cm, vk_R, ek_R)`, and `kcm` to `(ikm, header)`, even for adversarially chosen inputs. Recipient and stored-key binding therefore require no GCM key commitment.
+- **Binding with adversarial keys.** With a fixed extract salt, HKDF's first full output block binds the input secret and `info` under collision resistance of the underlying hash [BCFG25, Appendix E.3]. Each of `cm`, `rcm_i`, and `kcm` (§4.3) retains that entire 64-byte block [RFC5869, §2.3]. Since `info` includes raw `vk_S` for `cm`, `cm ‖ vk_R ‖ pkh_kem(ek_R)` for `rcm_i`, and `header` for `kcm`, SHA-512 collision resistance against the §2.2 adversary binds `cm` to `(Z, vk_S)`, `rcm_i` to `(ss_i, cm, vk_R, ek_R)`, and `kcm` to `(ikm, header)`, even for adversarially chosen inputs. Recipient and secret-keyring binding therefore require no GCM key commitment.
 - **Signed opening without signature message-boundness.** `metadata_0` directly carries `H_R = SHA-512(Label("hash:recipients") ‖ R)` alongside `vk_S`, `s`, `|ct_0|`, `is_final`, `p_if_final`, `H_0`, `ht_root`, and `trailer_pk` (§5.4). Keeping the original sealed `manifest` (under fixed `a` and `cm`) therefore fixes `metadata_0` and `σ_0` by deterministic GCM opening, and `H_R` directly fixes the exact bytes of `R` under SHA-512 collision resistance—even when `sk_S` is disclosed—without relying on message-boundness of `SLH-DSA`'s `H_msg` compression. Conversely, for fixed `cm ‖ metadata_0` and `σ_0`, sealing `metadata_0 ‖ σ_0` under `(a, u96(0), cm)` reproduces the exact signed opening `msg[0..h]` (§C.2).
 - **Ephemeral WOTS+ and hypertree binding.** For a fixed `cm` and fresh 32-byte `tree_seed`, each WOTS+ leaf `(layer, tree, leaf)` signs at most one 32-byte digest (`root(ℓ, t_ℓ)`, `d_i`, or `d_end`). Under PRF security of `PRF_sk`, tweakable one-wayness/undetectability and decisional second-preimage resistance of `F` (`SM-UD` and `SM-DSPR`), and tweakable second-preimage resistance (`SM-TCR`) of `F`, `T_pk`, and `H_node` [BHK+19] (all satisfied when `SHA-512_256t` is modeled as a QRO, with QRO programming of `cm = HKDF(Z, ...)` in insider authenticity where `Z` is disclosed), WOTS+ and the 4-layer hypertree are strongly unforgeable (SUF-CMA): given the one legitimate signature on `M`, forging a signature on `M′ ≠ M` requires either inverting a hidden chain step in `F` or finding a second preimage in `F`, `T_pk`, or `H_node`, and forging a distinct `(wots_sig′, auth_path′) ≠ (wots_sig, auth_path)` on the same `M` requires finding a second preimage in `F`, `T_pk`, or `H_node` under the fixed `cm[0..32]` and address.
 

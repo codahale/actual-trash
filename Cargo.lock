@@ -10,6 +10,7 @@ dependencies = [
  "getrandom",
  "proptest",
  "rayon",
+ "rusqlite",
  "subtle",
  "tempfile",
  "verified-garbage",
@@ -22,13 +23,9 @@ version = "0.1.0"
 dependencies = [
  "actual-trash",
  "clap",
- "getrandom",
  "proptest",
  "rpassword",
- "rusqlite",
- "subtle",
  "tempfile",
- "verified-garbage",
  "winapi-util",
  "zeroize",
 ]
