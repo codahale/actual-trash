@@ -2,7 +2,6 @@
 use std::sync::Arc;
 
 use rayon::prelude::*;
-use subtle::ConstantTimeEq;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::Zeroizing;
 
@@ -257,7 +256,7 @@ pub(crate) fn verify_standalone(
     expected_pk: &[u8; WOTS_N],
 ) -> bool {
     let recovered = wots_recover_pk(pub_seed_of(cm), addr, msg, sig);
-    bool::from(recovered.ct_eq(expected_pk))
+    recovered == *expected_pk
 }
 
 fn ht_node(
@@ -376,7 +375,7 @@ pub(crate) fn verify_subtree_proof(
             )
         };
     }
-    bool::from(acc.ct_eq(expected_root))
+    acc == *expected_root
 }
 
 fn cert_aad(cm: &[u8; 64], layer: u8, tree: u32) -> [u8; 69] {

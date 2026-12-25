@@ -127,7 +127,7 @@ impl SecretKey {
     pub fn from_raw_slh_key(sk_bytes: &[u8; SLH_SECRET_KEY_SIZE]) -> Result<Self, Error> {
         let seed: &[u8; SLH_SEED_SIZE] = sk_bytes[..SLH_SEED_SIZE].try_into().unwrap();
         let derived = SigningKey256s::from_seed(seed);
-        if !bool::from(derived.as_bytes().ct_eq(sk_bytes)) {
+        if derived.as_bytes() != sk_bytes {
             return Err(Error::InvalidKey);
         }
         Ok(Self::from_signing_key(derived, Vec::new()))

@@ -5,7 +5,6 @@ use std::{
 };
 
 use rayon::prelude::*;
-use subtle::ConstantTimeEq;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
@@ -368,7 +367,7 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
         missing -= n;
     }
 
-    if !bool::from(region.finalize().ct_eq(&meta.h_r)) {
+    if region.finalize() != meta.h_r {
         return Err(Error::InvalidMessage);
     }
 
