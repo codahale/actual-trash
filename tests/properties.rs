@@ -614,3 +614,201 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         }
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum KemOp {
+    Add {
+        seed_id: u8,
+        not_before: u64,
+        not_after: u64,
+    },
+    Prune(u64),
+    Remove(u8),
+}
+
+#[test]
+fn multi_kem_rotation_and_pruning_match_window_model() {
+    use std::collections::BTreeMap;
+
+    const TIMES: [u64; 9] = [0, 1, 50, 99, 100, 101, 200, u64::MAX - 1, u64::MAX];
+    let ts = || prop::sample::select(&TIMES[..]);
+    let op = prop_oneof![
+        3 => (0u8..6, ts(), ts()).prop_map(|(seed_id, not_before, not_after)| KemOp::Add {
+            seed_id,
+            not_before,
+            not_after,
+        }),
+        1 => ts().prop_map(KemOp::Prune),
+        1 => (0u8..6).prop_map(KemOp::Remove),
+    ];
+    let inputs = (prop::collection::vec(op, 1..=8), ts());
+    let sender = &key_ring().secret[0];
+    let senders = [sender.identity()];
+
+    proptest!(
+        proptest_config(16, file!()),
+        |((ops, now) in inputs)| {
+            let mut sk = SecretKey::from_slh_seed(&[0x51; 96]);
+            // Model maps seed_id -> (not_before, not_after, kem_key_hash).
+            let mut model: BTreeMap<u8, (u64, u64, [u8; 64])> = BTreeMap::new();
+
+            for op in ops {
+                match op {
+                    KemOp::Add {
+                        seed_id,
+                        not_before,
+                        not_after,
+                    } => {
+                        let seed = [seed_id.wrapping_add(10); 64];
+                        let res = sk.add_kem_seed(&seed, not_before, not_after);
+                        let valid_window = not_before < not_after;
+                        let duplicate = model.contains_key(&seed_id);
+                        if valid_window && !duplicate {
+                            let kpk = res.unwrap();
+                            model.insert(seed_id, (not_before, not_after, *kpk.kem_key_hash()));
+                        } else {
+                            assert!(matches!(res, Err(Error::InvalidKey)));
+                        }
+                    }
+                    KemOp::Prune(t) => {
+                        let expected_removed = model
+                            .values()
+                            .filter(|&&(_, not_after, _)| not_after <= t)
+                            .count();
+                        model.retain(|_, &mut (_, not_after, _)| not_after > t);
+                        assert_eq!(sk.prune_expired(t), expected_removed);
+                    }
+                    KemOp::Remove(seed_id) => {
+                        if let Some((_, _, hash)) = model.remove(&seed_id) {
+                            assert!(sk.remove_kem_key(&hash).unwrap());
+                            assert!(!sk.remove_kem_key(&hash).unwrap());
+                        } else {
+                            assert!(!sk.remove_kem_key(&[seed_id; 64]).unwrap());
+                        }
+                    }
+                }
+                assert_eq!(sk.kem_key_count(), model.len());
+            }
+
+            let pks = sk.public_key_set().unwrap();
+            assert_eq!(PublicKeySet::decode(pks.encode().as_bytes()).unwrap(), pks);
+            assert_eq!(pks.kem_keys().len(), model.len());
+
+            let active_from_sk = sk.active_recipients(now).unwrap();
+            let active_from_pks = pks.active_recipients(now);
+            let expected_active = model
+                .values()
+                .filter(|&&(nb, na, _)| nb <= now && now < na)
+                .count();
+            assert_eq!(active_from_sk.len(), expected_active);
+            assert_eq!(active_from_pks.len(), expected_active);
+            for rec in &active_from_pks {
+                assert!(active_from_sk.contains(rec));
+            }
+
+            if !active_from_pks.is_empty() {
+                let mut frame = Vec::new();
+                encrypt(
+                    sender,
+                    &active_from_pks,
+                    Padding::none(),
+                    b"rotated-kem".as_slice(),
+                    &mut frame,
+                )
+                .unwrap();
+                let mut out = Vec::new();
+                let matched = decrypt(
+                    std::slice::from_ref(&sk),
+                    &senders,
+                    frame.as_slice(),
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(matched.sender, senders[0]);
+                assert!(active_from_pks.contains(&matched.recipient));
+                assert_eq!(out, b"rotated-kem");
+
+                // Pruning every active key prevents decryption.
+                for (_, _, hash) in model.values().filter(|&&(nb, na, _)| nb <= now && now < na) {
+                    assert!(sk.remove_kem_key(hash).unwrap());
+                }
+                out.clear();
+                assert!(matches!(
+                    decrypt(
+                        std::slice::from_ref(&sk),
+                        &senders,
+                        frame.as_slice(),
+                        &mut out,
+                    ),
+                    Err(Error::InvalidMessage)
+                ));
+                assert!(out.is_empty());
+            }
+        }
+    );
+}
+
+#[test]
+fn padme_padding_matches_padme_formula_end_to_end() {
+    fn padme_ref(n: u64) -> u64 {
+        if n < 2 {
+            return n;
+        }
+        let e = n.ilog2();
+        let s = e.ilog2() + 1;
+        let z = e - s;
+        let mask = (1u64 << z) - 1;
+        (n + mask) & !mask
+    }
+
+    let ring = key_ring();
+    let sender = &ring.secret[0];
+    let senders = [sender.identity()];
+    let len = prop_oneof![
+        5 => 0usize..=64,
+        1 => (CHUNK - 1)..=(CHUNK + 1),
+    ];
+    let inputs = (1usize..=9, len, any::<bool>(), any::<u64>());
+
+    proptest!(
+        proptest_config(16, file!()),
+        |((recipients, len, use_default, seed) in inputs)| {
+            let keys = &ring.secret[1..=recipients];
+            let rec_targets = &ring.recipients[1..=recipients];
+            let body = payload(seed, len);
+            let policy = if use_default {
+                Padding::default()
+            } else {
+                Padding::padme()
+            };
+            let mut frame = Vec::new();
+            encrypt(sender, rec_targets, policy, body.as_slice(), &mut frame).unwrap();
+
+            let padded_recs = padme_ref(recipients as u64) as usize;
+            let unpadded_frame = message_len(padded_recs, len) as u64;
+            let expected_len = padme_ref(unpadded_frame) as usize;
+            assert_eq!(frame.len(), expected_len);
+
+            // Verify first and last real recipients can authenticate and decrypt cleanly.
+            for idx in [0, recipients - 1] {
+                let auth = authenticate(
+                    std::slice::from_ref(&keys[idx]),
+                    &senders,
+                    frame.as_slice(),
+                )
+                .unwrap();
+                assert_eq!(auth.payload_len, len as u64);
+                assert_eq!(auth.identities.recipient, rec_targets[idx]);
+                let mut out = Vec::new();
+                decrypt(
+                    std::slice::from_ref(&keys[idx]),
+                    &senders,
+                    frame.as_slice(),
+                    &mut out,
+                )
+                .unwrap();
+                assert!(out == body);
+            }
+        }
+    );
+}
