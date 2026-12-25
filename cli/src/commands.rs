@@ -35,13 +35,29 @@ fn current_unix_secs() -> Result<u64> {
 }
 
 fn map_secret_open_err(err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    if matches!(
-        err.downcast_ref::<keyring::Error>(),
-        Some(keyring::Error::NotFound)
-    ) {
-        return "secret keyring does not exist; run `actual-trash keygen` first".into();
+    match err.downcast_ref::<keyring::Error>() {
+        Some(keyring::Error::NotFound) => {
+            "secret keyring does not exist; run `actual-trash keygen` first".into()
+        }
+        Some(keyring::Error::UnlockFailed) => {
+            "could not unlock secret keyring; check the keyring file and passphrase".into()
+        }
+        _ => err,
     }
-    err
+}
+
+fn format_dir_err(err: keyring::Error, using_default: bool) -> Box<dyn std::error::Error> {
+    match err {
+        keyring::Error::InvalidDirectory(msg) if using_default => {
+            format!("{msg} (use --data-dir)").into()
+        }
+        other => other.into(),
+    }
+}
+
+fn resolve_data_dir(override_dir: Option<PathBuf>) -> Result<KeyringDir> {
+    let using_default = override_dir.is_none();
+    KeyringDir::resolve(override_dir).map_err(|err| format_dir_err(err, using_default))
 }
 
 fn open_secret_ro(data_dir: &KeyringDir, password: &Password) -> Result<SecretKeyring> {
@@ -63,6 +79,7 @@ fn open_or_create_secret_rw(
         |_| password.read(),
         |_| password.read_new(),
     )
+    .map_err(map_secret_open_err)
 }
 
 fn resolve_acting_secret_key(
@@ -377,7 +394,7 @@ impl DecryptArgs {
 }
 
 pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
-    let data_dir = KeyringDir::resolve(data_dir)?;
+    let data_dir = resolve_data_dir(data_dir)?;
     match command {
         Command::Keygen {
             nicknames,
@@ -612,5 +629,47 @@ pub(crate) fn run(data_dir: Option<PathBuf>, command: Command) -> Result<()> {
             }
         }
         Command::Verify(args) => args.run(&data_dir),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_error_messages_keep_hints_in_cli_crate() {
+        let lib_not_found = keyring::Error::NotFound.to_string();
+        assert!(!lib_not_found.contains("actual-trash"), "{lib_not_found}");
+        let cli_not_found = map_secret_open_err(keyring::Error::NotFound.into()).to_string();
+        assert!(
+            cli_not_found.contains("actual-trash keygen"),
+            "{cli_not_found}"
+        );
+
+        let lib_unlock = keyring::Error::UnlockFailed.to_string();
+        assert!(!lib_unlock.contains("check"), "{lib_unlock}");
+        let cli_unlock = map_secret_open_err(keyring::Error::UnlockFailed.into()).to_string();
+        assert!(
+            cli_unlock.contains("check the keyring file and passphrase"),
+            "{cli_unlock}"
+        );
+
+        let default_dir_err = format_dir_err(
+            keyring::Error::InvalidDirectory("could not determine default keyring directory"),
+            true,
+        )
+        .to_string();
+        assert!(
+            default_dir_err.contains("(use --data-dir)"),
+            "{default_dir_err}"
+        );
+
+        let explicit_dir_err = resolve_data_dir(Some(PathBuf::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !explicit_dir_err.contains("--data-dir"),
+            "{explicit_dir_err}"
+        );
     }
 }

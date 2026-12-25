@@ -82,7 +82,7 @@ impl KeyringDir {
         let path = path.into();
         if path.as_os_str().is_empty() {
             return Err(Error::InvalidDirectory(
-                "data directory path must not be empty",
+                "keyring directory path must not be empty",
             ));
         }
         Ok(Self(path))
@@ -167,7 +167,7 @@ fn platform_data_dir() -> Result<PathBuf> {
         let home = env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .ok_or(Error::InvalidDirectory(
-                "could not determine data directory: HOME is not set (use --data-dir)",
+                "could not determine default keyring directory: HOME is not set",
             ))?;
         let home = PathBuf::from(home);
         #[cfg(target_os = "macos")]
@@ -188,14 +188,14 @@ fn platform_data_dir() -> Result<PathBuf> {
             .or_else(|| env::var_os("APPDATA"))
             .filter(|v| !v.is_empty())
             .ok_or(Error::InvalidDirectory(
-                "could not determine data directory: LOCALAPPDATA is not set (use --data-dir)",
+                "could not determine default keyring directory: LOCALAPPDATA is not set",
             ))?;
         Ok(PathBuf::from(base).join(APP_DIR_NAME))
     }
     #[cfg(not(any(unix, windows)))]
     {
         Err(Error::InvalidDirectory(
-            "could not determine default data directory on this platform (use --data-dir)",
+            "could not determine default keyring directory on this platform",
         ))
     }
 }

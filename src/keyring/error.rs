@@ -76,9 +76,7 @@ impl fmt::Display for Error {
                 super::Argon2Params::LANES.start(),
                 super::Argon2Params::LANES.end(),
             ),
-            Self::UnlockFailed => f.write_str(
-                "could not unlock secret keyring; check the keyring file and passphrase",
-            ),
+            Self::UnlockFailed => f.write_str("could not unlock secret keyring"),
             Self::TooLarge => f.write_str("secret keyring exceeds size limit"),
             Self::ReadOnly => f.write_str("cannot save a read-only secret keyring"),
             Self::Corrupt(msg) => write!(f, "corrupt keyring: {msg}"),
