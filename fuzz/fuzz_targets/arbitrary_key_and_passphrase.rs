@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use actual_trash::{
     Error, Identity, PublicKeySet, SecretKey,
     keyring::{
-        Argon2Params, Error as KeyringError, IdentityRef, MAX_NICKNAME_LEN, MAX_PASSPHRASE_LEN,
-        Nickname, Passphrase, SecretKeyring, is_hex_identity,
+        Argon2Params, Error as KeyringError, IdentityRef, Keyring, MAX_NICKNAME_LEN,
+        MAX_PASSPHRASE_LEN, Nickname, Passphrase, is_hex_identity,
     },
 };
 use actual_trash_fuzz::{
@@ -145,10 +145,10 @@ fuzz_target!(
             assert!(matches!(input_res, Err(KeyringError::InvalidPassphrase)));
         }
 
-        // 2. SecretKeyring::envelope_params invariant over arbitrary bytes.
-        let env_res = SecretKeyring::envelope_params(&candidate);
+        // 2. Keyring::envelope_params invariant over arbitrary bytes.
+        let env_res = Keyring::envelope_params(&candidate);
         let expected_env = if candidate.len() >= 115
-            && candidate.len() <= SecretKeyring::MAX_FILE_SIZE
+            && candidate.len() <= Keyring::MAX_SECRET_FILE_SIZE
             && candidate.starts_with(b"ATSKDB\x01")
         {
             let m = u32::from_be_bytes(candidate[7..11].try_into().unwrap());

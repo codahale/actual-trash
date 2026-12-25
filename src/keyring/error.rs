@@ -1,4 +1,4 @@
-//! Error types for local public and secret keyring operations.
+//! Error types for local keyring operations.
 use std::{
     fmt, io,
     path::{Path, PathBuf},
@@ -13,10 +13,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The secret keyring file (`secret.db.enc`) does not exist yet.
+    /// The keyring's encrypted secret store does not exist yet.
     NotFound,
-    /// A secret keyring already exists and custom Argon2id parameters cannot
-    /// be applied to an existing keyring.
+    /// The keyring already exists and custom Argon2id parameters cannot be
+    /// applied to an existing keyring.
     AlreadyExists,
     /// The keyring directory path is empty or could not be resolved on this platform.
     InvalidDirectory(&'static str),
@@ -25,26 +25,26 @@ pub enum Error {
     InvalidPassphrase,
     /// A setting is outside the range accepted by [`super::Argon2Params::new`].
     InvalidArgon2Params,
-    /// The encrypted secret keyring header, key commitment, or GCM tag failed
+    /// The encrypted keyring header, key commitment, or GCM tag failed
     /// validation (including an incorrect passphrase).
     UnlockFailed,
-    /// The encrypted secret keyring exceeds [`super::SecretKeyring::MAX_FILE_SIZE`].
+    /// The encrypted secret store exceeds [`super::Keyring::MAX_SECRET_FILE_SIZE`].
     TooLarge,
-    /// Attempted to save a read-only [`super::SecretKeyring`].
+    /// Attempted to mutate an [`super::UnlockedKeyring`] opened read-only.
     ReadOnly,
     /// The SQLite keyring database contains malformed or inconsistent rows.
     Corrupt(&'static str),
-    /// The requested identity is not present in the public keyring.
+    /// The requested identity is not present in the keyring.
     UnknownIdentity(Identity),
-    /// The requested identity does not have a secret key in the secret keyring.
+    /// The requested identity does not have a secret key in the keyring.
     MissingSecretKey(Identity),
     /// A nickname failed validation rules.
     InvalidNickname(&'static str),
     /// A nickname appeared more than once in the same batch.
     DuplicateNickname(String),
-    /// A nickname is already bound to an identity in the secret keyring.
+    /// A nickname is already bound to an identity in the keyring.
     NicknameInUse(String),
-    /// The requested nickname does not exist in the secret keyring.
+    /// The requested nickname does not exist in the keyring.
     UnknownNickname(String),
     /// A Unix timestamp exceeds SQLite's signed 64-bit integer range (`i64::MAX`).
     TimestampOutOfRange,
@@ -59,9 +59,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound => f.write_str("secret keyring does not exist"),
+            Self::NotFound => f.write_str("keyring does not exist"),
             Self::AlreadyExists => f.write_str(
-                "secret keyring already exists; Argon2id parameters can only be set when creating a new keyring",
+                "keyring already exists; Argon2id parameters can only be set when creating a new keyring",
             ),
             Self::InvalidDirectory(msg) => f.write_str(msg),
             Self::InvalidPassphrase => write!(
@@ -79,12 +79,12 @@ impl fmt::Display for Error {
                 super::Argon2Params::LANES.start(),
                 super::Argon2Params::LANES.end(),
             ),
-            Self::UnlockFailed => f.write_str("could not unlock secret keyring"),
-            Self::TooLarge => f.write_str("secret keyring exceeds size limit"),
-            Self::ReadOnly => f.write_str("cannot save a read-only secret keyring"),
+            Self::UnlockFailed => f.write_str("could not unlock keyring"),
+            Self::TooLarge => f.write_str("keyring exceeds size limit"),
+            Self::ReadOnly => f.write_str("cannot modify a read-only keyring"),
             Self::Corrupt(msg) => write!(f, "corrupt keyring: {msg}"),
             Self::UnknownIdentity(id) => {
-                write!(f, "identity {id} is not in the public keyring")
+                write!(f, "identity {id} is not in the keyring")
             }
             Self::MissingSecretKey(id) => {
                 write!(f, "identity {id} does not have a secret key")

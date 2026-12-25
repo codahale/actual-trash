@@ -14,7 +14,7 @@
 //! | Goal | API |
 //! |---|---|
 //! | Generate and exchange keys | [`SecretKey`], [`PublicKeySet`], [`Identity`], [`KemPublicKey`], [`Recipient`] |
-//! | Store keys in local SQLite keyrings (`keyring` feature) | `keyring::{Argon2Params, KeyringDir, Passphrase, PublicKeyring, SecretKeyring}` |
+//! | Store keys in a local SQLite keyring (`keyring` feature) | `keyring::{Argon2Params, Keyring, Passphrase, UnlockedKeyring}` |
 //! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
 //! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
@@ -113,8 +113,8 @@
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! Enable the optional `keyring` feature for SQLite-backed local public
-//! (`public.db`) and passphrase-encrypted secret (`secret.db.enc`) keyrings in
+//! Enable the optional `keyring` feature for the local SQLite-backed
+//! `keyring::Keyring` / `keyring::UnlockedKeyring` API in
 //! `actual_trash::keyring`.
 //!
 //! # Security notes

@@ -39,8 +39,9 @@ const _: () = assert!(MIN_ENVELOPE_SIZE == 115);
 /// keyring (§4.3).
 ///
 /// The default is 65,536 KiB (64 MiB) of memory, 3 passes, and 4 lanes. Pass
-/// custom settings when creating a new [`super::SecretKeyring`]; unlocking reads
-/// them back from the envelope header automatically.
+/// custom settings when creating a new keyring via
+/// [`super::Keyring::unlock_or_create`]; unlocking reads them back from the
+/// envelope header automatically.
 ///
 /// # Examples
 ///
@@ -115,8 +116,7 @@ impl Default for Argon2Params {
     }
 }
 
-/// A passphrase for protecting and unlocking an encrypted [`super::SecretKeyring`]
-/// (§4.3).
+/// A passphrase for protecting and unlocking a [`super::Keyring`] (§4.3).
 ///
 /// The passphrase buffer is zeroized on drop, [`PartialEq`] compares bytes in
 /// constant time, and [`Debug`](fmt::Debug) output is redacted.

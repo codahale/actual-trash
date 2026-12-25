@@ -37,7 +37,11 @@ fn run_with_env(
     let mut child = cmd.spawn().unwrap();
     let mut pipe = child.stdin.take().unwrap();
     let result = thread::scope(|s| {
-        s.spawn(move || pipe.write_all(stdin).unwrap());
+        s.spawn(move || match pipe.write_all(stdin) {
+            Ok(()) => {}
+            Err(e) if !success && e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("failed writing test stdin: {e}"),
+        });
         child.wait_with_output().unwrap()
     });
     assert_eq!(
@@ -1202,7 +1206,7 @@ fn corrupt_public_keyring_errors_propagate_on_decrypt_and_nickname_add() {
     );
     let dec_err = String::from_utf8_lossy(&dec.stderr);
     assert!(
-        !dec_err.contains("is not in the public keyring"),
+        !dec_err.contains("is not in the keyring"),
         "expected database error, got: {dec_err}"
     );
 
@@ -1384,7 +1388,7 @@ fn verify_checks_inputs_before_unlocking_and_nickname_ops_do_not_create_secret_k
         false,
     );
     assert!(
-        String::from_utf8_lossy(&verify_unimported.stderr).contains("not in the public keyring"),
+        String::from_utf8_lossy(&verify_unimported.stderr).contains("not in the keyring"),
         "{}",
         String::from_utf8_lossy(&verify_unimported.stderr)
     );
@@ -1553,7 +1557,7 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     );
     let no_pub_err = String::from_utf8_lossy(&no_pub.stderr);
     assert!(
-        no_pub_err.contains("public keyring is empty"),
+        no_pub_err.contains("keyring has no identities"),
         "{no_pub_err}"
     );
     assert!(!no_pub_err.contains("no-such-pw"), "{no_pub_err}");
@@ -1657,4 +1661,25 @@ fn sign_requires_output_unused_passphrase_rejected_encrypt_checks_public_db_and_
     );
     let imp_so_err = String::from_utf8_lossy(&imp_so.stderr);
     assert!(!imp_so_err.contains("Warning:"), "{imp_so_err}");
+
+    // 5. `verify -s <own-nickname>` trusts local secret identities even if `public.db` is absent
+    // (consistent with `decrypt`).
+    let verify_local = run(
+        dir,
+        &[
+            "--data-dir",
+            "data",
+            "verify",
+            "-s",
+            "alice",
+            "--passphrase-file",
+            "pw",
+            "-S",
+            "body.sig",
+            "body",
+        ],
+        b"",
+        true,
+    );
+    assert_eq!(verify_local.stderr, b"Verified signature with alice\n");
 }

@@ -124,7 +124,7 @@ impl SecretKey {
 
     /// Reconstruct a secret key set from locally authenticated raw parts
     /// (`sk = SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root` and `0..=255` timed KEM
-    /// seeds) loaded from [`crate::keyring::SecretKeyring`].
+    /// seeds) loaded from [`crate::keyring::UnlockedKeyring`].
     ///
     /// Validates `kem_records.len() <= MAX_KEM_KEYS`, `not_before < not_after`,
     /// and distinct 32-byte `d` prefixes (`seed[0..32]`). Does not recompute

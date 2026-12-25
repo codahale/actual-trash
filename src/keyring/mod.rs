@@ -1,43 +1,44 @@
-//! Local SQLite-backed public (`public.db`) and passphrase-encrypted secret
-//! (`secret.db.enc`) keyrings, plus identity reference and nickname helpers
-//! (§4.3).
+//! Local SQLite-backed keyring with a locked ([`Keyring`]) and unlocked
+//! ([`UnlockedKeyring`]) state transition, plus identity reference and nickname
+//! helpers (§4.3).
 //!
-//! Public keys live in plaintext `public.db` so signature verification (by
-//! raw hex identity) and importing `.pub` key sets without nicknames work
-//! without unlocking the secret keyring. Secret keys, the default secret
-//! identity, and unique raw UTF-8 nicknames live inside `secret.db.enc`, an
-//! in-memory SQLite database protected at rest under Argon2id, HKDF-SHA-512,
-//! a 64-byte key commitment, and AES-256-GCM.
+//! Under the hood, public keys live in plaintext `public.db` so public
+//! operations (importing `.pub` key sets without nicknames, looking up
+//! recipient keys, and verifying signatures by raw hex identity) work while
+//! locked. Secret keys, the default secret identity, and unique raw UTF-8
+//! nicknames live inside `secret.db.enc`, an in-memory SQLite database
+//! protected at rest under Argon2id, HKDF-SHA-512, a 64-byte key commitment,
+//! and AES-256-GCM.
 //!
 //! # Example
 //!
 //! ```
-//! use actual_trash::{
-//!     SecretKey,
-//!     keyring::{Argon2Params, KeyringDir, Nickname, Passphrase, PublicKeyring, SecretKeyring},
-//! };
+//! use actual_trash::keyring::{Argon2Params, IdentityRef, Keyring, Nickname, Passphrase};
 //!
 //! let tmp = tempfile::tempdir().unwrap();
-//! let dir = KeyringDir::new(tmp.path())?;
 //! let now = 1_750_000_000;
-//! let sk = SecretKey::generate(now, now + 86_400)?;
 //! let pw = Passphrase::new("example only")?;
 //! let params = Argon2Params::new(32_768, 2, 1)?;
 //!
-//! let (mut secret, created) = SecretKeyring::open_or_create(&dir, pw, Some(params))?;
+//! let keyring = Keyring::open(tmp.path())?;
+//! let (mut unlocked, created) = keyring.unlock_or_create(pw, Some(params))?;
 //! assert!(created);
-//! secret.insert_secret_key(&sk, now, true, &[Nickname::new("alice")?])?;
-//! secret.save()?;
+//! let sk = unlocked.generate_identity(now, now + 86_400, true, &[Nickname::new("alice")?])?;
 //!
-//! let mut public = PublicKeyring::open_or_create(&dir)?;
-//! public.upsert_local_key(&sk, now)?;
-//! assert!(public.contains_identity(sk.identity())?);
+//! let mut locked = unlocked.lock();
+//! assert!(locked.contains_identity(sk.identity())?);
+//! assert_eq!(locked.encrypted_params()?, params);
+//!
+//! let mut unlocked = locked.unlock_read_only(Passphrase::new("example only")?)?;
+//! let alice = IdentityRef::parse("alice")?;
+//! assert_eq!(unlocked.resolve_identity_ref(&alice)?, sk.identity());
 //! # Ok::<(), actual_trash::keyring::Error>(())
 //! ```
 mod envelope;
 mod error;
 mod public;
 mod secret;
+mod store;
 
 use std::{
     borrow::Borrow,
@@ -51,34 +52,34 @@ use crate::Identity;
 
 pub use envelope::{Argon2Params, Passphrase};
 pub use error::{Error, Result};
-pub use public::{ImportStats, PublicKeyring};
-pub use secret::SecretKeyring;
+pub use public::ImportStats;
+pub use store::{Keyring, UnlockedKeyring};
+
+pub(crate) use public::PublicKeyring;
+pub(crate) use secret::SecretKeyring;
 
 const APP_DIR_NAME: &str = "actual-trash";
 
 /// Maximum passphrase length in UTF-8 bytes (4 KiB).
 pub const MAX_PASSPHRASE_LEN: usize = 4096;
 
-/// Filename of the plaintext SQLite public keyring inside a [`KeyringDir`].
-pub const PUBLIC_DB_NAME: &str = "public.db";
-/// Filename of the encrypted SQLite secret keyring inside a [`KeyringDir`].
-pub const SECRET_DB_NAME: &str = "secret.db.enc";
-/// Filename of the advisory lock file coordinating access to [`SECRET_DB_NAME`].
-pub const SECRET_LOCK_NAME: &str = "secret.db.lock";
+pub(crate) const PUBLIC_DB_NAME: &str = "public.db";
+pub(crate) const SECRET_DB_NAME: &str = "secret.db.enc";
+pub(crate) const SECRET_LOCK_NAME: &str = "secret.db.lock";
 
 /// Maximum UTF-8 byte length of a nickname (`128`).
 pub const MAX_NICKNAME_LEN: usize = 128;
 
 /// Resolved directory holding `public.db`, `secret.db.enc`, and `secret.db.lock`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyringDir(PathBuf);
+pub(crate) struct KeyringDir(PathBuf);
 
 impl KeyringDir {
     /// Construct a [`KeyringDir`] from an explicit directory path.
     ///
     /// # Errors
     /// Returns [`Error::InvalidDirectory`] if `path` is empty.
-    pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
+    pub(super) fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if path.as_os_str().is_empty() {
             return Err(Error::InvalidDirectory(
@@ -94,7 +95,7 @@ impl KeyringDir {
     /// # Errors
     /// Returns [`Error::InvalidDirectory`] if no platform default directory
     /// can be determined.
-    pub fn default_dir() -> Result<Self> {
+    pub(super) fn default_dir() -> Result<Self> {
         if let Some(env_dir) = env::var_os("ACTUAL_TRASH_DATA_DIR").filter(|v| !v.is_empty()) {
             return Ok(Self(PathBuf::from(env_dir)));
         }
@@ -107,7 +108,7 @@ impl KeyringDir {
     /// # Errors
     /// Returns [`Error::InvalidDirectory`] if `override_dir` is empty or the
     /// platform default directory cannot be determined.
-    pub fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
+    pub(super) fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
         match override_dir {
             Some(dir) => Self::new(dir),
             None => Self::default_dir(),
@@ -115,28 +116,28 @@ impl KeyringDir {
     }
 
     /// Return the underlying directory path.
-    pub fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 
     /// Return the path to `public.db` inside this directory.
-    pub fn public_db_path(&self) -> PathBuf {
+    pub(super) fn public_db_path(&self) -> PathBuf {
         self.0.join(PUBLIC_DB_NAME)
     }
 
     /// Return the path to `secret.db.enc` inside this directory.
-    pub fn secret_db_path(&self) -> PathBuf {
+    pub(super) fn secret_db_path(&self) -> PathBuf {
         self.0.join(SECRET_DB_NAME)
     }
 
     /// Return the path to `secret.db.lock` inside this directory.
-    pub fn secret_lock_path(&self) -> PathBuf {
+    pub(super) fn secret_lock_path(&self) -> PathBuf {
         self.0.join(SECRET_LOCK_NAME)
     }
 
     /// Ensure the keyring directory exists, creating it with owner-only
     /// (`0700`) permissions on Unix.
-    pub fn ensure_exists(&self) -> Result<()> {
+    pub(super) fn ensure_exists(&self) -> Result<()> {
         if self.0.is_dir() {
             return Ok(());
         }
@@ -207,7 +208,7 @@ pub fn is_hex_identity(s: &str) -> bool {
     s.len() == Identity::SIZE * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A validated raw UTF-8 nickname stored in [`SecretKeyring`].
+/// A validated raw UTF-8 nickname stored in an [`UnlockedKeyring`].
 ///
 /// Nicknames are matched as raw UTF-8 bytes without case folding or Unicode
 /// normalization. They are guaranteed to be `1..=128` bytes, have no leading
@@ -335,7 +336,7 @@ fn validate_nickname_str(s: &str) -> Result<()> {
 pub enum IdentityRef {
     /// A literal 64-byte identity parsed from 128 ASCII hex characters.
     Hex(Identity),
-    /// A validated raw UTF-8 nickname to resolve via [`SecretKeyring`].
+    /// A validated raw UTF-8 nickname to resolve via [`UnlockedKeyring`].
     Nickname(Nickname),
 }
 
@@ -359,23 +360,6 @@ impl FromStr for IdentityRef {
 
     fn from_str(s: &str) -> Result<Self> {
         Self::parse(s)
-    }
-}
-
-/// Format an identity for human-readable output using its nicknames (if
-/// available) or its lowercase 128-character hex public key.
-pub fn format_identity(id: Identity, nicknames: &[Nickname]) -> String {
-    if nicknames.is_empty() {
-        id.to_hex()
-    } else {
-        let mut out = String::new();
-        for (i, nick) in nicknames.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(nick.as_str());
-        }
-        out
     }
 }
 

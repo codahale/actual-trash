@@ -42,13 +42,13 @@ pub struct ImportStats {
 }
 
 /// Handle to the plaintext SQLite public keyring (`public.db`).
-pub struct PublicKeyring {
+pub(crate) struct PublicKeyring {
     conn: Connection,
 }
 
 impl PublicKeyring {
     /// Open `public.db`, creating the keyring directory and schema if needed.
-    pub fn open_or_create(dir: &KeyringDir) -> Result<Self> {
+    pub(super) fn open_or_create(dir: &KeyringDir) -> Result<Self> {
         dir.ensure_exists()?;
         let conn = Connection::open(dir.public_db_path())?;
         configure_connection(&conn)?;
@@ -57,7 +57,7 @@ impl PublicKeyring {
     }
 
     /// Open `public.db` if it already exists, returning `Ok(None)` if missing.
-    pub fn open_existing(dir: &KeyringDir) -> Result<Option<Self>> {
+    pub(super) fn open_existing(dir: &KeyringDir) -> Result<Option<Self>> {
         let path = dir.public_db_path();
         if !path.exists() {
             return Ok(None);
@@ -71,14 +71,18 @@ impl PublicKeyring {
     /// Import a verified [`PublicKeySet`], inserting the identity if new and
     /// adding any additional KEM keys (updating validity windows if an existing
     /// `(vk, ek)` reappears).
-    pub fn import_public_key_set(&mut self, set: &PublicKeySet, now: u64) -> Result<ImportStats> {
+    pub(super) fn import_public_key_set(
+        &mut self,
+        set: &PublicKeySet,
+        now: u64,
+    ) -> Result<ImportStats> {
         self.import_public_key_set_then(set, now, |_| Ok::<_, Error>(()))
     }
 
     /// Like [`Self::import_public_key_set`], but invokes `before_commit` inside
     /// the SQLite transaction before committing. If `before_commit` returns an
     /// error, all changes to `public.db` are rolled back.
-    pub fn import_public_key_set_then<E>(
+    pub(super) fn import_public_key_set_then<E>(
         &mut self,
         set: &PublicKeySet,
         now: u64,
@@ -166,14 +170,15 @@ impl PublicKeyring {
 
     /// Mirror a local [`SecretKey`]'s identity and all of its timed KEM keys
     /// into `public.db`.
-    pub fn upsert_local_key(&mut self, sk: &SecretKey, now: u64) -> Result<()> {
+    #[cfg(test)]
+    pub(super) fn upsert_local_key(&mut self, sk: &SecretKey, now: u64) -> Result<()> {
         self.upsert_local_key_then(sk, now, || Ok::<_, Error>(()))
     }
 
     /// Like [`Self::upsert_local_key`], but invokes `before_commit` inside the
     /// SQLite transaction before committing. If `before_commit` returns an
     /// error, all changes to `public.db` are rolled back.
-    pub fn upsert_local_key_then<E>(
+    pub(super) fn upsert_local_key_then<E>(
         &mut self,
         sk: &SecretKey,
         now: u64,
@@ -222,8 +227,18 @@ impl PublicKeyring {
         Ok(())
     }
 
+    /// Return `true` if `public.db` contains at least one identity.
+    pub(super) fn has_identities(&self) -> Result<bool> {
+        let exists = self
+            .conn
+            .query_row("SELECT 1 FROM identities LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
     /// Return `true` if `id` is stored in `public.db`.
-    pub fn contains_identity(&self, id: Identity) -> Result<bool> {
+    pub(super) fn contains_identity(&self, id: Identity) -> Result<bool> {
         let exists = self
             .conn
             .query_row(
@@ -237,7 +252,7 @@ impl PublicKeyring {
     }
 
     /// Return all identities in `public.db` in deterministic order.
-    pub fn all_identities(&self) -> Result<Vec<Identity>> {
+    pub(super) fn all_identities(&self) -> Result<Vec<Identity>> {
         let mut stmt = self
             .conn
             .prepare("SELECT vk FROM identities ORDER BY created_at ASC, vk ASC")?;
@@ -254,7 +269,7 @@ impl PublicKeyring {
     }
 
     /// Return all active [`Recipient`] targets for `id` at Unix timestamp `now`.
-    pub fn active_recipients(&self, id: Identity, now: u64) -> Result<Vec<Recipient>> {
+    pub(super) fn active_recipients(&self, id: Identity, now: u64) -> Result<Vec<Recipient>> {
         if !self.contains_identity(id)? {
             return Err(Error::UnknownIdentity(id));
         }
@@ -407,7 +422,7 @@ mod tests {
             .active_recipients(unknown, 100)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("not in the public keyring"), "{err}");
+        assert!(err.contains("not in the keyring"), "{err}");
     }
 
     #[test]

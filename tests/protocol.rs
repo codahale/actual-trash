@@ -47,40 +47,41 @@ fn generated_key_round_trip() {
 #[cfg(feature = "keyring")]
 #[test]
 fn keyring_end_to_end_round_trip() {
-    use actual_trash::keyring::{
-        Argon2Params, IdentityRef, KeyringDir, Nickname, Passphrase, PublicKeyring, SecretKeyring,
-    };
+    use actual_trash::keyring::{Argon2Params, IdentityRef, Keyring, Nickname, Passphrase};
 
     let tmp = tempfile::tempdir().unwrap();
-    let dir = KeyringDir::new(tmp.path()).unwrap();
     let params = Argon2Params::new(32_768, 2, 1).unwrap();
     let key = SecretKey::generate(NOW, EXP).unwrap();
 
-    {
-        let (mut secret, created) =
-            SecretKeyring::open_or_create(&dir, Passphrase::new("café").unwrap(), Some(params))
-                .unwrap();
-        assert!(created);
-        secret
-            .insert_secret_key(&key, NOW, true, &[Nickname::new("alice").unwrap()])
-            .unwrap();
-        secret.save().unwrap();
-    }
-    let mut public = PublicKeyring::open_or_create(&dir).unwrap();
-    public.upsert_local_key(&key, NOW).unwrap();
+    let (mut unlocked, created) = Keyring::open(tmp.path())
+        .unwrap()
+        .unlock_or_create(Passphrase::new("café").unwrap(), Some(params))
+        .unwrap();
+    assert!(created);
+    unlocked
+        .insert_secret_key(&key, NOW, true, &[Nickname::new("alice").unwrap()])
+        .unwrap();
+    let keyring = unlocked.lock();
 
     // Raw UTF-8: NFD does not match NFC.
-    assert!(SecretKeyring::open_read_only(&dir, Passphrase::new("cafe\u{301}").unwrap()).is_err());
+    assert!(
+        Keyring::open(tmp.path())
+            .unwrap()
+            .unlock_read_only(Passphrase::new("cafe\u{301}").unwrap())
+            .is_err()
+    );
 
-    assert_eq!(SecretKeyring::encrypted_params(&dir).unwrap(), params);
-    let secret = SecretKeyring::open_read_only(&dir, Passphrase::new("café").unwrap()).unwrap();
+    assert_eq!(keyring.encrypted_params().unwrap(), params);
+    let mut unlocked = keyring
+        .unlock_read_only(Passphrase::new("café").unwrap())
+        .unwrap();
     let alice_ref = IdentityRef::parse("alice").unwrap();
-    let alice_id = secret.resolve_identity_ref(&alice_ref).unwrap();
+    let alice_id = unlocked.resolve_identity_ref(&alice_ref).unwrap();
     assert_eq!(alice_id, key.identity());
-    let restored = secret.load_secret_key(alice_id).unwrap();
+    let restored = unlocked.load_secret_key(alice_id).unwrap();
     assert_eq!(restored.kem_key_count(), 1);
 
-    let recipients = public.active_recipients(alice_id, NOW).unwrap();
+    let recipients = unlocked.active_recipients(&alice_ref, NOW).unwrap();
     let mut message = Vec::new();
     encrypt(
         &restored,

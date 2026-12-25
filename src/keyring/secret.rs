@@ -62,7 +62,7 @@ impl Drop for ZeroizingOwnedData {
 }
 
 /// An unlocked in-memory handle to `secret.db.enc`.
-pub struct SecretKeyring {
+pub(crate) struct SecretKeyring {
     dir: KeyringDir,
     _lock: File,
     conn: Connection,
@@ -85,7 +85,7 @@ impl Drop for SecretKeyring {
 
 impl SecretKeyring {
     /// Maximum encrypted `secret.db.enc` file size in bytes (64 MiB).
-    pub const MAX_FILE_SIZE: usize = MAX_ENVELOPE_SIZE;
+    pub(super) const MAX_FILE_SIZE: usize = MAX_ENVELOPE_SIZE;
 
     /// Validate a secret keyring envelope's length bounds, magic/version, and
     /// Argon2id parameters without running key derivation.
@@ -94,7 +94,7 @@ impl SecretKeyring {
     /// Returns [`Error::TooLarge`] if `bytes` exceeds [`Self::MAX_FILE_SIZE`]
     /// or [`Error::UnlockFailed`] if the envelope is truncated or has an
     /// invalid magic, version, or Argon2id parameters.
-    pub fn envelope_params(bytes: &[u8]) -> Result<Argon2Params> {
+    pub(super) fn envelope_params(bytes: &[u8]) -> Result<Argon2Params> {
         parse_envelope_header(bytes)
     }
 
@@ -105,7 +105,7 @@ impl SecretKeyring {
     /// Returns [`Error::NotFound`] if `secret.db.enc` does not exist,
     /// [`Error::TooLarge`] if it exceeds [`Self::MAX_FILE_SIZE`], or
     /// [`Error::UnlockFailed`] if the header is invalid.
-    pub fn encrypted_params(dir: &KeyringDir) -> Result<Argon2Params> {
+    pub(super) fn encrypted_params(dir: &KeyringDir) -> Result<Argon2Params> {
         let path = dir.secret_db_path();
         if !path.exists() {
             return Err(Error::NotFound);
@@ -125,14 +125,15 @@ impl SecretKeyring {
     }
 
     /// Unlock `secret.db.enc` for read-only operations (shared lock).
-    pub fn open_read_only(dir: &KeyringDir, passphrase: Passphrase) -> Result<Self> {
+    #[cfg(test)]
+    pub(super) fn open_read_only(dir: &KeyringDir, passphrase: Passphrase) -> Result<Self> {
         Self::open_read_only_with(dir, |_| Ok::<_, Error>(passphrase))
     }
 
     /// Unlock `secret.db.enc` for read-only operations, reading the passphrase
     /// lazily after acquiring the shared lock and validating the header's
     /// [`Argon2Params`].
-    pub fn open_read_only_with<E>(
+    pub(super) fn open_read_only_with<E>(
         dir: &KeyringDir,
         get_passphrase: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
     ) -> std::result::Result<Self, E>
@@ -147,14 +148,15 @@ impl SecretKeyring {
     }
 
     /// Unlock an existing `secret.db.enc` for read-write mutations (exclusive lock).
-    pub fn open_read_write(dir: &KeyringDir, passphrase: Passphrase) -> Result<Self> {
+    #[cfg(test)]
+    pub(super) fn open_read_write(dir: &KeyringDir, passphrase: Passphrase) -> Result<Self> {
         Self::open_read_write_with(dir, |_| Ok::<_, Error>(passphrase))
     }
 
     /// Unlock an existing `secret.db.enc` for read-write mutations, reading the
     /// passphrase lazily after acquiring the exclusive lock and validating the
     /// header's [`Argon2Params`].
-    pub fn open_read_write_with<E>(
+    pub(super) fn open_read_write_with<E>(
         dir: &KeyringDir,
         get_passphrase: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
     ) -> std::result::Result<Self, E>
@@ -174,7 +176,7 @@ impl SecretKeyring {
     /// Returns `(keyring, created_new)`. If `custom_params` is `Some` and
     /// `secret.db.enc` already exists, returns [`Error::AlreadyExists`] so
     /// Argon2id settings are never silently ignored.
-    pub fn open_or_create(
+    pub(super) fn open_or_create(
         dir: &KeyringDir,
         passphrase: Passphrase,
         custom_params: Option<Argon2Params>,
@@ -191,7 +193,7 @@ impl SecretKeyring {
     /// Like [`Self::open_or_create`], but reads the passphrase lazily via
     /// `on_existing` or `on_create` after acquiring the exclusive lock and
     /// checking whether `secret.db.enc` already exists.
-    pub fn open_or_create_with<E>(
+    pub(super) fn open_or_create_with<E>(
         dir: &KeyringDir,
         custom_params: Option<Argon2Params>,
         on_existing: impl FnOnce(Argon2Params) -> std::result::Result<Passphrase, E>,
@@ -258,13 +260,30 @@ impl SecretKeyring {
     }
 
     /// Return the Argon2id parameters protecting this secret keyring.
-    pub fn params(&self) -> Argon2Params {
+    pub(super) fn params(&self) -> Argon2Params {
         self.params
+    }
+
+    pub(super) fn check_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_nicknames_available(&self, nicknames: &[Nickname]) -> Result<()> {
+        check_unique_nicknames(nicknames)?;
+        for nick in nicknames {
+            if self.resolve_nickname(nick)?.is_some() {
+                return Err(Error::NicknameInUse(nick.as_str().to_owned()));
+            }
+        }
+        Ok(())
     }
 
     /// Serialize the in-memory SQLite database, re-encrypt it with a fresh salt,
     /// and atomically replace `secret.db.enc`.
-    pub fn save(&mut self) -> Result<()> {
+    pub(super) fn save(&mut self) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
@@ -281,7 +300,7 @@ impl SecretKeyring {
 
     /// Insert a newly generated [`SecretKey`], optional nicknames, and default
     /// flag into `secret.db.enc`. Returns `true` if the identity is now the default.
-    pub fn insert_secret_key(
+    pub(super) fn insert_secret_key(
         &mut self,
         sk: &SecretKey,
         now: u64,
@@ -357,7 +376,7 @@ impl SecretKeyring {
     }
 
     /// Return the default secret identity (`is_default = 1`), if any.
-    pub fn default_identity(&self) -> Result<Option<Identity>> {
+    pub(super) fn default_identity(&self) -> Result<Option<Identity>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
@@ -377,7 +396,7 @@ impl SecretKeyring {
     }
 
     /// Set `id` as the default secret identity (`is_default = 1`).
-    pub fn set_default_identity(&mut self, id: Identity) -> Result<()> {
+    pub(super) fn set_default_identity(&mut self, id: Identity) -> Result<()> {
         if !self.contains_secret_identity(id)? {
             return Err(Error::MissingSecretKey(id));
         }
@@ -395,7 +414,7 @@ impl SecretKeyring {
     }
 
     /// Return `true` if `id` exists in `secret_identities`.
-    pub fn contains_secret_identity(&self, id: Identity) -> Result<bool> {
+    pub(super) fn contains_secret_identity(&self, id: Identity) -> Result<bool> {
         let exists = self
             .conn
             .query_row(
@@ -409,7 +428,7 @@ impl SecretKeyring {
     }
 
     /// Load a single [`SecretKey`] by identity.
-    pub fn load_secret_key(&self, id: Identity) -> Result<SecretKey> {
+    pub(super) fn load_secret_key(&self, id: Identity) -> Result<SecretKey> {
         let vk = id.as_bytes().as_slice();
         let sk_vec: Option<Vec<u8>> = self
             .conn
@@ -475,7 +494,7 @@ impl SecretKeyring {
 
     /// Return all secret identities, ordered with `is_default = 1` first, then
     /// by creation order and `vk`, without loading any secret key material.
-    pub fn secret_identities(&self) -> Result<Vec<Identity>> {
+    pub(super) fn secret_identities(&self) -> Result<Vec<Identity>> {
         let mut stmt = self.conn.prepare(
             "SELECT vk FROM secret_identities ORDER BY is_default DESC, created_at ASC, vk ASC",
         )?;
@@ -493,7 +512,7 @@ impl SecretKeyring {
 
     /// Load all secret keys, ordered with `is_default = 1` first, then by
     /// creation order and `vk`.
-    pub fn load_all_secret_keys_default_first(&self) -> Result<Vec<SecretKey>> {
+    pub(super) fn load_all_secret_keys_default_first(&self) -> Result<Vec<SecretKey>> {
         let ids = self.secret_identities()?;
         let mut keys = Vec::with_capacity(ids.len());
         for id in ids {
@@ -503,7 +522,7 @@ impl SecretKeyring {
     }
 
     /// Resolve a validated [`Nickname`] to its [`Identity`].
-    pub fn resolve_nickname(&self, nickname: &Nickname) -> Result<Option<Identity>> {
+    pub(super) fn resolve_nickname(&self, nickname: &Nickname) -> Result<Option<Identity>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
@@ -523,7 +542,7 @@ impl SecretKeyring {
     }
 
     /// Resolve a parsed [`IdentityRef`] (128-character hex `vk` or [`Nickname`]).
-    pub fn resolve_identity_ref(&self, reference: &IdentityRef) -> Result<Identity> {
+    pub(super) fn resolve_identity_ref(&self, reference: &IdentityRef) -> Result<Identity> {
         match reference {
             IdentityRef::Hex(id) => Ok(*id),
             IdentityRef::Nickname(nick) => self
@@ -533,7 +552,7 @@ impl SecretKeyring {
     }
 
     /// Return all nicknames bound to `id`, sorted by raw UTF-8 bytes.
-    pub fn nicknames_for(&self, id: Identity) -> Result<Vec<Nickname>> {
+    pub(super) fn nicknames_for(&self, id: Identity) -> Result<Vec<Nickname>> {
         let mut stmt = self
             .conn
             .prepare("SELECT nickname FROM nicknames WHERE vk = ?1 ORDER BY nickname ASC")?;
@@ -547,7 +566,7 @@ impl SecretKeyring {
     }
 
     /// Return all `(nickname, vk)` entries sorted by raw UTF-8 nickname bytes.
-    pub fn all_nicknames(&self) -> Result<Vec<(Nickname, Identity)>> {
+    pub(super) fn all_nicknames(&self) -> Result<Vec<(Nickname, Identity)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT nickname, vk FROM nicknames ORDER BY nickname ASC")?;
@@ -568,7 +587,7 @@ impl SecretKeyring {
 
     /// Bind one or more unique nicknames to `id`. Fails atomically if any
     /// nickname is duplicated in the batch or already in use.
-    pub fn add_nicknames(&mut self, id: Identity, nicknames: &[Nickname]) -> Result<()> {
+    pub(super) fn add_nicknames(&mut self, id: Identity, nicknames: &[Nickname]) -> Result<()> {
         check_unique_nicknames(nicknames)?;
         if nicknames.is_empty() {
             return Ok(());
@@ -597,7 +616,7 @@ impl SecretKeyring {
     }
 
     /// Remove a nickname, returning the [`Identity`] it belonged to.
-    pub fn remove_nickname(&mut self, nickname: &Nickname) -> Result<Identity> {
+    pub(super) fn remove_nickname(&mut self, nickname: &Nickname) -> Result<Identity> {
         let tx = self.conn.transaction()?;
         let bytes: Option<Vec<u8>> = tx
             .query_row(

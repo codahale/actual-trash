@@ -14,7 +14,7 @@ use std::{
 use actual_trash::{
     CHUNK_SIZE, Error, MAX_KEM_KEYS, Padding, SecretKey, authenticate, decrypt, decrypt_reader,
     encrypt,
-    keyring::{Argon2Params, KeyringDir, Passphrase, SecretKeyring},
+    keyring::{Argon2Params, Keyring, Passphrase},
     strip_index, verify,
 };
 use rayon::prelude::*;
@@ -168,11 +168,10 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     let senders = [keys[0].identity()];
     match op {
         "unlock" => {
-            let keyring_dir = KeyringDir::new(dir).unwrap();
             let id = keys[0].identity();
             measure(|| {
                 let pw = Passphrase::new("sample").unwrap();
-                let ring = SecretKeyring::open_read_only(&keyring_dir, pw).unwrap();
+                let ring = Keyring::open(dir).unwrap().unlock_read_only(pw).unwrap();
                 ring.load_secret_key(id).unwrap()
             });
         }
@@ -333,17 +332,13 @@ fn main() {
     let dir = temp.path();
     let key = seeded_key(&SLH_SEED, &KEM_SEED);
     let recipients = key.active_recipients(NOW).unwrap();
-    let keyring_dir = KeyringDir::new(dir).unwrap();
     let params = Argon2Params::default();
-    let (mut secret, _) = SecretKeyring::open_or_create(
-        &keyring_dir,
-        Passphrase::new("sample").unwrap(),
-        Some(params),
-    )
-    .unwrap();
-    secret.insert_secret_key(&key, NOW, true, &[]).unwrap();
-    secret.save().unwrap();
-    drop(secret);
+    let (mut ring, _) = Keyring::open(dir)
+        .unwrap()
+        .unlock_or_create(Passphrase::new("sample").unwrap(), Some(params))
+        .unwrap();
+    ring.insert_secret_key(&key, NOW, true, &[]).unwrap();
+    drop(ring);
     println!(
         "Argon2id unlock with {} KiB, {} iterations, {} lanes",
         params.memory_kib(),
