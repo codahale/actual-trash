@@ -2,6 +2,7 @@
 //! envelope framing (§4.3).
 use std::{
     fmt,
+    io::Read,
     ops::{Range, RangeInclusive},
 };
 
@@ -147,6 +148,48 @@ impl Passphrase {
             return Err(Error::InvalidPassphrase);
         }
         Ok(Self(Zeroizing::new(text.to_owned())))
+    }
+
+    /// Parse a passphrase from raw file or stdin input bytes following the
+    /// §4.3 framing rules.
+    ///
+    /// Rejects inputs longer than `MAX_PASSPHRASE_LEN + 2` bytes, removes at
+    /// most one trailing `\r\n` or `\n` (preserving a lone trailing `\r` and
+    /// any embedded newlines), validates raw UTF-8 without normalization or
+    /// trimming, and enforces [`Self::new`] rules.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPassphrase`] if the input is not valid UTF-8,
+    /// begins with a UTF-8 BOM, is empty after removing one trailing line
+    /// ending, or exceeds [`MAX_PASSPHRASE_LEN`] bytes.
+    pub fn from_input_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_PASSPHRASE_LEN + 2 {
+            return Err(Error::InvalidPassphrase);
+        }
+        let trimmed = bytes
+            .strip_suffix(b"\r\n")
+            .or_else(|| bytes.strip_suffix(b"\n"))
+            .unwrap_or(bytes);
+        let text = std::str::from_utf8(trimmed).map_err(|_| Error::InvalidPassphrase)?;
+        Self::new(text)
+    }
+
+    /// Read and validate a passphrase from a file or stdin reader following
+    /// the §4.3 framing rules.
+    ///
+    /// Reads at most `MAX_PASSPHRASE_LEN + 3` bytes into a zeroized buffer,
+    /// rejecting immediately if `MAX_PASSPHRASE_LEN + 3` bytes are read, then
+    /// delegates to [`Self::from_input_bytes`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] on a read failure or [`Error::InvalidPassphrase`]
+    /// if the input violates §4.3 passphrase rules.
+    pub fn from_reader(reader: impl Read) -> Result<Self> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_LEN + 3));
+        reader
+            .take((MAX_PASSPHRASE_LEN + 3) as u64)
+            .read_to_end(&mut bytes)?;
+        Self::from_input_bytes(&bytes)
     }
 
     /// Return the raw UTF-8 bytes of the validated passphrase.
@@ -430,5 +473,87 @@ mod tests {
             Passphrase::new("\u{feff}sample"),
             Err(Error::InvalidPassphrase)
         ));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::proptest_config;
+
+    fn check_passphrase_model(raw: &[u8]) {
+        let res_bytes = Passphrase::from_input_bytes(raw);
+        let res_reader = Passphrase::from_reader(raw);
+
+        let expected_ok = if raw.len() > MAX_PASSPHRASE_LEN + 2 {
+            false
+        } else {
+            let trimmed = raw
+                .strip_suffix(b"\r\n")
+                .or_else(|| raw.strip_suffix(b"\n"))
+                .unwrap_or(raw);
+            !trimmed.is_empty()
+                && trimmed.len() <= MAX_PASSPHRASE_LEN
+                && std::str::from_utf8(trimmed).is_ok_and(|s| !s.starts_with('\u{feff}'))
+        };
+        assert_eq!(res_bytes.is_ok(), expected_ok, "raw len={}", raw.len());
+        assert_eq!(res_reader.is_ok(), expected_ok, "raw len={}", raw.len());
+        match (res_bytes, res_reader) {
+            (Ok(pw_b), Ok(pw_r)) => {
+                let trimmed = raw
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| raw.strip_suffix(b"\n"))
+                    .unwrap_or(raw);
+                let direct = Passphrase::new(std::str::from_utf8(trimmed).unwrap()).unwrap();
+                assert_eq!(pw_b, direct);
+                assert_eq!(pw_r, direct);
+            }
+            (Err(Error::InvalidPassphrase), Err(Error::InvalidPassphrase)) => {}
+            (a, b) => panic!("unexpected mismatch: bytes={a:?}, reader={b:?}"),
+        }
+    }
+
+    fn passphrase_candidates() -> impl Strategy<Value = Vec<u8>> {
+        const SUFFIXES: [&[u8]; 6] = [b"", b"\n", b"\r", b"\r\n", b"\r\r\n", b"\n\n"];
+        let suffix = prop::sample::select(&SUFFIXES[..]);
+        let raw = prop::collection::vec(any::<u8>(), 0..=32);
+        let near_limit = (
+            prop::sample::select(
+                &[
+                    MAX_PASSPHRASE_LEN - 1,
+                    MAX_PASSPHRASE_LEN,
+                    MAX_PASSPHRASE_LEN + 1,
+                ][..],
+            ),
+            suffix.clone(),
+        )
+            .prop_map(|(len, sfx)| {
+                let mut v = vec![b'a'; len];
+                v.extend_from_slice(sfx);
+                v
+            });
+        let with_bom = (raw.clone(), suffix.clone()).prop_map(|(body, sfx)| {
+            let mut v = b"\xef\xbb\xbf".to_vec();
+            v.extend_from_slice(&body);
+            v.extend_from_slice(sfx);
+            v
+        });
+        let with_suffix = (raw.clone(), suffix).prop_map(|(mut body, sfx)| {
+            body.extend_from_slice(sfx);
+            body
+        });
+        prop_oneof![raw, near_limit, with_bom, with_suffix]
+    }
+
+    #[test]
+    fn passphrase_input_matches_spec_model() {
+        proptest!(
+            proptest_config(64, file!()),
+            |(candidate in passphrase_candidates())| {
+                check_passphrase_model(&candidate);
+            }
+        );
     }
 }

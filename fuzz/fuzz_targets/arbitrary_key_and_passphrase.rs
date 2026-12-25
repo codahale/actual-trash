@@ -117,7 +117,7 @@ fuzz_target!(
             }
         };
 
-        // 1. Passphrase::new invariant over valid UTF-8 strings.
+        // 1. Passphrase::new and Passphrase::from_input_bytes invariants.
         if let Ok(text) = std::str::from_utf8(&candidate) {
             let res = Passphrase::new(text);
             let should_accept =
@@ -126,6 +126,20 @@ fuzz_target!(
             if !should_accept {
                 assert!(matches!(res, Err(KeyringError::InvalidPassphrase)));
             }
+        }
+        let input_res = Passphrase::from_input_bytes(&candidate);
+        let expected_input_ok = candidate.len() <= MAX_PASSPHRASE_LEN + 2 && {
+            let trimmed = candidate
+                .strip_suffix(b"\r\n")
+                .or_else(|| candidate.strip_suffix(b"\n"))
+                .unwrap_or(&candidate);
+            std::str::from_utf8(trimmed).is_ok_and(|s| {
+                !s.starts_with('\u{feff}') && (1..=MAX_PASSPHRASE_LEN).contains(&s.len())
+            })
+        };
+        assert_eq!(input_res.is_ok(), expected_input_ok);
+        if !expected_input_ok {
+            assert!(matches!(input_res, Err(KeyringError::InvalidPassphrase)));
         }
 
         // 2. SecretKeyring::envelope_params invariant over arbitrary bytes.

@@ -1,13 +1,9 @@
 //! Passphrase reading and public key set file decoding.
-use std::{
-    error::Error,
-    io::{self, Read},
-    path::Path,
-};
+use std::{error::Error, io, path::Path};
 
 use actual_trash::{
     PublicKeySet,
-    keyring::{MAX_PASSPHRASE_LEN, Passphrase},
+    keyring::{Error as KeyringError, Passphrase},
 };
 use zeroize::Zeroizing;
 
@@ -16,27 +12,6 @@ use crate::{
     args::Password,
     io::{open_input, read_bytes},
 };
-
-pub(crate) fn parse_passphrase_bytes(
-    path: &Path,
-    bytes: &mut Zeroizing<Vec<u8>>,
-) -> Result<Passphrase> {
-    if bytes.len() > MAX_PASSPHRASE_LEN + 2 {
-        return Err(format!("{path:?}: passphrase exceeds 4 KiB").into());
-    }
-    if bytes.ends_with(b"\r\n") {
-        let new_len = bytes.len() - 2;
-        bytes.truncate(new_len);
-    } else if bytes.ends_with(b"\n") {
-        bytes.pop();
-    }
-    if bytes.len() > MAX_PASSPHRASE_LEN {
-        return Err(format!("{path:?}: passphrase exceeds 4 KiB").into());
-    }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| format!("{path:?}: passphrase must be valid UTF-8"))?;
-    Passphrase::new(text).map_err(|e| format!("{path:?}: {e}").into())
-}
 
 fn passphrase_matches(expected: &Passphrase, confirm: &str) -> bool {
     Passphrase::new(confirm).is_ok_and(|pw| pw == *expected)
@@ -49,16 +24,21 @@ fn prompt_error(err: io::Error) -> Box<dyn Error> {
     .into()
 }
 
+fn annotate_passphrase_error(path: &Path, err: KeyringError) -> Box<dyn Error> {
+    match err {
+        KeyringError::Io(io_err) => io_err.into(),
+        other => format!("{path:?}: {other}").into(),
+    }
+}
+
 impl Password {
     pub(crate) fn read_file(&self) -> Result<Option<Passphrase>> {
         let Some(path) = &self.passphrase_file else {
             return Ok(None);
         };
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_LEN + 3));
-        open_input(path)?
-            .take((MAX_PASSPHRASE_LEN + 3) as u64)
-            .read_to_end(&mut bytes)?;
-        Ok(Some(parse_passphrase_bytes(path, &mut bytes)?))
+        let input = open_input(path)?;
+        let pw = Passphrase::from_reader(input).map_err(|e| annotate_passphrase_error(path, e))?;
+        Ok(Some(pw))
     }
 
     fn prompt_raw(prompt: &str) -> Result<Zeroizing<String>> {
@@ -100,6 +80,7 @@ pub(crate) fn read_public_key_set(path: &Path) -> Result<PublicKeySet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actual_trash::keyring::MAX_PASSPHRASE_LEN;
 
     #[test]
     fn passphrase_confirmation_treats_invalid_confirm_as_mismatch() {
@@ -112,6 +93,13 @@ mod tests {
             &expected,
             &"a".repeat(MAX_PASSPHRASE_LEN + 1)
         ));
+    }
+
+    #[test]
+    fn passphrase_file_errors_include_path_prefix() {
+        let err = annotate_passphrase_error(Path::new("pw"), KeyringError::InvalidPassphrase);
+        let msg = err.to_string();
+        assert!(msg.starts_with("\"pw\": "), "missing path prefix: {msg}");
     }
 
     #[test]
