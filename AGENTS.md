@@ -22,9 +22,11 @@ future test runs automatically replay them; do not ignore them in `.gitignore`.
 
 # Local verification
 
-Run `cargo xtask ci` before finishing code or documentation changes. It checks
-formatting (including `fuzz/`), runs Clippy with warnings denied (including
-`fuzz/` on Unix), builds library rustdoc with `RUSTDOCFLAGS="-D warnings"`,
-runs `.github/test_weekly_fuzz.py`, and runs the workspace test suite in debug
-and release modes. See [Tests and benchmarks](README.md#tests-and-benchmarks)
-for additional checks (`cov`, `msrv`, `vectors`, `properties`, and `bench`).
+Run `cargo xtask ci` before finishing code or rustdoc changes. Do not run
+`cargo xtask ci` after changes limited to the Markdown specifications. It
+checks formatting (including `fuzz/`), runs Clippy with warnings denied
+(including `fuzz/` on Unix), builds library rustdoc with
+`RUSTDOCFLAGS="-D warnings"`, runs `.github/test_weekly_fuzz.py`, and runs the
+workspace test suite in debug and release modes. See
+[Tests and benchmarks](README.md#tests-and-benchmarks) for additional checks
+(`cov`, `msrv`, `vectors`, `properties`, and `bench`).
