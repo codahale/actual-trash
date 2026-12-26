@@ -260,7 +260,7 @@ impl SecretKey {
         Ok(out)
     }
 
-    /// Build and sign this participant's [`PublicKeySet`] (`.pub`, §4.2).
+    /// Build and sign this participant's [`PublicKeySet`] (`.pub`, `KEYS.md`).
     ///
     /// Entries are sorted canonically in ascending lexicographical `ek` byte
     /// order and signed with hedged `SLH-DSA-SHAKE-256s` under context

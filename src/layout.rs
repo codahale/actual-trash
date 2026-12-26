@@ -499,7 +499,7 @@ mod tests {
             prev = got;
         }
 
-        // Reference example in DESIGN.md §5.1 and vectors/encrypt-0-padded.txt.
+        // Reference example in MESSAGES.md §5.1 and vectors/encrypt-0-padded.txt.
         let v = &ENCRYPTION[1];
         assert_eq!(v.u64("length"), 0);
         let m = minimum_message_len(v.padded_recipient_count(), 0).unwrap();

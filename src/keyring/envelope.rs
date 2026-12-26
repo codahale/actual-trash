@@ -1,5 +1,5 @@
-//! Passphrase handling, Argon2id parameters, and encrypted secret keyring
-//! envelope framing (§4.3).
+//! Passphrase handling, Argon2id parameters, and encrypted keyring
+//! envelope framing (`KEYS.md §6`).
 use std::{
     fmt,
     io::Read,
@@ -35,8 +35,8 @@ const _: () = assert!(HEADER.end == 35);
 const _: () = assert!(AD.end == 99);
 const _: () = assert!(MIN_ENVELOPE_SIZE == 115);
 
-/// Settings that control the cost of trying a passphrase on an encrypted secret
-/// keyring (§4.3).
+/// Settings that control the cost of trying a passphrase on an encrypted
+/// keyring (`KEYS.md §6`).
 ///
 /// The default is 65,536 KiB (64 MiB) of memory, 3 passes, and 4 lanes. Pass
 /// custom settings when creating a new keyring via
@@ -116,7 +116,7 @@ impl Default for Argon2Params {
     }
 }
 
-/// A passphrase for protecting and unlocking a [`super::Keyring`] (§4.3).
+/// A passphrase for protecting and unlocking a [`super::Keyring`] (`KEYS.md §6`).
 ///
 /// The passphrase buffer is zeroized on drop, [`PartialEq`] compares bytes in
 /// constant time, and [`Debug`](fmt::Debug) output is redacted.
@@ -151,7 +151,7 @@ impl Passphrase {
     }
 
     /// Parse a passphrase from raw file or stdin input bytes following the
-    /// §4.3 framing rules.
+    /// `KEYS.md §6` framing rules.
     ///
     /// Rejects inputs longer than `MAX_PASSPHRASE_LEN + 2` bytes, removes at
     /// most one trailing `\r\n` or `\n` (preserving a lone trailing `\r` and
@@ -175,7 +175,7 @@ impl Passphrase {
     }
 
     /// Read and validate a passphrase from a file or stdin reader following
-    /// the §4.3 framing rules.
+    /// the `KEYS.md §6` framing rules.
     ///
     /// Reads at most `MAX_PASSPHRASE_LEN + 3` bytes into a zeroized buffer,
     /// rejecting immediately if `MAX_PASSPHRASE_LEN + 3` bytes are read, then
@@ -183,7 +183,7 @@ impl Passphrase {
     ///
     /// # Errors
     /// Returns [`Error::Io`] on a read failure or [`Error::InvalidPassphrase`]
-    /// if the input violates §4.3 passphrase rules.
+    /// if the input violates `KEYS.md §6` passphrase rules.
     pub fn from_reader(reader: impl Read) -> Result<Self> {
         let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_LEN + 3));
         reader

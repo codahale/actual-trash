@@ -1,7 +1,8 @@
 # Actual Trash
 
 Actual Trash is an experiment in post-quantum file encryption and signing.
-This repository contains a [draft protocol](DESIGN.md), a Rust library, and
+This repository contains a [draft message protocol](MESSAGES.md), a
+[key management design](KEYS.md), a Rust library, and
 the `actual-trash` command line tool.
 
 > [!CAUTION]
@@ -25,7 +26,7 @@ the `actual-trash` command line tool.
 - [What the experiment explores](#what-the-experiment-explores) · [Security targets and limits](#security-targets-and-limits)
 - [Using the CLI](#using-the-cli) · [Using the Rust library](#using-the-rust-library) · [Recipes](#recipes)
 - [Tests and benchmarks](#tests-and-benchmarks) · [License and contributions](#license-and-contributions)
-- **Specification & vectors:** [Protocol design (DESIGN.md)](DESIGN.md) · [Security arguments (Appendices B–H)](DESIGN.md#appendix-b-supporting-security-arguments) · [Reference test vectors](vectors/README.md) · [Contributor checks (AGENTS.md)](AGENTS.md)
+- **Specification & vectors:** [Message protocol (MESSAGES.md)](MESSAGES.md) · [Key management (KEYS.md)](KEYS.md) · [Security arguments (Appendices B–H)](MESSAGES.md#appendix-b-supporting-security-arguments) · [Reference test vectors](vectors/README.md) · [Contributor checks (AGENTS.md)](AGENTS.md)
 
 ## What the experiment explores
 
@@ -49,7 +50,7 @@ Multi-chunk (L > 16 MiB):
   cm (64 B) ‖ manifest (30,079 B) ‖ R (s × 2,104 B) ‖ ct_0 ‖ [certs] ‖ chunk_1 … chunk_{n−1} ‖ padding ‖ trailer (2,176 B)
 ```
 
-The [v1 format](DESIGN.md#5-encrypted-message-format) runs single-pass from
+The [v1 format](MESSAGES.md#5-encrypted-message-format) runs single-pass from
 pipe to pipe without knowing the input length in advance, lets Bob verify
 chunks as they arrive, and supports `O(1)` authenticated random-access reads
 on seekable inputs.
@@ -72,7 +73,7 @@ and wrap key `w_i` bound to `(ss_i, cm, vk_R, pkh_kem(ek_R))`, and wraps `Z`
 with AES-256-GCM.
 
 Raw ML-KEM ciphertexts have compression structure that distinguishes them
-from uniform bytes. [Kemeleon](DESIGN.md#52-message-keys-and-recipient-entries)
+from uniform bytes. [Kemeleon](MESSAGES.md#52-message-keys-and-recipient-entries)
 (`t = 140`, 392 bytes per polynomial) uses fresh secret randomness to encode
 each 1,568-byte ciphertext into 1,960 bytes with statistical distance
 `< 2^-141.2` per entry (`≤ 2^-128` up to 9,736 real recipients per frame,
@@ -95,7 +96,7 @@ reading the rest of `R`, then confirms `H_R` against all wire bytes of `R`.
 
 To support single-pass streaming without knowing the plaintext length in
 advance—while still letting Bob verify chunks as they arrive or seek to a
-range in `O(1)`—the [signed chunks](DESIGN.md#53-ephemeral-wots-hypertree-signed-chunks-padding-and-trailer)
+range in `O(1)`—the [signed chunks](MESSAGES.md#53-ephemeral-wots-hypertree-signed-chunks-padding-and-trailer)
 format splits payloads larger than 16 MiB into independent 16 MiB chunks:
 
 - **Chunk 0** (0–16 MiB) is encrypted with AES-256-CTR under its own
@@ -146,8 +147,8 @@ malformed or truncated indexes rather than falling back to flat verification.
 
 ## Security targets and limits
 
-[DESIGN.md §2](DESIGN.md#2-threat-model-and-security-targets) and
-[Appendices B–H](DESIGN.md#appendix-b-supporting-security-arguments) state
+[MESSAGES.md §2](MESSAGES.md#2-threat-model-and-security-targets) and
+[Appendices B–H](MESSAGES.md#appendix-b-supporting-security-arguments) state
 the threat model, formal target games, and informal reduction sketches (in the
 QROM for ML-KEM/HKDF, assuming ML-KEM-1024 SPR-CCA, hedged
 SLH-DSA-SHAKE-256s SUF-CMA, SHA-512 collision resistance and WOTS+/hypertree

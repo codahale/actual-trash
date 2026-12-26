@@ -1,5 +1,5 @@
 //! Local encrypted keyring (`Keyring` locked → `UnlockedKeyring` unlocked),
-//! plus identity reference and nickname helpers (§4.3).
+//! plus identity reference and nickname helpers (`KEYS.md §6`).
 //!
 //! A keyring is a single encrypted file holding your secret identity keys,
 //! imported peer public keys, unique raw UTF-8 nicknames, and default secret

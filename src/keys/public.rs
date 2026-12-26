@@ -1,4 +1,4 @@
-//! Signed public key set (`.pub`) encoding and validation (§4.2).
+//! Signed public key set (`.pub`) encoding and validation (`KEYS.md`).
 use std::{fmt, str::FromStr, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -21,7 +21,7 @@ const _: () = assert!(PUB_MIN_SIZE == 29_858);
 const _: () = assert!(PUB_MAX_SIZE == 433_778);
 
 /// A signed public key set (`.pub`) binding an [`Identity`] to `0..=255` timed
-/// `ML-KEM-1024` confidentiality keys (§4.2).
+/// `ML-KEM-1024` confidentiality keys (`KEYS.md`).
 ///
 /// Decoding checks canonical unpadded URL-safe base64 framing, FIPS 203
 /// encapsulation-key validity, `not_before < not_after`, strict ascending byte

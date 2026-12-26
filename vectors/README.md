@@ -2,7 +2,8 @@
 
 All keys and randomness are public test data. The [generator](generate.py)
 uses Python and OpenSSL independently of the Rust implementation. The message
-vectors follow [DESIGN.md §5](../DESIGN.md#5-encrypted-message-format).
+vectors follow [MESSAGES.md §5](../MESSAGES.md#5-encrypted-message-format), and
+the key and keyring vectors follow [KEYS.md](../KEYS.md).
 The Rust tests check these frames with all three public receiver APIs
 (`decrypt`, `authenticate`, and `decrypt_reader`).
 
@@ -104,7 +105,7 @@ denotes a dummy entry.
 - For [Kemeleon](https://www.ietf.org/archive/id/draft-irtf-cfrg-kemeleon-02.html#section-4.1)
   (`t = 140`, 392 bytes per polynomial) the generator enumerates compression
   preimages in ascending residue order and uses the representative bound from
-  [§5.2](../DESIGN.md#52-message-keys-and-recipient-entries).
+  [§5.2](../MESSAGES.md#52-message-keys-and-recipient-entries).
   For each draw from `[0,n)`, interpret SHA-512 of `coins_i ‖ u64(j)`
   as a big-endian integer. Start `j` at zero per entry and increment after
   every attempt. Reject values at or above `floor(2^512/n)·n` and reduce

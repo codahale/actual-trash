@@ -6,8 +6,8 @@
 //! bodies, `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, `HKDF-SHA-512`, and
 //! `Argon2id`. Neither the protocol nor this implementation has been
 //! independently reviewed or audited. Use disposable keys and test data. See
-//! `DESIGN.md` in the repository root for the wire format, threat model, and
-//! security arguments.
+//! `MESSAGES.md` and `KEYS.md` in the repository root for the wire formats,
+//! key management design, threat model, and security arguments.
 //!
 //! # Operations at a glance
 //!

@@ -1,4 +1,4 @@
-//! Canonical binary codec for the encrypted keyring payload (§4.3).
+//! Canonical binary codec for the encrypted keyring payload (`KEYS.md §6.1`).
 use std::collections::HashSet;
 
 use zeroize::Zeroizing;
@@ -92,7 +92,7 @@ pub(super) struct KeyringState {
     pub(super) nicknames: Vec<(Nickname, Identity)>,
 }
 
-/// Encode `state` into the canonical §4.3 binary keyring payload.
+/// Encode `state` into the canonical `KEYS.md §6.1` binary keyring payload.
 pub(super) fn encode(state: &KeyringState) -> Result<Zeroizing<Vec<u8>>> {
     let secret_count = u32::try_from(state.secrets.len()).map_err(|_| Error::TooLarge)?;
     let peer_count = u32::try_from(state.peers.len()).map_err(|_| Error::TooLarge)?;
@@ -148,7 +148,7 @@ pub(super) fn encode(state: &KeyringState) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-/// Decode and validate a canonical §4.3 binary keyring payload.
+/// Decode and validate a canonical `KEYS.md §6.1` binary keyring payload.
 pub(super) fn decode(bytes: &[u8]) -> Result<KeyringState> {
     let mut cur = Reader(bytes);
     let version = cur.read_u8()?;

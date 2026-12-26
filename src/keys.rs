@@ -1,5 +1,5 @@
 //! Identity keys, timed ML-KEM confidentiality keys, and signed public key
-//! sets (§§4.1, 4.2, 4.4).
+//! sets (`MESSAGES.md §4`, `KEYS.md`).
 mod public;
 mod secret;
 #[cfg(test)]
@@ -259,7 +259,7 @@ impl Recipient {
     }
 }
 
-/// A timed `ML-KEM-1024` encapsulation key inside a [`PublicKeySet`] (§4.2).
+/// A timed `ML-KEM-1024` encapsulation key inside a [`PublicKeySet`] (`KEYS.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KemPublicKey {
     pub(super) recipient: Recipient,
@@ -278,7 +278,7 @@ impl KemPublicKey {
         self.not_after
     }
 
-    /// Return `true` if `not_before <= now < not_after` (§4.2).
+    /// Return `true` if `not_before <= now < not_after` (`KEYS.md`).
     pub const fn is_active_at(&self, now: u64) -> bool {
         self.not_before <= now && now < self.not_after
     }
