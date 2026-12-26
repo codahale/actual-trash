@@ -1,7 +1,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, SecretKey, strip_index, verify, verify_range, verify_reader, verify_stream,
+    Error, SigningKey256s, VerifyingKey256s, sign, strip_index, verify, verify_range,
+    verify_reader, verify_stream,
 };
 
 mod support;
@@ -16,11 +17,15 @@ use support::{
 
 #[test]
 fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
-    let [a, b] = [1, 2].map(|x| SecretKey::from_slh_seed(&[x; 96]));
-    let signers = [a.identity(), b.identity(), b.identity()];
+    let [a, b] = [1, 2].map(|x| SigningKey256s::from_seed(&[x; 96]));
+    let signers = [
+        a.verifying_key().clone(),
+        b.verifying_key().clone(),
+        b.verifying_key().clone(),
+    ];
     let file = vec![5; 4 * S + 1];
     let idx = indexed(&b, &file);
-    let flat = a.sign(file.as_slice()).unwrap();
+    let flat = sign(&a, file.as_slice()).unwrap();
     let steps = [0, 311, 19];
 
     for (sig, expected_idx) in [(idx.as_slice(), 1), (flat.as_slice(), 0)] {
@@ -35,17 +40,21 @@ fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
         assert!(std::ptr::eq(matched, &signers[expected_idx]));
         assert_eq!(staged, file);
     }
+}
 
-    assert!(matches!(
-        verify_reader::<actual_trash::Identity>(&[], file.as_slice(), flat.as_slice(), io::sink()),
-        Err(Error::InvalidKey)
-    ));
+#[test]
+#[should_panic(expected = "signers must not be empty")]
+fn verify_panics_on_empty_signer_list() {
+    let key = SigningKey256s::from_seed(&[1; 96]);
+    let file = b"data".as_slice();
+    let flat = sign(&key, file).unwrap();
+    let _ = verify_reader::<VerifyingKey256s>(&[], file, flat.as_slice(), io::sink());
 }
 
 #[test]
 fn an_invalid_index_never_counts_as_its_prefix() {
-    let key = SecretKey::from_slh_seed(&[1; 96]);
-    let signers = [key.identity()];
+    let key = SigningKey256s::from_seed(&[1; 96]);
+    let signers = [key.verifying_key().clone()];
     for length in [0, 1, 2 * S + 13] {
         let file = vec![42; length];
         let mut sig = indexed(&key, &file);
@@ -77,13 +86,13 @@ fn an_invalid_index_never_counts_as_its_prefix() {
 
 #[test]
 fn a_signature_read_error_fails_the_whole_operation() {
-    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let key = SigningKey256s::from_seed(&[1; 96]);
     let file = vec![0; S + 1];
     let sig = indexed(&key, &file);
     for at in [0, FLAT, OUTBOARD, sig.len()] {
         let reader = FailReadAfter::new(&sig, at);
         assert!(matches!(
-            verify_reader(&[key.identity()], file.as_slice(), reader, io::sink()),
+            verify_reader(&[key.verifying_key()], file.as_slice(), reader, io::sink()),
             Err(Error::Io(_))
         ));
     }
@@ -91,8 +100,8 @@ fn a_signature_read_error_fails_the_whole_operation() {
 
 #[test]
 fn release_precedes_later_read_and_end_checks() {
-    let key = SecretKey::from_slh_seed(&[1; 96]);
-    let keys = [key.identity()];
+    let key = SigningKey256s::from_seed(&[1; 96]);
+    let keys = [key.verifying_key().clone()];
     let data = vec![7; S + 3];
     let sig = indexed(&key, &data);
     let mut out = Vec::new();
@@ -122,8 +131,8 @@ fn release_precedes_later_read_and_end_checks() {
 
 #[test]
 fn empty_reads_check_signature_and_length() {
-    let key = SecretKey::from_slh_seed(&[1; 96]);
-    let keys = [key.identity()];
+    let key = SigningKey256s::from_seed(&[1; 96]);
+    let keys = [key.verifying_key().clone()];
     for data in [b"".as_slice(), b"x"] {
         let good = indexed(&key, data);
         let flat = strip_index(good.as_slice()).unwrap();
@@ -169,8 +178,8 @@ fn empty_reads_check_signature_and_length() {
 
 #[test]
 fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
-    let key = SecretKey::from_slh_seed(&[1; 96]);
-    let keys = [key.identity()];
+    let key = SigningKey256s::from_seed(&[1; 96]);
+    let keys = [key.verifying_key().clone()];
     let mut file: Vec<u8> = (0u8..=250).cycle().take(6 * S + 37).collect();
     let mut sig = indexed(&key, &file);
     for (x, n) in [
@@ -222,7 +231,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
 
 #[test]
 fn range_offsets_are_relative_to_the_current_positions() {
-    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let key = SigningKey256s::from_seed(&[1; 96]);
     let file = vec![42; 2 * S + 1];
     let sig = indexed(&key, &file[3..]);
     let mut data = Cursor::new(file);
@@ -231,7 +240,7 @@ fn range_offsets_are_relative_to_the_current_positions() {
     input.seek(SeekFrom::Start(7)).unwrap();
     let mut out = Vec::new();
     verify_range(
-        &[key.identity()],
+        &[key.verifying_key()],
         &mut data,
         input,
         S as u64,
@@ -259,11 +268,11 @@ fn range_paths_seek_only_to_roots_and_right_subtrees() {
         }
     }
 
-    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let key = SigningKey256s::from_seed(&[1; 96]);
     let file = vec![17; 3 * S + 1];
     let mut index = Tracked(Cursor::new(indexed(&key, &file)), Vec::new());
     verify_range(
-        &[key.identity()],
+        &[key.verifying_key()],
         Cursor::new(file),
         &mut index,
         0,
@@ -294,13 +303,13 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
             Ok(n)
         }
     }
-    let key = SecretKey::from_slh_seed(&[1; 96]);
+    let key = SigningKey256s::from_seed(&[1; 96]);
     let data = vec![17; S + 1];
     let mut index = Changed(Cursor::new(indexed(&key, &data)));
     let mut out = Vec::new();
     assert!(matches!(
         verify_range(
-            &[key.identity()],
+            &[key.verifying_key()],
             Cursor::new(&data),
             &mut index,
             (S - 1) as u64,
@@ -314,9 +323,9 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
 
 #[test]
 fn verification_propagates_staging_failures() {
-    let (keys, senders, _) = keys();
+    let (sk, _, senders, _) = keys();
     let body = b"payload".as_slice();
-    let signature = keys[0].sign(body).unwrap();
+    let signature = sign(sk, body).unwrap();
     let result = verify_reader(
         senders,
         body,

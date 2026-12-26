@@ -4,7 +4,6 @@ import argparse
 import ctypes as c
 import os
 import subprocess
-from base64 import urlsafe_b64encode
 from ctypes.util import find_library
 from hashlib import sha512, shake_256
 from hmac import digest
@@ -37,10 +36,6 @@ KEM_SPKI_PREFIX_LEN = 22
 SENDER_SLH_SEED = bytes(range(96))
 SENDER_KEM_SEED_0 = bytes(range(64))
 SENDER_KEM_SEED_1 = bytes(range(64, 128))
-NOT_BEFORE_0 = 1700000000
-NOT_AFTER_0 = 1800000000
-NOT_BEFORE_1 = 1750000000
-NOT_AFTER_1 = 1850000000
 
 LENGTHS = (0, SEGMENT - 1, SEGMENT, SEGMENT + 1, 2 * SEGMENT, 2 * SEGMENT + 1, 4 * SEGMENT + 1)
 OPENSSL = os.environ.get("OPENSSL", "openssl")
@@ -59,10 +54,6 @@ assert INDEX_HEADER_SIZE == 29961
 
 def ssl(*args, data=b""):
     return subprocess.check_output([OPENSSL, *args], input=data)
-
-
-def b64(data):
-    return urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def contents(n):
@@ -201,66 +192,9 @@ def seal(key, aad, plain):
         lib.EVP_CIPHER_CTX_free(ctx)
 
 
-def build_public_key_set(private_pem, vk, kem_entries, rnd, ctx=KEY_PREFIX + b"sig:public-key"):
-    sorted_entries = sorted(kem_entries, key=lambda item: item[0])
-    for prev, cur in zip(sorted_entries, sorted_entries[1:]):
-        if prev[0] >= cur[0]:
-            raise ValueError("duplicate encapsulation key in public key set")
-    body = bytearray(u8(1) + vk + u8(len(sorted_entries)))
-    for ek, not_before, not_after in sorted_entries:
-        if not (not_before < not_after):
-            raise ValueError("invalid KEM validity window")
-        body.extend(ek)
-        body.extend(u64(not_before))
-        body.extend(u64(not_after))
-    pub_sig = sign(private_pem, ctx, bytes(body), rnd)
-    raw = bytes(body) + pub_sig
-    if len(raw) != 29858 + 1584 * len(sorted_entries):
-        raise ValueError("unexpected public key set length")
-    return raw, pub_sig
-
-
-def secret_keyring_envelope(payload, password, salt, memory_kib, iterations, lanes):
-    header = b"ATSKDB\x01" + b"".join(u32(n) for n in (memory_kib, iterations, lanes)) + salt
-    ikm = ssl(
-        "kdf", "-binary", "-keylen", "32", "-kdfopt", "pass:" + password,
-        "-kdfopt", "hexsalt:" + salt.hex(), "-kdfopt", f"lanes:{lanes}",
-        "-kdfopt", f"iter:{iterations}", "-kdfopt", f"memcost:{memory_kib}", "ARGON2ID",
-    )
-    derived = hkdf(ikm, KEY_PREFIX + b"kdf:secret-keyring" + header, 96)
-    kcm, kw = derived[:64], derived[64:]
-    raw = header + kcm + seal(kw, header + kcm, payload)
-    if len(raw) != 115 + len(payload):
-        raise ValueError("unexpected secret keyring envelope length")
-    return raw
-
-
-def keys(vk, sk, private_pem):
+def keys(vk, sk):
     ek_0, _ = kem_keypair(SENDER_KEM_SEED_0)
     ek_1, _ = kem_keypair(SENDER_KEM_SEED_1)
-    pub_rnd = h(b"pub rnd")[:32]
-    pub_raw, pub_sig = build_public_key_set(
-        private_pem,
-        vk,
-        [(ek_0, NOT_BEFORE_0, NOT_AFTER_0), (ek_1, NOT_BEFORE_1, NOT_AFTER_1)],
-        pub_rnd,
-    )
-    pub_so_rnd = h(b"pub signing only rnd")[:32]
-    pub_so_raw, pub_so_sig = build_public_key_set(private_pem, vk, [], pub_so_rnd)
-
-    salt = bytes(range(16))
-    password = "sample"
-    keyring_payload = (
-        b"\x01"
-        + b"\x01" + vk
-        + u32(1)
-        + sk + u64(NOT_BEFORE_0) + b"\x02"
-        + SENDER_KEM_SEED_0 + u64(NOT_BEFORE_0) + u64(NOT_AFTER_0)
-        + SENDER_KEM_SEED_1 + u64(NOT_BEFORE_1) + u64(NOT_AFTER_1)
-        + u32(0)
-        + u32(1)
-        + b"\x05alice" + vk
-    )
     return dict(
         slh_seed=SENDER_SLH_SEED,
         sk=sk,
@@ -268,27 +202,9 @@ def keys(vk, sk, private_pem):
         kem_seed_0=SENDER_KEM_SEED_0,
         ek_0=ek_0,
         pkh_kem_0=pkh_kem(ek_0),
-        not_before_0=u64(NOT_BEFORE_0),
-        not_after_0=u64(NOT_AFTER_0),
         kem_seed_1=SENDER_KEM_SEED_1,
         ek_1=ek_1,
         pkh_kem_1=pkh_kem(ek_1),
-        not_before_1=u64(NOT_BEFORE_1),
-        not_after_1=u64(NOT_AFTER_1),
-        pub_rnd=pub_rnd,
-        pub_sig=pub_sig,
-        public=b64(pub_raw),
-        pub_signing_only_rnd=pub_so_rnd,
-        pub_signing_only_sig=pub_so_sig,
-        public_signing_only=b64(pub_so_raw),
-        salt=salt,
-        passphrase=password,
-        keyring_payload=keyring_payload,
-        keyring_envelope=secret_keyring_envelope(keyring_payload, password, salt, 65536, 3, 4),
-        keyring_envelope_custom=secret_keyring_envelope(
-            keyring_payload, password, salt, 81921, 2, 3
-        ),
-        keyring_envelope_empty=secret_keyring_envelope(b"", password, salt, 65536, 3, 4),
     )
 
 
@@ -862,7 +778,7 @@ def generate(output):
             raise SystemExit(f"{name} differs from the reference")
 
     vk_s, sk_s, private_s = slh_keypair(SENDER_SLH_SEED)
-    save("keys.txt", keys(vk_s, sk_s, private_s))
+    save("keys.txt", keys(vk_s, sk_s))
     save("dem.txt", stream_vectors())
     save("hypertree.txt", hypertree_vectors())
 
@@ -884,20 +800,7 @@ def generate(output):
             reject["flat_header_ctx"] = (
                 u8(0) + vk_s + salt + sign(private_s, LABEL + b"sig:header", message, rnd)
             )
-            reject["flat_pubkey_ctx"] = (
-                u8(0) + vk_s + salt + sign(private_s, KEY_PREFIX + b"sig:public-key", message, rnd)
-            )
         save(f"sign-{n}.txt", detached)
-
-    pub_rej_rnd = h(b"reject pub rnd")[:32]
-    pub_detached_raw, _ = build_public_key_set(
-        private_s, vk_s, [], pub_rej_rnd, ctx=LABEL + b"sig:detached"
-    )
-    pub_header_raw, _ = build_public_key_set(
-        private_s, vk_s, [], pub_rej_rnd, ctx=LABEL + b"sig:header"
-    )
-    reject["pub_detached_ctx"] = b64(pub_detached_raw)
-    reject["pub_header_ctx"] = b64(pub_header_raw)
 
     def make_recipient(slh_byte, kem_byte):
         vk_r, _, _ = slh_keypair(bytes([slh_byte]) * 96)
@@ -945,12 +848,8 @@ def generate(output):
             # Exchanged SLH-DSA contexts with valid GCM tags.
             header_msg = fields["cm"] + fields["metadata_0"]
             wrong_detached = sign(private_s, LABEL + b"sig:detached", header_msg, fields["rnd"])
-            wrong_pubkey = sign(private_s, KEY_PREFIX + b"sig:public-key", header_msg, fields["rnd"])
             reject["manifest_detached_ctx"] = seal(
                 fields["a"], fields["cm"], fields["metadata_0"] + wrong_detached
-            )
-            reject["manifest_pubkey_ctx"] = seal(
-                fields["a"], fields["cm"], fields["metadata_0"] + wrong_pubkey
             )
             # Identity misbinding: valid frame addressed to (vk_B, ek_A) must fail for (vk_A, dk_A).
             misbound_target = (b[0], a[1], a[2], a[3])

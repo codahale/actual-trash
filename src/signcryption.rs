@@ -1,38 +1,38 @@
 //! Message operations (§6).
 use std::{
+    borrow::Borrow,
     fmt,
     io::{self, BufRead, Read, Seek, SeekFrom, Write},
 };
 
 use crate::{
-    CHUNK_SIZE, Error, Identity, MAX_MESSAGE_LEN, Padding, Recipient, SecretKey,
+    CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, MAX_MESSAGE_LEN, Padding,
+    SigningKey256s, VerifyingKey256s,
     chunks::{self, ChunkBuf, SeekableState},
     header,
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
 };
 
-/// The authenticated sender identity and matched recipient target of a message (§6.2).
+/// The authenticated sender verifying key and matched recipient target of a message (§6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identities {
-    /// The authenticated 64-byte sender identity `vk_S`.
-    pub sender: Identity,
+    /// The authenticated 64-byte sender verifying key `vk_S`.
+    pub sender: VerifyingKey256s,
     /// The matched recipient target `(vk_R, ek_R)` corresponding to the local
-    /// secret key that opened the message.
+    /// receiver key pair that opened the message.
     ///
     /// Matches are selected in recipient-entry order within the message first,
     /// and then in local receiver-key order.
-    pub recipient: Recipient,
+    pub recipient: (VerifyingKey256s, EncapsulationKey1024),
 }
 
 /// Sign a file and encrypt it once for all recipient targets (§6.1).
 ///
-/// Supply each recipient target `(vk_R, ek_R)` from a validated
-/// [`crate::PublicKeySet`] (for example via
-/// [`crate::PublicKeySet::active_recipients`]). The same identity `vk_R` may
-/// appear in multiple targets with distinct encapsulation keys (for example
-/// during key rotation); duplicate encapsulation keys are rejected. Include
-/// your own active targets (via [`SecretKey::active_recipients`]) if you also
-/// need to decrypt the file later.
+/// Supply the sender's `SLH-DSA-SHAKE-256s` signing key and each recipient's
+/// `(vk_R, ek_R)` key pair. The same verifying key `vk_R` may appear in
+/// multiple targets with distinct encapsulation keys, and the same
+/// encapsulation key `ek_R` may appear under distinct identities; duplicate
+/// `(vk_R, ek_R)` targets are rejected.
 ///
 /// `padding` configures [`Padding::recipients`] (dummy entries appended to the
 /// header) and [`Padding::message`] (trailing padding bytes appended after the
@@ -45,15 +45,16 @@ pub struct Identities {
 /// pipes. Discard any partial output on error.
 ///
 /// # Errors
-/// Returns [`Error::InvalidRecipients`] if the list is empty, an encapsulation
-/// key appears twice, or real plus dummy entries exceed [`crate::MAX_RECIPIENTS`].
+/// Returns [`Error::InvalidRecipients`] if the list is empty, a `(vk_R, ek_R)`
+/// target appears twice, or real plus dummy entries exceed
+/// [`crate::MAX_RECIPIENTS`].
 ///
 /// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`],
 /// or the unpadded message plus trailing padding exceeds [`crate::MAX_MESSAGE_LEN`].
 /// Other failures return [`Error::Io`], [`Error::Randomness`], or [`Error::Cryptography`].
 pub fn encrypt(
-    sender: &SecretKey,
-    recipients: &[Recipient],
+    sender: &SigningKey256s,
+    recipients: &[(&VerifyingKey256s, &EncapsulationKey1024)],
     padding: Padding,
     body: impl Read,
     output: impl Write,
@@ -226,18 +227,18 @@ impl<R: Read> Read for FrameReader<R> {
     }
 }
 
-fn verify_message<S: AsRef<Identity>>(
-    identities: &[SecretKey],
+fn verify_message<S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     options: DecryptOptions,
     input: impl Read,
     output: Option<&mut dyn Write>,
 ) -> Result<Authentication, Error> {
-    if identities.is_empty() || senders.is_empty() {
+    if receivers.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
     let mut reader = FrameReader::new(input, MAX_MESSAGE_LEN);
-    let mut opened = header::read(&mut reader, identities, senders, options.max_recipients)?;
+    let mut opened = header::read(&mut reader, receivers, senders, options.max_recipients)?;
     let retained = std::mem::take(&mut opened.retained);
     let mut stream = reader.with_retained(retained);
     let payload_len = chunks::verify_body(&opened, &mut stream, output)?;
@@ -249,21 +250,20 @@ fn verify_message<S: AsRef<Identity>>(
 
 /// Verify an entire encrypted message without decrypting the file contents (§6.2.1).
 ///
-/// Supply your secret keys in `identities` and the acceptable sender identities
-/// (either [`Identity`] or [`crate::PublicKeySet`]) in `senders`. Validity
-/// windows on ML-KEM keys are ignored when decrypting or verifying historical
-/// messages. On success returns the matched identities and original file size.
+/// Supply your receiver `(vk_R, dk_R)` pairs in `receivers` and acceptable
+/// sender verifying keys (`VerifyingKey256s` or `&VerifyingKey256s`) in
+/// `senders`. On success returns the matched identities and original file size.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, or failed authentication, and
 /// [`Error::Io`] if reading fails.
-pub fn authenticate<S: AsRef<Identity>>(
-    identities: &[SecretKey],
+pub fn authenticate<S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
 ) -> Result<Authentication, Error> {
-    authenticate_with_options(identities, senders, DecryptOptions::default(), input)
+    authenticate_with_options(receivers, senders, DecryptOptions::default(), input)
 }
 
 /// Verify an entire encrypted message without decrypting the file contents,
@@ -274,21 +274,21 @@ pub fn authenticate<S: AsRef<Identity>>(
 /// truncated messages, missing matches, messages exceeding
 /// [`DecryptOptions::max_recipients`], or failed authentication, and
 /// [`Error::Io`] if reading fails.
-pub fn authenticate_with_options<S: AsRef<Identity>>(
-    identities: &[SecretKey],
+pub fn authenticate_with_options<S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     options: DecryptOptions,
     input: impl Read,
 ) -> Result<Authentication, Error> {
-    verify_message(identities, senders, options, input, None)
+    verify_message(receivers, senders, options, input, None)
 }
 
 /// Verify and decrypt one complete message in a single pass (§6.2).
 ///
-/// Supply your secret keys in `identities` and acceptable sender identities
-/// (either [`Identity`] or [`crate::PublicKeySet`]) in `senders`. On success
-/// this flushes `output` and returns the authenticated sender identity and
-/// matched recipient target.
+/// Supply your receiver `(vk_R, dk_R)` pairs in `receivers` and acceptable
+/// sender verifying keys (`VerifyingKey256s` or `&VerifyingKey256s`) in
+/// `senders`. On success this flushes `output` and returns the authenticated
+/// sender verifying key and matched recipient target.
 ///
 /// Each 16 MiB chunk is verified before the function writes it to `output`.
 /// Verification can still fail after the last byte of the original file has
@@ -300,19 +300,13 @@ pub fn authenticate_with_options<S: AsRef<Identity>>(
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, or failed authentication. Other read,
 /// write, and flush failures return [`Error::Io`].
-pub fn decrypt<S: AsRef<Identity>>(
-    identities: &[SecretKey],
+pub fn decrypt<S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
     output: impl Write,
 ) -> Result<Identities, Error> {
-    decrypt_with_options(
-        identities,
-        senders,
-        DecryptOptions::default(),
-        input,
-        output,
-    )
+    decrypt_with_options(receivers, senders, DecryptOptions::default(), input, output)
 }
 
 /// Verify and decrypt one complete message in a single pass, applying the
@@ -323,14 +317,14 @@ pub fn decrypt<S: AsRef<Identity>>(
 /// truncated messages, missing matches, messages exceeding
 /// [`DecryptOptions::max_recipients`], or failed authentication. Other read,
 /// write, and flush failures return [`Error::Io`].
-pub fn decrypt_with_options<S: AsRef<Identity>>(
-    identities: &[SecretKey],
+pub fn decrypt_with_options<S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     options: DecryptOptions,
     input: impl Read,
     mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let message = verify_message(identities, senders, options, input, Some(&mut output))?;
+    let message = verify_message(receivers, senders, options, input, Some(&mut output))?;
     output.flush()?;
     Ok(message.identities)
 }
@@ -368,12 +362,12 @@ pub struct DecryptReader<R> {
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
 /// Subsequent reads report authentication failures as [`io::ErrorKind::InvalidData`].
-pub fn decrypt_reader<R: Read + Seek, S: AsRef<Identity>>(
-    identities: &[SecretKey],
+pub fn decrypt_reader<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
-    decrypt_reader_with_options(identities, senders, DecryptOptions::default(), input)
+    decrypt_reader_with_options(receivers, senders, DecryptOptions::default(), input)
 }
 
 /// Open an encrypted message for `O(1)` seekable range reads, applying the
@@ -384,13 +378,13 @@ pub fn decrypt_reader<R: Read + Seek, S: AsRef<Identity>>(
 /// [`DecryptOptions::max_recipients`]) return [`Error::InvalidMessage`] or
 /// [`Error::Io`]. Subsequent reads report authentication failures as
 /// [`io::ErrorKind::InvalidData`].
-pub fn decrypt_reader_with_options<R: Read + Seek, S: AsRef<Identity>>(
-    identities: &[SecretKey],
+pub fn decrypt_reader_with_options<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     options: DecryptOptions,
     mut input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
-    if identities.is_empty() || senders.is_empty() {
+    if receivers.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
     let base = input.stream_position()?;
@@ -401,7 +395,7 @@ pub fn decrypt_reader_with_options<R: Read + Seek, S: AsRef<Identity>>(
     }
     input.seek(SeekFrom::Start(base))?;
     let mut reader = FrameReader::new((&mut input).take(frame_len), frame_len);
-    let opened = header::read(&mut reader, identities, senders, options.max_recipients)?;
+    let opened = header::read(&mut reader, receivers, senders, options.max_recipients)?;
     let matched = opened.identities.clone();
     let state = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;
@@ -507,19 +501,19 @@ mod tests {
 
     #[test]
     fn reloaded_chunks_are_reverified() {
-        let mut key = SecretKey::from_slh_seed(&[9; 96]);
-        let recipient = key.add_kem_seed(&[9; 64], 0, 100).unwrap().recipient();
-        let senders = [key.identity()];
+        let sk = SigningKey256s::from_seed(&[9; 96]);
+        let dk = DecapsulationKey1024::from_seed(&[9; 64]).unwrap();
+        let vk = sk.verifying_key();
         let mut frame = Vec::new();
         encrypt(
-            &key,
-            &[recipient],
+            &sk,
+            &[(vk, dk.encapsulation_key())],
             Padding::none(),
             io::repeat(7).take(CHUNK_SIZE as u64 + 1),
             &mut frame,
         )
         .unwrap();
-        let (_, mut reader) = decrypt_reader(&[key], &senders, Cursor::new(frame)).unwrap();
+        let (_, mut reader) = decrypt_reader(&[(vk, &dk)], &[vk], Cursor::new(frame)).unwrap();
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
         let ct1_pos = reader.input.get_ref().len() - crate::layout::TRAILER_SIZE - 1;

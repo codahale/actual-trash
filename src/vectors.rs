@@ -82,31 +82,38 @@ impl Vector {
         })
     }
 
-    pub fn recipient_secret(&self, i: usize) -> crate::SecretKey {
+    pub fn recipient_secret(
+        &self,
+        i: usize,
+    ) -> (crate::VerifyingKey256s, crate::DecapsulationKey1024) {
         let vk = self.bytes::<64>(&format!("recipient_vk_{i}"));
         let seed_byte = if vk
-            == *crate::SecretKey::from_slh_seed(&[1; 96])
-                .identity()
+            == *crate::SigningKey256s::from_seed(&[1; 96])
+                .verifying_key()
                 .as_bytes()
         {
             1
         } else {
             2
         };
-        let mut key = crate::SecretKey::from_slh_seed(&[seed_byte; 96]);
-        assert_eq!(key.identity().as_bytes(), &vk);
-        key.add_kem_seed(&self.bytes(&format!("recipient_kem_seed_{i}")), 0, 1)
-            .unwrap();
-        key
+        let sk = crate::SigningKey256s::from_seed(&[seed_byte; 96]);
+        assert_eq!(sk.verifying_key().as_bytes(), &vk);
+        let dk =
+            crate::DecapsulationKey1024::from_seed(&self.bytes(&format!("recipient_kem_seed_{i}")))
+                .unwrap();
+        (sk.verifying_key().clone(), dk)
     }
 
     pub fn sign(
         &self,
-        key: &crate::SecretKey,
+        key: &crate::SigningKey256s,
         ctx: &[u8],
         message: &[u8],
     ) -> Box<[u8; crate::keys::SLH_SIGNATURE_SIZE]> {
-        key.sign_bytes_with_rnd(message, ctx, &self.bytes("rnd"))
+        Box::new(
+            key.sign_with_randomness(message, ctx, &self.bytes("rnd"))
+                .unwrap(),
+        )
     }
 
     pub fn file(&self) -> Vec<u8> {
@@ -121,18 +128,16 @@ pub fn contents(n: usize) -> Vec<u8> {
 #[test]
 fn message_primitive_vectors() {
     for v in ENCRYPTION {
-        let sender = crate::SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
+        let sender = crate::SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
         let mut header_msg = Vec::with_capacity(64 + 271);
         header_msg.extend_from_slice(&v.bytes::<64>("cm"));
         header_msg.extend_from_slice(&v.bytes::<271>("metadata_0"));
         let signature = v.sign(&sender, b"actual-trash-v1 sig:header", &header_msg);
         assert_eq!(*signature, v.bytes("signature_0"));
         for i in v.recipient_indices() {
-            let receiver = v.recipient_secret(i);
-            let entries = receiver.receiver_entries().unwrap();
-            let (ss, ct) = entries[0]
-                .1
-                .ek()
+            let (_, dk) = v.recipient_secret(i);
+            let (ss, ct) = dk
+                .encapsulation_key()
                 .encapsulate_internal(&v.bytes(&format!("m_{i}")))
                 .unwrap();
             assert_eq!(ct, v.bytes(&format!("ct_{i}")));

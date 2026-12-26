@@ -1,7 +1,7 @@
 [workspace]
-members = ["cli", "xtask"]
+members = ["xtask"]
 exclude = ["fuzz"]
-default-members = [".", "cli"]
+default-members = ["."]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,16 +28,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64 = "0.22"
 getrandom.workspace = true
 rayon = "1"
 subtle.workspace = true
-tempfile.workspace = true
 verified-garbage.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile.workspace = true
 
 [[bench]]
 name = "protocol"

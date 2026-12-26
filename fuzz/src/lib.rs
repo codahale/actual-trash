@@ -1,7 +1,5 @@
 #[path = "../../tests/support/fixtures.rs"]
 pub mod fixtures;
-#[path = "../../tests/support/key_text.rs"]
-pub mod key_text;
 #[path = "../../tests/support/keys.rs"]
 pub mod keys;
 #[path = "../../tests/support/layout.rs"]

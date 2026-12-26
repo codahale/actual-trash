@@ -1,48 +1,44 @@
 //! Sign, encrypt, and verify files with Actual Trash.
 //!
 //! This is an experimental post-quantum protocol combining `SLH-DSA-SHAKE-256s`
-//! identities, rotating timed `ML-KEM-1024` confidentiality keys (with Kemeleon
-//! ciphertext encoding), ephemeral 4-layer WOTS+ hypertrees for multi-chunk
-//! bodies, `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, `HKDF-SHA-512`, and
-//! `Argon2id`. Neither the protocol nor this implementation has been
-//! independently reviewed or audited. Use disposable keys and test data. See
-//! `MESSAGES.md` and `KEYS.md` in the repository root for the wire formats,
-//! key management design, threat model, and security arguments.
+//! identities, `ML-KEM-1024` confidentiality keys (with Kemeleon ciphertext
+//! encoding), ephemeral 4-layer WOTS+ hypertrees for multi-chunk bodies,
+//! `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, and `HKDF-SHA-512`. Neither the
+//! protocol nor this implementation has been independently reviewed or audited.
+//! Use disposable keys and test data. See `MESSAGES.md` in the repository root
+//! for the wire formats, threat model, and security arguments.
 //!
 //! # Operations at a glance
 //!
 //! | Goal | API |
 //! |---|---|
-//! | Generate and exchange keys | [`SecretKey`], [`PublicKeySet`], [`Identity`], [`KemPublicKey`], [`Recipient`] |
-//! | Store keys in an encrypted local keyring | [`keyring::Keyring`], [`keyring::UnlockedKeyring`], [`keyring::Passphrase`], [`keyring::Argon2Params`] |
+//! | Cryptographic key types (re-exported from `verified-garbage`) | [`SigningKey256s`], [`VerifyingKey256s`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
 //! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
 //! | Seek and read part of an encrypted message | [`decrypt_reader`], [`decrypt_reader_with_options`], [`DecryptReader`] |
-//! | Create a flat or indexed detached signature | [`SecretKey::sign`], [`SecretKey::sign_indexed`] |
+//! | Create a flat or indexed detached signature | [`sign`], [`sign_indexed`] |
 //! | Verify a detached signature (whole file or staged) | [`verify`], [`verify_reader`] |
 //! | Stream or range-verify an indexed signature | [`verify_stream`], [`verify_range`] |
 //! | Add or strip a detached signature index | [`index_signature`], [`strip_index`] |
 //!
 //! # Encrypt and decrypt
 //!
-//! Each participant has a stable 64-byte [`Identity`] (`SLH-DSA-SHAKE-256s`)
-//! and zero or more rotating, timed `ML-KEM-1024` confidentiality keys published
-//! in a signed [`PublicKeySet`]. Confirm a peer's 64-byte [`Identity`] over a
-//! trusted channel first.
+//! Pass `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` keys directly:
 //!
 //! ```
-//! use actual_trash::{Padding, SecretKey, decrypt, encrypt};
+//! use actual_trash::{
+//!     DecapsulationKey1024, Padding, SigningKey256s, decrypt, encrypt,
+//! };
 //!
-//! let now = 1_750_000_000;
-//! let alice = SecretKey::generate(now, now + 86_400)?;
-//! let bob = SecretKey::generate(now, now + 86_400)?;
-//! let bob_pub = bob.public_key_set()?;
-//! let recipients = bob_pub.active_recipients(now);
-//! let senders = [alice.identity()];
+//! let alice_sk = SigningKey256s::generate().unwrap();
+//! let bob_sk = SigningKey256s::generate().unwrap();
+//! let bob_dk = DecapsulationKey1024::from_seed(&[7; 64]).unwrap();
+//! let recipients = [(bob_sk.verifying_key(), bob_dk.encapsulation_key())];
+//! let senders = [alice_sk.verifying_key()];
 //! let mut message = Vec::new();
 //! encrypt(
-//!     &alice,
+//!     &alice_sk,
 //!     &recipients,
 //!     Padding::default(),
 //!     b"Hello, Bob.".as_slice(),
@@ -50,25 +46,30 @@
 //! )?;
 //!
 //! let mut file = Vec::new();
-//! let matched = decrypt(&[bob], &senders, message.as_slice(), &mut file)?;
-//! assert_eq!(matched.sender, senders[0]);
-//! assert_eq!(matched.recipient, recipients[0]);
+//! let matched = decrypt(
+//!     &[(bob_sk.verifying_key(), &bob_dk)],
+//!     &senders,
+//!     message.as_slice(),
+//!     &mut file,
+//! )?;
+//! assert_eq!(matched.sender, *alice_sk.verifying_key());
+//! assert_eq!(matched.recipient.0, *bob_sk.verifying_key());
+//! assert_eq!(matched.recipient.1, *bob_dk.encapsulation_key());
 //! assert_eq!(file, b"Hello, Bob.");
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
 //! # Sign and verify a file
 //!
-//! Detached signatures use only the 64-byte [`Identity`] key (no ML-KEM key is
-//! required, and KEM validity windows do not affect signature verification).
+//! Detached signatures use only `SLH-DSA-SHAKE-256s` keys:
 //!
 //! ```
-//! use actual_trash::{SecretKey, verify};
+//! use actual_trash::{SigningKey256s, sign, verify};
 //!
-//! let key = SecretKey::generate_signing_only()?;
-//! let signers = [key.identity()];
+//! let key = SigningKey256s::generate().unwrap();
+//! let signers = [key.verifying_key()];
 //! let file = b"release notes".as_slice();
-//! let signature = key.sign(file)?;
+//! let signature = sign(&key, file)?;
 //! let signer = verify(&signers, file, signature.as_slice())?;
 //! assert_eq!(*signer, signers[0]);
 //! # Ok::<(), actual_trash::Error>(())
@@ -80,13 +81,13 @@
 //! without signing again.
 //!
 //! ```
-//! use actual_trash::{SecretKey, index_signature, strip_index, verify_range};
+//! use actual_trash::{SigningKey256s, index_signature, sign, strip_index, verify_range};
 //! use std::io::Cursor;
 //!
-//! let key = SecretKey::generate_signing_only()?;
-//! let signers = [key.identity()];
+//! let key = SigningKey256s::generate().unwrap();
+//! let signers = [key.verifying_key()];
 //! let file = b"release notes".as_slice();
-//! let flat = key.sign(file)?;
+//! let flat = sign(&key, file)?;
 //! let mut indexed = Vec::new();
 //! index_signature(&flat, file, Cursor::new(Vec::new()), &mut indexed)?;
 //! assert_eq!(strip_index(indexed.as_slice())?, flat);
@@ -97,39 +98,19 @@
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
-//! # Share and store keys
-//!
-//! Export a signed [`PublicKeySet`] to share an identity and its active
-//! confidentiality keys:
-//!
-//! ```
-//! use actual_trash::{PublicKeySet, SecretKey};
-//!
-//! let now = 1_750_000_000;
-//! let key = SecretKey::generate(now, now + 86_400)?;
-//! let public = key.public_key_set()?.encode();
-//! let decoded = PublicKeySet::decode(public.as_bytes())?;
-//! assert_eq!(decoded.identity(), key.identity());
-//! # Ok::<(), actual_trash::Error>(())
-//! ```
-//!
-//! Use [`keyring::Keyring`] and [`keyring::UnlockedKeyring`] in
-//! [`keyring`] to store secret keys, imported peer keys, and nicknames in a
-//! local passphrase-encrypted keyring file.
-//!
 //! # Security notes
 //!
-//! - **Key ownership and compromise.** Confirm a peer's 64-byte [`Identity`]
-//!   out of band. Compromising a decapsulation key exposes messages encrypted
-//!   to that encapsulation key; rotating and retiring expired keys limits
-//!   exposure without changing identities.
+//! - **Key management is out of scope.** This crate does not manage key
+//!   storage, distribution, rotation, expiration, or revocation; callers supply
+//!   trusted `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` keys directly.
 //! - **Small recipient counts under Padmé.** [`Padding::default`] uses
 //!   [`PaddingPolicy::Padme`], which leaves counts below 8 unchanged and adds
 //!   no dummy recipients for 1–7 real recipients unless you specify
 //!   [`PaddingPolicy::Extra`] or [`PaddingPolicy::Custom`].
 //! - **Detached signature disclosure.** Detached signatures carry a 1-byte
-//!   encoding tag and the signer's 64-byte [`Identity`], and indexed signatures
-//!   also publish the exact file length and Merkle tree hashes.
+//!   encoding tag and the signer's 64-byte `SLH-DSA-SHAKE-256s` verifying key,
+//!   and indexed signatures also publish the exact file length and Merkle tree
+//!   hashes.
 //!
 //! # Performance and memory
 //!
@@ -151,31 +132,30 @@ mod header;
 mod hypertree;
 mod io_util;
 mod kemeleon;
-pub mod keyring;
 mod keys;
 mod layout;
 mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use keys::{Identity, KemPublicKey, PublicKeySet, Recipient, SecretKey};
 pub use layout::{Padding, PaddingPolicy};
 pub use signature::{
-    FLAT_SIGNATURE_SIZE, index_signature, strip_index, verify, verify_range, verify_reader,
-    verify_stream,
+    FLAT_SIGNATURE_SIZE, index_signature, sign, sign_indexed, strip_index, verify, verify_range,
+    verify_reader, verify_stream,
 };
 pub use signcryption::{
     Authentication, DecryptOptions, DecryptReader, Identities, authenticate,
     authenticate_with_options, decrypt, decrypt_reader, decrypt_reader_with_options,
     decrypt_with_options, encrypt,
 };
+pub use verified_garbage::{
+    mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
+    slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
+};
 
 /// Maximum number of recipient targets (`u16::MAX`), including any dummy
 /// entries added by [`encrypt`].
 pub const MAX_RECIPIENTS: usize = u16::MAX as usize;
-
-/// Maximum number of `ML-KEM-1024` confidentiality keys in a single key set (`u8::MAX`).
-pub const MAX_KEM_KEYS: usize = u8::MAX as usize;
 
 /// Largest file you can encrypt, in bytes (256 TiB).
 /// Detached signatures support files up to `u64::MAX` bytes.

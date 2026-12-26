@@ -1,7 +1,6 @@
 pub mod fail_read_after;
 pub mod fault;
 pub mod fixtures;
-pub mod key_text;
 pub mod keys;
 pub mod layout;
 pub mod messages;

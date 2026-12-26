@@ -2,7 +2,10 @@
 mod range;
 pub use range::{verify_range, verify_stream};
 
-use std::io::{self, Read, Write};
+use std::{
+    borrow::Borrow,
+    io::{self, Read, Write},
+};
 
 use super::{
     DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, find_signer,
@@ -10,9 +13,10 @@ use super::{
     split, transcript,
 };
 use crate::{
-    Error, Identity, LEAF_SIZE, boxed,
+    Error, LEAF_SIZE, VerifyingKey256s, boxed,
     digest::{self, Hash, Salt, Tree, batch},
     io_util::next_byte,
+    keys::verify_bytes,
 };
 
 struct Index<'a, S, R> {
@@ -29,31 +33,33 @@ enum Opened<'a, S, R> {
     Indexed(Index<'a, S, R>),
 }
 
-impl<'a, S: AsRef<Identity>, R: Read> Opened<'a, S, R> {
+impl<'a, S: Borrow<VerifyingKey256s>, R: Read> Opened<'a, S, R> {
     fn read(signers: &'a [S], mut input: R) -> Result<Self, Error> {
-        if signers.is_empty() {
-            return Err(Error::InvalidKey);
-        }
+        assert!(!signers.is_empty(), "signers must not be empty");
         let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
         read_field(&mut input, &mut *flat)?;
         let (tag, vk, salt, sig) = split(&flat);
         match tag {
             TAG_FLAT => {
-                let key = find_signer(signers, vk)?;
+                let key = find_signer(signers, &vk)?;
                 if next_byte(&mut input)?.is_some() {
                     return Err(Error::InvalidSignature);
                 }
                 Ok(Self::Flat { key, flat })
             }
             TAG_INDEXED => {
-                let key = find_signer(signers, vk)?;
+                let key = find_signer(signers, &vk)?;
                 let mut bytes = [0; 8];
                 read_field(&mut input, &mut bytes)?;
                 let length = u64::from_be_bytes(bytes);
                 let mut root = [0; 64];
                 read_field(&mut input, &mut root)?;
-                key.as_ref()
-                    .verify(&transcript(salt, length, root), DETACHED_SIG_CTX, sig)?;
+                verify_bytes(
+                    key.borrow(),
+                    &transcript(salt, length, root),
+                    DETACHED_SIG_CTX,
+                    sig,
+                )?;
                 let mut pending = Vec::new();
                 if length != 0 {
                     pending.push((length.div_ceil(LEAF_SIZE as u64), root));
@@ -122,12 +128,12 @@ impl<S, R: Read> Index<'_, S, R> {
 /// # Examples
 ///
 /// ```
-/// use actual_trash::{SecretKey, verify_reader};
+/// use actual_trash::{SigningKey256s, sign, verify_reader};
 ///
-/// let key = SecretKey::generate_signing_only()?;
-/// let signers = [key.identity()];
+/// let key = SigningKey256s::generate().unwrap();
+/// let signers = [key.verifying_key()];
 /// let file = b"release notes".as_slice();
-/// let signature = key.sign(file)?;
+/// let signature = sign(&key, file)?;
 /// let mut verified = Vec::new();
 /// let signer = verify_reader(&signers, file, signature.as_slice(), &mut verified)?;
 /// assert_eq!(*signer, signers[0]);
@@ -135,12 +141,14 @@ impl<S, R: Read> Index<'_, S, R> {
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
+/// # Panics
+/// Panics if `signers` is empty.
+///
 /// # Errors
-/// Returns [`Error::InvalidKey`] for an empty signer list,
-/// [`Error::InvalidSignature`] if the signature or index is invalid or no
-/// identity matches, [`Error::Io`] on a read, write, or flush failure, or
+/// Returns [`Error::InvalidSignature`] if the signature or index is invalid or
+/// no identity matches, [`Error::Io`] on a read, write, or flush failure, or
 /// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
-pub fn verify_reader<S: AsRef<Identity>>(
+pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
     signers: &[S],
     mut file: impl Read,
     signature: impl Read,
@@ -161,8 +169,12 @@ pub fn verify_reader<S: AsRef<Identity>>(
                 Ok(())
             })?;
             let root = tree.root(salt, &mut io::sink())?;
-            key.as_ref()
-                .verify(&transcript(salt, length, root), DETACHED_SIG_CTX, sig)?;
+            verify_bytes(
+                key.borrow(),
+                &transcript(salt, length, root),
+                DETACHED_SIG_CTX,
+                sig,
+            )?;
             staging.flush()?;
             Ok(key)
         }
@@ -192,14 +204,14 @@ pub fn verify_reader<S: AsRef<Identity>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SecretKey;
+    use crate::{SigningKey256s, sign};
 
     #[test]
     fn first_duplicate_signer_pointer_is_preserved() {
-        let key = SecretKey::from_slh_seed(&[1; 96]);
-        let id = key.identity();
-        let signers = [id, id];
-        let sig = key.sign(b"hello".as_slice()).unwrap();
+        let key = SigningKey256s::from_seed(&[1; 96]);
+        let id = key.verifying_key().clone();
+        let signers = [id.clone(), id];
+        let sig = sign(&key, b"hello".as_slice()).unwrap();
         let matched =
             verify_reader(&signers, b"hello".as_slice(), sig.as_slice(), io::sink()).unwrap();
         assert!(std::ptr::eq(matched, &signers[0]));

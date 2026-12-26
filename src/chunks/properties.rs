@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::{
-    Identity, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, Recipient, SecretKey,
+    EncapsulationKey1024, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, SigningKey256s, VerifyingKey256s,
     header::Opened,
     hypertree::{HypertreeSigner, Subtree, WOTS_N, WotsAddr, pub_seed_of, wots_sign},
     layout::{
@@ -18,8 +18,8 @@ use crate::{
 use proptest::prelude::*;
 
 struct ChunkTestFixture {
-    sender_id: Identity,
-    recipient: Recipient,
+    sender_id: VerifyingKey256s,
+    recipient: (VerifyingKey256s, EncapsulationKey1024),
     cm: [u8; 64],
     stream_key: [u8; 32],
     header_len: u64,
@@ -37,10 +37,11 @@ struct ChunkTestFixture {
 fn chunk_fixture() -> &'static ChunkTestFixture {
     static FIXTURE: std::sync::LazyLock<ChunkTestFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[6]; // 16777217 (multi-chunk)
-        let sender_id = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed")).identity();
-        let recipient = v.recipient_secret(0).receiver_entries().unwrap()[0]
-            .1
+        let sender_id = SigningKey256s::from_seed(&v.bytes("sender_slh_seed"))
+            .verifying_key()
             .clone();
+        let (rec_vk, rec_dk) = v.recipient_secret(0);
+        let recipient = (rec_vk, rec_dk.encapsulation_key().clone());
         let cm = v.bytes("cm");
         let stream_key = v.bytes("k");
         let dem = Dem::new(&stream_key);
@@ -77,7 +78,7 @@ impl ChunkTestFixture {
     fn opened(&self) -> Opened {
         Opened {
             identities: crate::Identities {
-                sender: self.sender_id,
+                sender: self.sender_id.clone(),
                 recipient: self.recipient.clone(),
             },
             cm: self.cm,

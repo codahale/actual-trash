@@ -1,15 +1,13 @@
 # Actual Trash reference vectors
 
 All keys and randomness are public test data. The [generator](generate.py)
-uses Python and OpenSSL independently of the Rust implementation. The message
-vectors follow [MESSAGES.md §5](../MESSAGES.md#5-encrypted-message-format), and
-the key and keyring vectors follow [KEYS.md](../KEYS.md).
+uses Python and OpenSSL independently of the Rust implementation. All vectors
+follow [MESSAGES.md](../MESSAGES.md).
 The Rust tests check these frames with all three public receiver APIs
 (`decrypt`, `authenticate`, and `decrypt_reader`).
 
-Fields are hexadecimal bytes in wire order except for the ASCII passphrase
-and base64url key encodings. File byte `i` is `i % 251`, starting at zero.
-Numeric suffixes in field names are decimal indices.
+Fields are hexadecimal bytes in wire order. File byte `i` is `i % 251`,
+starting at zero. Numeric suffixes in field names are decimal indices.
 
 ## Reproduction
 
@@ -35,15 +33,9 @@ holds the complete frame, including header, body, padding, and trailer.
 ## Keys and detached signatures
 
 - `keys.txt` gives the 96-byte `SLH-DSA-SHAKE-256s` seed (`00 01 … 5f`), derived
-  128-byte `sk` and 64-byte identity `vk`, two independent 64-byte `ML-KEM-1024`
-  seeds (`kem_seed_0`, `kem_seed_1`) with validity windows and `pkh_kem` digests,
-  the signed `.pub` public key sets (`public` with 2 KEM keys sorted in ascending
-  `ek` byte order, and `public_signing_only` with `c = 0`), and encrypted
-  keyring envelopes (`keyring_envelope` with default Argon2id 65536 KiB / 3
-  passes / 4 lanes, `keyring_envelope_custom` with 81921 KiB / 2 passes / 3
-  lanes, and `keyring_envelope_empty` for an empty payload, over the canonical
-  v1 binary `keyring_payload` holding `sk`, both KEM seeds, and nickname
-  `alice`).
+  128-byte `sk` and 64-byte identity `vk`, and two independent 64-byte
+  `ML-KEM-1024` seeds (`kem_seed_0`, `kem_seed_1`) with derived encapsulation
+  keys (`ek_0`, `ek_1`) and `pkh_kem` digests (`pkh_kem_0`, `pkh_kem_1`).
 - `sign-<n>.txt` uses the `keys.txt` identity key and a file of `n` bytes
   (1 MiB leaves). It records the public salt, `SLH-DSA` signing randomness
   `rnd`, leaf hashes, root, and both encodings. Leaf, internal node, and
@@ -136,15 +128,12 @@ denotes a dummy entry.
 
 - `reject.txt` exercises domain-separation, identity-misbinding, and WOTS+
   address-separation rejections:
-  - `flat_header_ctx` and `flat_pubkey_ctx` sign the empty file with
-    `actual-trash-v1 sig:header` and `actual-trash sig:public-key` instead of
-    `actual-trash-v1 sig:detached`. Detached verification must reject both.
-  - `pub_detached_ctx` and `pub_header_ctx` sign a `.pub` public key set with
-    `actual-trash-v1 sig:detached` and `actual-trash-v1 sig:header` instead of
-    `actual-trash sig:public-key`. `PublicKeySet::decode` must reject both.
+  - `flat_header_ctx` signs the empty file with `actual-trash-v1 sig:header`
+    instead of `actual-trash-v1 sig:detached`. Detached verification must reject
+    it.
   - Replacing `header[64..30143]` of message `0` with `manifest_detached_ctx`
-    or `manifest_pubkey_ctx` preserves the manifest GCM tag's validity but must
-    fail sender verification before any release.
+    preserves the manifest GCM tag's validity but must fail sender verification
+    before any release.
   - `misbound_frame` is a valid frame addressed to `(vk_B, ek_A)` (pairing A's
     encapsulation key with B's identity). Receiver A `(vk_A, dk_A)` must reject
     it even though its decapsulation key recovers the ML-KEM shared secret.

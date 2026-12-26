@@ -1,9 +1,12 @@
 //! Incremental output and authenticated ranges (§§6.4–6.4.1).
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::{
+    borrow::Borrow,
+    io::{Read, Seek, SeekFrom, Write},
+};
 
 use super::{Index, Opened, next_byte};
 use crate::{
-    Error, Identity, LEAF_SIZE,
+    Error, LEAF_SIZE, VerifyingKey256s,
     digest::{self, Hash},
     signature::index::{NODE_SIZE, left_count, read_field},
 };
@@ -73,10 +76,13 @@ fn copy_range<S, R: Read>(
 /// file length, and index length without reading file data. `output` is flushed
 /// on success.
 ///
+/// # Panics
+/// Panics if `signers` is empty.
+///
 /// # Errors
 /// Returns [`Error::InvalidLength`] for an out-of-bounds range, or the
 /// verification and I/O errors described in [`super::verify_reader`].
-pub fn verify_range<S: AsRef<Identity>>(
+pub fn verify_range<S: Borrow<VerifyingKey256s>>(
     signers: &[S],
     mut file: impl Read + Seek,
     signature: impl Read + Seek,
@@ -129,14 +135,14 @@ pub fn verify_range<S: AsRef<Identity>>(
 /// # Examples
 ///
 /// ```
-/// use actual_trash::{SecretKey, verify_stream};
+/// use actual_trash::{SigningKey256s, sign_indexed, verify_stream};
 /// use std::io::Cursor;
 ///
-/// let key = SecretKey::generate_signing_only()?;
-/// let signers = [key.identity()];
+/// let key = SigningKey256s::generate().unwrap();
+/// let signers = [key.verifying_key()];
 /// let file = b"release notes".as_slice();
 /// let mut indexed = Vec::new();
-/// key.sign_indexed(file, Cursor::new(Vec::new()), &mut indexed)?;
+/// sign_indexed(&key, file, Cursor::new(Vec::new()), &mut indexed)?;
 ///
 /// let mut verified = Vec::new();
 /// let signer = verify_stream(&signers, file, indexed.as_slice(), &mut verified)?;
@@ -145,10 +151,13 @@ pub fn verify_range<S: AsRef<Identity>>(
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
+/// # Panics
+/// Panics if `signers` is empty.
+///
 /// # Errors
 /// Returns the errors described in [`super::verify_reader`], including
 /// [`Error::InvalidSignature`] if the signature is flat or invalid.
-pub fn verify_stream<S: AsRef<Identity>>(
+pub fn verify_stream<S: Borrow<VerifyingKey256s>>(
     signers: &[S],
     mut file: impl Read,
     signature: impl Read,

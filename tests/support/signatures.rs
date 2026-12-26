@@ -5,7 +5,7 @@ use std::{io::Cursor, sync::LazyLock};
 use actual_trash::{Error, verify, verify_range, verify_reader, verify_stream};
 
 use super::{
-    fixtures::{indexed, key_ring, payload},
+    fixtures::{indexed, payload, test_keys},
     layout::*,
 };
 
@@ -38,10 +38,10 @@ pub struct SigFixtures {
 
 pub fn sig_fixtures() -> &'static SigFixtures {
     static FIXTURES: LazyLock<SigFixtures> = LazyLock::new(|| {
-        let ring = key_ring();
+        let keys = test_keys();
         let bytes = payload(23, 9 * SEGMENT + 1);
         let sigs = SIG_LENGTHS.map(|len| {
-            let sig = indexed(&ring.secret[1], &bytes[..len]);
+            let sig = indexed(&keys.signing[1], &bytes[..len]);
             assert_eq!(sig.len(), indexed_len(len));
             assert_eq!(&sig[FLAT..INDEX_ROOT], &(len as u64).to_be_bytes());
             sig
@@ -62,8 +62,8 @@ pub enum SigMutation {
 }
 
 pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
-    let ring = key_ring();
-    let senders = &ring.identities[1..3];
+    let keys = test_keys();
+    let senders = &keys.verifying[1..3];
     let fixtures = sig_fixtures();
     let len = SIG_LENGTHS[case];
     let leaves = len.div_ceil(SEGMENT);

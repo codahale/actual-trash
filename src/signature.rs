@@ -1,10 +1,13 @@
 //! Detached signatures (§§6.3–6.4).
-use std::io::{self, Read, Seek, Write};
+use std::{
+    borrow::Borrow,
+    io::{self, Read, Seek, Write},
+};
 
 use crate::{
-    Error, Identity, SecretKey, boxed,
+    Error, SigningKey256s, VerifyingKey256s, boxed,
     digest::{self, Hash, Salt},
-    keys::{SLH_PUBLIC_KEY_SIZE, SLH_SIGNATURE_SIZE},
+    keys::{SLH_PUBLIC_KEY_SIZE, SLH_SIGNATURE_SIZE, sign_bytes},
 };
 
 mod index;
@@ -16,7 +19,7 @@ pub(crate) const TAG_FLAT: u8 = 0;
 pub(crate) const TAG_INDEXED: u8 = 1;
 
 /// Length of a flat detached signature in bytes: a 1-byte encoding tag (`0`),
-/// 64-byte identity verification key `vk`, 32-byte public salt, and 29,792-byte
+/// 64-byte verifying key `vk`, 32-byte public salt, and 29,792-byte
 /// `SLH-DSA-SHAKE-256s` signature (29,889 bytes total).
 pub const FLAT_SIGNATURE_SIZE: usize = 1 + SLH_PUBLIC_KEY_SIZE + 32 + SLH_SIGNATURE_SIZE;
 
@@ -34,104 +37,112 @@ fn transcript(salt: &Salt, length: u64, root: Hash) -> [u8; 104] {
     message
 }
 
-fn split(signature: &Flat) -> (u8, Identity, &Salt, &[u8; SLH_SIGNATURE_SIZE]) {
+fn split(signature: &Flat) -> (u8, VerifyingKey256s, &Salt, &[u8; SLH_SIGNATURE_SIZE]) {
     let tag = signature[0];
-    let vk = Identity::from_bytes(signature[1..65].try_into().unwrap());
+    let vk = VerifyingKey256s::from_bytes(signature[1..65].try_into().unwrap());
     let salt: &Salt = signature[65..97].try_into().unwrap();
     let sig: &[u8; SLH_SIGNATURE_SIZE] = signature[97..].try_into().unwrap();
     (tag, vk, salt, sig)
 }
 
-fn find_signer<S: AsRef<Identity>>(signers: &[S], vk: Identity) -> Result<&S, Error> {
+fn find_signer<'a, S: Borrow<VerifyingKey256s>>(
+    signers: &'a [S],
+    vk: &VerifyingKey256s,
+) -> Result<&'a S, Error> {
     signers
         .iter()
-        .find(|signer| *signer.as_ref() == vk)
+        .find(|signer| (*signer).borrow() == vk)
         .ok_or(Error::InvalidSignature)
 }
 
-impl SecretKey {
-    /// Read the file once and return a flat detached signature (§6.3).
-    ///
-    /// Uses only the `SLH-DSA-SHAKE-256s` identity signing key without
-    /// expanding any ML-KEM seeds. Each call generates a fresh public salt.
-    /// Use [`Self::sign_indexed`] to include the file length and tree hashes.
-    ///
-    /// # Errors
-    /// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
-    /// files larger than `u64::MAX` bytes. Signing can fail with
-    /// [`Error::Randomness`] or [`Error::Cryptography`].
-    pub fn sign(&self, file: impl Read) -> Result<Box<[u8; FLAT_SIGNATURE_SIZE]>, Error> {
-        self.sign_file(file, io::sink()).map(|(flat, _, _)| flat)
-    }
+fn sign_file(
+    signer: &SigningKey256s,
+    file: impl Read,
+    outboard: &mut impl Write,
+) -> Result<(Box<Flat>, u64, Hash), Error> {
+    let mut salt = [0; 32];
+    getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
+    let (length, root) = digest::build(&salt, file, outboard)?;
+    let sig = sign_bytes(signer, &transcript(&salt, length, root), DETACHED_SIG_CTX)?;
+    let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
+    flat[0] = TAG_FLAT;
+    flat[1..65].copy_from_slice(signer.verifying_key().as_bytes());
+    flat[65..97].copy_from_slice(&salt);
+    flat[97..].copy_from_slice(&*sig);
+    Ok((flat, length, root))
+}
 
-    /// Sign a file once and write its indexed signature to `output` (§6.3).
-    ///
-    /// Supply dedicated, seekable scratch storage (for example, a temporary
-    /// file) opened for reading and writing. This overwrites it from offset
-    /// zero with pairs of child hashes, 128 bytes per internal node; any bytes
-    /// already present in `scratch` past the newly written records are ignored.
-    /// Both `file` and `output` may be pipes, and `output` is flushed on
-    /// success.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use actual_trash::{SecretKey, verify};
-    /// use std::io::Cursor;
-    ///
-    /// let key = SecretKey::generate_signing_only()?;
-    /// let file = b"release notes".as_slice();
-    /// let mut indexed = Vec::new();
-    /// key.sign_indexed(file, Cursor::new(Vec::new()), &mut indexed)?;
-    /// verify(&[key.identity()], file, &indexed)?;
-    /// # Ok::<(), actual_trash::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    /// As for [`Self::sign`]. Scratch and output failures return [`Error::Io`].
-    pub fn sign_indexed(
-        &self,
-        file: impl Read,
-        mut scratch: impl Read + Write + Seek,
-        output: impl Write,
-    ) -> Result<(), Error> {
-        scratch.rewind()?;
-        let (flat, length, root) = self.sign_file(file, &mut scratch)?;
-        index::write(&flat, length, &root, scratch, output)
-    }
+/// Read the file once and return a flat detached signature (§6.3).
+///
+/// Each call generates a fresh public salt. Use [`sign_indexed`] to include
+/// the file length and tree hashes.
+///
+/// # Errors
+/// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
+/// files larger than `u64::MAX` bytes. Signing can fail with
+/// [`Error::Randomness`] or [`Error::Cryptography`].
+pub fn sign(
+    signer: &SigningKey256s,
+    file: impl Read,
+) -> Result<Box<[u8; FLAT_SIGNATURE_SIZE]>, Error> {
+    sign_file(signer, file, &mut io::sink()).map(|(flat, _, _)| flat)
+}
 
-    fn sign_file(
-        &self,
-        file: impl Read,
-        scratch: impl Write,
-    ) -> Result<(Box<Flat>, u64, Hash), Error> {
-        let mut salt = [0; 32];
-        getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
-        let (length, root) = digest::build(&salt, file, scratch)?;
-        let message = transcript(&salt, length, root);
-        let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
-        flat[0] = TAG_FLAT;
-        flat[1..65].copy_from_slice(self.identity().as_bytes());
-        flat[65..97].copy_from_slice(&salt);
-        flat[97..].copy_from_slice(&*self.sign_bytes(&message, DETACHED_SIG_CTX)?);
-        Ok((flat, length, root))
-    }
+/// Sign a file once and write its indexed signature to `output` (§6.3).
+///
+/// Supply dedicated, seekable scratch storage (for example, a temporary
+/// file) opened for reading and writing. This overwrites it from offset
+/// zero with pairs of child hashes, 128 bytes per internal node; any bytes
+/// already present in `scratch` past the newly written records are ignored.
+/// Both `file` and `output` may be pipes, and `output` is flushed on
+/// success.
+///
+/// # Examples
+///
+/// ```
+/// use actual_trash::{SigningKey256s, sign_indexed, verify};
+/// use std::io::Cursor;
+///
+/// let key = SigningKey256s::generate().unwrap();
+/// let signers = [key.verifying_key()];
+/// let file = b"release notes".as_slice();
+/// let mut indexed = Vec::new();
+/// sign_indexed(&key, file, Cursor::new(Vec::new()), &mut indexed)?;
+/// verify(&signers, file, indexed.as_slice())?;
+/// # Ok::<(), actual_trash::Error>(())
+/// ```
+///
+/// # Errors
+/// Returns [`Error::Io`] on read, write, seek, or flush failure,
+/// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes, or
+/// [`Error::Randomness`] / [`Error::Cryptography`] if signing fails.
+pub fn sign_indexed(
+    signer: &SigningKey256s,
+    file: impl Read,
+    mut scratch: impl Read + Write + Seek,
+    output: impl Write,
+) -> Result<(), Error> {
+    scratch.rewind()?;
+    let (flat, length, root) = sign_file(signer, file, &mut scratch)?;
+    index::write(&flat, length, &root, scratch, output)
 }
 
 /// Check a detached signature and return the first acceptable signer in
 /// `signers` that verifies it (§6.4).
 ///
-/// Supply the original file, acceptable signers (either [`Identity`] or
-/// [`crate::PublicKeySet`]; ML-KEM validity windows are ignored), and either a
-/// flat or an indexed signature. This function reads the file once. To check
-/// an encrypted message with a recipient's secret key, use
-/// [`crate::authenticate`].
+/// Supply the original file, acceptable signers (`VerifyingKey256s` or
+/// `&VerifyingKey256s`), and either a flat or an indexed signature. This
+/// function reads the file once. To check an encrypted message with a
+/// recipient's decapsulation key, use [`crate::authenticate`].
+///
+/// # Panics
+/// Panics if `signers` is empty.
 ///
 /// # Errors
-/// Returns [`Error::InvalidKey`] for an empty signer list, [`Error::InvalidSignature`]
-/// if the signature or index is invalid or no identity matches, [`Error::Io`] on
-/// read failure, or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
-pub fn verify<'a, S: AsRef<Identity>>(
+/// Returns [`Error::InvalidSignature`] if the signature or index is invalid or
+/// no identity matches, [`Error::Io`] on read failure, or
+/// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
+pub fn verify<'a, S: Borrow<VerifyingKey256s>>(
     signers: &'a [S],
     file: impl Read,
     signature: &[u8],
@@ -146,10 +157,10 @@ mod tests {
 
     #[test]
     fn detached_vectors() {
-        let key = SecretKey::from_slh_seed(&KEYS.bytes("slh_seed"));
-        let id = key.identity();
-        let other = SecretKey::from_slh_seed(&[1; 96]).identity();
-        let signers = [other, id, id];
+        let key = SigningKey256s::from_seed(&KEYS.bytes("slh_seed"));
+        let id = key.verifying_key().clone();
+        let other = SigningKey256s::from_seed(&[1; 96]).verifying_key().clone();
+        let signers = [other, id.clone(), id.clone()];
         for vector in SIGNATURES {
             let sig = vector.bytes("flat");
             let (tag, vk, salt, raw) = split(&sig);
@@ -166,21 +177,19 @@ mod tests {
                 Err(Error::InvalidSignature)
             ));
         }
-        for field in ["flat_header_ctx", "flat_pubkey_ctx"] {
-            let wrong_context = REJECT.bytes::<FLAT_SIGNATURE_SIZE>(field);
-            assert!(matches!(
-                verify(&signers, std::io::empty(), &wrong_context),
-                Err(Error::InvalidSignature)
-            ));
-        }
+        let wrong_context = REJECT.bytes::<FLAT_SIGNATURE_SIZE>("flat_header_ctx");
+        assert!(matches!(
+            verify(&signers, std::io::empty(), &wrong_context),
+            Err(Error::InvalidSignature)
+        ));
     }
 
     #[test]
     fn rejects_wrong_context_and_tag() {
-        let key = SecretKey::from_slh_seed(&KEYS.bytes("slh_seed"));
-        let id = key.identity();
+        let key = SigningKey256s::from_seed(&KEYS.bytes("slh_seed"));
+        let id = key.verifying_key();
         let file = b"example".as_slice();
-        let mut sig = key.sign(file).unwrap();
+        let mut sig = sign(&key, file).unwrap();
         assert!(verify(&[id], file, &*sig).is_ok());
 
         // Non-zero tag on flat-length signature must fail.
@@ -199,11 +208,8 @@ mod tests {
         // Wrong SLH-DSA signing context must fail.
         let salt = *split(&sig).2;
         let message = transcript(&salt, file.len() as u64, digest::leaf(&salt, 0, file));
-        sig[97..].copy_from_slice(
-            &*key
-                .sign_bytes(&message, b"actual-trash-v1 sig:header")
-                .unwrap(),
-        );
+        sig[97..]
+            .copy_from_slice(&*sign_bytes(&key, &message, b"actual-trash-v1 sig:header").unwrap());
         assert!(matches!(
             verify(&[id], file, &*sig),
             Err(Error::InvalidSignature)

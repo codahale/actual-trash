@@ -189,14 +189,6 @@ fn execute(task: Task) -> io::Result<()> {
             for extra in [
                 &["-p", "actual-trash", "--lib", "properties::"][..],
                 &["--test", "properties"][..],
-                &[
-                    "-p",
-                    "actual-trash-cli",
-                    "--bin",
-                    "actual-trash",
-                    "properties::",
-                ][..],
-                &["--test", "cli", "properties::"][..],
             ] {
                 run(&mut property_command(extra, release, iterations))?;
             }

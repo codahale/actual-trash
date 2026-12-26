@@ -103,12 +103,12 @@ struct ReaderFixture {
 
 fn reader_fixture() -> &'static ReaderFixture {
     static FIXTURE: LazyLock<ReaderFixture> = LazyLock::new(|| {
-        let (keys, _, recipients) = keys();
+        let (sk, _, _, recipients) = keys();
         let body = payload(29, ENC_END);
         let mut frame = Vec::new();
         // Include padding so SeekableState must validate p_i and skip trailing padding.
         encrypt(
-            &keys[0],
+            sk,
             recipients,
             Padding {
                 recipients: PaddingPolicy::Extra(1),
@@ -125,11 +125,11 @@ fn reader_fixture() -> &'static ReaderFixture {
 
 fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
     use ReaderOp::*;
-    let (keys, senders, _) = keys();
+    let (_, receivers, senders, _) = keys();
     let fixture = reader_fixture();
     let body = fixture.body.as_slice();
     let (source, arm) = FailReadAfter::controlled(&fixture.frame);
-    let (_, mut reader) = decrypt_reader(keys, senders, source).unwrap();
+    let (_, mut reader) = decrypt_reader(receivers, senders, source).unwrap();
     let mut plain = Cursor::new(body);
     let num_chunks = ENC_END.div_ceil(CHUNK);
 
@@ -285,14 +285,14 @@ struct RangeFixtures {
 
 fn range_fixtures() -> &'static RangeFixtures {
     static FIXTURES: LazyLock<RangeFixtures> = LazyLock::new(|| {
-        let (keys, _, recipients) = keys();
+        let (sk, _, _, recipients) = keys();
         let sig_bytes = payload(31, 8 * SEGMENT + 1);
-        let sigs = RANGE_SIG_LENGTHS.map(|len| indexed(&keys[0], &sig_bytes[..len]));
+        let sigs = RANGE_SIG_LENGTHS.map(|len| indexed(sk, &sig_bytes[..len]));
         let enc_bytes = payload(37, 2 * CHUNK + 17);
         let enc_frames = RANGE_ENC_SPECS.map(|(len, pad)| {
             let mut frame = Vec::new();
             encrypt(
-                &keys[0],
+                sk,
                 recipients,
                 Padding {
                     recipients: PaddingPolicy::Extra(1),
@@ -340,7 +340,7 @@ fn check_signed_range(
     base_offset: bool,
     node_choice: u8,
 ) {
-    let (_, senders, _) = keys();
+    let (_, _, senders, _) = keys();
     let f = range_fixtures();
     let size = RANGE_SIG_LENGTHS[case];
     let body = &f.sig_bytes[..size];
@@ -439,7 +439,7 @@ fn check_encrypted_range(
     damage: RangeDamage,
     base_offset: bool,
 ) {
-    let (keys, senders, _) = keys();
+    let (_, receivers, senders, _) = keys();
     let f = range_fixtures();
     let (size, pad) = RANGE_ENC_SPECS[case];
     let body = &f.enc_bytes[..size];
@@ -484,7 +484,8 @@ fn check_encrypted_range(
         }
     }
 
-    let (_, mut reader) = decrypt_reader(keys, senders, Patched::new(frame, base, flip)).unwrap();
+    let (_, mut reader) =
+        decrypt_reader(receivers, senders, Patched::new(frame, base, flip)).unwrap();
     let seek = reader.seek(SeekFrom::Start(start));
     if start > size as u64 {
         assert_eq!(seek.unwrap_err().kind(), io::ErrorKind::InvalidInput);

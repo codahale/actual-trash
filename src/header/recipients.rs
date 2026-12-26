@@ -4,17 +4,20 @@ use std::{collections::HashSet, io::Write};
 use rayon::prelude::*;
 use subtle::ConstantTimeEq;
 use verified_garbage::{
-    cipher::aes::AesCtr, error::MlKemError, hashes::sha512::Sha512, kdf::hkdf::Hkdf,
-    mlkem1024::DecapsulationKey1024,
+    error::MlKemError,
+    hashes::sha512::Sha512,
+    kdf::hkdf::Hkdf,
+    mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
+    slhdsa_shake_256s::VerifyingKey256s,
 };
 use zeroize::Zeroizing;
 
 use super::{MANIFEST_SIZE, METADATA_SIZE, MessageKeys, open_gcm, region_hasher, seal_gcm};
 use crate::{
-    Error, Identities, Identity, Recipient, boxed,
+    Error, Identities, boxed,
     dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
-    keys::{SLH_SIGNATURE_SIZE, hkdf_expand},
+    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, pkh_kem},
     layout::RECIPIENT_ENTRY_SIZE,
 };
 
@@ -28,106 +31,69 @@ pub(super) struct Matched {
     pub(super) signature_0: Box<[u8; SLH_SIGNATURE_SIZE]>,
 }
 
-/// Compact recipient region storing only real entries and an ephemeral CSPRNG
-/// seed for regenerating dummy entries on the fly (`O(r)` memory, §§5.2, 6.1).
+/// Serialized recipient region `R` stored in wire order (§§5.2, 6.1).
 pub(crate) struct Region {
-    padded_count: usize,
-    real: Vec<(usize, [u8; RECIPIENT_ENTRY_SIZE])>,
-    dummy_seed: Zeroizing<[u8; 32]>,
-}
-
-fn fill_dummy(seed: &[u8; 32], slot: usize, out: &mut [u8; RECIPIENT_ENTRY_SIZE]) {
-    let mut iv = [0u8; 16];
-    iv[..8].copy_from_slice(&(slot as u64).to_be_bytes());
-    out.fill(0);
-    AesCtr::new(seed, &iv).unwrap().apply_keystream_final(out);
+    entries: Vec<[u8; RECIPIENT_ENTRY_SIZE]>,
 }
 
 impl Region {
-    pub(super) fn build(
-        assignment: &[Option<&Recipient>],
+    pub(super) fn build<'a>(
+        assignment: &[Option<(&'a VerifyingKey256s, &'a EncapsulationKey1024)>],
         cm: &[u8; 64],
         z: &[u8; 64],
     ) -> Result<(Self, [u8; 64]), Error> {
-        let real_slots: Vec<(usize, &Recipient)> = assignment
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.map(|rec| (i, rec)))
-            .collect();
-        let mut real = vec![(0usize, [0u8; RECIPIENT_ENTRY_SIZE]); real_slots.len()];
-        if real_slots.len() >= 4 && rayon::current_num_threads() > 1 {
-            real.par_iter_mut().zip(&real_slots).try_for_each(
-                |((slot_out, entry_out), &(slot, recipient))| {
-                    *slot_out = slot;
-                    generate_real_into(recipient, cm, z, entry_out)
-                },
-            )?;
-        } else {
-            for ((slot_out, entry_out), &(slot, recipient)) in real.iter_mut().zip(&real_slots) {
-                *slot_out = slot;
-                generate_real_into(recipient, cm, z, entry_out)?;
+        let mut entries = vec![[0u8; RECIPIENT_ENTRY_SIZE]; assignment.len()];
+        let fill_slot = |(entry_out, slot): (
+            &mut [u8; RECIPIENT_ENTRY_SIZE],
+            &Option<(&VerifyingKey256s, &EncapsulationKey1024)>,
+        )|
+         -> Result<(), Error> {
+            match slot {
+                Some((vk, ek)) => generate_real_into(vk, ek, cm, z, entry_out),
+                None => getrandom::fill(entry_out).map_err(|_| Error::Randomness),
             }
-        }
-
-        let mut dummy_seed = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *dummy_seed).map_err(|_| Error::Randomness)?;
-
-        let region = Self {
-            padded_count: assignment.len(),
-            real,
-            dummy_seed,
         };
-        let mut hasher = region_hasher();
-        let mut dummy = [0u8; RECIPIENT_ENTRY_SIZE];
-        let mut next_real = 0;
-        for slot in 0..region.padded_count {
-            if let Some((idx, entry)) = region.real.get(next_real)
-                && *idx == slot
-            {
-                hasher.update(entry);
-                next_real += 1;
-            } else {
-                fill_dummy(&region.dummy_seed, slot, &mut dummy);
-                hasher.update(&dummy);
+        let real_count = assignment.iter().filter(|slot| slot.is_some()).count();
+        if real_count >= 4 && rayon::current_num_threads() > 1 {
+            entries
+                .par_iter_mut()
+                .zip(assignment)
+                .try_for_each(fill_slot)?;
+        } else {
+            for pair in entries.iter_mut().zip(assignment) {
+                fill_slot(pair)?;
             }
         }
-        Ok((region, hasher.finalize()))
+
+        let mut hasher = region_hasher();
+        hasher.update(entries.as_flattened());
+        Ok((Self { entries }, hasher.finalize()))
     }
 
     pub(crate) fn write_to(&self, output: &mut (impl Write + ?Sized)) -> Result<(), Error> {
-        let mut dummy = [0u8; RECIPIENT_ENTRY_SIZE];
-        let mut next_real = 0;
-        for slot in 0..self.padded_count {
-            if let Some((idx, entry)) = self.real.get(next_real)
-                && *idx == slot
-            {
-                output.write_all(entry)?;
-                next_real += 1;
-            } else {
-                fill_dummy(&self.dummy_seed, slot, &mut dummy);
-                output.write_all(&dummy)?;
-            }
-        }
+        output.write_all(self.entries.as_flattened())?;
         Ok(())
     }
 }
 
-pub(super) fn assign(
-    recipients: &[Recipient],
+pub(super) fn assign<'a>(
+    recipients: &[(&'a VerifyingKey256s, &'a EncapsulationKey1024)],
     padded_recipient_count: usize,
-) -> Result<Vec<Option<&Recipient>>, Error> {
+) -> Result<Vec<Option<(&'a VerifyingKey256s, &'a EncapsulationKey1024)>>, Error> {
     if recipients.is_empty() || recipients.len() > padded_recipient_count {
         return Err(Error::InvalidRecipients);
     }
     let mut recipient_entries = Vec::with_capacity(padded_recipient_count);
-    recipient_entries.extend(recipients.iter().map(Some));
-    // Reject duplicate encapsulation keys ek_R; the same identity vk_R may
-    // appear in multiple targets with distinct encapsulation keys (§§2.1, 6.1).
-    recipient_entries.sort_unstable_by_key(|recipient| recipient.map(|r| r.ek().as_bytes()));
-    if recipient_entries
-        .windows(2)
-        .any(|pair| pair[0].map(|r| r.ek().as_bytes()) == pair[1].map(|r| r.ek().as_bytes()))
-    {
+    recipient_entries.extend(recipients.iter().copied().map(Some));
+    // Reject duplicate recipient targets `(vk_R, ek_R)`; one identity `vk_R` may
+    // appear with distinct encapsulation keys and one encapsulation key `ek_R`
+    // may appear under distinct identities (§§2.1, 6.1).
+    recipient_entries
+        .sort_unstable_by_key(|recipient| recipient.map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes())));
+    if recipient_entries.windows(2).any(|pair| {
+        pair[0].map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes()))
+            == pair[1].map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes()))
+    }) {
         return Err(Error::InvalidRecipients);
     }
     recipient_entries.resize(padded_recipient_count, None);
@@ -155,19 +121,25 @@ pub(super) fn assign(
 
 fn recipient_info(
     cm: &[u8; 64],
-    recipient: &Recipient,
+    vk: &VerifyingKey256s,
+    pkh: &[u8; 64],
 ) -> [u8; RECIPIENT_LABEL.len() + 64 + 64 + 64] {
     let mut info = [0; RECIPIENT_LABEL.len() + 64 + 64 + 64];
     let a = RECIPIENT_LABEL.len();
     info[..a].copy_from_slice(RECIPIENT_LABEL);
     info[a..a + 64].copy_from_slice(cm);
-    info[a + 64..a + 128].copy_from_slice(recipient.identity().as_bytes());
-    info[a + 128..].copy_from_slice(recipient.kem_key_hash());
+    info[a + 64..a + 128].copy_from_slice(vk.as_bytes());
+    info[a + 128..].copy_from_slice(pkh);
     info
 }
 
-fn derive(ss: &[u8; 32], cm: &[u8; 64], recipient: &Recipient) -> Zeroizing<[u8; 96]> {
-    hkdf_expand(&Hkdf::new(None, ss), &recipient_info(cm, recipient))
+fn derive(
+    ss: &[u8; 32],
+    cm: &[u8; 64],
+    vk: &VerifyingKey256s,
+    pkh: &[u8; 64],
+) -> Zeroizing<[u8; 96]> {
+    hkdf_expand(&Hkdf::new(None, ss), &recipient_info(cm, vk, pkh))
 }
 
 fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
@@ -179,26 +151,29 @@ fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
 
 #[cfg(test)]
 pub(super) fn generate_real(
-    recipient: &Recipient,
+    vk: &VerifyingKey256s,
+    ek: &EncapsulationKey1024,
     cm: &[u8; 64],
     z: &[u8; 64],
 ) -> Result<[u8; RECIPIENT_ENTRY_SIZE], Error> {
     let mut entry = [0; RECIPIENT_ENTRY_SIZE];
-    generate_real_into(recipient, cm, z, &mut entry)?;
+    generate_real_into(vk, ek, cm, z, &mut entry)?;
     Ok(entry)
 }
 
 fn generate_real_into(
-    recipient: &Recipient,
+    vk: &VerifyingKey256s,
+    ek: &EncapsulationKey1024,
     cm: &[u8; 64],
     z: &[u8; 64],
     out: &mut [u8; RECIPIENT_ENTRY_SIZE],
 ) -> Result<(), Error> {
-    let (ss, ct) = recipient.ek().encapsulate().map_err(|e| match e {
+    let (ss, ct) = ek.encapsulate().map_err(|e| match e {
         MlKemError::Randomness => Error::Randomness,
         _ => Error::Cryptography,
     })?;
-    let keys = derive(&Zeroizing::new(ss), cm, recipient);
+    let pkh = pkh_kem(ek);
+    let keys = derive(&Zeroizing::new(ss), cm, vk, &pkh);
     let encoded = kemeleon::encode(&ct)?;
     wrap_into(&encoded, &keys, cm, z, out);
     Ok(())
@@ -236,15 +211,15 @@ pub(super) fn find(
     entry: &[u8; RECIPIENT_ENTRY_SIZE],
     cm: &[u8; 64],
     manifest_sealed: &[u8; MANIFEST_SIZE],
-    receivers: &[(&DecapsulationKey1024, &Recipient)],
-    senders: &HashSet<Identity>,
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])],
+    senders: &HashSet<[u8; 64]>,
 ) -> Result<Option<Box<Matched>>, Error> {
     let (encoded, rest) = entry.split_first_chunk::<ENCODED_SIZE>().unwrap();
     let (rcm, wrapped) = rest.split_at(64);
     let ct = kemeleon::decode(encoded);
-    for &(dk, recipient) in receivers {
+    for (vk, dk, pkh) in receivers {
         let ss = Zeroizing::new(dk.decapsulate(&ct).map_err(|_| Error::InvalidMessage)?);
-        let info = recipient_info(cm, recipient);
+        let info = recipient_info(cm, vk, pkh);
         let hkdf = Hkdf::<Sha512>::new(None, &*ss);
         // Check the first 64-byte HKDF block (rcm_i) before expanding the wrap key block.
         let expected = hkdf_expand::<64>(&hkdf, &info);
@@ -265,16 +240,17 @@ pub(super) fn find(
             continue;
         };
         let (metadata_0, sig_slice) = plain.split_first_chunk::<METADATA_SIZE>().unwrap();
-        let vk_s = Identity::from_bytes(metadata_0[..64].try_into().unwrap());
-        let cm_check = MessageKeys::derive_cm_from(&z_hkdf, vk_s);
+        let vk_s_bytes: &[u8; 64] = metadata_0[..64].try_into().unwrap();
+        let vk_s = VerifyingKey256s::from_bytes(vk_s_bytes);
+        let cm_check = MessageKeys::derive_cm_from(&z_hkdf, &vk_s);
         if !bool::from(cm_check.ct_eq(cm)) {
             continue;
         }
-        if senders.contains(&vk_s) {
+        if senders.contains(vk_s_bytes) {
             return Ok(Some(Box::new(Matched {
                 identities: Identities {
                     sender: vk_s,
-                    recipient: recipient.clone(),
+                    recipient: ((*vk).clone(), dk.encapsulation_key().clone()),
                 },
                 dem: Dem::new(&stream_key),
                 metadata_0: *metadata_0,
@@ -288,7 +264,7 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SecretKey, layout::PREFIX, vectors::ENCRYPTION};
+    use crate::{SigningKey256s, layout::PREFIX, vectors::ENCRYPTION};
 
     #[test]
     fn reference_recipient_entries() {
@@ -296,9 +272,9 @@ mod tests {
             let cm = v.bytes("cm");
             let z = v.bytes("z");
             for i in v.recipient_indices() {
-                let receiver = v.recipient_secret(i);
-                let pairs = receiver.receiver_entries().unwrap();
-                let keys = derive(&v.bytes(&format!("ss_{i}")), &cm, pairs[0].1);
+                let (vk, dk) = v.recipient_secret(i);
+                let pkh = pkh_kem(dk.encapsulation_key());
+                let keys = derive(&v.bytes(&format!("ss_{i}")), &cm, &vk, &pkh);
                 assert_eq!(keys[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(keys[64..], v.bytes::<32>(&format!("w_{i}")));
                 let offset = PREFIX + i * RECIPIENT_ENTRY_SIZE;
@@ -312,12 +288,15 @@ mod tests {
     #[test]
     fn a_valid_rewrap_of_a_different_message_secret_does_not_match() {
         let v = &ENCRYPTION[4];
-        let receiver = v.recipient_secret(0);
-        let pairs = receiver.receiver_entries().unwrap();
-        let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed")).identity();
+        let (vk, dk) = v.recipient_secret(0);
+        let pkh = pkh_kem(dk.encapsulation_key());
+        let pairs = [(&vk, &dk, pkh)];
+        let sender = *SigningKey256s::from_seed(&v.bytes("sender_slh_seed"))
+            .verifying_key()
+            .as_bytes();
         let cm = v.bytes("cm");
         let manifest: [u8; MANIFEST_SIZE] = v.bytes_at("header", 64);
-        let keys = derive(&v.bytes("ss_0"), &cm, pairs[0].1);
+        let keys = derive(&v.bytes("ss_0"), &cm, &vk, &pkh);
         let encoded = v.bytes_at::<ENCODED_SIZE>("header", PREFIX);
         let original = wrap(&encoded, &keys, &cm, &v.bytes("z"));
         let mut senders = HashSet::new();
@@ -340,13 +319,15 @@ mod tests {
 
     #[test]
     fn same_identity_distinct_kem_keys_are_accepted() {
-        let mut key = SecretKey::from_slh_seed(&[5; 96]);
-        let r1 = key.add_kem_seed(&[10; 64], 0, 100).unwrap().recipient();
-        let r2 = key.add_kem_seed(&[11; 64], 0, 100).unwrap().recipient();
-        assert_eq!(r1.identity(), r2.identity());
-        assert!(assign(&[r1.clone(), r2], 2).is_ok());
+        let sk = SigningKey256s::from_seed(&[5; 96]);
+        let dk1 = DecapsulationKey1024::from_seed(&[10; 64]).unwrap();
+        let dk2 = DecapsulationKey1024::from_seed(&[11; 64]).unwrap();
+        let vk = sk.verifying_key();
+        let r1 = (vk, dk1.encapsulation_key());
+        let r2 = (vk, dk2.encapsulation_key());
+        assert!(assign(&[r1, r2], 2).is_ok());
         assert!(matches!(
-            assign(&[r1.clone(), r1], 2),
+            assign(&[r1, r1], 2),
             Err(Error::InvalidRecipients)
         ));
     }

@@ -6,26 +6,12 @@ version = 4
 name = "actual-trash"
 version = "0.1.0"
 dependencies = [
- "base64",
  "getrandom",
  "proptest",
  "rayon",
  "subtle",
  "tempfile",
  "verified-garbage",
- "zeroize",
-]
-
-[[package]]
-name = "actual-trash-cli"
-version = "0.1.0"
-dependencies = [
- "actual-trash",
- "clap",
- "proptest",
- "rpassword",
- "tempfile",
- "winapi-util",
  "zeroize",
 ]
 
@@ -84,12 +70,6 @@ name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitflags"
@@ -371,27 +351,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "rpassword"
-version = "7.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
-dependencies = [
- "libc",
- "rtoolbox",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rtoolbox"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -525,15 +484,6 @@ dependencies = [
 name = "verified-garbage-cpu"
 version = "0.1.1"
 source = "git+https://github.com/pyca/verified-garbage?rev=0d7eae7efaa4f610f8a836280dc3ba18c36b1a76#0d7eae7efaa4f610f8a836280dc3ba18c36b1a76"
-
-[[package]]
-name = "winapi-util"
-version = "0.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
-dependencies = [
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "windows-link"

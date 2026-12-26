@@ -15,7 +15,7 @@ impl<K: Eq + Hash> ManifestCache<K> {
     fn sealed(
         &self,
         key: K,
-        sender: &SecretKey,
+        sender: &SigningKey256s,
         keys: &MessageKeys,
         fields: &[u8; METADATA_SIZE],
         sign_real: bool,
@@ -27,9 +27,12 @@ impl<K: Eq + Hash> ManifestCache<K> {
         if let Some(cached) = self.0.lock().unwrap().get(&key).cloned() {
             return cached;
         }
-        let sig = sender
-            .sign_bytes(&header_sign_message(&keys.cm, fields), HEADER_SIG_CTX)
-            .unwrap();
+        let sig = sign_bytes(
+            sender,
+            &header_sign_message(&keys.cm, fields),
+            HEADER_SIG_CTX,
+        )
+        .unwrap();
         let sealed: Arc<[u8]> = Arc::from(&seal_manifest(keys, fields, &sig)[..]);
         self.0
             .lock()
@@ -57,11 +60,12 @@ impl Read for Bounded<'_> {
 const PROP_MAX_RECIPIENTS: usize = 1024;
 
 struct SignedFieldFixture {
-    sender: SecretKey,
+    sender: SigningKey256s,
     keys: MessageKeys,
-    receivers: [SecretKey; 1],
-    senders: [Identity; 1],
-    expected_rec: Recipient,
+    receiver_vk: VerifyingKey256s,
+    receiver_dk: DecapsulationKey1024,
+    senders: [VerifyingKey256s; 1],
+    expected_rec: (VerifyingKey256s, EncapsulationKey1024),
     entry: [u8; RECIPIENT_ENTRY_SIZE],
     empty_h0: [u8; 64],
     bogus_h0: [u8; 64],
@@ -71,19 +75,20 @@ struct SignedFieldFixture {
 fn signed_field_fixture() -> &'static SignedFieldFixture {
     static FIXTURE: std::sync::LazyLock<SignedFieldFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[0];
-        let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
-        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
-        let receiver = v.recipient_secret(0);
-        let expected_rec = receiver.receiver_entries().unwrap()[0].1.clone();
+        let sender = SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.verifying_key());
+        let (receiver_vk, receiver_dk) = v.recipient_secret(0);
+        let expected_rec = (receiver_vk.clone(), receiver_dk.encapsulation_key().clone());
         let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
         let empty_h0 = chunks::empty_chunk_hash();
         let mut bogus_h0 = empty_h0;
         bogus_h0[0] ^= 1;
         SignedFieldFixture {
-            senders: [sender.identity()],
+            senders: [sender.verifying_key().clone()],
             sender,
             keys,
-            receivers: [receiver],
+            receiver_vk,
+            receiver_dk,
             expected_rec,
             entry,
             empty_h0,
@@ -116,7 +121,7 @@ fn check_signed_fields(
         [1u8; WOTS_N]
     };
     let mut fields = ManifestMetadata {
-        vk_s: f.sender.identity(),
+        vk_s: f.sender.verifying_key().clone(),
         padded_recipient_count: count,
         h_r,
         chunk0: Chunk0Summary {
@@ -156,8 +161,9 @@ fn check_signed_fields(
         max_request: 64 * 1024,
         chunk: usize::MAX,
     };
+    let receivers = [(&f.receiver_vk, &f.receiver_dk)];
     let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    let result = read(&mut reader, &f.receivers, &f.senders, max_recipients);
+    let result = read(&mut reader, &receivers, &f.senders, max_recipients);
 
     if valid {
         let opened = result.unwrap();
@@ -181,13 +187,8 @@ fn check_signed_fields(
     let options = crate::DecryptOptions::new()
         .with_max_recipients(max_recipients)
         .unwrap();
-    let dec = crate::decrypt_with_options(
-        &f.receivers,
-        &f.senders,
-        options,
-        frame.as_slice(),
-        &mut out,
-    );
+    let dec =
+        crate::decrypt_with_options(&receivers, &f.senders, options, frame.as_slice(), &mut out);
     if valid && is_final_byte == 1 && len_0 == 0 && p_0 == 0 {
         let matched = dec.unwrap();
         assert_eq!(matched.sender, f.senders[0]);
@@ -352,12 +353,12 @@ fn discovery_scenario_strategy() -> impl Strategy<Value = DiscoveryScenario> {
 }
 
 struct DiscoveryFixture {
-    sender: SecretKey,
-    decoy_sender: Identity,
+    sender: SigningKey256s,
+    decoy_sender: VerifyingKey256s,
     keys: MessageKeys,
     decoy_entry: [u8; RECIPIENT_ENTRY_SIZE],
-    receivers: [[SecretKey; 2]; 2],
-    first: Recipient,
+    receivers: [[(VerifyingKey256s, DecapsulationKey1024); 2]; 2],
+    first: (VerifyingKey256s, EncapsulationKey1024),
     entries: [u8; 2 * RECIPIENT_ENTRY_SIZE],
     plain: Vec<u8>,
     body: Vec<u8>,
@@ -368,12 +369,12 @@ struct DiscoveryFixture {
 fn discovery_fixture() -> &'static DiscoveryFixture {
     static FIXTURE: std::sync::LazyLock<DiscoveryFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[7]; // [-, A, B, -]
-        let sender = SecretKey::from_slh_seed(&v.bytes("sender_slh_seed"));
-        let decoy_sender = SecretKey::from_slh_seed(&[9; 96]).identity();
-        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.identity());
+        let sender = SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
+        let decoy_sender = SigningKey256s::from_seed(&[9; 96]).verifying_key().clone();
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.verifying_key());
         let r1 = v.recipient_secret(1);
         let r2 = v.recipient_secret(2);
-        let first = r1.receiver_entries().unwrap()[0].1.clone();
+        let first = (r1.0.clone(), r1.1.encapsulation_key().clone());
         let receivers = [[r1, r2], [v.recipient_secret(2), v.recipient_secret(1)]];
         let entries =
             v.bytes_at::<{ 2 * RECIPIENT_ENTRY_SIZE }>("header", PREFIX + RECIPIENT_ENTRY_SIZE);
@@ -384,7 +385,8 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
 
         let mut wrong_z = v.bytes::<64>("z");
         wrong_z[0] ^= 0x80;
-        let decoy_entry = recipients::generate_real(&first, &keys.cm, &wrong_z).unwrap();
+        let decoy_entry =
+            recipients::generate_real(&first.0, &first.1, &keys.cm, &wrong_z).unwrap();
 
         DiscoveryFixture {
             sender,
@@ -446,7 +448,7 @@ fn check_discovery(
     reg.update(&region);
     let zero = [0u8; WOTS_N];
     let fields = ManifestMetadata {
-        vk_s: f.sender.identity(),
+        vk_s: f.sender.verifying_key().clone(),
         padded_recipient_count: count,
         h_r: reg.finalize(),
         chunk0: Chunk0Summary {
@@ -470,11 +472,15 @@ fn check_discovery(
         will_verify,
     );
     let mut frame = [&f.keys.cm[..], &sealed[..], &region[..], &f.body[..]].concat();
-    let senders: Vec<Identity> = match scenario {
+    let senders: Vec<&VerifyingKey256s> = match scenario {
         DiscoveryScenario::MultipleSenders => {
-            vec![f.decoy_sender, f.sender.identity(), f.sender.identity()]
+            vec![
+                &f.decoy_sender,
+                f.sender.verifying_key(),
+                f.sender.verifying_key(),
+            ]
         }
-        _ => vec![f.sender.identity()],
+        _ => vec![f.sender.verifying_key()],
     };
     if scenario == DiscoveryScenario::TruncatedRegion {
         let cut = PREFIX + (position - 1) * RECIPIENT_ENTRY_SIZE + (chunk % RECIPIENT_ENTRY_SIZE);
@@ -490,15 +496,13 @@ fn check_discovery(
     } else {
         &discovery_pools().0
     };
+    let receiver_pair = &f.receivers[usize::from(reverse)];
+    let receivers = [
+        (&receiver_pair[0].0, &receiver_pair[0].1),
+        (&receiver_pair[1].0, &receiver_pair[1].1),
+    ];
     let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    let result = pool.install(|| {
-        read(
-            &mut reader,
-            &f.receivers[usize::from(reverse)],
-            &senders,
-            max_recipients,
-        )
-    });
+    let result = pool.install(|| read(&mut reader, &receivers, &senders, max_recipients));
     if scenario == DiscoveryScenario::TruncatedRegion {
         assert!(matches!(result, Err(Error::InvalidMessage)));
         return;
@@ -517,7 +521,7 @@ fn check_discovery(
     }
     let opened = result.unwrap();
     assert_eq!(opened.identities.recipient, f.first);
-    assert_eq!(opened.identities.sender, f.sender.identity());
+    assert_eq!(opened.identities.sender, *f.sender.verifying_key());
     assert_eq!(opened.retained, f.body[..opened.retained.len()]);
     assert_eq!(reader.inner().bytes, &f.body[opened.retained.len()..]);
     let retained = opened.retained.clone();

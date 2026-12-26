@@ -6,8 +6,8 @@ use std::{
 };
 
 use actual_trash::{
-    Error, Identity, Padding, PaddingPolicy, PublicKeySet, SecretKey, authenticate, decrypt,
-    decrypt_reader, encrypt, index_signature, strip_index, verify, verify_reader, verify_stream,
+    Error, Padding, PaddingPolicy, authenticate, decrypt, decrypt_reader, encrypt, index_signature,
+    sign, sign_indexed, strip_index, verify, verify_reader, verify_stream,
 };
 use proptest::prelude::*;
 
@@ -15,9 +15,9 @@ mod support;
 use support::{
     fail_read_after::FailReadAfter,
     fault::{Fail, Fault},
-    fixtures::{indexed, key_ring, keys, payload, pools, pub_set},
-    key_text as key_text_support,
-    keys::seeded_key,
+    fixtures::{
+        indexed, keys, payload, pools, receiver_pairs, recipient_id, recipient_pairs, test_keys,
+    },
     layout::*,
     proptest::proptest_config,
     scheduled::Scheduled,
@@ -91,26 +91,26 @@ fn assert_io_error<T>(result: Result<T, Error>) {
     assert_io_kind(result, io::ErrorKind::Other);
 }
 
-fn check_signature(body: &[u8], sign: &[usize], check: &[usize], indexed_mode: bool) {
-    let (keys, senders, _) = keys();
+fn check_signature(body: &[u8], sign_sched: &[usize], check: &[usize], indexed_mode: bool) {
+    let (sk, _, senders, _) = keys();
     if !indexed_mode {
-        let sig = keys[0].sign(Scheduled::new(body, sign)).unwrap();
+        let sig = sign(sk, Scheduled::new(body, sign_sched)).unwrap();
         verify(senders, Scheduled::new(body, check), sig.as_slice()).unwrap();
         verify(senders, body, sig.as_slice()).unwrap();
     } else {
         let mut sig = Vec::new();
-        keys[0]
-            .sign_indexed(
-                Scheduled::new(body, sign),
-                Cursor::new(Vec::new()),
-                Scheduled::new(&mut sig, check),
-            )
-            .unwrap();
+        sign_indexed(
+            sk,
+            Scheduled::new(body, sign_sched),
+            Cursor::new(Vec::new()),
+            Scheduled::new(&mut sig, check),
+        )
+        .unwrap();
         let flat = strip_index(Scheduled::new(sig.as_slice(), check)).unwrap();
         let mut rebuilt = Vec::new();
         index_signature(
             &flat,
-            Scheduled::new(body, sign),
+            Scheduled::new(body, sign_sched),
             Cursor::new(Vec::new()),
             Scheduled::new(&mut rebuilt, check),
         )
@@ -120,7 +120,7 @@ fn check_signature(body: &[u8], sign: &[usize], check: &[usize], indexed_mode: b
         verify_stream(
             senders,
             Scheduled::new(body, check),
-            Scheduled::new(sig.as_slice(), sign),
+            Scheduled::new(sig.as_slice(), sign_sched),
             Scheduled::new(&mut out, check),
         )
         .unwrap();
@@ -128,9 +128,9 @@ fn check_signature(body: &[u8], sign: &[usize], check: &[usize], indexed_mode: b
         out.clear();
         verify_reader(
             senders,
-            Scheduled::new(body, sign),
+            Scheduled::new(body, sign_sched),
             Scheduled::new(sig.as_slice(), check),
-            Scheduled::new(&mut out, sign),
+            Scheduled::new(&mut out, sign_sched),
         )
         .unwrap();
         assert!(out == body);
@@ -145,10 +145,11 @@ fn check_encryption(
     ciphertext_read: &[usize],
     output: &[usize],
 ) {
-    let (keys, senders, recipients) = keys();
+    let (sk, receivers, senders, recipients) = keys();
+    let expected_recipient = (recipients[0].0.clone(), recipients[0].1.clone());
     let mut msg = vec![0; offset];
     encrypt(
-        &keys[0],
+        sk,
         recipients,
         Padding::none(),
         Scheduled::new(body, read),
@@ -159,7 +160,7 @@ fn check_encryption(
     input.set_position(offset as u64);
     let mut out = Vec::new();
     let matched = decrypt(
-        keys,
+        receivers,
         senders,
         Scheduled::new(&mut input, ciphertext_read),
         Scheduled::new(&mut out, output),
@@ -168,56 +169,19 @@ fn check_encryption(
     assert_eq!(input.position(), input.get_ref().len() as u64);
     assert!(out == body);
     assert!(matched.sender == senders[0]);
-    assert!(matched.recipient == recipients[0]);
+    assert!(matched.recipient == expected_recipient);
 }
 
 #[path = "properties/index_io.rs"]
 mod index_io;
-#[path = "properties/key_text.rs"]
-mod key_text;
 #[path = "properties/ranges.rs"]
 mod ranges;
 
-fn public_key_inputs() -> impl Strategy<Value = (usize, u8, u8, [u8; 96])> {
-    (
-        any::<usize>(),
-        any::<u8>(),
-        0u8..8,
-        prop::collection::vec(any::<u8>(), 96).prop_map(|v| v.try_into().unwrap()),
-    )
-}
-
-#[test]
-fn public_key_encoding_is_canonical() {
-    proptest!(
-        proptest_config(64, file!()),
-        |((position, replacement, mode, seed) in public_key_inputs())| {
-            let key = if mode == 0 {
-                SecretKey::from_slh_seed(&seed).public_key_set().unwrap()
-            } else {
-                pub_set(usize::from(mode)).clone()
-            };
-            let mut encoded = key.encode().into_bytes();
-            assert!(PublicKeySet::decode(&encoded).unwrap() == key);
-            let i = position % encoded.len();
-            encoded[i] = replacement;
-            if let Ok(decoded) = PublicKeySet::decode(&encoded) {
-                assert!(decoded.encode().as_bytes() == encoded);
-            }
-            encoded[i] = b'=';
-            assert!(matches!(
-                PublicKeySet::decode(&encoded),
-                Err(Error::InvalidKey)
-            ));
-        }
-    );
-}
-
 #[test]
 fn first_acceptable_signer() {
-    let ring = key_ring();
-    let flat_sig = ring.secret[0].sign(io::empty()).unwrap();
-    let idx_sig = indexed(&ring.secret[0], b"abc");
+    let fixture_keys = test_keys();
+    let flat_sig = sign(&fixture_keys.signing[0], io::empty()).unwrap();
+    let idx_sig = indexed(&fixture_keys.signing[0], b"abc");
     let inputs = prop::collection::vec(1u8..=4, 1..=6).prop_flat_map(|others| {
         let len = others.len();
         (0..=len, 0..=len + 1, any::<bool>(), Just(others))
@@ -232,19 +196,15 @@ fn first_acceptable_signer() {
             };
             let mut signers: Vec<_> = others
                 .into_iter()
-                .map(|id| ring.identities[usize::from(id)])
+                .map(|id| fixture_keys.verifying[usize::from(id)].clone())
                 .collect();
-            assert!(matches!(
-                verify::<Identity>(&[], file, sig),
-                Err(Error::InvalidKey)
-            ));
             assert!(matches!(
                 verify(&signers, file, sig),
                 Err(Error::InvalidSignature)
             ));
 
-            signers.insert(i, ring.identities[0]);
-            signers.insert(j, ring.identities[0]);
+            signers.insert(i, fixture_keys.verifying[0].clone());
+            signers.insert(j, fixture_keys.verifying[0].clone());
             let matched = verify(&signers, file, sig).unwrap();
             assert!(std::ptr::eq(matched, &signers[i.min(j)]));
             let mut out = Vec::new();
@@ -278,9 +238,9 @@ struct SignedFixtures {
 
 fn signed_fixtures() -> &'static SignedFixtures {
     static FIXTURES: LazyLock<SignedFixtures> = LazyLock::new(|| {
-        let (keys, ..) = keys();
+        let (sk, ..) = keys();
         let bytes = payload(23, *SIGNED_FIXTURE_LENGTHS.last().unwrap());
-        let indexed_sigs = SIGNED_FIXTURE_LENGTHS.map(|len| indexed(&keys[0], &bytes[..len]));
+        let indexed_sigs = SIGNED_FIXTURE_LENGTHS.map(|len| indexed(sk, &bytes[..len]));
         let flat_sigs = indexed_sigs
             .each_ref()
             .map(|sig| strip_index(sig.as_slice()).unwrap().to_vec());
@@ -295,7 +255,7 @@ fn signed_fixtures() -> &'static SignedFixtures {
 
 #[test]
 fn rejects_changed_signatures_and_files() {
-    let (_, senders, _) = keys();
+    let (_, _, senders, _) = keys();
     let fixtures = signed_fixtures();
     let inputs = (1..SIGNED_FIXTURE_LENGTHS.len(), any::<bool>()).prop_flat_map(
         move |(case, use_indexed)| {
@@ -354,7 +314,7 @@ fn rejects_changed_signatures_and_files() {
 
 #[test]
 fn io_errors_never_sign_or_verify_a_prefix() {
-    let (keys, senders, _) = keys();
+    let (sk, _, senders, _) = keys();
     let fixtures = signed_fixtures();
     let inputs = (0..SIGNED_FIXTURE_LENGTHS.len())
         .prop_flat_map(|case| (Just(case), 0..=SIGNED_FIXTURE_LENGTHS[case]));
@@ -364,7 +324,7 @@ fn io_errors_never_sign_or_verify_a_prefix() {
         let sig = fixtures.flat[case].as_slice();
         for at in [mid, len] {
             let input = || FailReadAfter::new(prefix, at);
-            assert_io_error(keys[0].sign(input()));
+            assert_io_error(sign(sk, input()));
             assert_io_error(verify(senders, input(), sig));
             assert_io_error(verify_reader(senders, input(), sig, io::sink()));
         }
@@ -374,26 +334,19 @@ fn io_errors_never_sign_or_verify_a_prefix() {
 #[test]
 fn signcryption_propagates_io_failures() {
     static FIXTURES: LazyLock<Vec<(Vec<u8>, Vec<u8>)>> = LazyLock::new(|| {
-        let (keys, _, recipients) = keys();
+        let (sk, _, _, recipients) = keys();
         let max_body = payload(23, 2 * CHUNK + 1);
         [0, 17, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK + 1]
             .into_iter()
             .map(|len| {
                 let body = max_body[..len].to_vec();
                 let mut msg = Vec::new();
-                encrypt(
-                    &keys[0],
-                    recipients,
-                    Padding::none(),
-                    body.as_slice(),
-                    &mut msg,
-                )
-                .unwrap();
+                encrypt(sk, recipients, Padding::none(), body.as_slice(), &mut msg).unwrap();
                 (body, msg)
             })
             .collect()
     });
-    let (keys, senders, recipients) = keys();
+    let (sk, receivers, senders, recipients) = keys();
     let inputs = (0..FIXTURES.len()).prop_flat_map(|case| {
         let (body, msg) = &FIXTURES[case];
         (Just(case), any::<bool>(), 0..=body.len(), 0..msg.len())
@@ -409,14 +362,14 @@ fn signcryption_propagates_io_failures() {
                 // large bodies by exercising read failure up to `offset` and write failure at `cut`).
                 let input = FailReadAfter::new(body, offset);
                 assert_io_error(encrypt(
-                    &keys[0],
+                    sk,
                     recipients,
                     Padding::none(),
                     input,
                     io::sink(),
                 ));
                 assert_io_error(encrypt(
-                    &keys[0],
+                    sk,
                     recipients,
                     Padding::none(),
                     body.as_slice(),
@@ -426,7 +379,7 @@ fn signcryption_propagates_io_failures() {
                 if !body.is_empty() {
                     let write_at = offset.min(body.len() - 1);
                     let mut output = Fail::new(Vec::new(), Fault::Write(write_at));
-                    assert_io_error(decrypt(keys, senders, msg.as_slice(), &mut output));
+                    assert_io_error(decrypt(receivers, senders, msg.as_slice(), &mut output));
                     assert!(output.inner == body[..write_at]);
                 }
 
@@ -434,13 +387,13 @@ fn signcryption_propagates_io_failures() {
                 for at in [cut, msg.len()] {
                     let mut out = Vec::new();
                     let input = FailReadAfter::new(msg, at);
-                    assert_io_error(decrypt(keys, senders, input, &mut out));
+                    assert_io_error(decrypt(receivers, senders, input, &mut out));
                     assert!(
                         out == verified_prefix(body, 1, at),
                         "read failed at byte {at}"
                     );
                     let input = FailReadAfter::new(msg, at);
-                    assert_io_error(authenticate(keys, senders, input));
+                    assert_io_error(authenticate(receivers, senders, input));
                 }
 
                 // Exercise `Pipeline` `deferred_err` wire-order precedence on 3-chunk messages:
@@ -452,7 +405,7 @@ fn signcryption_propagates_io_failures() {
                     bad[chunk1_ct] ^= 1;
                     let mut out = Vec::new();
                     let res = decrypt(
-                        keys,
+                        receivers,
                         senders,
                         FailReadAfter::new(&bad, chunk2_start + 7),
                         &mut out,
@@ -512,7 +465,7 @@ fn encryption_survives_short_and_interrupted_io() {
 
 #[test]
 fn padded_multirecipient_frames_match_an_independent_layout() {
-    let ring = key_ring();
+    let fixture_keys = test_keys();
     let len = prop_oneof![
         6 => 0usize..=64,
         1 => (CHUNK - 1)..=(CHUNK + 1),
@@ -533,10 +486,13 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
     proptest!(
         proptest_config(16, file!()),
         |((recipients, dummy_recipients, parallel, len, padding, seed) in inputs)| {
-            let sender = &ring.secret[0];
-            let keys = &ring.secret[1..=recipients];
-            let rec_targets = &ring.recipients[1..=recipients];
-            let senders = [ring.identities[9], ring.identities[0]];
+            let sender = &fixture_keys.signing[0];
+            let receivers = &receiver_pairs()[1..=recipients];
+            let rec_targets = &recipient_pairs()[1..=recipients];
+            let senders = [
+                fixture_keys.verifying[9].clone(),
+                fixture_keys.verifying[0].clone(),
+            ];
             let padded_recipient_count = recipients + dummy_recipients;
             let body = payload(seed, len);
             let minimum = message_len(padded_recipient_count, len);
@@ -560,16 +516,17 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 .unwrap();
                 assert_eq!(frame.len(), minimum + padding);
 
-                for (key, expected_recipient) in keys.iter().zip(rec_targets) {
+                for (idx, receiver) in receivers.iter().enumerate() {
+                    let expected_recipient = recipient_id(idx + 1);
                     let accepted =
-                        authenticate(std::slice::from_ref(key), &senders, frame.as_slice())
+                        authenticate(std::slice::from_ref(receiver), &senders, frame.as_slice())
                             .unwrap();
                     assert_eq!(&accepted.identities.sender, &senders[1]);
-                    assert_eq!(&accepted.identities.recipient, expected_recipient);
+                    assert_eq!(accepted.identities.recipient, expected_recipient);
                     assert_eq!(accepted.payload_len, len as u64);
                     let mut out = Vec::new();
                     let identities = decrypt(
-                        std::slice::from_ref(key),
+                        std::slice::from_ref(receiver),
                         &senders,
                         frame.as_slice(),
                         &mut out,
@@ -579,21 +536,24 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                     assert_eq!(out.as_slice(), body.as_slice());
                 }
 
-                static REVERSED_3: LazyLock<[SecretKey; 3]> =
-                    LazyLock::new(|| [3u8, 2, 1].map(seeded_key));
-                let first = authenticate(keys, &senders, frame.as_slice()).unwrap();
+                let reversed = [
+                    receiver_pairs()[3],
+                    receiver_pairs()[2],
+                    receiver_pairs()[1],
+                ];
+                let first = authenticate(receivers, &senders, frame.as_slice()).unwrap();
                 let reordered =
-                    authenticate(&REVERSED_3[3 - recipients..], &senders, frame.as_slice())
+                    authenticate(&reversed[3 - recipients..], &senders, frame.as_slice())
                         .unwrap();
                 assert_eq!(first, reordered);
 
                 assert!(matches!(
-                    authenticate(&ring.secret[8..9], &senders, frame.as_slice()),
+                    authenticate(&receiver_pairs()[8..9], &senders, frame.as_slice()),
                     Err(Error::InvalidMessage)
                 ));
                 let mut out = Vec::new();
                 assert!(matches!(
-                    decrypt(&keys[..1], &senders[..1], frame.as_slice(), &mut out),
+                    decrypt(&receivers[..1], &senders[..1], frame.as_slice(), &mut out),
                     Err(Error::InvalidMessage)
                 ));
                 assert!(out.is_empty());
@@ -601,149 +561,16 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 // Trailing bytes after the padded frame must be rejected.
                 frame.extend_from_slice(suffix);
                 assert!(matches!(
-                    authenticate(&keys[..1], &senders, frame.as_slice()),
+                    authenticate(&receivers[..1], &senders, frame.as_slice()),
                     Err(Error::InvalidMessage)
                 ));
                 let mut out = Vec::new();
                 assert!(matches!(
-                    decrypt(&keys[..1], &senders, frame.as_slice(), &mut out),
+                    decrypt(&receivers[..1], &senders, frame.as_slice(), &mut out),
                     Err(Error::InvalidMessage)
                 ));
                 assert!(out == body);
             });
-        }
-    );
-}
-
-#[derive(Clone, Copy, Debug)]
-enum KemOp {
-    Add {
-        seed_id: u8,
-        not_before: u64,
-        not_after: u64,
-    },
-    Prune(u64),
-    Remove(u8),
-}
-
-#[test]
-fn multi_kem_rotation_and_pruning_match_window_model() {
-    use std::collections::BTreeMap;
-
-    const TIMES: [u64; 9] = [0, 1, 50, 99, 100, 101, 200, u64::MAX - 1, u64::MAX];
-    let ts = || prop::sample::select(&TIMES[..]);
-    let op = prop_oneof![
-        3 => (0u8..6, ts(), ts()).prop_map(|(seed_id, not_before, not_after)| KemOp::Add {
-            seed_id,
-            not_before,
-            not_after,
-        }),
-        1 => ts().prop_map(KemOp::Prune),
-        1 => (0u8..6).prop_map(KemOp::Remove),
-    ];
-    let inputs = (prop::collection::vec(op, 1..=8), ts());
-    let sender = &key_ring().secret[0];
-    let senders = [sender.identity()];
-
-    proptest!(
-        proptest_config(16, file!()),
-        |((ops, now) in inputs)| {
-            let mut sk = SecretKey::from_slh_seed(&[0x51; 96]);
-            // Model maps seed_id -> (not_before, not_after, kem_key_hash).
-            let mut model: BTreeMap<u8, (u64, u64, [u8; 64])> = BTreeMap::new();
-
-            for op in ops {
-                match op {
-                    KemOp::Add {
-                        seed_id,
-                        not_before,
-                        not_after,
-                    } => {
-                        let seed = [seed_id.wrapping_add(10); 64];
-                        let res = sk.add_kem_seed(&seed, not_before, not_after);
-                        let valid_window = not_before < not_after;
-                        let duplicate = model.contains_key(&seed_id);
-                        if valid_window && !duplicate {
-                            let kpk = res.unwrap();
-                            model.insert(seed_id, (not_before, not_after, *kpk.kem_key_hash()));
-                        } else {
-                            assert!(matches!(res, Err(Error::InvalidKey)));
-                        }
-                    }
-                    KemOp::Prune(t) => {
-                        let expected_removed = model
-                            .values()
-                            .filter(|&&(_, not_after, _)| not_after <= t)
-                            .count();
-                        model.retain(|_, &mut (_, not_after, _)| not_after > t);
-                        assert_eq!(sk.prune_expired(t), expected_removed);
-                    }
-                    KemOp::Remove(seed_id) => {
-                        if let Some((_, _, hash)) = model.remove(&seed_id) {
-                            assert!(sk.remove_kem_key(&hash).unwrap());
-                            assert!(!sk.remove_kem_key(&hash).unwrap());
-                        } else {
-                            assert!(!sk.remove_kem_key(&[seed_id; 64]).unwrap());
-                        }
-                    }
-                }
-                assert_eq!(sk.kem_key_count(), model.len());
-            }
-
-            let pks = sk.public_key_set().unwrap();
-            assert_eq!(PublicKeySet::decode(pks.encode().as_bytes()).unwrap(), pks);
-            assert_eq!(pks.kem_keys().len(), model.len());
-
-            let active_from_sk = sk.active_recipients(now).unwrap();
-            let active_from_pks = pks.active_recipients(now);
-            let expected_active = model
-                .values()
-                .filter(|&&(nb, na, _)| nb <= now && now < na)
-                .count();
-            assert_eq!(active_from_sk.len(), expected_active);
-            assert_eq!(active_from_pks.len(), expected_active);
-            for rec in &active_from_pks {
-                assert!(active_from_sk.contains(rec));
-            }
-
-            if !active_from_pks.is_empty() {
-                let mut frame = Vec::new();
-                encrypt(
-                    sender,
-                    &active_from_pks,
-                    Padding::none(),
-                    b"rotated-kem".as_slice(),
-                    &mut frame,
-                )
-                .unwrap();
-                let mut out = Vec::new();
-                let matched = decrypt(
-                    std::slice::from_ref(&sk),
-                    &senders,
-                    frame.as_slice(),
-                    &mut out,
-                )
-                .unwrap();
-                assert_eq!(matched.sender, senders[0]);
-                assert!(active_from_pks.contains(&matched.recipient));
-                assert_eq!(out, b"rotated-kem");
-
-                // Pruning every active key prevents decryption.
-                for (_, _, hash) in model.values().filter(|&&(nb, na, _)| nb <= now && now < na) {
-                    assert!(sk.remove_kem_key(hash).unwrap());
-                }
-                out.clear();
-                assert!(matches!(
-                    decrypt(
-                        std::slice::from_ref(&sk),
-                        &senders,
-                        frame.as_slice(),
-                        &mut out,
-                    ),
-                    Err(Error::InvalidMessage)
-                ));
-                assert!(out.is_empty());
-            }
         }
     );
 }
@@ -761,9 +588,9 @@ fn padme_padding_matches_padme_formula_end_to_end() {
         (n + mask) & !mask
     }
 
-    let ring = key_ring();
-    let sender = &ring.secret[0];
-    let senders = [sender.identity()];
+    let fixture_keys = test_keys();
+    let sender = &fixture_keys.signing[0];
+    let senders = [fixture_keys.verifying[0].clone()];
     let len = prop_oneof![
         5 => 0usize..=64,
         1 => (CHUNK - 1)..=(CHUNK + 1),
@@ -773,8 +600,8 @@ fn padme_padding_matches_padme_formula_end_to_end() {
     proptest!(
         proptest_config(16, file!()),
         |((recipients, len, use_default, seed) in inputs)| {
-            let keys = &ring.secret[1..=recipients];
-            let rec_targets = &ring.recipients[1..=recipients];
+            let receivers = &receiver_pairs()[1..=recipients];
+            let rec_targets = &recipient_pairs()[1..=recipients];
             let body = payload(seed, len);
             let policy = if use_default {
                 Padding::default()
@@ -792,16 +619,16 @@ fn padme_padding_matches_padme_formula_end_to_end() {
             // Verify first and last real recipients can authenticate and decrypt cleanly.
             for idx in [0, recipients - 1] {
                 let auth = authenticate(
-                    std::slice::from_ref(&keys[idx]),
+                    std::slice::from_ref(&receivers[idx]),
                     &senders,
                     frame.as_slice(),
                 )
                 .unwrap();
                 assert_eq!(auth.payload_len, len as u64);
-                assert_eq!(auth.identities.recipient, rec_targets[idx]);
+                assert_eq!(auth.identities.recipient, recipient_id(idx + 1));
                 let mut out = Vec::new();
                 decrypt(
-                    std::slice::from_ref(&keys[idx]),
+                    std::slice::from_ref(&receivers[idx]),
                     &senders,
                     frame.as_slice(),
                     &mut out,

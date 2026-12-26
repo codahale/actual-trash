@@ -11,7 +11,7 @@ use actual_trash::{
 };
 
 use super::{
-    fixtures::{key_ring, payload, pools},
+    fixtures::{payload, pools, receiver_pairs, recipient_id, recipient_pairs, test_keys},
     layout::*,
 };
 
@@ -100,11 +100,11 @@ pub struct MessageFixture {
 
 pub fn message_fixtures() -> &'static [MessageFixture; 10] {
     static BUILT: LazyLock<[MessageFixture; 10]> = LazyLock::new(|| {
-        let ring = key_ring();
-        let keys = &ring.secret[1..2];
-        let recipients = &ring.recipients[1..2];
-        let sender = &ring.secret[2];
-        let senders = &ring.identities[2..3];
+        let fixture_keys = test_keys();
+        let keys = &receiver_pairs()[1..2];
+        let recipients = &recipient_pairs()[1..2];
+        let sender = &fixture_keys.signing[2];
+        let senders = &fixture_keys.verifying[2..3];
         let bytes = payload(17, 2 * CHUNK + 17);
         FIXTURES.map(|(len, padding)| {
             let body = bytes[..len].to_vec();
@@ -166,10 +166,10 @@ pub fn check_damaged_message(
     parallel: bool,
     check_reader: bool,
 ) {
-    let ring = key_ring();
-    let keys = &ring.secret[1..2];
-    let recipients = &ring.recipients[1..2];
-    let senders = &ring.identities[2..3];
+    let fixture_keys = test_keys();
+    let keys = &receiver_pairs()[1..2];
+    let recipient = recipient_id(1);
+    let senders = &fixture_keys.verifying[2..3];
     let fixture = &message_fixtures()[case];
     let body = fixture.body.as_slice();
     let frame = fixture.frame.as_slice();
@@ -194,7 +194,7 @@ pub fn check_damaged_message(
             let auth = auth.unwrap();
             assert_eq!(auth.payload_len, body.len() as u64);
             assert_eq!(auth.identities.sender, senders[0]);
-            assert_eq!(auth.identities.recipient, recipients[0]);
+            assert_eq!(auth.identities.recipient, recipient);
             assert_eq!(result.unwrap(), auth.identities);
             assert!(out == body);
             assert_eq!(auth_in.pos, end);
@@ -232,7 +232,7 @@ pub fn check_damaged_message(
         } else {
             let (ids, mut reader) = opened.unwrap();
             assert_eq!(ids.sender, senders[0]);
-            assert_eq!(ids.recipient, recipients[0]);
+            assert_eq!(ids.recipient, recipient);
             assert_eq!(reader.payload_len(), body.len() as u64);
             // Check every chunk that contains an edit (must fail InvalidData) plus one
             // undamaged chunk (must decrypt cleanly), avoiding redundant 32 MiB reads.

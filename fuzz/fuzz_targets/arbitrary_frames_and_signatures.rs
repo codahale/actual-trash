@@ -3,12 +3,12 @@
 use std::{io::Cursor as IoCursor, sync::LazyLock};
 
 use actual_trash::{
-    Error, Padding, authenticate, decrypt, decrypt_reader, encrypt, strip_index, verify,
+    Error, Padding, authenticate, decrypt, decrypt_reader, encrypt, sign, strip_index, verify,
     verify_range, verify_reader, verify_stream,
 };
 use actual_trash_fuzz::{
     Cursor,
-    fixtures::{indexed, key_ring, keys},
+    fixtures::{indexed, keys, recipient_pairs, test_keys},
     layout::FLAT,
 };
 use libfuzzer_sys::fuzz_target;
@@ -23,9 +23,9 @@ fn templates() -> &'static UntrustedTemplates {
     static BUILT: LazyLock<UntrustedTemplates> = LazyLock::new(|| {
         // Use key 9, which is not in `keys()`/`senders` (key 1), so structurally
         // valid frames and signatures cross all length/framing checks yet fail auth.
-        let ring = key_ring();
-        let untrusted_sk = &ring.secret[9];
-        let untrusted_rec = &ring.recipients[9..10];
+        let keys = test_keys();
+        let untrusted_sk = &keys.signing[9];
+        let untrusted_rec = &recipient_pairs()[9..10];
         let mut frame = Vec::new();
         encrypt(
             untrusted_sk,
@@ -35,8 +35,7 @@ fn templates() -> &'static UntrustedTemplates {
             &mut frame,
         )
         .unwrap();
-        let flat_sig = untrusted_sk
-            .sign(b"untrusted-seed".as_slice())
+        let flat_sig = sign(untrusted_sk, b"untrusted-seed".as_slice())
             .unwrap()
             .to_vec();
         let indexed_sig = indexed(untrusted_sk, b"untrusted-seed");
@@ -77,7 +76,7 @@ fuzz_target!(
         let len = input.u16();
         let pos = input.u32();
         let raw = input.rest();
-        let (keys, senders, _) = keys();
+        let (_, keys, senders, _) = keys();
         let tpl = templates();
 
         let owned;

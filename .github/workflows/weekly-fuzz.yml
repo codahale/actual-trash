@@ -24,8 +24,6 @@ jobs:
           - {target: "damaged_messages", seconds: 180, min_rate: 2}
           - {target: "damaged_signatures", seconds: 180}
           - {target: "arbitrary_frames_and_signatures", seconds: 120, max_len: 65536}
-          - {target: "arbitrary_key_and_passphrase", seconds: 120, max_len: 65536}
-          - {target: "key_text_canonical", seconds: 60}
     defaults:
       run:
         shell: bash

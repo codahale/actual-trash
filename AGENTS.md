@@ -9,7 +9,8 @@ from `cargo +nightly fuzz list`. Preserve the existing budget on a rename.
 Start new targets at 120 seconds unless their measured throughput warrants
 a different budget.
 
-Run the [matrix check](README.md#longer-fuzz-runs) before committing target changes.
+Run the matrix check (`python3 .github/weekly-fuzz.py <work-dir> --check`)
+before committing target changes.
 Regular CI compares the matrix with `cargo +nightly fuzz list`, lints `fuzz/`
 with stable Clippy, builds all fuzz targets, and smoke-runs each target on
 pushes and pull requests. Weekly jobs run only the targets listed in the matrix.
@@ -27,6 +28,5 @@ Run `cargo xtask ci` before finishing code or rustdoc changes. Do not run
 checks formatting (including `fuzz/`), runs Clippy with warnings denied
 (including `fuzz/` on Unix), builds library rustdoc with
 `RUSTDOCFLAGS="-D warnings"`, runs `.github/test_weekly_fuzz.py`, and runs the
-workspace test suite in debug and release modes. See
-[Tests and benchmarks](README.md#tests-and-benchmarks) for additional checks
-(`cov`, `msrv`, `vectors`, `properties`, and `bench`).
+workspace test suite in debug and release modes. Run `cargo xtask --help`
+for additional checks (`cov`, `msrv`, `vectors`, `properties`, and `bench`).

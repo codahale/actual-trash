@@ -1,6 +1,7 @@
 use super::*;
 use actual_trash::{
-    MAX_MESSAGE_LEN, index_signature, strip_index, verify_range, verify_reader, verify_stream,
+    MAX_MESSAGE_LEN, index_signature, sign_indexed, strip_index, verify_range, verify_reader,
+    verify_stream,
 };
 use io::ErrorKind::{Other, UnexpectedEof};
 
@@ -18,9 +19,9 @@ const INDEXED_SIG_EDGES: [usize; 7] = [
 
 fn indexed_io_fixture() -> (&'static [u8], &'static [u8]) {
     static FIXTURE: std::sync::LazyLock<(Vec<u8>, Vec<u8>)> = std::sync::LazyLock::new(|| {
-        let (keys, ..) = keys();
+        let (sk, ..) = keys();
         let body = payload(42, INDEXED_FILE_LEN);
-        let signature = indexed(&keys[0], &body);
+        let signature = indexed(sk, &body);
         (body, signature)
     });
     let (body, sig) = &*FIXTURE;
@@ -28,11 +29,11 @@ fn indexed_io_fixture() -> (&'static [u8], &'static [u8]) {
 }
 
 fn check_indexed_io(at: usize, field: usize) {
-    let (keys, senders, _) = keys();
+    let (sk, _, senders, _) = keys();
     let (file, sig) = indexed_io_fixture();
     let input = || FailReadAfter::new(file, at);
     let scratch = || Cursor::new(Vec::new());
-    assert_io_error(keys[0].sign_indexed(input(), scratch(), io::sink()));
+    assert_io_error(sign_indexed(sk, input(), scratch(), io::sink()));
     let mut out = Vec::new();
     assert_io_error(verify_stream(senders, input(), sig, &mut out));
     let released = if at == file.len() {
@@ -45,7 +46,7 @@ fn check_indexed_io(at: usize, field: usize) {
     assert_io_error(verify_stream(senders, file, reader, io::sink()));
     if field < sig.len() {
         let mut output = Fail::new(scratch(), Fault::Write(field));
-        assert_io_error(keys[0].sign_indexed(file, scratch(), &mut output));
+        assert_io_error(sign_indexed(sk, file, scratch(), &mut output));
         assert_eq!(output.inner.get_ref().len(), field);
     }
     if at < file.len() {
@@ -97,10 +98,10 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
 
 #[test]
 fn indexed_scratch_seeks_and_flushes_propagate_errors() {
-    let (keys, senders, _) = keys();
+    let (sk, _, senders, _) = keys();
     let body = payload(7, SEGMENT + 1);
     let file = body.as_slice();
-    let sig = indexed(&keys[0], file);
+    let sig = indexed(sk, file);
     let scratch = || Cursor::new(Vec::new());
     for fault in [
         Fault::Read(Other),
@@ -109,10 +110,15 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
         Fault::Seek(1),
         Fault::Flush,
     ] {
-        assert_io_error(keys[0].sign_indexed(file, Fail::new(scratch(), fault), io::sink()));
+        assert_io_error(sign_indexed(
+            sk,
+            file,
+            Fail::new(scratch(), fault),
+            io::sink(),
+        ));
     }
     let output = || Fail::new(io::sink(), Fault::Flush);
-    assert_io_error(keys[0].sign_indexed(file, scratch(), output()));
+    assert_io_error(sign_indexed(sk, file, scratch(), output()));
     assert_io_error(verify_stream(senders, file, sig.as_slice(), output()));
     assert_io_error(verify_range(
         senders,
@@ -172,9 +178,9 @@ const STAGING_SIG_EDGES: [usize; 11] = [
 
 fn staging_fixture() -> (&'static [u8], &'static [u8]) {
     static FIXTURE: std::sync::LazyLock<(Vec<u8>, Vec<u8>)> = std::sync::LazyLock::new(|| {
-        let (keys, ..) = keys();
+        let (sk, ..) = keys();
         let body = payload(53, STAGING_FILE_LEN);
-        let signature = indexed(&keys[0], &body);
+        let signature = indexed(sk, &body);
         (body, signature)
     });
     let (body, sig) = &*FIXTURE;
@@ -182,7 +188,7 @@ fn staging_fixture() -> (&'static [u8], &'static [u8]) {
 }
 
 fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, parallel: bool) {
-    let (_, senders, _) = keys();
+    let (_, _, senders, _) = keys();
     let (file, sig) = staging_fixture();
     let flat = strip_index(sig).unwrap();
     let scratch = || Cursor::new(Vec::new());
@@ -295,10 +301,10 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
 
 #[test]
 fn conversion_scratch_and_final_flush_failures_preserve_output() {
-    let (keys, senders, _) = keys();
+    let (sk, _, senders, _) = keys();
     let body = payload(59, 2 * SEGMENT + 7);
     let file = body.as_slice();
-    let sig = indexed(&keys[0], file);
+    let sig = indexed(sk, file);
     let flat = strip_index(sig.as_slice()).unwrap();
     let scratch = || Cursor::new(Vec::new());
     // Rewind, build and flush scratch, then seek to each pair in preorder.
@@ -327,13 +333,13 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
 
 #[test]
 fn message_size_limits_do_not_require_large_outputs() {
-    let (keys, _, recipients) = keys();
+    let (sk, _, _, recipients) = keys();
     let max_pad = MAX_MESSAGE_LEN - header_len(1) as u64;
     for pad in (max_pad - 2..=max_pad + 2).chain([MAX_MESSAGE_LEN, u64::MAX]) {
         // Allow the header to be written, then fail the first padding write.
         let output = Fail::new(Vec::new(), Fault::Write(header_len(1)));
         let result = encrypt(
-            &keys[0],
+            sk,
             recipients,
             Padding {
                 recipients: PaddingPolicy::None,

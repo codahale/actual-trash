@@ -12,13 +12,11 @@ use std::{
 };
 
 use actual_trash::{
-    CHUNK_SIZE, Error, MAX_KEM_KEYS, Padding, SecretKey, authenticate, decrypt, decrypt_reader,
-    encrypt,
-    keyring::{Argon2Params, Keyring, Passphrase},
-    strip_index, verify,
+    CHUNK_SIZE, DecapsulationKey1024, Error, Padding, SigningKey256s, authenticate, decrypt,
+    decrypt_reader, encrypt, sign, sign_indexed, strip_index, verify,
 };
 use rayon::prelude::*;
-use verified_garbage::{hashes::sha3::Shake256, mlkem1024::DecapsulationKey1024};
+use verified_garbage::hashes::sha3::Shake256;
 
 // Compile the private codec directly without expanding the library API.
 #[allow(unused_imports)]
@@ -37,7 +35,7 @@ const RANGE: usize = 4096;
 const LARGE: u64 = 64 * MIB;
 const DISCOVERY_ENTRIES: usize = 1024;
 
-use keys::{EXP, NOW, seeded_key_with_seeds as seeded_key};
+use keys::seeded_key_with_seeds as seeded_key;
 
 fn body(n: u64) -> impl Read {
     io::repeat(0).take(n)
@@ -138,14 +136,15 @@ fn discovery(op: &str) {
             shake.finalize(recipient_entry);
         }
     }
-    let sender = SecretKey::from_slh_seed(&std::array::from_fn(|i| i as u8));
-    let senders = [sender.identity()];
+    let sender = SigningKey256s::from_seed(&std::array::from_fn(|i| i as u8));
+    let senders = [sender.verifying_key().clone()];
     let miss = op == "miss";
-    let receivers = if miss {
-        [seeded_key(&[2; 96], &[2; 64])]
+    let (r_sk, r_dk) = if miss {
+        seeded_key(&[2; 96], &[2; 64])
     } else {
-        [seeded_key(&[1; 96], &[1; 64])]
+        seeded_key(&[1; 96], &[1; 64])
     };
+    let receivers = [(r_sk.verifying_key(), &r_dk)];
     measure(|| {
         let result = authenticate(&receivers, &senders, frame.as_slice());
         if miss {
@@ -164,25 +163,14 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
         "first" | "middle" | "last" | "miss" => return discovery(op),
         _ => {}
     }
-    let keys = [seeded_key(&SLH_SEED, &KEM_SEED)];
-    let senders = [keys[0].identity()];
+    let (sk, dk) = seeded_key(&SLH_SEED, &KEM_SEED);
+    let keys = [(sk.verifying_key(), &dk)];
+    let senders = [sk.verifying_key().clone()];
     match op {
-        "unlock" => {
-            let id = keys[0].identity();
-            let keyring_path = dir.join("keyring");
-            measure(|| {
-                let pw = Passphrase::new("sample").unwrap();
-                let ring = Keyring::open(&keyring_path)
-                    .unwrap()
-                    .unlock_read_only(pw)
-                    .unwrap();
-                ring.load_secret_key(id).unwrap()
-            });
-        }
-        "sign" => measure(|| keys[0].sign(body(n)).unwrap()),
+        "sign" => measure(|| sign(&sk, body(n)).unwrap()),
         "sign-indexed" => measure(|| {
             let scratch = tempfile::spooled_tempfile(128 * 1024);
-            keys[0].sign_indexed(body(n), scratch, io::sink()).unwrap()
+            sign_indexed(&sk, body(n), scratch, io::sink()).unwrap()
         }),
         "verify" | "verify-indexed" => {
             let sig = fs::read(dir.join("signature")).unwrap();
@@ -194,22 +182,20 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             measure(|| verify(&senders, body(n), &sig).unwrap());
         }
         "encrypt" => {
-            // Keep recipient key setup outside the timing loop (group up to MAX_KEM_KEYS
-            // distinct ML-KEM keys per identity to avoid 1024 SLH-DSA keygens/signs in setup).
-            let mut targets = Vec::with_capacity(recipients);
-            for group in 0..recipients.div_ceil(MAX_KEM_KEYS) {
-                let mut slh_seed = [0; 96];
-                slh_seed[..8].copy_from_slice(&(group as u64).to_le_bytes());
-                let mut key = SecretKey::from_slh_seed(&slh_seed);
-                let count = (recipients - targets.len()).min(MAX_KEM_KEYS);
-                for j in 0..count {
-                    let idx = (group * MAX_KEM_KEYS + j) as u64;
+            // Keep recipient key setup outside the timing loop (reuse one verifying key
+            // with distinct ML-KEM keys to avoid 1024 SLH-DSA keygens in setup).
+            let eks: Vec<_> = (0..recipients)
+                .map(|idx| {
                     let mut kem_seed = [0; 64];
-                    kem_seed[..8].copy_from_slice(&idx.to_le_bytes());
-                    targets.push(key.add_kem_seed(&kem_seed, NOW, EXP).unwrap().recipient());
-                }
-            }
-            measure(|| encrypt(&keys[0], &targets, Padding::none(), body(n), io::sink()).unwrap());
+                    kem_seed[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                    DecapsulationKey1024::from_seed(&kem_seed)
+                        .unwrap()
+                        .encapsulation_key()
+                        .clone()
+                })
+                .collect();
+            let targets: Vec<_> = eks.iter().map(|ek| (sk.verifying_key(), ek)).collect();
+            measure(|| encrypt(&sk, &targets, Padding::none(), body(n), io::sink()).unwrap());
         }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
@@ -334,25 +320,11 @@ fn main() {
 
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let key = seeded_key(&SLH_SEED, &KEM_SEED);
-    let recipients = key.active_recipients(NOW).unwrap();
-    let params = Argon2Params::default();
-    let (mut ring, _) = Keyring::open(dir.join("keyring"))
-        .unwrap()
-        .unlock_or_create(Passphrase::new("sample").unwrap(), Some(params))
-        .unwrap();
-    ring.insert_secret_key(&key, NOW, true, &[]).unwrap();
-    drop(ring);
-    println!(
-        "Argon2id unlock with {} KiB, {} iterations, {} lanes",
-        params.memory_kib(),
-        params.iterations(),
-        params.lanes()
-    );
+    let (sk, dk) = seeded_key(&SLH_SEED, &KEM_SEED);
+    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
     println!(
         "operation          bytes recipients workers   first ms    warm ms      MiB/s   peak MiB"
     );
-    report("unlock", 0, 1, dir, 0);
     for op in ["encode", "decode", "encap", "decap"] {
         report(op, 0, 1, dir, 1);
     }
@@ -375,11 +347,10 @@ fn main() {
         let signatures = [1024, MIB, LARGE].contains(&n);
         if signatures {
             let sig = File::create(dir.join("signature")).unwrap();
-            key.sign_indexed(body(n), tempfile::tempfile().unwrap(), sig)
-                .unwrap();
+            sign_indexed(&sk, body(n), tempfile::tempfile().unwrap(), sig).unwrap();
         }
         let msg = File::create(dir.join("message")).unwrap();
-        encrypt(&key, &recipients, Padding::none(), body(n), msg).unwrap();
+        encrypt(&sk, &recipients, Padding::none(), body(n), msg).unwrap();
         for threads in [1, 4] {
             if signatures {
                 for op in ["sign", "sign-indexed", "verify", "verify-indexed"] {

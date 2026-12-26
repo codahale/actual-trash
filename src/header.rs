@@ -1,20 +1,26 @@
 //! Message header, manifest, and ordered recipient search (§§5.2, 5.4, 6).
 use std::{
+    borrow::Borrow,
     collections::HashSet,
     io::{Read, Write},
 };
 
 use rayon::prelude::*;
-use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
+use verified_garbage::{
+    aead::aes_gcm::AesGcm,
+    hashes::sha512::Sha512,
+    kdf::hkdf::Hkdf,
+    mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
+    slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
+};
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, Identities, Identity, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, Recipient,
-    SecretKey, boxed, chunks,
+    CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, boxed, chunks,
     dem::Dem,
     hypertree::WOTS_N,
     io_util::{read_at_least, read_exact},
-    keys::{SLH_SIGNATURE_SIZE, hkdf_expand},
+    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, sign_bytes, verify_bytes},
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
     signcryption::FrameReader,
 };
@@ -42,7 +48,7 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive_cm_from(hkdf: &Hkdf<Sha512>, vk_s: Identity) -> [u8; 64] {
+    fn derive_cm_from(hkdf: &Hkdf<Sha512>, vk_s: &VerifyingKey256s) -> [u8; 64] {
         let mut info = [0; COMMITMENT_LABEL.len() + 64];
         info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
         info[COMMITMENT_LABEL.len()..].copy_from_slice(vk_s.as_bytes());
@@ -57,7 +63,7 @@ impl MessageKeys {
         )
     }
 
-    fn derive(z: &[u8; 64], sender: Identity) -> Self {
+    fn derive(z: &[u8; 64], sender: &VerifyingKey256s) -> Self {
         let hkdf = Hkdf::<Sha512>::new(None, z);
         let cm = Self::derive_cm_from(&hkdf, sender);
         let (stream, manifest) = Self::derive_keys_from(&hkdf);
@@ -118,7 +124,7 @@ pub(crate) struct Chunk0Summary {
 }
 
 struct ManifestMetadata {
-    vk_s: Identity,
+    vk_s: VerifyingKey256s,
     padded_recipient_count: usize,
     h_r: [u8; 64],
     chunk0: Chunk0Summary,
@@ -146,7 +152,7 @@ impl ManifestMetadata {
             _ => return Err(Error::InvalidMessage),
         };
         Ok(Self {
-            vk_s: Identity::from_bytes(bytes[..64].try_into().unwrap()),
+            vk_s: VerifyingKey256s::from_bytes(bytes[..64].try_into().unwrap()),
             padded_recipient_count: usize::from(u16::from_be_bytes(
                 bytes[64..66].try_into().unwrap(),
             )),
@@ -177,8 +183,8 @@ fn seal_manifest(
 
 /// Sign and encrypt an entire message in a single pipe-to-pipe pass (§6.1).
 pub(crate) fn encrypt_stream(
-    sender: &SecretKey,
-    recipients: &[Recipient],
+    sender: &SigningKey256s,
+    recipients: &[(&VerifyingKey256s, &EncapsulationKey1024)],
     padding: &Padding,
     body: impl Read,
     output: impl Write,
@@ -188,20 +194,20 @@ pub(crate) fn encrypt_stream(
     let assignment = recipients::assign(recipients, padded_recipient_count)?;
     let mut z = Zeroizing::new([0; 64]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = MessageKeys::derive(&z, sender.identity());
+    let keys = MessageKeys::derive(&z, sender.verifying_key());
     let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
     let seal_manifest = |chunk0: Chunk0Summary| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
         let metadata_0 = ManifestMetadata {
-            vk_s: sender.identity(),
+            vk_s: sender.verifying_key().clone(),
             padded_recipient_count,
             h_r: region_digest,
             chunk0,
         }
         .encode();
         let msg = header_sign_message(&keys.cm, &metadata_0);
-        let sig_0 = sender.sign_bytes(&msg, HEADER_SIG_CTX)?;
+        let sig_0 = sign_bytes(sender, &msg, HEADER_SIG_CTX)?;
         Ok(seal_manifest(&keys, &metadata_0, &sig_0))
     };
 
@@ -237,9 +243,9 @@ pub(crate) struct Opened {
     pub(crate) retained: Vec<u8>,
 }
 
-pub(crate) fn read<R: Read, S: AsRef<Identity>>(
+pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
     input: &mut FrameReader<R>,
-    receivers: &[SecretKey],
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     max_recipients: usize,
 ) -> Result<Opened, Error> {
@@ -247,16 +253,13 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
     {
         return Err(Error::InvalidMessage);
     }
-    let mut receiver_entries = Vec::new();
-    for key in receivers {
-        receiver_entries.extend(key.receiver_entries()?);
-    }
-    if receiver_entries.is_empty() {
-        return Err(Error::InvalidMessage);
-    }
+    let receiver_entries: Vec<(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])> = receivers
+        .iter()
+        .map(|&(vk, dk)| (vk, dk, crate::keys::pkh_kem(dk.encapsulation_key())))
+        .collect();
     let mut sender_set = HashSet::with_capacity(senders.len());
     for sender in senders {
-        sender_set.insert(*sender.as_ref());
+        sender_set.insert(*sender.borrow().as_bytes());
     }
 
     let mut cm = [0; 64];
@@ -335,11 +338,13 @@ pub(crate) fn read<R: Read, S: AsRef<Identity>>(
     // Verify σ_0 before reading the remaining bytes of R so a forged signature
     // rejects immediately without reading up to h (§6.2).
     let sig_msg = header_sign_message(&cm, metadata_0);
-    matched
-        .identities
-        .sender
-        .verify(&sig_msg, HEADER_SIG_CTX, &matched.signature_0)
-        .map_err(|_| Error::InvalidMessage)?;
+    verify_bytes(
+        &matched.identities.sender,
+        &sig_msg,
+        HEADER_SIG_CTX,
+        &matched.signature_0,
+    )
+    .map_err(|_| Error::InvalidMessage)?;
 
     // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
     let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;

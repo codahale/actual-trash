@@ -17,9 +17,9 @@ The key words "MUST", "MUST NOT", "SHOULD", and "MAY" in this document are to be
 
 ## 1. Goals
 
-Actual Trash is a public-key protocol for signing and encrypting asynchronous messages and files. This document specifies the message and detached-signature wire formats and procedures, assuming the caller already holds trusted keys. Key management, keyring storage at rest, trust, and key events (refresh, reset, revocation, and burning) are specified in [KEYS.md](KEYS.md).
+Actual Trash is a public-key protocol for signing and encrypting asynchronous messages and files. This document specifies the message and detached-signature wire formats and procedures, assuming the caller already holds trusted keys. Key storage, distribution, trust management, rotation, and revocation are out of scope.
 
-Each participant has a stable, 64-byte post-quantum **identity** (`SLH-DSA-SHAKE-256s` verification key) and zero or more independent, rotating **confidentiality keys** (`ML-KEM-1024` encapsulation keys).
+Each participant uses a 64-byte post-quantum **identity** (`SLH-DSA-SHAKE-256s` verification key) and, for encryption and decryption, an independent **confidentiality key** (`ML-KEM-1024` encapsulation key).
 
 The sender encrypts the file once and wraps the same master secret separately for each recipient encapsulation key. An encrypted manifest near the beginning of the message carries the sender's `SLH-DSA-SHAKE-256s` header signature, covering the message commitment, the recipient entries, the padded recipient count, the first 16 MiB chunk, and—for multi-chunk messages—an ephemeral hash-based hypertree root and one-time trailer verification key. Larger files stream as a flat sequence of independently authenticated 16 MiB chunks using ephemeral WOTS+ signatures ending with a signed trailer.
 
@@ -28,7 +28,7 @@ A receiver can verify the header signature first, then authenticate and decrypt 
 - **Fixed suites.** Each version specifies its algorithms and encodings. Distinct protocol labels separate versions (§8).
 - **Post-quantum only.** The public-key algorithms are exclusively post-quantum (`ML-KEM-1024` and `SLH-DSA-SHAKE-256s`, with ephemeral hash-based signatures for multi-chunk bodies). CNSA 2.0 [CNSA2] guides the choice of security level and symmetric primitives but is not a compliance requirement.
 - **Standard primitives.** Use standard primitives wherever possible.
-- **Decoupled identity and confidentiality.** A short, stable 64-byte `SLH-DSA-SHAKE-256s` public key identifies a participant across rotating, expiring `ML-KEM-1024` keys. Rotating and retiring old decapsulation keys limits compromise exposure without changing identities or breaking historical signature verification.
+- **Decoupled identity and confidentiality.** A 64-byte `SLH-DSA-SHAKE-256s` public key identifies a participant independently of `ML-KEM-1024` confidentiality keys, so signing and encryption keys can be managed separately.
 - **Signcryption.** Sign every encrypted message and encrypt the file only once, regardless of the number of recipient keys.
 - **Metadata privacy.** To an outside observer, the complete message should look like random bytes of the same length. Hide other recipients' identities and their number from each recipient, subject to the information that the application's padding policies reveal (§§2.3, 2.5). Applications choose how to pad the recipient count and the message length independently (§5.1).
 - **Incremental authentication.** Verify data as it arrives on a pipe. On seekable input, verify and decrypt a byte range in `O(1)` seeks without reading the whole message.
@@ -39,17 +39,15 @@ A receiver can verify the header signature first, then authenticate and decrypt 
 1. **Sign and encrypt a file** for one or more recipient `(identity, encapsulation key)` pairs (§6.1). A receiver can verify and decrypt the entire message (§6.2), verify it without decrypting the file contents (§6.2.1), or verify and decrypt a byte range (§6.2.2).
 2. **Sign a file separately** under an identity key (§6.3). A flat signature authenticates the file as a whole. Appending an index to the same signature also supports incremental verification and authenticated range reads (§6.4).
 
-A **frame** is the byte sequence occupied by one encrypted message. The caller supplies its boundary, either as an explicit length or as the end of the input. The **signed opening** is the header `msg[0..h]` needed to verify the sender's initial signature (§5).
-
 ### 1.2 Non-goals
 
 - Online or interactive sessions. Real-time transport security and interactive group messaging belong on protocols such as TLS or MLS.
-- Per-message forward secrecy. Compromising an active decapsulation key exposes every message encrypted to that encapsulation key; rotating and deleting expired decapsulation keys mitigates—but does not eliminate—this exposure.
+- Per-message forward secrecy. Compromising a decapsulation key exposes every message encrypted to its encapsulation key.
 - Deniability. A recipient can share the sender's signature with others.
 - Hiding the total transmitted length, access patterns, execution timing (§2.5), endpoints, or repeated transmission of identical bytes.
 - Resilience to a broken random bit generator (RBG).
 - Replay protection and signed message timestamps.
-- Key storage at rest, trust management, key events, key distribution, and revocation (see [KEYS.md](KEYS.md) for key management and key events).
+- Key storage at rest, trust management, key distribution, rotation, and revocation.
 - Interoperability with OpenPGP or between protocol versions.
 - A text encoding (armor) for messages.
 
@@ -61,7 +59,7 @@ This section states the security goals and the limits on what the protocol can h
 
 An **identity** is a 64-byte `SLH-DSA-SHAKE-256s` verification key `vk` (§4.1). A **confidentiality key** is a 1568-byte `ML-KEM-1024` encapsulation key `ek`, identified internally by `pkh_kem(ek)`. Each identity key pair and each confidentiality key pair is generated independently (§4.1).
 
-A **recipient target** is a pair `(vk_R, ek_R)` to which the sender addresses a recipient entry. One identity `vk_R` may appear in multiple recipient targets with distinct encapsulation keys (for example, during an overlapping key rotation), and one encapsulation key `ek_R` may appear under distinct identities; each recipient target `(vk_R, ek_R)` appears at most once in a message. A **receiver** processes a message with one or more local `(vk_R, dk_R)` pairs and a list of acceptable sender identities `vk_S`. The sender's identity may also appear among the recipients.
+A **recipient target** is a pair `(vk_R, ek_R)` to which the sender addresses a recipient entry. One identity `vk_R` may appear in multiple recipient targets with distinct encapsulation keys, and one encapsulation key `ek_R` may appear under distinct identities; each recipient target `(vk_R, ek_R)` appears at most once in a message. A **receiver** processes a message with one or more local `(vk_R, dk_R)` pairs and a list of acceptable sender identities `vk_S`. The sender's identity may also appear among the recipients.
 
 An **honest identity** keeps its `SLH-DSA-SHAKE-256s` signing key `sk` secret. A **protected confidentiality key** is honestly generated and keeps its KEM seed `(d, z)` and decapsulation key `dk` secret. A **protected recipient target** `(vk_R, ek_R)` uses a protected confidentiality key `ek_R` (even if `vk_R`'s signing key is disclosed).
 
@@ -71,11 +69,11 @@ An **honest identity** keeps its `SLH-DSA-SHAKE-256s` signing key `sk` secret. A
 
 The adversary may generate its own identity and confidentiality key pairs arbitrarily, introduce dependencies between them, or pair an honest encapsulation key `ek` with an adversarial identity `vk`.
 
-The adversary receives all public keys. Because identity keys and KEM keys are generated independently (§4.1), disclosing an honest participant's identity signing key `sk` reveals nothing about any of its decapsulation keys `dk`, and disclosing a decapsulation key `dk` reveals nothing about its identity signing key `sk` or any other decapsulation key.
+The adversary receives all public keys. Because identity keys and KEM keys are generated independently (§4.1), disclosing an honest identity signing key `sk` reveals nothing about any decapsulation key `dk`, and disclosing a decapsulation key `dk` reveals nothing about any identity signing key `sk` or any other decapsulation key.
 
 - **Outsider** targets disclose no honest identity secrets and no protected KEM secrets.
 - **Insider confidentiality (§C.3)** discloses every non-targeted KEM seed and every identity signing key (including the sender's and the targeted recipients' identity signing keys), while keeping each protected recipient target's KEM seed and `dk` secret.
-- **Insider authenticity (§§G.1–G.2, Appendix H)** discloses every KEM seed (including the sender's own KEM seeds) and every other identity secret, while keeping the target sender's `sk_S` secret.
+- **Insider authenticity (§§G.1–G.2, Appendix H)** discloses every KEM seed and every other identity secret, while keeping the target sender's `sk_S` secret.
 - **Sender anonymity (Appendix E)** discloses both candidate senders' identity signing keys (and any non-targeted KEM seeds), while keeping each protected recipient target's KEM seed and `dk` secret.
 
 ### 2.2 Adversary behavior and observations
@@ -117,7 +115,7 @@ The following targets concern the transmitted bytes for a given `P`. The applica
 - **Replay, reflection, and missing context.** An authentic message remains valid on replay, including when sent back to a sender who was also a recipient. A receiver's response can reveal membership or the sender's identity. Encrypted messages carry no protocol-level associated data, filename, path, purpose, intended audience/channel, file or application version, or timestamp binding and provide no rollback protection (for example, a co-recipient can forward a group message into a one-to-one channel because co-recipient privacy intentionally hides other recipients); applications requiring context, audience, or rollback defense (such as backup or messaging systems) should bind that metadata inside the plaintext envelope and verify it upon decryption (noting that naming other recipients in the plaintext trades off co-recipient privacy).
 - **Detached signatures.** The signature authenticates the file's bytes and length. It provides no binding to a name, version, or time and no rollback protection. Both encodings begin with a 1-byte encoding tag followed by the signer's 64-byte identity `vk_S`, so detached signatures produced by the same identity are linkable and anyone can inspect `vk_S` or test a candidate file against either encoding.
 - **Index disclosure.** A flat signature omits the file length and tree hashes. The index publishes both, so anyone can test guesses for individual leaves without the file. The public salt and leaf index prevent direct hash comparisons across signing operations and leaf positions. The flat and indexed encodings of the same signature remain linkable by their shared `vk_S ‖ salt ‖ σ`.
-- **Key compromise and freshness.** Messages carry no key validity windows, revocation state, or signed timestamps; callers are responsible for choosing active, unrevoked recipient keys and acceptable sender identities ([KEYS.md](KEYS.md)). Compromising a single `dk` exposes only messages encrypted to its `ek`. Compromising an identity's `sk` allows forging signatures, and without external timestamping or revocation, signatures made before and after an identity compromise are indistinguishable.
+- **Key compromise and freshness.** Messages carry no key validity windows, revocation state, or signed timestamps; callers are responsible for choosing recipient keys and acceptable sender identities. Compromising a single `dk` exposes only messages encrypted to its `ek`. Compromising an identity's `sk` allows forging signatures, and without external timestamping or revocation, signatures made before and after an identity compromise are indistinguishable.
 
 ## 3. Primitives
 
@@ -160,35 +158,35 @@ TRAILER_SIZE         = 2176             ; sealed EOF trailer for multi-chunk mes
 S                    = 2^20             ; detached tree leaf size, 1 MiB
 D                    = 128              ; detached tree internal node size
 
-Label(purpose) = NAME ‖ "-v1 " ‖ purpose            ; protocol v1 message operations
-pkh_kem(ek)    = SHA-512(Label("msg:hash:kem-key") ‖ ek)
+Label(purpose) = NAME ‖ "-v1 " ‖ purpose            ; protocol v1 operations
+pkh_kem(ek)    = SHA-512(NAME ‖ " hash:kem-key" ‖ ek)
 ```
 
-All `purpose` strings in this document follow a `msg:<role>:<name>` hierarchy (`msg:kdf:`, `msg:hash:`, or `msg:sig:`, with colons for sub-roles) and are pairwise prefix-free with each other and with all `K("key:*")` labels in [KEYS.md](KEYS.md):
+All `purpose` strings in this document follow a `<role>:<name>` hierarchy (`kdf:`, `hash:`, or `sig:`, with colons for sub-roles) and are pairwise prefix-free:
 
 | Primitive | Label | Purpose |
 |---|---|---|
-| HKDF | `msg:kdf:commitment` | Message commitment `cm` (§5.2) |
-| HKDF | `msg:kdf:message` | Stream key and manifest key `k ‖ a` (§5.2) |
-| HKDF | `msg:kdf:recipient` | Recipient commitment and wrap key `rcm_i ‖ w_i` (§5.2) |
-| HKDF | `msg:kdf:subtree` | Subtree boundary certificate GCM key (§5.3) |
-| HKDF | `msg:kdf:chunk` | Chunk header and body keys (§5.3) |
-| HKDF | `msg:kdf:padding` | Padding segment CTR key (§5.3) |
-| HKDF | `msg:kdf:trailer` | Multi-chunk trailer GCM key (§5.3) |
-| SHA-512 | `msg:hash:kem-key` | Encapsulation key hash `pkh_kem(ek)` (§4.2) |
-| SHA-512 | `msg:hash:recipients` | Recipient region digest `H_R` (§5.4) |
-| SHA-512 | `msg:hash:chunks:first` | Chunk 0 ciphertext digest `H_0` (§5.4) |
-| SHA-512 | `msg:hash:chunks:next` | Chunk `i ≥ 1` digest `d_i` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `msg:hash:trailer` | Multi-chunk trailer digest `d_end` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `msg:hash:wots:sk` | WOTS+ chain secret derivation `PRF_sk` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `msg:hash:wots:f` | WOTS+ chain step `F` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `msg:hash:wots:pk` | WOTS+ public key compression `T_pk` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `msg:hash:ht:node` | Hypertree Merkle internal node `H_node` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `msg:hash:detached:leaf` | Detached Merkle tree leaf hash (§6.3) |
-| SHA-512 | `msg:hash:detached:node` | Detached Merkle tree internal node hash (§6.3) |
-| SHA-512 | `msg:hash:detached:empty` | Detached Merkle tree empty-file hash (§6.3) |
-| SLH-DSA | `msg:sig:header` | Header signature `σ_0` context (§5.4) |
-| SLH-DSA | `msg:sig:detached` | Detached signature `σ` context (§6.3) |
+| HKDF | `kdf:commitment` | Message commitment `cm` (§5.2) |
+| HKDF | `kdf:message` | Stream key and manifest key `k ‖ a` (§5.2) |
+| HKDF | `kdf:recipient` | Recipient commitment and wrap key `rcm_i ‖ w_i` (§5.2) |
+| HKDF | `kdf:subtree` | Subtree boundary certificate GCM key (§5.3) |
+| HKDF | `kdf:chunk` | Chunk header and body keys (§5.3) |
+| HKDF | `kdf:padding` | Padding segment CTR key (§5.3) |
+| HKDF | `kdf:trailer` | Multi-chunk trailer GCM key (§5.3) |
+| SHA-512 | `actual-trash hash:kem-key` | Encapsulation key hash `pkh_kem(ek)` (unversioned, §4.2) |
+| SHA-512 | `hash:recipients` | Recipient region digest `H_R` (§5.4) |
+| SHA-512 | `hash:chunks:first` | Chunk 0 ciphertext digest `H_0` (§5.4) |
+| SHA-512 | `hash:chunks:next` | Chunk `i ≥ 1` digest `d_i` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:trailer` | Multi-chunk trailer digest `d_end` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:wots:sk` | WOTS+ chain secret derivation `PRF_sk` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:wots:f` | WOTS+ chain step `F` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:wots:pk` | WOTS+ public key compression `T_pk` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:ht:node` | Hypertree Merkle internal node `H_node` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:detached:leaf` | Detached Merkle tree leaf hash (§6.3) |
+| SHA-512 | `hash:detached:node` | Detached Merkle tree internal node hash (§6.3) |
+| SHA-512 | `hash:detached:empty` | Detached Merkle tree empty-file hash (§6.3) |
+| SLH-DSA | `sig:header` | Header signature `σ_0` context (§5.4) |
+| SLH-DSA | `sig:detached` | Detached signature `σ` context (§6.3) |
 
 Quoted strings are ASCII. The `MAX_MESSAGE` limit leaves room to round a maximum-length plaintext, its header, subtree certs, chunk headers, and trailer up to the next power of two.
 
@@ -234,9 +232,9 @@ Quoted strings are ASCII. The `MAX_MESSAGE` limit leaves room to round a maximum
 
 ## 4. Keys
 
-Versions using the same algorithm pair share keys. Changing either algorithm requires a new key format. Identity keys and confidentiality keys are generated independently so that confidentiality keys can rotate and expire without changing the participant's identity.
+Versions using the same algorithm pair share keys. Changing either algorithm requires a new key format. Identity keys and confidentiality keys are generated independently.
 
-This section defines the raw key material assumed by §§5–6. Encrypted keyring storage, trust/nickname associations, and key events (refresh, reset, revocation, and burning) are specified in [KEYS.md](KEYS.md).
+This section defines the raw key material assumed by §§5–6. Key storage, distribution, and trust management are out of scope.
 
 ### 4.1 Key generation
 
@@ -251,19 +249,19 @@ d ‖ z    ← RBG(64)
 
 - Each confidentiality key may be stored compactly as its standard 64-byte FIPS 203 seed `kem_seed = d ‖ z` [PQCFAQ].
 - A well-formed identity `vk` is 64 bytes; a well-formed encapsulation key `ek` is 1,568 bytes passing the FIPS 203 §7.2 encapsulation-key check.
-- A participant holds one identity key pair `(vk, sk)` (where `vk = sk[64..128]` for software keys) and zero or more independent confidentiality key pairs. An identity with zero confidentiality keys can still sign and verify messages, though others cannot encrypt to it.
+- Signing and verification require only an identity key pair `(vk, sk)` (where `vk = sk[64..128]`); encryption and decryption additionally require an independent confidentiality key pair `(ek, dk)`.
 
 ### 4.2 Encapsulation key hash
 
 ```
-pkh_kem(ek) = SHA-512(Label("msg:hash:kem-key") ‖ ek)
+pkh_kem(ek) = SHA-512(NAME ‖ " hash:kem-key" ‖ ek)
 ```
 
 Identities use the 64-byte `vk` directly without an additional hash layer or truncated fingerprint.
 
 ## 5. Encrypted message format
 
-One frame contains exactly one encrypted message. All offsets below are byte offsets from the start of that frame. The frame ends at EOF or at the boundary supplied by the caller (§6.2).
+A **frame** is the byte sequence occupied by one encrypted message. All offsets below are byte offsets from the start of that frame. The frame ends at EOF or at an explicit length supplied by the caller (§6.2).
 
 Files up to `C_SIZE` (16 MiB), including empty files, fit in a single chunk covered by the manifest's `SLH-DSA-SHAKE-256s` header signature with no subtree certificates, no chunk headers, and no trailer. Larger files stream as a sequence of `n = ceil(L / C_SIZE)` chunks (`n ≥ 2`), where chunks `1` through `n − 1` are authenticated by an ephemeral 4-layer WOTS+ hypertree (with boundary certificates at fixed subtree boundaries), followed by trailing padding and a fixed-size WOTS+-signed trailer at EOF.
 
@@ -344,8 +342,8 @@ For an empty plaintext and one entry, `M = 32,247`. Padmé selects `P = 32,768`.
 
 ```
 Z     ← RBG(64)
-cm    = HKDF(IKM=Z, info=Label("msg:kdf:commitment") ‖ vk_S, L=64)
-k ‖ a = HKDF(IKM=Z, info=Label("msg:kdf:message"),           L=64)
+cm    = HKDF(IKM=Z, info=Label("kdf:commitment") ‖ vk_S, L=64)
+k ‖ a = HKDF(IKM=Z, info=Label("kdf:message"),           L=64)
 ```
 
 **Real entries.** Assign the `r` distinct recipient targets `(vk_R, ek_R)` to distinct positions among the `s` entries, choosing uniformly among all such assignments using unbiased rejection sampling (never naive modulo reduction). Entry `i` starts at frame offset `PREFIX + i·RECIPIENT_ENTRY_SIZE` for `0 ≤ i < s`. For each real entry, independently encapsulate a shared secret to `ek_R` and bind the recipient derivation to `cm`, the recipient's identity `vk_R`, and `pkh_kem(ek_R)`:
@@ -353,7 +351,7 @@ k ‖ a = HKDF(IKM=Z, info=Label("msg:kdf:message"),           L=64)
 ```
 (ss_i, ct_i) = ML-KEM-1024.Encaps(ek_R)
 ec_i         = Kemeleon.EncodeCtxt(ct_i)
-rcm_i ‖ w_i  = HKDF(IKM=ss_i, info=Label("msg:kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R), L=96)
+rcm_i ‖ w_i  = HKDF(IKM=ss_i, info=Label("kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R), L=96)
 wrapped_i    = AES-256-GCM.Seal(w_i, u96(0), cm ‖ rcm_i, Z)
 entry_i      = ec_i ‖ rcm_i ‖ wrapped_i
 ```
@@ -365,9 +363,9 @@ entry_i      = ec_i ‖ rcm_i ‖ wrapped_i
 | 2024 | 64 | Encrypted `Z` |
 | 2088 | 16 | GCM tag |
 
-**Dummy entries.** Fill each remaining position with `RECIPIENT_ENTRY_SIZE` random bytes (drawn directly from the OS RBG or expanded from a fresh ephemeral CSPRNG seed that is discarded immediately after writing `R`, allowing a single-pass encoder to hash dummy entries into `H_R` and re-emit them without buffering them). The recipient region `R = msg[PREFIX..h]` consists of exactly `s` entries in wire order. No marker distinguishes a real recipient entry from a dummy recipient entry.
+**Dummy entries.** Fill each remaining position with `RECIPIENT_ENTRY_SIZE` random bytes drawn from the OS RBG (§7). The recipient region `R = msg[PREFIX..h]` consists of exactly `s` entries in wire order. No marker distinguishes a real recipient entry from a dummy recipient entry.
 
-**Kemeleon encoding.** Encode ML-KEM-1024 ciphertexts using the Kemeleon construction [Kemeleon, §§4.1, 4.3] parameterized with statistical-distance parameter `t = 140` (`b + t = 3136` bits, 392 bytes per polynomial) and fresh secret randomness, following the self-contained rules below. Encapsulation keys are not Kemeleon-encoded and retain their standard FIPS 203 encoding (§4.1, [KEYS.md](KEYS.md)).
+**Kemeleon encoding.** Encode ML-KEM-1024 ciphertexts using the Kemeleon construction [Kemeleon, §§4.1, 4.3] parameterized with statistical-distance parameter `t = 140` (`b + t = 3136` bits, 392 bytes per polynomial) and fresh secret randomness, following the self-contained rules below. Encapsulation keys are not Kemeleon-encoded and retain their standard FIPS 203 encoding (§4.1).
 
 1. Split the 1568-byte ML-KEM ciphertext into four 352-byte strings followed by one 160-byte string. Apply `ByteDecode_11` to each of the first four and `ByteDecode_5` to the last [FIPS203, Algorithm 6]. These are the compressed coefficients for `u[0], u[1], u[2], u[3], v`, in that order.
 2. For each compressed coefficient `c` at width `d` (`d = 11` for `u[0..3]`, `d = 5` for `v`), sample `a[j]` independently and uniformly from its FIPS 203 preimage set `{y ∈ [0, q) : Compress_d(y) = c}` where `q = 3329` [FIPS203, Eq. 4.7], using unbiased rejection sampling (never naive modulo reduction; for `d = 11`, each set has size 1 or 2; for `d = 5`, `c = 0` has 105 preimages and every other value has 104).
@@ -381,19 +379,19 @@ entry_i      = ec_i ‖ rcm_i ‖ wrapped_i
 
 ```
 PRF_sk(tree_seed, cm, layer, tree, leaf, chain) =
-    SHA-512_256t(Label("msg:hash:wots:sk") ‖ pub_seed ‖ tree_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(leaf) ‖ u8(chain))
+    SHA-512_256t(Label("hash:wots:sk") ‖ pub_seed ‖ tree_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(leaf) ‖ u8(chain))
 
 F(cm, layer, tree, leaf, chain, step, x) =
-    SHA-512_256t(Label("msg:hash:wots:f")  ‖ pub_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(leaf) ‖ u8(chain) ‖ u8(step) ‖ x)
+    SHA-512_256t(Label("hash:wots:f")  ‖ pub_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(leaf) ‖ u8(chain) ‖ u8(step) ‖ x)
 
 T_pk(cm, layer, tree, leaf, tips) =
-    SHA-512_256t(Label("msg:hash:wots:pk") ‖ pub_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(leaf) ‖ tips)
+    SHA-512_256t(Label("hash:wots:pk") ‖ pub_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(leaf) ‖ tips)
 
 H_node(cm, layer, tree, height, pos, left, right) =
-    SHA-512_256t(Label("msg:hash:ht:node") ‖ pub_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(height) ‖ u8(pos) ‖ left ‖ right)
+    SHA-512_256t(Label("hash:ht:node") ‖ pub_seed ‖ u8(layer) ‖ u32(tree) ‖ u8(height) ‖ u8(pos) ‖ left ‖ right)
 ```
 
-Both `PRF_sk` (103 bytes) and `F` (103 bytes) fit within a single 128-byte SHA-512 compression block (max 111 bytes before padding).
+Both `PRF_sk` (99 bytes) and `F` (99 bytes) fit within a single 128-byte SHA-512 compression block (max 111 bytes before padding).
 
 Define `chain(x, start, steps, cm, layer, tree, leaf, c)` by setting `y = x` and iterating `y = F(cm, layer, tree, leaf, c, start + r, y)` for `r = 0, …, steps − 1` (returning `x` when `steps = 0`).
 
@@ -434,10 +432,10 @@ cert_offset(3, t_3) = chunk_record_offset(1 + t_3·64)
 **Subkeys.** Derive per-subtree, per-chunk, per-padding-segment, and trailer keys from `k` using pairwise prefix-free HKDF labels [RFC5869, §3.2]:
 
 ```
-subtree_cert_key(ℓ, t_ℓ)             = HKDF(IKM=k, info=Label("msg:kdf:subtree") ‖ u8(ℓ) ‖ u32(t_ℓ), L=32)
-chunk_hdr_key(i) ‖ chunk_body_key(i) = HKDF(IKM=k, info=Label("msg:kdf:chunk")   ‖ u64(i),           L=64)
-padding_key(b)                       = HKDF(IKM=k, info=Label("msg:kdf:padding") ‖ u64(b),           L=32)
-trailer_key                          = HKDF(IKM=k, info=Label("msg:kdf:trailer"),                    L=32)
+subtree_cert_key(ℓ, t_ℓ)             = HKDF(IKM=k, info=Label("kdf:subtree") ‖ u8(ℓ) ‖ u32(t_ℓ), L=32)
+chunk_hdr_key(i) ‖ chunk_body_key(i) = HKDF(IKM=k, info=Label("kdf:chunk")   ‖ u64(i),           L=64)
+padding_key(b)                       = HKDF(IKM=k, info=Label("kdf:padding") ‖ u64(b),           L=32)
+trailer_key                          = HKDF(IKM=k, info=Label("kdf:trailer"),                    L=32)
 ```
 
 Chunk `0` uses `chunk_body_key(0)` and leaves `chunk_hdr_key(0)` unused.
@@ -462,7 +460,7 @@ cert(ℓ, t_ℓ) = AES-256-GCM.Seal(subtree_cert_key(ℓ, t_ℓ), u96(0), cm ‖
 ```
 chunk_meta_i = u32(|ct_i|) ‖ u8(is_final) ‖ u64(p_if_final)                         ; 13 bytes
 salt_i       ← RBG(32)
-d_i          = SHA-512_256t(Label("msg:hash:chunks:next") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)
+d_i          = SHA-512_256t(Label("hash:chunks:next") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)
 wots_sig_i   = WOTS+.Sign(tree_seed, cm, 3, t_3, leaf, d_i)
 chunk_hdr_i  = AES-256-GCM.Seal(chunk_hdr_key(i), u96(0), cm ‖ u64(i), chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i)
 ```
@@ -478,7 +476,7 @@ Concatenate the segments to form `padding`. For `p = 0` the string is empty. The
 **Trailer (`L > C_SIZE` only).** After `padding`, a multi-chunk message ends with a `TRAILER_SIZE`-byte sealed trailer authenticating the total transmitted length `P` and plaintext length `L` using the one-time WOTS+ key `(0xFF, 0, 0)` committed by `trailer_pk`:
 
 ```
-d_end        = SHA-512_256t(Label("msg:hash:trailer") ‖ cm ‖ u64(P) ‖ u64(L))
+d_end        = SHA-512_256t(Label("hash:trailer") ‖ cm ‖ u64(P) ‖ u64(L))
 wots_sig_end = WOTS+.Sign(tree_seed, cm, 0xFF, 0, 0, d_end)
 trailer      = AES-256-GCM.Seal(trailer_key, u96(0), cm, u64(P) ‖ u64(L) ‖ wots_sig_end)
 ```
@@ -487,13 +485,13 @@ trailer      = AES-256-GCM.Seal(trailer_key, u96(0), cm, u64(P) ‖ u64(L) ‖ w
 
 The 30,063-byte manifest plaintext consists of `metadata_0` (271 bytes) and the 29,792-byte `SLH-DSA-SHAKE-256s` header signature `σ_0`. Set `is_final = 1`, `p_if_final = p`, `ht_root = 0^32`, and `trailer_pk = 0^32` when `0 ≤ L ≤ C_SIZE`; set `is_final = 0`, `|ct_0| = C_SIZE`, `p_if_final = 0`, `ht_root = root(0, 0)`, and `trailer_pk = wots_pk(0xFF, 0, 0)` when `L > C_SIZE`.
 
-Compute the recipient digest `H_R` over `Label("msg:hash:recipients")` followed by the exact wire bytes of `R`, including the original Kemeleon encodings and every dummy entry. Compute `H_0` over `Label("msg:hash:chunks:first")` followed by `ct_0` (which is empty when `L = 0`). Placing both `H_R` and `H_0` inside `metadata_0` lets a seekable range reader verify `σ_0` without reading `ct_0` and binds `R` to the sealed manifest directly via SHA-512 collision resistance without relying on `SLH-DSA` message-boundness (§B.1).
+Compute the recipient digest `H_R` over `Label("hash:recipients")` followed by the exact wire bytes of `R`, including the original Kemeleon encodings and every dummy entry. Compute `H_0` over `Label("hash:chunks:first")` followed by `ct_0` (which is empty when `L = 0`). Placing both `H_R` and `H_0` inside `metadata_0` lets a seekable range reader verify `σ_0` without reading `ct_0` and binds `R` to the sealed manifest directly via SHA-512 collision resistance without relying on `SLH-DSA` message-boundness (§B.1).
 
 ```
-H_R        = SHA-512(Label("msg:hash:recipients") ‖ R)
-H_0        = SHA-512(Label("msg:hash:chunks:first") ‖ ct_0)
+H_R        = SHA-512(Label("hash:recipients") ‖ R)
+H_0        = SHA-512(Label("hash:chunks:first") ‖ ct_0)
 metadata_0 = vk_S ‖ u16(s) ‖ u32(|ct_0|) ‖ u8(is_final) ‖ u64(p_if_final) ‖ H_R ‖ H_0 ‖ ht_root ‖ trailer_pk
-σ_0        = SLH-DSA-SHAKE-256s.Sign(sk_S, cm ‖ metadata_0, ctx=Label("msg:sig:header"))
+σ_0        = SLH-DSA-SHAKE-256s.Sign(sk_S, cm ‖ metadata_0, ctx=Label("sig:header"))
 manifest   = AES-256-GCM.Seal(a, u96(0), cm, metadata_0 ‖ σ_0)
 ```
 
@@ -511,13 +509,13 @@ An operation MUST fail on a read, write, seek, or flush error and on invalid inp
 
 ### 6.1 Encrypt(sender sk_S, recipient targets, plaintext, recipient padding policy, message padding policy)
 
-Read the plaintext once, in order, and write the ciphertext once, in order. Neither input nor output needs to be seekable; encryption can run from pipe to pipe without knowing the plaintext length in advance and uses `O(C_SIZE + r·RECIPIENT_ENTRY_SIZE)` memory when dummy entries are re-generated from an ephemeral CSPRNG seed (§5.2)—one 16 MiB chunk buffer, the `r` real recipient entries needed to compute `H_R` before writing `manifest`, and active subtree state (or `O(C_SIZE + s·RECIPIENT_ENTRY_SIZE)` if all `s` entries are buffered directly).
+Read the plaintext once, in order, and write the ciphertext once, in order. Neither input nor output needs to be seekable; encryption can run from pipe to pipe without knowing the plaintext length in advance and uses `O(C_SIZE + s·RECIPIENT_ENTRY_SIZE)` memory—one 16 MiB chunk buffer, the `s` recipient entries needed to compute `H_R` before writing `manifest`, and active subtree state.
 
 **Initialization and first chunk.**
 
-1. Validate every recipient target `(vk_R, ek_R)`: each `vk_R` is 64 bytes and each `ek_R` passes the FIPS 203 §7.2 encapsulation-key check. Require `1 ≤ r ≤ MAX_RECIPIENTS` targets and reject the operation if the list contains duplicate recipient targets `(vk_R, ek_R)`. One identity `vk_R` MAY appear in multiple targets with distinct encapsulation keys, and one encapsulation key `ek_R` MAY appear under distinct identities. Include the sender's own `(vk_S, ek_S)` targets only if explicitly listed.
+1. Validate every recipient target `(vk_R, ek_R)`: each `vk_R` is 64 bytes and each `ek_R` passes the FIPS 203 §7.2 encapsulation-key check. Require `1 ≤ r ≤ MAX_RECIPIENTS` targets and reject the operation if the list contains duplicate recipient targets `(vk_R, ek_R)`. One identity `vk_R` MAY appear in multiple targets with distinct encapsulation keys, and one encapsulation key `ek_R` MAY appear under distinct identities. Include the sender as a recipient only if explicitly listed.
 2. Apply the recipient padding policy to `r` to obtain the number of dummy entries, giving `s` with `r ≤ s ≤ MAX_RECIPIENTS`, and compute `h` (§5.1).
-3. Obtain `vk_S` (`sk_S[64..128]` for raw software keys, or the pinned `vk_S` paired with an opaque hardware signing capability enforcing the pre-sign `vk` and post-sign verification checks of [KEYS.md §6.1](KEYS.md#61-keyring-payload)), generate `Z`, derive `cm, k, a` (§5.2), and construct the `s` recipient entries `R` in wire order along with `H_R = SHA-512(Label("msg:hash:recipients") ‖ R)`.
+3. Obtain `vk_S = sk_S[64..128]`, generate `Z`, derive `cm, k, a` (§5.2), and construct the `s` recipient entries `R` in wire order along with `H_R = SHA-512(Label("hash:recipients") ‖ R)`.
 4. Read up to `C_SIZE` bytes of plaintext (accumulating short reads until `C_SIZE` bytes are filled or EOF), and if `C_SIZE` bytes were read, attempt to read one lookahead byte to determine whether more plaintext follows.
    - If EOF was reached with `0 ≤ |pt_0| ≤ C_SIZE` bytes (`is_final = 1`): encrypt `pt_0` into `ct_0`, compute `H_0`, set `L = |ct_0|`, `M = h + L`, apply the message padding policy to `M` to obtain `p` with `0 ≤ p ≤ MAX_MESSAGE − M`, set `P = M + p`, `p_if_final = p`, `ht_root = 0^32`, and `trailer_pk = 0^32`. Sign `σ_0` and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`, then stream `p` padding bytes (§5.3) and flush. Done.
    - If a lookahead byte arrived (`is_final = 0`): draw fresh `tree_seed ← RBG(32)`, build root subtree `(0, 0)` to obtain `ht_root = root(0, 0)`, and compute `trailer_pk = wots_pk(0xFF, 0, 0)` (§5.3). Encrypt the full `C_SIZE`-byte `pt_0` into `ct_0`, compute `H_0`, set `p_if_final = 0`, sign `σ_0`, and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`. Keep the lookahead byte as the first byte of chunk `1`, with running total `L = C_SIZE`.
@@ -540,11 +538,11 @@ The completed frame occupies exactly `P` bytes.
 
 ### 6.2 Decrypt(receiver pairs, acceptable sender identities, msg)
 
-Require a nonempty ordered list of local receiver pairs `(vk_R, kem_seed_R)` (or directly supplied `(vk_R, ek_R, dk_R)` triples, referred to as receiver pairs below) and a nonempty ordered list of 64-byte acceptable sender identities `vk_S` (implementations MAY equivalently accept a pure, deterministic, boolean-only sender-acceptance predicate over 64-byte `vk_S` evaluated against a fixed snapshot upon opening the manifest—without returning distinct errors or producing observable side effects before header verification succeeds—before `SLH-DSA.Verify`, range-bound checks, or releasing any output; [KEYS.md §4.4](KEYS.md#44-selecting-keys-from-the-keyring-and-key-events)). Derive each receiver `(ek_R, dk_R)` using §4.1. Read one frame in order. The input may be a pipe and its length need not be known in advance.
+Require a nonempty ordered list of local receiver pairs `(vk_R, kem_seed_R)` (or directly supplied `(vk_R, ek_R, dk_R)` triples, referred to as receiver pairs below) and a nonempty ordered list of 64-byte acceptable sender identities `vk_S`. Derive each receiver `(ek_R, dk_R)` using §4.1. Read one frame in order. The input may be a pipe and its length need not be known in advance.
 
-**Bounds and rejection.** Validate caller arguments before reading from the input: a nonempty receiver pair list, a nonempty list of 64-byte acceptable sender identities `vk_S` (when given as a list), `1 ≤ max_recipients ≤ MAX_RECIPIENTS`, and well-formed receiver pairs—each `(vk_R, kem_seed_R)` is `64 + 64` bytes, or each directly supplied `(vk_R, ek_R, dk_R)` has a 64-byte `vk_R`, `ek_R` passing FIPS 203 §7.2, `dk_R` passing the FIPS 203 §7.3 decapsulation-key check, and `ek_R = dk_R[1536..3104]`. The caller supplies the frame boundary (an explicit `frame_len` or EOF) and MAY optionally configure a maximum padded recipient count `1 ≤ max_recipients ≤ MAX_RECIPIENTS` (defaulting to `MAX_RECIPIENTS`). Lowering `max_recipients` bounds unauthenticated recipient-search work, but causes the receiver to reject valid messages padded with `s > max_recipients`. The lengths in the manifest or trailer do not define the boundary. Reject immediately with the opaque error if an explicit `frame_len` lies outside `[PREFIX + RECIPIENT_ENTRY_SIZE, MAX_MESSAGE]`, if an unframed input exceeds `MAX_MESSAGE`, or as soon as any check below fails.
+**Bounds and rejection.** Validate caller arguments before reading from the input: a nonempty receiver pair list, a nonempty list of 64-byte acceptable sender identities `vk_S`, `1 ≤ max_recipients ≤ MAX_RECIPIENTS`, and well-formed receiver pairs—each `(vk_R, kem_seed_R)` is `64 + 64` bytes, or each directly supplied `(vk_R, ek_R, dk_R)` has a 64-byte `vk_R`, `ek_R` passing FIPS 203 §7.2, `dk_R` passing the FIPS 203 §7.3 decapsulation-key check, and `ek_R = dk_R[1536..3104]`. The caller supplies the frame boundary (an explicit `frame_len` or EOF) and MAY optionally configure a maximum padded recipient count `1 ≤ max_recipients ≤ MAX_RECIPIENTS` (defaulting to `MAX_RECIPIENTS`). Lowering `max_recipients` bounds unauthenticated recipient-search work, but causes the receiver to reject valid messages padded with `s > max_recipients`. The lengths in the manifest or trailer do not define the boundary. Reject immediately with the opaque error if an explicit `frame_len` lies outside `[PREFIX + RECIPIENT_ENTRY_SIZE, MAX_MESSAGE]`, if an unframed input exceeds `MAX_MESSAGE`, or as soon as any check below fails.
 
-**Recipient search.** Read `cm` and the sealed manifest. Index the acceptable sender identities `vk_S` in a set (when given as a list). Starting at `PREFIX`, examine at most `max_recipients` consecutive candidates (without crossing an explicit frame boundary). Accumulate short reads until each candidate contains `RECIPIENT_ENTRY_SIZE` bytes or the frame ends. Test only complete candidates. A partial candidate at the boundary ends the search without adding a match or invalidating an earlier one.
+**Recipient search.** Read `cm` and the sealed manifest. Index the acceptable sender identities `vk_S` in a set. Starting at `PREFIX`, examine at most `max_recipients` consecutive candidates (without crossing an explicit frame boundary). Accumulate short reads until each candidate contains `RECIPIENT_ENTRY_SIZE` bytes or the frame ends. Test only complete candidates. A partial candidate at the boundary ends the search without adding a match or invalidating an earlier one.
 
 Until the receiver opens the manifest, it does not know where the recipient region ends. Because header verification requires `i < s`, every candidate `0..=i` up to a valid match lies inside `R = msg[PREFIX..h]`: a sequential search can hash each tested candidate directly into `H_R` and discard its bytes (using `O(RECIPIENT_ENTRY_SIZE)` search memory). Only a parallel or speculative read-ahead search that reads past the earliest unresolved candidate can cross `h` into chunk `0` or padding, and it MUST bound its read-ahead window and retain those speculative bytes (including any partial candidate) until `h` is known.
 
@@ -553,22 +551,22 @@ Split candidate `i` as in §5.2. Decode `ec_i` once, then try each local receive
 ```
 ct_i          = Kemeleon.DecodeCtxt(ec_i)
 ss_i          = ML-KEM-1024.Decaps(dk_R, ct_i)
-rcm_i′ ‖ w_i  = HKDF(IKM=ss_i, info=Label("msg:kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R), L=96)
+rcm_i′ ‖ w_i  = HKDF(IKM=ss_i, info=Label("kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R), L=96)
 require rcm_i′ = rcm_i
 Z             = AES-256-GCM.Open(w_i, u96(0), cm ‖ rcm_i, wrapped_i)
 ```
 
-For each successful unwrap, derive the message keys, open the manifest, read `vk_S` from the first 64 bytes of `metadata_0`, check the message commitment against `vk_S`, and test whether `vk_S` is accepted (in `O(1)` when given as a list, or via the sender-acceptance predicate). Every recipient knows `a`, so opening the manifest alone cannot authenticate the sender.
+For each successful unwrap, derive the message keys, open the manifest, read `vk_S` from the first 64 bytes of `metadata_0`, check the message commitment against `vk_S`, and test whether `vk_S` is in the acceptable sender set. Every recipient knows `a`, so opening the manifest alone cannot authenticate the sender.
 
 ```
-k ‖ a            = HKDF(IKM=Z, info=Label("msg:kdf:message"), L=64)
+k ‖ a            = HKDF(IKM=Z, info=Label("kdf:message"), L=64)
 metadata_0 ‖ σ_0 = AES-256-GCM.Open(a, u96(0), cm, manifest)
 vk_S             = metadata_0[0..64]
-cm′              = HKDF(IKM=Z, info=Label("msg:kdf:commitment") ‖ vk_S, L=64)
+cm′              = HKDF(IKM=Z, info=Label("kdf:commitment") ‖ vk_S, L=64)
 require cm′ = cm
 ```
 
-Count a match only if the manifest opens, `cm′ = cm` (compared in constant time), and `vk_S` is accepted by the acceptable sender identities (or sender-acceptance predicate).
+Count a match only if the manifest opens, `cm′ = cm` (compared in constant time), and `vk_S` is in the acceptable sender set.
 
 Select the first match in order of entry index, then receiver pair. Parallel searches MUST preserve this order (a match at `(i, r_idx)` cannot be selected until every earlier pair has failed). Duplicate receiver pairs or acceptable sender identities have no effect. Reject if no match exists.
 
@@ -577,16 +575,16 @@ Once the receiver selects a match, discard all later speculative results. If any
 **Header and sender verification.** Using the opened `metadata_0 = vk_S ‖ u16(s) ‖ u32(len_0) ‖ u8(is_final_0) ‖ u64(p_0) ‖ H_R_claimed ‖ H_0 ‖ ht_root ‖ trailer_pk` and selected `(i, (vk_R, ek_R), vk_S)`:
 
 1. Require `1 ≤ s ≤ max_recipients`, `i < s`, and `is_final_0 ∈ {0, 1}`. Compute `h` (§5.1).
-   - If `is_final_0 = 1`: require `len_0 ≤ C_SIZE`, `ht_root = 0^32`, `trailer_pk = 0^32`, set `L = len_0`, `M = h + L`, require `M ≤ MAX_MESSAGE` and `p_0 ≤ MAX_MESSAGE − M`, and set `P = M + p_0`. If `len_0 = 0`, also require `H_0 = SHA-512(Label("msg:hash:chunks:first"))`. If the caller supplied an explicit frame length `frame_len`, require `frame_len = P`.
+   - If `is_final_0 = 1`: require `len_0 ≤ C_SIZE`, `ht_root = 0^32`, `trailer_pk = 0^32`, set `L = len_0`, `M = h + L`, require `M ≤ MAX_MESSAGE` and `p_0 ≤ MAX_MESSAGE − M`, and set `P = M + p_0`. If `len_0 = 0`, also require `H_0 = SHA-512(Label("hash:chunks:first"))`. If the caller supplied an explicit frame length `frame_len`, require `frame_len = P`.
    - If `is_final_0 = 0`: require `len_0 = C_SIZE` and `p_0 = 0`. If the caller supplied an explicit frame length `frame_len`, require `h + C_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + 1 + TRAILER_SIZE ≤ frame_len ≤ MAX_MESSAGE`.
-2. Finish computing `H_R = SHA-512(Label("msg:hash:recipients") ‖ R)` over exactly `msg[PREFIX..h]`. Hash every byte once in wire order, including all dummy entries. If the search read past `h`, hash only the part before `h` and retain the remaining bytes for chunk, certificate, padding, and frame verification. Require `H_R = H_R_claimed`.
-3. Require `SLH-DSA-SHAKE-256s.Verify(vk_S, cm ‖ metadata_0, σ_0, ctx=Label("msg:sig:header"))`.
+2. Finish computing `H_R = SHA-512(Label("hash:recipients") ‖ R)` over exactly `msg[PREFIX..h]`. Hash every byte once in wire order, including all dummy entries. If the search read past `h`, hash only the part before `h` and retain the remaining bytes for chunk, certificate, padding, and frame verification. Require `H_R = H_R_claimed`.
+3. Require `SLH-DSA-SHAKE-256s.Verify(vk_S, cm ‖ metadata_0, σ_0, ctx=Label("sig:header"))`.
 
 Steps 2 and 3 MAY be performed in either order (verifying `σ_0` before hashing the rest of `R` avoids reading up to `h` on a forged signature). Until all three steps succeed, implementations MUST NOT release plaintext, manifest metadata, a claimed sender, a matching receiver pair, or an entry index.
 
 **Chunk verification and decryption.** Read using retained bytes first. Implementations MUST decrypt only chunk ciphertext verified in the same buffer. If an implementation pipelines chunk verification and decryption in parallel, it MUST NOT speculatively decrypt any chunk before its `H_0` or WOTS+/hypertree check passes, and it MUST release plaintext strictly in chunk index order `0, 1, 2, …`.
 
-- **Chunk `0`:** Read exactly `len_0` bytes into `ct_0`. Require `SHA-512(Label("msg:hash:chunks:first") ‖ ct_0) = H_0`. If `len_0 > 0`, decrypt `ct_0` under `chunk_body_key(0)` and release its plaintext.
+- **Chunk `0`:** Read exactly `len_0` bytes into `ct_0`. Require `SHA-512(Label("hash:chunks:first") ‖ ct_0) = H_0`. If `len_0 > 0`, decrypt `ct_0` under `chunk_body_key(0)` and release its plaintext.
 - **Single-chunk completion (`is_final_0 = 1`):** Regenerate `p = p_0` padding bytes (§5.3) and compare every byte with the supplied suffix in constant time per buffer. Reject any mismatch, truncation, or trailing data; the frame MUST end at exact byte `P`.
 - **Subsequent chunks (`is_final_0 = 0`):** Initialize `cur_root[0] = ht_root`, running plaintext length `L_seen = len_0`, and chunk count `n_seen = 1`. For `i = 1, 2, …` (`j = i − 1`) until a chunk has `is_final_i = 1`:
   1. For `ℓ = 1, 2, 3` in order, if `j mod 64^(4 − ℓ) = 0`: let `t_ℓ = j / 64^(4 − ℓ)`, read `SUBTREE_CERT_SIZE` bytes into `cert_bytes`, open `root_ℓ ‖ wots_sig ‖ auth_path = AES-256-GCM.Open(subtree_cert_key(ℓ, t_ℓ), u96(0), cm ‖ u8(ℓ) ‖ u32(t_ℓ), cert_bytes)`, verify `(root_ℓ, wots_sig, auth_path)` at `(ℓ − 1, ⌊t_ℓ / 64⌋, t_ℓ mod 64)` against `cur_root[ℓ − 1]` (§5.3), and set `cur_root[ℓ] = root_ℓ`.
@@ -613,7 +611,7 @@ Follow §6.2 through completion, including subtree certificates, chunk WOTS+ pro
 
 #### 6.2.2 Authenticated range reads
 
-On seekable input, all offsets and seeks below are relative to the frame's starting stream position `start_pos`; require `eof_pos ≥ start_pos`. On an unframed seekable input, `frame_len = eof_pos − start_pos`; on a framed seekable input, require `eof_pos − start_pos ≥ frame_len` (without overflowing `start_pos + frame_len`). Recipient search MUST NOT read past `frame_len`. First verify the header and sender (`σ_0`) as in §6.2 (including `H_0 = SHA-512(Label("msg:hash:chunks:first"))` when `len_0 = 0`, and `frame_len ≤ MAX_MESSAGE`).
+On seekable input, all offsets and seeks below are relative to the frame's starting stream position `start_pos`; require `eof_pos ≥ start_pos`. On an unframed seekable input, `frame_len = eof_pos − start_pos`; on a framed seekable input, require `eof_pos − start_pos ≥ frame_len` (without overflowing `start_pos + frame_len`). Recipient search MUST NOT read past `frame_len`. First verify the header and sender (`σ_0`) as in §6.2 (including `H_0 = SHA-512(Label("hash:chunks:first"))` when `len_0 = 0`, and `frame_len ≤ MAX_MESSAGE`).
 
 - **Single-chunk (`is_final_0 = 1`):** `L = len_0` and `P = h + L + p_0` are authenticated by `σ_0`. Require `frame_len = P`.
 - **Multi-chunk (`is_final_0 = 0`):** Require `h + C_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + 1 + TRAILER_SIZE ≤ frame_len ≤ MAX_MESSAGE`. Seek to `frame_len − TRAILER_SIZE`, open `trailer` under `trailer_key` with AD `cm`, and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk` (§5.3). Require `C_SIZE < L ≤ MAX_LENGTH`, derive `n = ceil(L / C_SIZE)`, `B = L + (n − 1)·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, and `M = h + B + TRAILER_SIZE`, and require `M ≤ P ≤ MAX_MESSAGE` and `P = frame_len`.
@@ -631,35 +629,41 @@ end_i   = min(x + length, i·C_SIZE + chunk_size(i)) − i·C_SIZE
 
 Decrypting `ct_i[start_i..end_i]` under `chunk_body_key(i)` uses AES-256-CTR keystream bytes `[start_i..end_i)` (starting at block `floor(start_i / 16)` and discarding the leading `start_i mod 16` keystream bytes of that block, §3.1):
 
-- **Chunk `0`:** Read `len_0` bytes at offset `h`, verify `SHA-512(Label("msg:hash:chunks:first") ‖ ct_0) = H_0`, and decrypt `ct_0[start_0..end_0]` from the same buffer under `chunk_body_key(0)`.
+- **Chunk `0`:** Read `len_0` bytes at offset `h`, verify `SHA-512(Label("hash:chunks:first") ‖ ct_0) = H_0`, and decrypt `ct_0[start_0..end_0]` from the same buffer under `chunk_body_key(0)`.
 - **Chunk `i ≥ 1`:** Let `j = i − 1`, `t_3 = ⌊j / 64⌋`, `t_2 = ⌊j / 4096⌋`, `t_1 = ⌊j / 262144⌋`. For `ℓ = 1, 2, 3` in order, if `root(ℓ, t_ℓ)` is not already verified and cached, seek to `cert_offset(ℓ, t_ℓ)` (§5.3), read `SUBTREE_CERT_SIZE` bytes, open `cert(ℓ, t_ℓ)` under `subtree_cert_key(ℓ, t_ℓ)` with AD `cm ‖ u8(ℓ) ‖ u32(t_ℓ)`, verify its WOTS+ signature and authentication path at `(ℓ − 1, ⌊t_ℓ / 64⌋, t_ℓ mod 64)` against `root(ℓ − 1, ⌊t_ℓ / 64⌋)` (where `root(0, 0) = ht_root`), and cache `root(ℓ, t_ℓ)`. Then seek to `chunk_hdr_offset(i)` (§5.3), read and open `chunk_hdr_i` (`chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i`) under `chunk_hdr_key(i)` with AD `cm ‖ u64(i)`, and require `len_i = chunk_size(i)`, `is_final_i = 1` if `i = n − 1` else `0`, and `p_i = P − M` if `i = n − 1` else `0`. Read `len_i` bytes at `chunk_hdr_offset(i) + CHUNK_HEADER_SIZE`, recompute `d_i` with `salt_i`, verify `(d_i, wots_sig_i, auth_path_i)` at `(3, t_3, j mod 64)` against `root(3, t_3)`, and decrypt `ct_i[start_i..end_i]` from the same buffer under `chunk_body_key(i)`.
 
 A reader MAY cache verified subtree roots and verified chunk buffers. It MUST reverify any reloaded ciphertext against `H_0` or `d_i`.
 
 On success, return the requested plaintext bytes together with the authenticated sender identity `vk_S`, matching recipient target `(vk_R, ek_R)`, and authenticated plaintext length `L`. Range success authenticates only the requested range (plus the header, accessed subtree certificates, and trailer when multi-chunk). It does not check unread chunks or padding and MUST NOT be reported as verification of the complete message.
 
+**Seekable reader interface.** Implementations MAY expose authenticated range access as a stateful seekable cursor (`Read`/`BufRead`/`Seek`) over plaintext offsets `0..=L`:
+
+- **Opening:** Authenticate the header, sender (`σ_0`), and (when multi-chunk) trailer and frame length as above, then return `(vk_S, (vk_R, ek_R))` and a cursor positioned at offset `0` with authenticated length `L`, without reading any subtree certificate or chunk body.
+- **Seeking:** Accept any target offset `0 ≤ pos ≤ L` (relative to start, current position, or `L`) without performing chunk I/O, and report out-of-range targets (`pos < 0` or `pos > L`) as distinct invalid-input errors.
+- **Buffered reading and caching:** At `pos = L`, reads return EOF (`0` bytes). At `pos < L`, compute `i = floor(pos / C_SIZE)`. On a cache miss, load chunk `i`, verify its subtree certificate path (caching at most one verified `(t_ℓ, root(ℓ, t_ℓ))` per layer `ℓ ∈ {1, 2, 3}` and invalidating deeper layers when switching subtrees) and `H_0` or `(chunk_hdr_i, d_i)` before decrypting the full chunk `i` into a single-chunk cache (up to `C_SIZE` bytes), then serve slices from the cache and advance `pos`. On any authentication failure, invalidate the chunk cache and fail the read without releasing unverified plaintext. As with one-shot range reads, the reader verifies only the subtree certificates and chunks actually read and skips padding even when read through `L`.
+
 ### 6.3 Sign(sk, file, encoding)
 
-The signer computes one detached signature under its `SLH-DSA-SHAKE-256s` identity key `sk` (either raw software `sk` with `vk = sk[64..128]` or an opaque hardware signing capability paired with pinned `vk`, requiring no ML-KEM key) and chooses either the **flat** encoding (the default) or the **indexed** encoding. Anyone with the file can add the index later. Anyone can remove it.
+The signer computes one detached signature under its `SLH-DSA-SHAKE-256s` identity key `sk` (requiring no ML-KEM key) and chooses either the **flat** encoding (the default) or the **indexed** encoding. Anyone with the file can add the index later. Anyone can remove it.
 
 **File tree.** Draw a fresh 32-byte public `salt` (§7). Read the file once, accumulating short reads until each leaf is full or the file ends. Let `L` be the file length in bytes and `n = floor(L / S) + [L mod S ≠ 0]` (`ceil(L / S)` computed without `u64` overflow). Require `0 ≤ L ≤ 2^64 − 1`. The smaller `MAX_LENGTH` limit applies only to encrypted bodies.
 
-For `0 ≤ i < n`, leaf `i` contains the `min(S, L − i·S)` bytes `X_i` starting at file offset `i·S`. Use the same salt throughout the tree. Distinct `Label("msg:hash:detached:*")` prefixes separate versions and distinguish leaves, internal nodes, and the empty file.
+For `0 ≤ i < n`, leaf `i` contains the `min(S, L − i·S)` bytes `X_i` starting at file offset `i·S`. Use the same salt throughout the tree. Distinct `Label("hash:detached:*")` prefixes separate versions and distinguish leaves, internal nodes, and the empty file.
 
 ```
-FileLeaf(i, X)        = SHA-512(Label("msg:hash:detached:leaf")  ‖ salt ‖ u64(i) ‖ u64(|X|) ‖ X)
-FileNode(left, right) = SHA-512(Label("msg:hash:detached:node")  ‖ salt ‖ left ‖ right)
-EmptyFile             = SHA-512(Label("msg:hash:detached:empty") ‖ salt)
+FileLeaf(i, X)        = SHA-512(Label("hash:detached:leaf")  ‖ salt ‖ u64(i) ‖ u64(|X|) ‖ X)
+FileNode(left, right) = SHA-512(Label("hash:detached:node")  ‖ salt ‖ left ‖ right)
+EmptyFile             = SHA-512(Label("hash:detached:empty") ‖ salt)
 ```
 
 Use the compact tree shape of [RFC9162, §2.1.1]. The root of an empty file is `EmptyFile`. A subtree with one leaf has root `FileLeaf(i, X_i)`, using its index in the whole file. For a subtree of `m > 1` leaves, let `k` be the largest power of two strictly less than `m`. Split the subtree into the first `k` leaves and the remaining `m − k`. Its root is `FileNode(left, right)` over the two subtree roots in that order.
 
 To compute the root without knowing `L` in advance, push each leaf hash onto a stack. After each push, while the top two subtrees have equal leaf counts, replace them with their parent, using the older subtree as the left child. At EOF, combine the remaining subtrees from right to left. Flat signing needs only the pending hashes and a leaf buffer.
 
-**Signature.** Obtain `vk` (`sk[64..128]` for raw software keys, or the pinned `vk` paired with an opaque hardware signing capability enforcing the pre-sign `vk` and post-sign verification checks of [KEYS.md §6.1](KEYS.md#61-keyring-payload)). Sign the same 104 bytes in both encodings with `SLH-DSA-SHAKE-256s` under context `Label("msg:sig:detached")`. Prefix each encoding with a 1-byte type tag (`u8(0)` for flat, `u8(1)` for indexed) followed by `vk` so a verifier can determine the encoding and locate the signer identity in `O(1)`.
+**Signature.** Obtain `vk = sk[64..128]`. Sign the same 104 bytes in both encodings with `SLH-DSA-SHAKE-256s` under context `Label("sig:detached")`. Prefix each encoding with a 1-byte type tag (`u8(0)` for flat, `u8(1)` for indexed) followed by `vk` so a verifier can determine the encoding and locate the signer identity in `O(1)`.
 
 ```
-σ       = SLH-DSA-SHAKE-256s.Sign(sk, salt ‖ u64(L) ‖ root, ctx=Label("msg:sig:detached"))
+σ       = SLH-DSA-SHAKE-256s.Sign(sk, salt ‖ u64(L) ‖ root, ctx=Label("sig:detached"))
 flat    = u8(0) ‖ vk ‖ salt ‖ σ
 indexed = u8(1) ‖ vk ‖ salt ‖ σ ‖ u64(L) ‖ root ‖ outboard
 ```
@@ -672,12 +676,12 @@ To strip the index, replace the leading `u8(1)` with `u8(0)` and keep bytes `[1.
 
 ### 6.4 Verify(acceptable signer identities, file, signature)
 
-Require a nonempty ordered list of 64-byte acceptable signer identities `vk` (or an equivalent pure, deterministic, boolean-only signer-acceptance predicate over 64-byte `vk_S` evaluated against a fixed snapshot upon reading the signature header—without returning distinct errors or producing observable side effects before signature verification succeeds—before `SLH-DSA.Verify`, range-bound checks, or releasing any output; [KEYS.md §4.4](KEYS.md#44-selecting-keys-from-the-keyring-and-key-events)) and one signature. Signature verification depends only on `vk` and is independent of any confidentiality keys or validity windows ([KEYS.md](KEYS.md)). The caller supplies a separate boundary for the file and the signature, given by an explicit length (`file_len`, `sig_len`) or EOF; implementations MUST NOT read past an explicit boundary and MUST reject premature EOF before it.
+Require a nonempty ordered list of 64-byte acceptable signer identities `vk` and one signature. Signature verification depends only on `vk` and is independent of any confidentiality keys. The caller supplies a separate boundary for the file and the signature, given by an explicit length (`file_len`, `sig_len`) or EOF; implementations MUST NOT read past an explicit boundary and MUST reject premature EOF before it.
 
-**Signer lookup and encoding.** Index the acceptable signer identities `vk` in a set (when given as a list). If an explicit `sig_len` is supplied, reject immediately if `sig_len < 29,889` or `29,889 < sig_len < 29,961`. Read the 1-byte encoding tag (`0` = **flat**, `1` = **indexed**; reject any other value), then the 64-byte `vk_S`, 32-byte `salt`, and 29,792-byte `σ`. Require `vk_S` to be accepted by the acceptable signer identities (or signer-acceptance predicate). A verifier MUST NOT fall back to flat verification on an indexed tag (`1`).
+**Signer lookup and encoding.** Index the acceptable signer identities `vk` in a set. If an explicit `sig_len` is supplied, reject immediately if `sig_len < 29,889` or `29,889 < sig_len < 29,961`. Read the 1-byte encoding tag (`0` = **flat**, `1` = **indexed**; reject any other value), then the 64-byte `vk_S`, 32-byte `salt`, and 29,792-byte `σ`. Require `vk_S` to be in the acceptable signer set. A verifier MUST NOT fall back to flat verification on an indexed tag (`1`).
 
 ```
-SLH-DSA-SHAKE-256s.Verify(vk_S, salt ‖ u64(L) ‖ root, σ, ctx=Label("msg:sig:detached"))
+SLH-DSA-SHAKE-256s.Verify(vk_S, salt ‖ u64(L) ‖ root, σ, ctx=Label("sig:detached"))
 ```
 
 **Flat (tag `0`).** Require the signature to end at exact byte `29,889` (and `sig_len = 29,889` if an explicit `sig_len` was supplied, rejecting any trailing byte). Read the entire file once (without crossing an explicit `file_len`), counting bytes `L` and computing `root` as in §6.3 with `salt`. If an explicit `file_len` was supplied, require `L = file_len`. Verify the signature above using the resulting `L` and `root`. Until complete verification succeeds, the verifier MUST NOT release `L`, the signer identity, or any file bytes as authenticated.
@@ -691,9 +695,11 @@ Complete verification of an indexed signature requires every node and leaf to ve
 
 On complete success, return the authenticated signer identity `vk_S` (along with the file length and verified bytes).
 
+**Single-pass streaming and staging.** Both `file` and `signature` MAY be read sequentially in a single pass from non-seekable streams without buffering the entire signature in memory (useful for large indexed signatures). To verify and save a non-seekable file stream in one pass using either a flat or an indexed signature, a verifier MAY copy the checked file bytes into a caller-supplied private staging sink while verifying (for flat signatures, bytes are written as they are hashed before `σ` can be checked at EOF; for indexed signatures, each leaf is verified against the outboard before being written, though a later leaf or trailing byte can still fail verification). On complete success, the verifier flushes the staging sink and returns `vk_S`; on any error, the caller MUST discard the staging sink without publishing it. Supplying a discard sink verifies the signature without retaining a copy.
+
 #### 6.4.1 Authenticated range reads
 
-Require seekable inputs and an indexed signature (encoding tag `1`); all seeks and offsets are relative to each input's starting stream position `start_pos`, requiring `eof_pos ≥ start_pos` for each stream. On unframed seekable inputs, `file_len` and `sig_len` are `eof_pos − start_pos`; on framed seekable inputs, require `eof_pos − start_pos ≥ file_len` (including when `file_len = 0`) and `eof_pos − start_pos ≥ sig_len` (without overflowing `start_pos + explicit_len`). Check that the leading tag is `1`, `vk_S` is accepted by the acceptable signer identities (or signer-acceptance predicate), verify the signature over `salt ‖ u64(L) ‖ root` as in §6.4 (including the `EmptyFile` check when `L = 0`), compute `n = floor(L / S) + [L mod S ≠ 0]` without overflow, and require `file_len = L` and `sig_len = 29961 + D·max(n − 1, 0)`. Until these checks (and the range-bound checks of §6.2.2) succeed, do not release metadata or accept an empty range. An empty range succeeds after these checks without traversal.
+Require seekable inputs and an indexed signature (encoding tag `1`); all seeks and offsets are relative to each input's starting stream position `start_pos`, requiring `eof_pos ≥ start_pos` for each stream. On unframed seekable inputs, `file_len` and `sig_len` are `eof_pos − start_pos`; on framed seekable inputs, require `eof_pos − start_pos ≥ file_len` (including when `file_len = 0`) and `eof_pos − start_pos ≥ sig_len` (without overflowing `start_pos + explicit_len`). Check that the leading tag is `1`, `vk_S` is in the acceptable signer set, verify the signature over `salt ‖ u64(L) ‖ root` as in §6.4 (including the `EmptyFile` check when `L = 0`), compute `n = floor(L / S) + [L mod S ≠ 0]` without overflow, and require `file_len = L` and `sig_len = 29961 + D·max(n − 1, 0)`. Until these checks (and the range-bound checks of §6.2.2) succeed, do not release metadata or accept an empty range. An empty range succeeds after these checks without traversal.
 
 For each leaf intersecting the range, start at the signed root with outboard offset zero. At an internal node at offset `a`, verify the pair as in §6.4 and split the leaves as in §6.3. The left subtree starts at `a + D` and the right at `a + k·D`, since the left subtree contains `k − 1` internal nodes. Follow the child containing the requested leaf. A single leaf consumes no outboard bytes.
 
@@ -701,17 +707,15 @@ Read the entire leaf (`min(S, L − i·S)` bytes) at file offset `i·S`, verify 
 
 ## 7. Randomness
 
-Use the operating system's random bit generator (RBG) for `SLH-DSA` key generation, every `kem_seed`, detached signature salt, master secret `Z`, ephemeral hypertree `tree_seed`, every per-chunk `salt_i` (drawn after reading `pt_i`), recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entries (directly or via a fresh ephemeral CSPRNG seed, §5.2), and software `SLH-DSA` hedged `addrnd` (hardware signing backends draw `addrnd` from fresh device randomness per [KEYS.md §6.1](KEYS.md#61-keyring-payload)). Draw fresh randomness for each use. All uniform draws over non-power-of-two ranges (recipient placement and Kemeleon encoding) MUST use unbiased rejection sampling rather than naive modulo reduction. Each detached signing operation MUST draw its salt independently of `addrnd`. Adding or removing an index uses no randomness. Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
+Use the operating system's random bit generator (RBG) for `SLH-DSA` key generation, every `kem_seed`, detached signature salt, master secret `Z`, ephemeral hypertree `tree_seed`, every per-chunk `salt_i` (drawn after reading `pt_i`), recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entries (§5.2), and `SLH-DSA` hedged `addrnd`. Draw fresh randomness for each use. All uniform draws over non-power-of-two ranges (recipient placement and Kemeleon encoding) MUST use unbiased rejection sampling rather than naive modulo reduction. Each detached signing operation MUST draw its salt independently of `addrnd`. Adding or removing an index uses no randomness. Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
 
 The sender derives trailing padding deterministically from `k` (§5.3).
 
-A sender MUST NOT reuse `Z`, `tree_seed`, ephemeral dummy-entry seeds, encapsulation state, or manifest/subtree/chunk encryption state, including after interrupted writes, retries, or VM snapshot rollbacks/clones. Reusing `Z` or any subkey breaks AES-GCM integrity and AES-CTR confidentiality (since every GCM seal uses `u96(0)` and every CTR stream starts at `u128(0)`), and reusing `tree_seed` with a different message or chunk breaks one-time WOTS+ unforgeability. Discard `tree_seed` and any ephemeral dummy-entry seed immediately upon completion or failure. Each CTR keystream position and each WOTS+ leaf is strictly single-use (§5.3).
+A sender MUST NOT reuse `Z`, `tree_seed`, encapsulation state, or manifest/subtree/chunk encryption state, including after interrupted writes, retries, or VM snapshot rollbacks/clones. Reusing `Z` or any subkey breaks AES-GCM integrity and AES-CTR confidentiality (since every GCM seal uses `u96(0)` and every CTR stream starts at `u128(0)`), and reusing `tree_seed` with a different message or chunk breaks one-time WOTS+ unforgeability. Discard `tree_seed` immediately upon completion or failure. Each CTR keystream position and each WOTS+ leaf is strictly single-use (§5.3).
 
 ## 8. Versioning
 
-This specification defines version 1 (v1) of the encrypted message and detached signature formats. The sender and receiver select the protocol suite out of band. Neither encrypted frames nor detached signatures carry an in-band version byte (the detached signature's leading byte selects flat vs. indexed encoding only). Version-specific `Label` values (§3.1) distinguish all `msg:kdf:`, `msg:hash:`, and `msg:sig:` domains across encrypted messages and detached signatures. Incompatible formats MUST use distinct version prefixes. Dual-version deployments sharing keys MUST NOT silently accept downgraded protocol versions when deprecating a version for security reasons.
-
-Key-management operations (encrypted keyring derivation and key events) use independently versioned formats and `K("key:*")` labels in [KEYS.md](KEYS.md); all `Label` and `K` prefixes are pairwise prefix-free.
+This specification defines version 1 (v1) of the encrypted message and detached signature formats. The sender and receiver select the protocol suite out of band. Neither encrypted frames nor detached signatures carry an in-band version byte (the detached signature's leading byte selects flat vs. indexed encoding only). Version-specific `Label` values (§3.1) distinguish all `kdf:`, `hash:`, and `sig:` domains across encrypted messages and detached signatures. Incompatible formats MUST use distinct version prefixes. Dual-version deployments sharing keys MUST NOT silently accept downgraded protocol versions when deprecating a version for security reasons.
 
 ## 9. References
 
@@ -779,7 +783,7 @@ Appendices C–H use four supporting results. Section B.1 covers binding. Sectio
 ### B.1 Commitment and signed opening binding
 
 - **Binding with adversarial keys.** With a fixed extract salt, HKDF's first full output block binds the input secret and `info` under collision resistance of the underlying hash [BCFG25, Appendix E.3]. Both `cm` and `rcm_i` retain that entire 64-byte block [RFC5869, §2.3]. Since `info` includes raw `vk_S` for `cm` and `cm ‖ vk_R ‖ pkh_kem(ek_R)` for `rcm_i`, SHA-512 collision resistance against the §2.2 adversary binds `cm` to `(Z, vk_S)` and `rcm_i` to `(ss_i, cm, vk_R, ek_R)`, even for adversarially chosen inputs. Recipient binding therefore requires no GCM key commitment.
-- **Signed opening without signature message-boundness.** `metadata_0` directly carries `H_R = SHA-512(Label("msg:hash:recipients") ‖ R)` alongside `vk_S`, `s`, `|ct_0|`, `is_final`, `p_if_final`, `H_0`, `ht_root`, and `trailer_pk` (§5.4). Keeping the original sealed `manifest` (under fixed `a` and `cm`) therefore fixes `metadata_0` and `σ_0` by deterministic GCM opening, and `H_R` directly fixes the exact bytes of `R` under SHA-512 collision resistance—even when `sk_S` is disclosed—without relying on message-boundness of `SLH-DSA`'s `H_msg` compression. Conversely, for fixed `cm ‖ metadata_0` and `σ_0`, sealing `metadata_0 ‖ σ_0` under `(a, u96(0), cm)` reproduces the exact signed opening `msg[0..h]` (§C.2).
+- **Signed opening without signature message-boundness.** `metadata_0` directly carries `H_R = SHA-512(Label("hash:recipients") ‖ R)` alongside `vk_S`, `s`, `|ct_0|`, `is_final`, `p_if_final`, `H_0`, `ht_root`, and `trailer_pk` (§5.4). Keeping the original sealed `manifest` (under fixed `a` and `cm`) therefore fixes `metadata_0` and `σ_0` by deterministic GCM opening, and `H_R` directly fixes the exact bytes of `R` under SHA-512 collision resistance—even when `sk_S` is disclosed—without relying on message-boundness of `SLH-DSA`'s `H_msg` compression. Conversely, for fixed `cm ‖ metadata_0` and `σ_0`, sealing `metadata_0 ‖ σ_0` under `(a, u96(0), cm)` reproduces the exact signed opening `msg[0..h]` (§C.2).
 - **Ephemeral WOTS+ and hypertree binding.** For a fixed `cm` and fresh 32-byte `tree_seed`, each WOTS+ leaf `(layer, tree, leaf)` signs at most one 32-byte digest (`root(ℓ, t_ℓ)`, `d_i`, or `d_end`). Under PRF security of `PRF_sk`, tweakable one-wayness/undetectability and decisional second-preimage resistance of `F` (`SM-UD` and `SM-DSPR`), and tweakable second-preimage resistance (`SM-TCR`) of `F`, `T_pk`, and `H_node` [BHK+19] (all satisfied when `SHA-512_256t` is modeled as a QRO, with QRO programming of `cm = HKDF(Z, ...)` in insider authenticity where `Z` is disclosed), WOTS+ and the 4-layer hypertree are strongly unforgeable (SUF-CMA): given the one legitimate signature on `M`, forging a signature on `M′ ≠ M` requires either inverting a hidden chain step in `F` or finding a second preimage in `F`, `T_pk`, or `H_node`, and forging a distinct `(wots_sig′, auth_path′) ≠ (wots_sig, auth_path)` on the same `M` requires finding a second preimage in `F`, `T_pk`, or `H_node` under the fixed `cm[0..32]` and address.
 
 ### B.2 ML-KEM strong pseudorandomness
@@ -831,7 +835,7 @@ These terms accumulate across frames and across both sides of a two-sided compar
 
 The definitions in Appendices C–H give the adversary the most permissive application access described in §2.2. The receiver restriction in §C.2 applies only to privacy comparisons.
 
-**Sender operations.** The adversary can request fresh encryptions and detached signatures on chosen inputs under honestly generated keys (as well as non-burning key-event signatures under domain-separated `K("key:event:add")`, `K("key:event:reset")`, and `K("key:event:revoke")` contexts defined in [KEYS.md](KEYS.md); burned identities publish `SK.seed` and are non-keys, so they are excluded from honest-identity queries). For encryption it can specify any valid padded recipient count `s` and total length `P` (§5.1). It sees the finished frame. Intermediate streaming writes before completion are outside the experiment.
+**Sender operations.** The adversary can request fresh encryptions and detached signatures on chosen inputs under honestly generated keys. For encryption it can specify any valid padded recipient count `s` and total length `P` (§5.1). It sees the finished frame. Intermediate streaming writes before completion are outside the experiment.
 
 **Receiver operations.** The adversary can request decryption, authentication, and range reads on complete frames of its choice. It chooses both ordered key lists and sees each operation's released metadata, plaintext, and completion or rejection status.
 
@@ -889,12 +893,12 @@ Sample `X`, two uniform 512-bit strings `Y` and `PRK`, and `f` independently. On
 
 Compare this with the same experiment after programming the two displayed inputs to return `Y` and `PRK`, respectively (conditioned on `I ≠ O` when `w = 512`). This gives real Extract. In the unprogrammed experiment the view is independent of `X` and `Y`. When `w = 256`, [AHU19, Theorem 3] bounds the change in acceptance probability by `2q_f·2^-128`; when `w = 512`, accounting for `I = O` bounds the change by `2q_f·2^-256 + 2^-512`. Both counts include compression calls made while computing Expand from `PRK`.
 
-**Expand.** The Expand reduction has oracle access to HMAC-SHA-512 under a hidden `PRK` that is now uniform and independent of `f`. By [HI21, Proposition 6], replace that oracle by a random function independent of `f`. The longest HMAC message is the second recipient block, with 64 bytes of previous output, 225 bytes of `info` (`Label("msg:kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R)`), and one counter byte (290 bytes total, fitting in three padded blocks after the key prefix). For this bounded length and `q_HMAC` calls to the keyed oracle, the advantage is at most `O(((q_f + q_HMAC)^(3/2) + q_f + q_HMAC)·2^-256)`.
+**Expand.** The Expand reduction has oracle access to HMAC-SHA-512 under a hidden `PRK` that is now uniform and independent of `f`. By [HI21, Proposition 6], replace that oracle by a random function independent of `f`. The longest HMAC message is the second recipient block, with 64 bytes of previous output, 221 bytes of `info` (`Label("kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R)`), and one counter byte (286 bytes total, fitting in three padded blocks after the key prefix). For this bounded length and `q_HMAC` calls to the keyed oracle, the advantage is at most `O(((q_f + q_HMAC)^(3/2) + q_f + q_HMAC)·2^-256)`.
 
 **Composition.** Replace Extract once per independent draw of a secret and use one Expand random function for all derivations from that draw. The final counter byte separates blocks [RFC5869, §2.3], and fixed widths plus pairwise prefix-free labels separate all `info` strings:
 
-- **Recipient keys (§5.2).** Under a uniform 32-byte `ss_i`, replace `rcm_i ‖ w_i` across all `(cm, vk_R, ek_R)` inputs by an independent random function of `Label("msg:kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R)`.
-- **Message keys (§5.2).** Under a uniform 64-byte `Z`, jointly replace `cm` (under `Label("msg:kdf:commitment") ‖ vk_S`) and `k ‖ a` (under `Label("msg:kdf:message")`) by independent uniform outputs.
+- **Recipient keys (§5.2).** Under a uniform 32-byte `ss_i`, replace `rcm_i ‖ w_i` across all `(cm, vk_R, ek_R)` inputs by an independent random function of `Label("kdf:recipient") ‖ cm ‖ vk_R ‖ pkh_kem(ek_R)`.
+- **Message keys (§5.2).** Under a uniform 64-byte `Z`, jointly replace `cm` (under `Label("kdf:commitment") ‖ vk_S`) and `k ‖ a` (under `Label("kdf:message")`) by independent uniform outputs.
 - **Subtree, chunk, padding, and trailer keys (§5.3).** Under a uniform `k`, jointly replace all `subtree_cert_key(ℓ, t_ℓ)`, `chunk_hdr_key(i) ‖ chunk_body_key(i)`, `padding_key(b)`, and `trailer_key` outputs by independent uniform 32-byte keys.
 
 #### GCM under an independent key
@@ -941,11 +945,11 @@ The entire frame becomes `P` independent uniform bytes even when one alternative
 
 ### D.1 Receiver simulation (common `s`)
 
-Take strong unforgeability under chosen-message attack (SUF-CMA) for hedged `SLH-DSA-SHAKE-256s` against the §2.2 adversary as a primitive assumption [FIPS205] (extending the EUF-CMA framework of [BHK+19]). The reduction answers signcryption header signatures (`Label("msg:sig:header")`), non-burning key-event signatures (`K("key:event:add")`, `K("key:event:reset")`, and `K("key:event:revoke")`, [KEYS.md](KEYS.md)), and detached signatures (`Label("msg:sig:detached")`) via the hedged `SLH-DSA-SHAKE-256s` signing oracle.
+Take strong unforgeability under chosen-message attack (SUF-CMA) for hedged `SLH-DSA-SHAKE-256s` against the §2.2 adversary as a primitive assumption [FIPS205] (extending the EUF-CMA framework of [BHK+19]). The reduction answers signcryption header signatures (`Label("sig:header")`) and detached signatures (`Label("sig:detached")`) via the hedged `SLH-DSA-SHAKE-256s` signing oracle.
 
 Use §C.4's causal receiver simulator (running §6.2 normally on pre-sample requests, aborting at sample time if `cm*` matches any recorded pre-sample commitment, and rejecting every post-sample frame carrying `cm*`). Co-recipients know `a` and can seal manifests themselves, so post-sample rejection rests on `σ_0`:
 - **Original signature `σ_0*`.** Message binding fixes `(Z*, vk_S*)` and `a*`. Since `σ_0*` was produced directly on `cm* ‖ metadata_0*`, matching `(cm* ‖ metadata_0*, σ_0*)` directly fixes `metadata_0*` (including `H_R*`, hence `R*` under SHA-512 collision resistance), and sealing `metadata_0* ‖ σ_0*` under `(a*, u96(0), cm*)` reproduces the exact signed opening `msg*[0..h]`, which §C.2 excludes.
-- **New signature.** Outside pre-sample commitment prediction (`Q·2^-512` plus one message derivation replacement), commitment repetition, and binding failures, any other accepting frame carrying `cm*` yields a strong `SLH-DSA-SHAKE-256s` forgery in `Label("msg:sig:header")` (distinct from `K("key:event:{add,reset,revoke}")` and `Label("msg:sig:detached")`).
+- **New signature.** Outside pre-sample commitment prediction (`Q·2^-512` plus one message derivation replacement), commitment repetition, and binding failures, any other accepting frame carrying `cm*` yields a strong `SLH-DSA-SHAKE-256s` forgery in `Label("sig:header")` (distinct from `Label("sig:detached")`).
 
 ### D.2 Removing recipients and reducing to the intersection
 
@@ -980,7 +984,7 @@ By uniform placement, removing one recipient entry leaves the remaining placemen
 **Experiment.** After seeing the public keys and making any initial requests (§C.1), the adversary selects one honest sender identity `vk_S`. There is no privacy exclusion on receiver requests. The adversary succeeds if a receiver completes decryption or authentication under `vk_S` and `vk_S` had not already produced that exact frame for a recipient target set including the matched `(vk_R, ek_R)`.
 
 - **Outsider authenticity.** No honest secrets are disclosed.
-- **Insider authenticity.** The adversary receives every KEM seed (including any KEM seeds associated with `vk_S`) and every other identity signing key; only `sk_S` remains secret.
+- **Insider authenticity.** The adversary receives every KEM seed and every other identity signing key; only `sk_S` remains secret.
 
 #### Insider authenticity
 
@@ -988,11 +992,11 @@ By uniform placement, removing one recipient entry leaves the remaining placemen
 
 For every encryption by `S`, record `cm`, `Z`, `tree_seed`, recipient targets, header `(cm ‖ metadata_0, σ_0)`, every subtree certificate `(ℓ, t_ℓ, cert(ℓ, t_ℓ))`, every chunk `(i, salt_i, d_i, chunk_hdr_i, ct_i)`, any trailer `(d_end, trailer)`, and the complete frame.
 
-- **Header and signed opening.** Complete acceptance under `S` verifies `(cm ‖ metadata_0, σ_0)` in `Label("msg:sig:header")`. If absent from `S`'s records, the reduction outputs a strong `SLH-DSA-SHAKE-256s` forgery. Otherwise fix the matching record. This directly fixes `cm` and `metadata_0` (`vk_S`, `s`, `|ct_0|`, `is_final`, `p_if_final`, `H_R`, `H_0`, `ht_root`, `trailer_pk`); `cm` binds `Z` (§B.1, fixing `k` and `a`); `H_R` fixes `R` byte for byte under SHA-512 collision resistance; and deterministic GCM sealing under `(a, u96(0), cm)` fixes `manifest`—hence the exact signed opening `msg[0..h]`.
+- **Header and signed opening.** Complete acceptance under `S` verifies `(cm ‖ metadata_0, σ_0)` in `Label("sig:header")`. If absent from `S`'s records, the reduction outputs a strong `SLH-DSA-SHAKE-256s` forgery. Otherwise fix the matching record. This directly fixes `cm` and `metadata_0` (`vk_S`, `s`, `|ct_0|`, `is_final`, `p_if_final`, `H_R`, `H_0`, `ht_root`, `trailer_pk`); `cm` binds `Z` (§B.1, fixing `k` and `a`); `H_R` fixes `R` byte for byte under SHA-512 collision resistance; and deterministic GCM sealing under `(a, u96(0), cm)` fixes `manifest`—hence the exact signed opening `msg[0..h]`.
 - **Chunk `0` and single-chunk completion.** `H_0` fixes `ct_0` byte for byte (absent SHA-512 collision). When `is_final_0 = 1`, `metadata_0` fixes `L = |ct_0|` and `p = p_if_final`, `k` and `p` fix the exact padding bytes, and the frame boundary fixes `P`.
 - **Multi-chunk body, subtree certificates, and trailer (`is_final_0 = 0`).** Across `q_enc` encryptions by `S`, outside a pairwise commitment collision (`q_enc·(q_enc − 1)/2 · 2^-512` plus binding failure), `cm` belongs to a unique encryption by `S` with a unique fresh secret `tree_seed` never shared with any recipient, and outside a pairwise 256-bit prefix collision on `pub_seed = cm[0..32]` (`q_enc·(q_enc − 1)/2 · 2^-256` plus message-derivation loss), distinct `pub_seed` values separate instances. Every WOTS+ leaf `(layer, tree, leaf)` in that message's hypertree and trailer key `(0xFF, 0, 0)` is used at most once. By WOTS+/hypertree SUF-CMA (§B.1, incurring at most a `q_enc` multi-instance factor and modeling `SHA-512` as a QRO so `cm = HKDF(Z, ...)` can be programmed even with `Z` disclosed):
   1. Each layer-1, layer-2, and layer-3 subtree certificate verifying against `ht_root` (inductively by layer) must match the recorded `(root(ℓ, t_ℓ), wots_sig, auth_path)`, and deterministic GCM sealing under `subtree_cert_key(ℓ, t_ℓ)` fixes `cert(ℓ, t_ℓ)` byte for byte.
-  2. Each chunk `i ≥ 1` verifying against `root(3, ⌊(i − 1) / 64⌋)` must match the recorded `(d_i, wots_sig_i, auth_path_i)`. Because `salt_i` is drawn fresh after reading `pt_i` (in addition to `cm`), finding any differing `(salt_i′, chunk_meta_i′, ct_i′)` with the same 32-byte `d_i = SHA-512_256t(Label("msg:hash:chunks:next") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)` across `T` total signed chunks requires breaking multi-target collision / second-preimage resistance of `SHA-512_256t` (256-bit classical / 128-bit quantum, scaling by `T` classically or `√T` quantumly), even if a co-recipient observes `cm` and influences `pt_i` during streaming. Outside that event, `salt_i`, `chunk_meta_i`, and `ct_i` are fixed, and deterministic GCM sealing under `chunk_hdr_key(i)` fixes `chunk_hdr_i` byte for byte.
+  2. Each chunk `i ≥ 1` verifying against `root(3, ⌊(i − 1) / 64⌋)` must match the recorded `(d_i, wots_sig_i, auth_path_i)`. Because `salt_i` is drawn fresh after reading `pt_i` (in addition to `cm`), finding any differing `(salt_i′, chunk_meta_i′, ct_i′)` with the same 32-byte `d_i = SHA-512_256t(Label("hash:chunks:next") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)` across `T` total signed chunks requires breaking multi-target collision / second-preimage resistance of `SHA-512_256t` (256-bit classical / 128-bit quantum, scaling by `T` classically or `√T` quantumly), even if a co-recipient observes `cm` and influences `pt_i` during streaming. Outside that event, `salt_i`, `chunk_meta_i`, and `ct_i` are fixed, and deterministic GCM sealing under `chunk_hdr_key(i)` fixes `chunk_hdr_i` byte for byte.
   3. The `is_final = 1` chunk fixes `n`, `L`, and `p`, hence the exact deterministic padding bytes; verifying the trailer against `trailer_pk` fixes `(d_end, wots_sig_end)`, `P`, `L` (by target-collision / second-preimage resistance of `d_end` in §C.1's non-streaming model—and even in a streaming model where `cm` is observed before EOF, valid `(P, L)` pairs occupy `< 2^97` inputs), and the exact sealed `trailer` bytes under `trailer_key`.
   Checking the frame boundary forces complete byte-for-byte agreement with the recorded frame, even when payload decryption is skipped (§6.2.1).
 - **Selected recipient target and dummy entries.** For a real entry `i < s`, reproducing `rcm_i` binds `(ss_i, cm, vk_R, ek_R)` (§B.1), so the matched `(vk_R, ek_R)` was an intended recipient target. For dummy entries, each dummy `rcm_i` is a fresh uniform 512-bit string independent of `ec_i` and `cm`, so matching it under any `(vk_R, ek_R, dk_R)` requires finding a 512-bit preimage on `HKDF-SHA-512`'s first output block (`O((q_f + 1)^2 · 2^-512)` per dummy entry in the §C.4 QRO model).
@@ -1026,9 +1030,9 @@ Consider an honest signer identity `vk_S` generated under §4.1 in the §C.1 set
 
 ### H.2 Argument sketches
 
-**Signer selection and signature binding.** Apply §G.1's adaptive signer selection to target `S` using the hedged `SLH-DSA-SHAKE-256s` signing oracle. At acceptance (or before the first release for an indexed signature), the verifier has matched `vk_S` and verified `(salt ‖ u64(L) ‖ root, σ)` under `vk_S` and context `Label("msg:sig:detached")` (which is disjoint from `Label("msg:sig:header")` and `K("key:event:{add,reset,revoke}")`). If `(salt ‖ u64(L) ‖ root, σ)` is absent from `S`'s detached signing records, the reduction outputs a strong `SLH-DSA-SHAKE-256s` forgery. Otherwise fix one matching record.
+**Signer selection and signature binding.** Apply §G.1's adaptive signer selection to target `S` using the hedged `SLH-DSA-SHAKE-256s` signing oracle. At acceptance (or before the first release for an indexed signature), the verifier has matched `vk_S` and verified `(salt ‖ u64(L) ‖ root, σ)` under `vk_S` and context `Label("sig:detached")` (which is disjoint from `Label("sig:header")`). If `(salt ‖ u64(L) ‖ root, σ)` is absent from `S`'s detached signing records, the reduction outputs a strong `SLH-DSA-SHAKE-256s` forgery. Otherwise fix one matching record.
 
-**Tree and byte agreement.** The fixed record determines `salt`, `L`, and `root`, and `L` uniquely determines the compact RFC 9162 tree topology (§6.3). For `L = 0`, checking `root = EmptyFile` and exact indexed length `29,961` forces agreement with the recorded empty file. For `L > 0`, following the tree from `root` to each verified leaf under versioned `Label("msg:hash:detached:*")` prefixes forces byte-for-byte agreement with the recorded file at every released leaf offset (else a SHA-512 collision).
+**Tree and byte agreement.** The fixed record determines `salt`, `L`, and `root`, and `L` uniquely determines the compact RFC 9162 tree topology (§6.3). For `L = 0`, checking `root = EmptyFile` and exact indexed length `29,961` forces agreement with the recorded empty file. For `L > 0`, following the tree from `root` to each verified leaf under versioned `Label("hash:detached:*")` prefixes forces byte-for-byte agreement with the recorded file at every released leaf offset (else a SHA-512 collision).
 
 **Strip and rebuild equivalence.** Both encodings share the `29,888`-byte `vk_S ‖ salt ‖ σ` body (prefixed with `u8(0)` for flat or `u8(1)` for indexed). Given `salt` and the authenticated file bytes, `L`, `root`, and every internal node pair in preorder are deterministic functions of the file and `salt` (§6.3), so stripping and rebuilding reproduce the exact indexed bytes without randomness.
 
