@@ -545,7 +545,7 @@ Require a nonempty ordered list of local receiver pairs `(vk_R, kem_seed_R)` (or
 
 Until the receiver opens the manifest, it does not know where the recipient region ends. Because header verification requires `i < s`, every candidate `0..=i` up to a valid match lies inside `R = msg[PREFIX..h]`: a sequential search can hash each tested candidate directly into `H_R` and discard its bytes (using `O(RECIPIENT_ENTRY_SIZE)` search memory). Only a parallel or speculative read-ahead search that reads past the earliest unresolved candidate can cross `h` into chunk `0` or padding, and it MUST bound its read-ahead window and retain those speculative bytes (including any partial candidate) until `h` is known.
 
-Split candidate `i` as in §5.2. Decode `ec_i` once, then try each local receiver pair `(vk_R, ek_R, dk_R)`. Compare commitments in constant time. If `rcm_i` fails to match or the unwrap fails, skip only this combination of candidate and receiver pair.
+Split candidate `i` as in §5.2. Decode `ec_i` once, then try each local receiver pair `(vk_R, ek_R, dk_R)`. Implementations MUST compare commitments in constant time. If `rcm_i` fails to match or the unwrap fails, skip only this combination of candidate and receiver pair.
 
 ```
 ct_i          = Kemeleon.DecodeCtxt(ec_i)
@@ -565,11 +565,11 @@ cm′              = HKDF(IKM=Z, info=Label("kdf:commitment") ‖ vk_S, L=64)
 require cm′ = cm
 ```
 
-Count a match if the manifest opens and `cm′ = cm` (compared in constant time).
+Count a match if the manifest opens and `cm′ = cm` (which MUST be compared in constant time).
 
 Select the first match in order of entry index, then receiver pair. Parallel searches MUST preserve this order (a match at `(i, r_idx)` cannot be selected until every earlier pair has failed). Duplicate receiver pairs or acceptable sender identities have no effect. Reject if no match exists.
 
-Once the receiver selects a match, discard all later speculative results. If any subsequent check fails, reject the message without trying another match.
+Once the receiver selects a match, it MUST discard all later speculative results; if any subsequent check fails, it MUST reject the message without trying another match.
 
 **Header and sender verification.** Using the opened `metadata_0 = vk_S ‖ u16(s) ‖ H_R_claimed ‖ ht_root ‖ trailer_pk` and selected `(i, (vk_R, ek_R), vk_S)`:
 
@@ -591,11 +591,11 @@ Initialize `cur_root[0] = ht_root` and running plaintext length `L_seen = 0`. Fo
 5. If `len_i > 0`, decrypt `ct_i` from the verified buffer under `chunk_body_key(i)` and release its plaintext. Add `len_i` to `L_seen`.
 
 **Completion.** Let `n = max(1, ceil(L_seen / C_SIZE))` (equal to the number of verified chunks), `B = L_seen + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, `P = Padmé(M)`, and `p = P − M` (§5.1).
-1. Regenerate all `p` padding bytes (§5.3) and compare every byte with the supplied suffix in constant time per buffer.
+1. Regenerate all `p` padding bytes (§5.3) and compare every byte with the supplied suffix in constant time without short-circuiting within a padding segment (or across all `p` bytes).
 2. Read `TRAILER_SIZE` bytes into `trailer`, open `u64(L) ‖ wots_sig_end = AES-256-GCM.Open(trailer_key, u96(0), cm, trailer)`, recompute `d_end` (§5.3), and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk`.
 3. Require `L = L_seen` and that the supplied frame ends at exact byte `P` (if an explicit `frame_len` was supplied, require `frame_len = P` without reading past byte `P`; if unframed, confirm EOF immediately after byte `P` with no trailing data).
 
-An authenticated prefix MAY be released before the entire frame arrives. A caller requiring atomic publication must stage the result until completion. A sequential reader MUST finish all completion checks before reporting successful EOF, including for empty plaintext.
+An authenticated prefix MAY be released before the entire frame arrives. A caller requiring atomic publication MUST stage the result until completion. A sequential reader MUST finish all completion checks before reporting successful EOF, including for empty plaintext.
 
 On complete success, return the plaintext, the authenticated sender identity `vk_S`, and the matching recipient target `(vk_R, ek_R)`. A caller that stops early has only a partial result.
 
