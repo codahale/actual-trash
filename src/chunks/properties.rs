@@ -1,9 +1,6 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
-use super::{
-    stream::{read_chunk, verify_chunk},
-    *,
-};
+use super::{stream::read_chunk, *};
 use crate::{
     EncapsulationKey1024, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, SigningKey256s, VerifyingKey256s,
     header::Opened,
@@ -215,7 +212,7 @@ fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
     if valid && ct_len == len_i as usize && (i == 0 || !i.is_multiple_of(64)) {
         let (got_len, got_final, proof) = res.unwrap();
         assert_eq!((got_len, got_final), (len_i, true));
-        assert!(verify_chunk(&opened, false, i, &proof, &mut data));
+        assert!(proof.verify(&opened.cm, i, false, &mut data));
     } else {
         assert!(matches!(res, Err(Error::InvalidMessage)));
         if !valid {

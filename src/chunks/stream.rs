@@ -8,8 +8,7 @@ use zeroize::Zeroizing;
 
 use super::{
     CHUNK_SALT_SIZE, ChunkBuf, ChunkMeta, ParsedChunkHeader, chunk_digest, open_chunk_header,
-    pipeline::{Pipeline, worker_budget},
-    read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
+    pipeline::Pipeline, read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
     seal_chunk_header_with_key, seal_trailer_with, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
     header::Opened,
     hypertree::{
         HypertreeSigner, Subtree, WOTS_N, WotsAddr, open_and_verify_subtree_cert, pub_seed_of,
-        verify_subtree_proof, wots_sign_into,
+        wots_sign_into,
     },
     io_util::read_exact,
     layout::{
@@ -160,20 +159,13 @@ pub(crate) fn encrypt_body(
     body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
-    let workers = worker_budget();
-    let mut on_ready = |chunk: EncryptedChunk| -> Result<ChunkBuf, Error> {
+    let on_ready = |chunk: EncryptedChunk| -> Result<ChunkBuf, Error> {
         write_chunk(&mut output, &chunk)?;
         Ok(chunk.data)
     };
-    let (pad, trailer) = if workers == 1 {
-        let mut pipe = Pipeline::sync(true, &mut on_ready);
-        drive_encrypt(cm, dem, header_len, ht, body, &mut pipe)?
-    } else {
-        rayon::in_place_scope(|scope| {
-            let mut pipe = Pipeline::parallel(scope, workers, true, &mut on_ready);
-            drive_encrypt(cm, dem, header_len, ht, body, &mut pipe)
-        })?
-    };
+    let (pad, trailer) = Pipeline::run(true, on_ready, |pipe| {
+        drive_encrypt(cm, dem, header_len, ht, body, pipe)
+    })?;
 
     write_padding(&mut output, dem, pad)?;
     output.write_all(&*trailer)?;
@@ -186,37 +178,16 @@ pub(super) struct ChunkProof {
     expected_root: [u8; WOTS_N],
 }
 
+impl ChunkProof {
+    pub(super) fn verify(&self, cm: &[u8; 64], index: u64, decrypt: bool, data: &mut [u8]) -> bool {
+        self.hdr
+            .verify_and_decrypt(cm, index, &self.expected_root, decrypt, data)
+    }
+}
+
 struct VerifiedChunk {
     data: ChunkBuf,
     valid: bool,
-}
-
-pub(super) fn verify_chunk(
-    opened: &Opened,
-    decrypt: bool,
-    index: u64,
-    proof: &ChunkProof,
-    data: &mut [u8],
-) -> bool {
-    let d_i = chunk_digest(
-        &opened.cm,
-        index,
-        proof.hdr.salt(),
-        proof.hdr.meta_bytes(),
-        data,
-    );
-    let ok = verify_subtree_proof(
-        &opened.cm,
-        WotsAddr::chunk(index),
-        &d_i,
-        proof.hdr.wots_sig(),
-        proof.hdr.auth_path(),
-        &proof.expected_root,
-    );
-    if ok && decrypt {
-        Dem::apply_chunk_with_key(proof.hdr.body_key(), data);
-    }
-    ok
 }
 
 pub(super) fn read_chunk(
@@ -227,18 +198,19 @@ pub(super) fn read_chunk(
     l_seen: u64,
     data: &mut ChunkBuf,
 ) -> Result<(u32, bool, ChunkProof), Error> {
-    let mut cert_buf = boxed::zeroed::<SUBTREE_CERT_SIZE>();
+    let mut cert_buf = None;
     for (layer, stride) in LAYER_STRIDES {
         if i.is_multiple_of(stride) {
+            let buf = cert_buf.get_or_insert_with(boxed::zeroed::<SUBTREE_CERT_SIZE>);
             let t_l = (i / stride) as u32;
-            read_exact(stream, &mut *cert_buf)?;
+            read_exact(stream, &mut **buf)?;
             let root_l = open_and_verify_subtree_cert(
                 &opened.dem,
                 &opened.cm,
                 layer,
                 t_l,
                 &cur_roots[usize::from(layer - 1)],
-                &mut cert_buf,
+                buf,
             )?;
             cur_roots[usize::from(layer)] = root_l;
         }
@@ -301,7 +273,7 @@ where
                 l_seen += u64::from(len_i);
                 i += 1;
                 pipe.submit(index, move || {
-                    let valid = verify_chunk(opened, decrypt, index, &proof, &mut buf);
+                    let valid = proof.verify(&opened.cm, index, decrypt, &mut buf);
                     Ok(VerifiedChunk { data: buf, valid })
                 })?;
                 if is_final_i {
@@ -332,8 +304,7 @@ pub(crate) fn verify_body<R: Read>(
     mut output: Option<&mut dyn Write>,
 ) -> Result<u64, Error> {
     let decrypt = output.is_some();
-    let workers = worker_budget();
-    let mut on_ready = |chunk: VerifiedChunk| -> Result<ChunkBuf, Error> {
+    let on_ready = |chunk: VerifiedChunk| -> Result<ChunkBuf, Error> {
         if !chunk.valid {
             return Err(Error::InvalidMessage);
         }
@@ -344,15 +315,9 @@ pub(crate) fn verify_body<R: Read>(
         }
         Ok(chunk.data)
     };
-    let l_seen = if workers == 1 {
-        let mut pipe = Pipeline::sync(decrypt, &mut on_ready);
-        drive_verify(opened, stream, decrypt, &mut pipe)?
-    } else {
-        rayon::in_place_scope(|scope| {
-            let mut pipe = Pipeline::parallel(scope, workers, decrypt, &mut on_ready);
-            drive_verify(opened, stream, decrypt, &mut pipe)
-        })?
-    };
+    let l_seen = Pipeline::run(decrypt, on_ready, |pipe| {
+        drive_verify(opened, stream, decrypt, pipe)
+    })?;
 
     let b = body_len(l_seen).map_err(|_| Error::InvalidMessage)?;
     let unpadded = opened.header_len + b + TRAILER_SIZE as u64;

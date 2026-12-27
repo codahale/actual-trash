@@ -1,15 +1,12 @@
 //! Verified `O(1)` seekable chunk access for `DecryptReader` (§6.2.2).
 use std::io::{Read, Seek, SeekFrom};
 
-use super::{
-    ChunkBuf, ChunkMeta, chunk_digest, open_chunk_header, read_and_verify_trailer,
-    read_exact_growing,
-};
+use super::{ChunkBuf, ChunkMeta, open_chunk_header, read_and_verify_trailer, read_exact_growing};
 use crate::{
     Error, MAX_MESSAGE_LEN, boxed,
     dem::Dem,
     header::Opened,
-    hypertree::{WOTS_N, WotsAddr, open_and_verify_subtree_cert, verify_subtree_proof},
+    hypertree::{WOTS_N, open_and_verify_subtree_cert},
     io_util::read_exact,
     layout::{
         CHUNK_HEADER_SIZE, LAYER_STRIDES, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, cert_offset,
@@ -69,7 +66,7 @@ impl SeekableState {
         i: u64,
     ) -> Result<[u8; WOTS_N], Error> {
         let mut parent = self.ht_root;
-        let mut cert_buf = boxed::zeroed::<SUBTREE_CERT_SIZE>();
+        let mut cert_buf = None;
         for (idx, &(layer, stride)) in LAYER_STRIDES.iter().enumerate() {
             let t_l = (i / stride) as u32;
             if let Some((cached_t, cached_root)) = self.cached_roots[idx]
@@ -82,17 +79,12 @@ impl SeekableState {
             for slot in &mut self.cached_roots[idx..] {
                 *slot = None;
             }
+            let buf = cert_buf.get_or_insert_with(boxed::zeroed::<SUBTREE_CERT_SIZE>);
             let offset = self.base + cert_offset(self.header_len, layer, t_l);
             input.seek(SeekFrom::Start(offset))?;
-            read_exact(input, &mut *cert_buf)?;
-            let root_l = open_and_verify_subtree_cert(
-                &self.dem,
-                &self.cm,
-                layer,
-                t_l,
-                &parent,
-                &mut cert_buf,
-            )?;
+            read_exact(input, &mut **buf)?;
+            let root_l =
+                open_and_verify_subtree_cert(&self.dem, &self.cm, layer, t_l, &parent, buf)?;
             self.cached_roots[idx] = Some((t_l, root_l));
             parent = root_l;
         }
@@ -123,18 +115,9 @@ impl SeekableState {
             return Err(Error::InvalidMessage);
         }
         read_exact_growing(input, expected_len, out)?;
-        let d_i = chunk_digest(&self.cm, i, hdr.salt(), hdr.meta_bytes(), out);
-        if !verify_subtree_proof(
-            &self.cm,
-            WotsAddr::chunk(i),
-            &d_i,
-            hdr.wots_sig(),
-            hdr.auth_path(),
-            &expected_root,
-        ) {
+        if !hdr.verify_and_decrypt(&self.cm, i, &expected_root, true, out) {
             return Err(Error::InvalidMessage);
         }
-        Dem::apply_chunk_with_key(hdr.body_key(), out);
         Ok(())
     }
 }

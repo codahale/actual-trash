@@ -19,6 +19,7 @@ use crate::{
     header::{open_gcm, seal_gcm},
     hypertree::{
         HT_AUTH_SIZE, WOTS_N, WOTS_SIG_SIZE, WotsAddr, truncate_sha512, verify_standalone,
+        verify_subtree_proof,
     },
     io_util::{next_byte, read_exact},
     layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE},
@@ -157,30 +158,37 @@ impl ParsedChunkHeader {
         self.meta
     }
 
-    pub(super) fn meta_bytes(&self) -> &[u8; CHUNK_META_SIZE] {
-        self.plain[..CHUNK_META_SIZE].try_into().unwrap()
-    }
-
-    pub(super) fn salt(&self) -> &[u8; CHUNK_SALT_SIZE] {
-        self.plain[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET]
+    pub(super) fn verify_and_decrypt(
+        &self,
+        cm: &[u8; 64],
+        index: u64,
+        expected_root: &[u8; WOTS_N],
+        decrypt: bool,
+        data: &mut [u8],
+    ) -> bool {
+        let meta_bytes: &[u8; CHUNK_META_SIZE] = self.plain[..CHUNK_META_SIZE].try_into().unwrap();
+        let salt: &[u8; CHUNK_SALT_SIZE] = self.plain[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET]
             .try_into()
-            .unwrap()
-    }
-
-    pub(super) fn wots_sig(&self) -> &[u8; WOTS_SIG_SIZE] {
-        self.plain[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET]
+            .unwrap();
+        let wots_sig: &[u8; WOTS_SIG_SIZE] = self.plain[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET]
             .try_into()
-            .unwrap()
-    }
-
-    pub(super) fn auth_path(&self) -> &[u8; HT_AUTH_SIZE] {
-        self.plain[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN]
+            .unwrap();
+        let auth_path: &[u8; HT_AUTH_SIZE] = self.plain[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN]
             .try_into()
-            .unwrap()
-    }
-
-    pub(super) fn body_key(&self) -> &[u8; 32] {
-        &self.body_key
+            .unwrap();
+        let d_i = chunk_digest(cm, index, salt, meta_bytes, data);
+        let ok = verify_subtree_proof(
+            cm,
+            WotsAddr::chunk(index),
+            &d_i,
+            wots_sig,
+            auth_path,
+            expected_root,
+        );
+        if ok && decrypt {
+            Dem::apply_chunk_with_key(&self.body_key, data);
+        }
+        ok
     }
 }
 

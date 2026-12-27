@@ -7,7 +7,7 @@ use crate::Error;
 
 const MAX_WORKERS: usize = 4;
 
-pub(super) fn worker_budget() -> usize {
+fn worker_budget() -> usize {
     rayon::current_num_threads().clamp(1, MAX_WORKERS)
 }
 
@@ -95,7 +95,24 @@ where
     T: Send + 'scope,
     F: FnMut(T) -> Result<ChunkBuf, Error>,
 {
-    pub(super) fn sync(sensitive: bool, on_ready: F) -> Self {
+    pub(super) fn run<R>(
+        sensitive: bool,
+        on_ready: F,
+        drive: impl FnOnce(&mut Pipeline<'_, 'scope, T, F>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let workers = worker_budget();
+        if workers == 1 {
+            let mut pipe = Pipeline::sync(sensitive, on_ready);
+            drive(&mut pipe)
+        } else {
+            rayon::in_place_scope(|scope| {
+                let mut pipe = Pipeline::parallel(scope, workers, sensitive, on_ready);
+                drive(&mut pipe)
+            })
+        }
+    }
+
+    fn sync(sensitive: bool, on_ready: F) -> Self {
         Self {
             par: None,
             free: Vec::with_capacity(1),
@@ -106,7 +123,7 @@ where
         }
     }
 
-    pub(super) fn parallel(
+    fn parallel(
         scope: &'a rayon::Scope<'scope>,
         workers: usize,
         sensitive: bool,
