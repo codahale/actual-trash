@@ -18,7 +18,7 @@ pub const ENCRYPTION: [Vector; 9] = [
     Vector(include_str!("../vectors/encrypt-0.txt")),
     Vector(include_str!("../vectors/encrypt-1.txt")),
     Vector(include_str!("../vectors/encrypt-17.txt")),
-    Vector(include_str!("../vectors/encrypt-783.txt")),
+    Vector(include_str!("../vectors/encrypt-785.txt")),
     Vector(include_str!("../vectors/encrypt-16777215.txt")),
     Vector(include_str!("../vectors/encrypt-16777216.txt")),
     Vector(include_str!("../vectors/encrypt-16777217.txt")),
@@ -69,7 +69,7 @@ impl Vector {
     }
 
     pub fn padded_recipient_count(&self) -> usize {
-        u32::from_be_bytes(self.bytes_at("metadata_0", 64)) as usize
+        u16::from_be_bytes(self.bytes_at("metadata_0", 64)) as usize
     }
 
     pub fn recipient_indices(&self) -> impl Iterator<Item = usize> {
@@ -129,9 +129,9 @@ pub fn contents(n: usize) -> Vec<u8> {
 fn message_primitive_vectors() {
     for v in ENCRYPTION {
         let sender = crate::SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
-        let mut header_msg = Vec::with_capacity(64 + 196);
+        let mut header_msg = Vec::with_capacity(64 + 194);
         header_msg.extend_from_slice(&v.bytes::<64>("cm"));
-        header_msg.extend_from_slice(&v.bytes::<196>("metadata_0"));
+        header_msg.extend_from_slice(&v.bytes::<194>("metadata_0"));
         let signature = v.sign(&sender, b"actual-trash-v1 sig:header", &header_msg);
         assert_eq!(*signature, v.bytes("signature_0"));
         for i in v.recipient_indices() {

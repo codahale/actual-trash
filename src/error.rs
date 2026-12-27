@@ -4,21 +4,19 @@ use std::{fmt, io};
 /// Errors returned by signature and message operations.
 ///
 /// Encrypted message operations ([`crate::decrypt`], [`crate::authenticate`],
-/// [`crate::decrypt_reader`], and their `*_with_options` variants) report all
-/// protocol and authentication rejections as the single opaque
-/// [`Self::InvalidMessage`] variant. Detached signature operations report
-/// invalid signatures or indexes as [`Self::InvalidSignature`] and
-/// out-of-bounds ranges as [`Self::InvalidLength`].
+/// and [`crate::decrypt_reader`]) report all protocol and authentication
+/// rejections as the single opaque [`Self::InvalidMessage`] variant. Detached
+/// signature operations report invalid signatures or indexes as
+/// [`Self::InvalidSignature`] and out-of-bounds ranges as
+/// [`Self::InvalidLength`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The encrypted message failed verification, the supplied keys didn't match,
     /// or a receiver or sender list was empty.
     InvalidMessage,
-    /// The recipient list is empty, exceeds [`crate::MAX_RECIPIENTS`], contains
-    /// duplicate recipient targets `(vk_R, ek_R)`, or a recipient limit passed
-    /// to [`crate::DecryptOptions::with_max_recipients`] is outside
-    /// `8..=[crate::MAX_RECIPIENTS]`.
+    /// The recipient list is empty, exceeds [`crate::MAX_RECIPIENTS`], or
+    /// contains duplicate recipient targets `(vk_R, ek_R)`.
     InvalidRecipients,
     /// The file size, encrypted message size, or byte range is out of bounds.
     /// (Out-of-bounds seeks on [`crate::DecryptReader`] return
@@ -41,8 +39,7 @@ impl fmt::Display for Error {
             Self::InvalidMessage => f.write_str("message rejected"),
             Self::InvalidRecipients => write!(
                 f,
-                "recipient count must be between 1 and {max} with unique recipient targets, and recipient limit must be between {min} and {max}",
-                min = crate::layout::MIN_PADDED_RECIPIENTS,
+                "recipient count must be between 1 and {max} with unique recipient targets",
                 max = crate::MAX_RECIPIENTS
             ),
             Self::InvalidLength => {

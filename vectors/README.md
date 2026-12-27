@@ -73,26 +73,26 @@ denotes a dummy entry.
 
 | Case | Entries in wire order (`s = 8`) | Padding bytes |
 |---|---|---:|
-| 0 | A, –, –, –, –, –, –, – | 783 |
-| 1 | –, –, –, A, –, –, –, – | 782 |
-| 17 | –, –, –, –, –, –, –, A | 766 |
-| 783 | A, –, –, –, –, –, –, – | 0 |
-| 16777215 | B, –, A, –, –, –, –, – | 465680 |
-| 16777216 | A, –, –, –, –, –, –, – | 465679 |
-| 16777217 | A, –, –, –, –, –, –, – | 463289 |
-| 33554432 | –, A, B, –, –, –, –, – | 987578 |
-| 33554433 | B, –, A2, A, –, –, –, – | 985188 |
+| 0 | A, –, –, –, –, –, –, – | 785 |
+| 1 | –, –, –, A, –, –, –, – | 784 |
+| 17 | –, –, –, –, –, –, –, A | 768 |
+| 785 | A, –, –, –, –, –, –, – | 0 |
+| 16777215 | B, –, A, –, –, –, –, – | 465682 |
+| 16777216 | A, –, –, –, –, –, –, – | 465681 |
+| 16777217 | A, –, –, –, –, –, –, – | 463291 |
+| 33554432 | –, A, B, –, –, –, –, – | 987580 |
+| 33554433 | B, –, A2, A, –, –, –, – | 985190 |
 
 - `sender_slh_seed`, `vk_s`, `z`, and `rnd` are the 96-byte sender SLH-DSA
   seed, 64-byte sender identity, 64-byte master secret, and 32-byte header
-  signing randomness. `metadata_0` is 196 bytes:
-  `vk_S ‖ u32(s) ‖ H_R ‖ ht_root ‖ trailer_pk`.
-  The 30,004-byte sealed manifest occupies `header[64..30068]`.
+  signing randomness. `metadata_0` is 194 bytes:
+  `vk_S ‖ u16(s) ‖ H_R ‖ ht_root ‖ trailer_pk`.
+  The 30,002-byte sealed manifest occupies `header[64..30066]`.
 - For each assigned entry `i`, `recipient_vk_i` is the 64-byte recipient
   identity, `recipient_kem_seed_i` the 64-byte ML-KEM seed, `pkh_kem_i` the
   64-byte `pkh_kem(ek_R)`, `m_i` the encapsulation input, `ct_i` the raw ML-KEM
   ciphertext, and `coins_i` the Kemeleon test seed. The 2,104-byte entry starts
-  at `30068 + 2104·i` in `header`. Its first 1,960 bytes must decode to `ct_i`.
+  at `30066 + 2104·i` in `header`. Its first 1,960 bytes must decode to `ct_i`.
   The header also contains every dummy entry verbatim.
 - For [Kemeleon](https://www.ietf.org/archive/id/draft-irtf-cfrg-kemeleon-02.html#section-4.1)
   (`t = 140`, 392 bytes per polynomial) the generator enumerates compression
@@ -116,8 +116,8 @@ denotes a dummy entry.
   `chunk_hdr_i` for `i ≥ 0`, along with `trailer_key`, 32-byte `trailer_d`,
   2,144-byte `trailer_wots_sig`, and the 2,168-byte sealed `trailer`.
 - `discovery.bin` holds three compact benchmark fixtures for empty messages
-  with 1,024 entries. Each record contains the 30,068-byte prefix, A's
-  2,104-byte entry, and the 43,660-byte post-header suffix (body, Padmé
+  with 1,024 entries. Each record contains the 30,066-byte prefix, A's
+  2,104-byte entry, and the 43,662-byte post-header suffix (body, Padmé
   padding, and trailer; 227,496 bytes total). The zero-based entry indices are
   0, 511, and 1,023. Before timing authentication, the benchmark regenerates
   each dummy entry `i` as 2,104 bytes of
@@ -130,7 +130,7 @@ denotes a dummy entry.
   - `flat_header_ctx` signs the empty file with `actual-trash-v1 sig:header`
     instead of `actual-trash-v1 sig:detached`. Detached verification must reject
     it.
-  - Replacing `header[64..30068]` of message `0` with `manifest_detached_ctx`
+  - Replacing `header[64..30066]` of message `0` with `manifest_detached_ctx`
     preserves the manifest GCM tag's validity but must fail sender verification
     before any release.
   - `misbound_frame` is a valid frame addressed to `(vk_B, ek_A)` (pairing A's

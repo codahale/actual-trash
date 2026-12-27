@@ -7,7 +7,7 @@ pub const NODE: usize = 128;
 
 pub const MIN_PADDED_RECIPIENTS: usize = 8;
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 30_068;
+pub const PREFIX: usize = 30_066;
 pub const ENTRY: usize = 2_104;
 pub const SUBTREE_CERT: usize = 2_384;
 pub const CHUNK_HEADER: usize = 2_389;

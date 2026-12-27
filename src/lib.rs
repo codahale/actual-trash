@@ -14,9 +14,9 @@
 //! |---|---|
 //! | Cryptographic key types (re-exported from `verified-garbage`) | [`SigningKey256s`], [`VerifyingKey256s`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`] |
-//! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
-//! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
-//! | Seek and read part of an encrypted message | [`decrypt_reader`], [`decrypt_reader_with_options`], [`DecryptReader`] |
+//! | Verify and decrypt a whole message | [`decrypt`] |
+//! | Verify an encrypted message without decrypting | [`authenticate`] |
+//! | Seek and read part of an encrypted message | [`decrypt_reader`], [`DecryptReader`] |
 //! | Create a flat or indexed detached signature | [`sign`], [`sign_indexed`] |
 //! | Verify a detached signature (whole file or staged) | [`verify`], [`verify_reader`] |
 //! | Stream or range-verify an indexed signature | [`verify_stream`], [`verify_range`] |
@@ -141,18 +141,16 @@ pub use signature::{
     verify_reader, verify_stream,
 };
 pub use signcryption::{
-    Authentication, DecryptOptions, DecryptReader, Identities, authenticate,
-    authenticate_with_options, decrypt, decrypt_reader, decrypt_reader_with_options,
-    decrypt_with_options, encrypt,
+    Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
 };
 pub use verified_garbage::{
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
     slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
 };
 
-/// Maximum number of recipient targets (`2^16 = 65,536`), including dummy
+/// Maximum number of recipient targets (`2^12 = 4,096`), including dummy
 /// entries added by [`encrypt`].
-pub const MAX_RECIPIENTS: usize = 1 << 16;
+pub const MAX_RECIPIENTS: usize = 1 << 12;
 
 /// Largest file you can encrypt, in bytes (256 TiB).
 /// Detached signatures support files up to `u64::MAX` bytes.

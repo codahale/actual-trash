@@ -21,9 +21,7 @@ use crate::{
     hypertree::{HypertreeSigner, WOTS_N},
     io_util::{read_at_least, read_exact},
     keys::{SLH_SIGNATURE_SIZE, hkdf_expand, sign_bytes, verify_bytes},
-    layout::{
-        MIN_PADDED_RECIPIENTS, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count,
-    },
+    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
     signcryption::FrameReader,
 };
 
@@ -35,13 +33,14 @@ const MESSAGE_LABEL: &[u8] = b"actual-trash-v1 kdf:message";
 const REGION_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:recipients";
 const HEADER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:header";
 const NONCE: &[u8; 12] = &[0; 12];
-pub(crate) const METADATA_SIZE: usize = 64 + 4 + 64 + 32 + 32;
+pub(crate) const METADATA_SIZE: usize = 64 + 2 + 64 + 32 + 32;
 pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + SLH_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
 const BATCH: usize = 128;
 
-const _: () = assert!(METADATA_SIZE == 196);
-const _: () = assert!(MANIFEST_SIZE == 30_004);
+const _: () = assert!(METADATA_SIZE == 194);
+const _: () = assert!(MANIFEST_SIZE == 30_002);
 const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
+const _: () = assert!(MAX_RECIPIENTS <= u16::MAX as usize);
 
 struct MessageKeys {
     cm: [u8; 64],
@@ -117,7 +116,7 @@ fn header_sign_message(
 
 struct ManifestMetadata {
     vk_s: VerifyingKey256s,
-    padded_recipient_count: u32,
+    padded_recipient_count: u16,
     h_r: [u8; 64],
     ht_root: [u8; WOTS_N],
     trailer_pk: [u8; WOTS_N],
@@ -127,20 +126,20 @@ impl ManifestMetadata {
     fn encode(&self) -> [u8; METADATA_SIZE] {
         let mut bytes = [0; METADATA_SIZE];
         bytes[..64].copy_from_slice(self.vk_s.as_bytes());
-        bytes[64..68].copy_from_slice(&self.padded_recipient_count.to_be_bytes());
-        bytes[68..132].copy_from_slice(&self.h_r);
-        bytes[132..164].copy_from_slice(&self.ht_root);
-        bytes[164..196].copy_from_slice(&self.trailer_pk);
+        bytes[64..66].copy_from_slice(&self.padded_recipient_count.to_be_bytes());
+        bytes[66..130].copy_from_slice(&self.h_r);
+        bytes[130..162].copy_from_slice(&self.ht_root);
+        bytes[162..194].copy_from_slice(&self.trailer_pk);
         bytes
     }
 
     fn decode(bytes: &[u8; METADATA_SIZE]) -> Self {
         Self {
             vk_s: VerifyingKey256s::from_bytes(bytes[..64].try_into().unwrap()),
-            padded_recipient_count: u32::from_be_bytes(bytes[64..68].try_into().unwrap()),
-            h_r: bytes[68..132].try_into().unwrap(),
-            ht_root: bytes[132..164].try_into().unwrap(),
-            trailer_pk: bytes[164..196].try_into().unwrap(),
+            padded_recipient_count: u16::from_be_bytes(bytes[64..66].try_into().unwrap()),
+            h_r: bytes[66..130].try_into().unwrap(),
+            ht_root: bytes[130..162].try_into().unwrap(),
+            trailer_pk: bytes[162..194].try_into().unwrap(),
         }
     }
 }
@@ -176,7 +175,7 @@ pub(crate) fn encrypt_stream(
     let (ht, ht_root, trailer_pk) = HypertreeSigner::generate(&keys.cm)?;
     let metadata_0 = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: padded_recipient_count as u32,
+        padded_recipient_count: padded_recipient_count as u16,
         h_r: region_digest,
         ht_root,
         trailer_pk,
@@ -211,12 +210,8 @@ pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
     input: &mut FrameReader<R>,
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
-    max_recipients: usize,
 ) -> Result<Opened, Error> {
-    if receivers.is_empty()
-        || senders.is_empty()
-        || !(MIN_PADDED_RECIPIENTS..=MAX_RECIPIENTS).contains(&max_recipients)
-    {
+    if receivers.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
     let receiver_entries: Vec<(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])> = receivers
@@ -265,22 +260,22 @@ pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
             break (count + i, result?, updated);
         }
         count += candidates.len();
-        if count == max_recipients {
+        if count == MAX_RECIPIENTS {
             return Err(Error::InvalidMessage);
         }
         region = updated;
         partial = tail.len();
         batch.copy_within(n - partial..n, 0);
         let next = (batch.len() / RECIPIENT_ENTRY_SIZE * 4).clamp(8, BATCH);
-        batch.resize(next.min(max_recipients - count) * RECIPIENT_ENTRY_SIZE, 0);
+        batch.resize(next.min(MAX_RECIPIENTS - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
 
     let metadata_0 = &matched.metadata_0;
     let meta = ManifestMetadata::decode(metadata_0);
     debug_assert_eq!(meta.vk_s, matched.identities.sender);
-    let s = usize::try_from(meta.padded_recipient_count).map_err(|_| Error::InvalidMessage)?;
+    let s = usize::from(meta.padded_recipient_count);
 
-    if s > max_recipients || index >= s {
+    if index >= s {
         return Err(Error::InvalidMessage);
     }
     let h = header_len(s).map_err(|_| Error::InvalidMessage)?;

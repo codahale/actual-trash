@@ -45,7 +45,7 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     let padding = v.u64("padding_length");
     let metadata_0 = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: v.padded_recipient_count() as u32,
+        padded_recipient_count: v.padded_recipient_count() as u16,
         h_r: region_digest,
         ht_root,
         trailer_pk,
@@ -291,7 +291,6 @@ fn random_assignment_and_streaming_round_trip() {
             &mut reader,
             std::slice::from_ref(receiver),
             &[r0_sk.verifying_key(), sender.verifying_key()],
-            MAX_RECIPIENTS,
         )
         .unwrap();
         assert_eq!(
@@ -382,7 +381,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     .unwrap();
 
     let mut r1_reader = FrameReader::new(frame.as_slice(), crate::MAX_MESSAGE_LEN);
-    let first = read(&mut r1_reader, &keys, &senders, MAX_RECIPIENTS).unwrap();
+    let first = read(&mut r1_reader, &keys, &senders).unwrap();
     let second = if first.identities.recipient == (k0_vk.clone(), k0_dk.encapsulation_key().clone())
     {
         &keys[1..]
@@ -391,7 +390,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     };
     let mut input = frame.as_slice();
     let mut r2 = FrameReader::new(&mut input, crate::MAX_MESSAGE_LEN);
-    let opened = read(&mut r2, second, &senders, MAX_RECIPIENTS).unwrap();
+    let opened = read(&mut r2, second, &senders).unwrap();
     let body = &frame[PREFIX + MIN_PADDED_RECIPIENTS * RECIPIENT_ENTRY_SIZE..];
     // Batch 1 reads slot 0; batch 2 reads slots 1..9 (7 remaining header entries + 1 body entry).
     assert_eq!(opened.retained, &body[..RECIPIENT_ENTRY_SIZE]);
@@ -420,14 +419,14 @@ fn wire_order_precedes_identity_order() {
     ] {
         let (first, rest) = header.split_at(split);
         let mut reader = FrameReader::new(first.chain(rest), crate::MAX_MESSAGE_LEN);
-        let opened = read(&mut reader, &receivers, &senders, MAX_RECIPIENTS).unwrap();
+        let opened = read(&mut reader, &receivers, &senders).unwrap();
         assert_eq!(opened.identities.recipient, b_rec);
         assert!(opened.retained.is_empty());
     }
 
     let (first, rest) = header.split_at(PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7);
     let mut reader = FrameReader::new(first.chain(rest), crate::MAX_MESSAGE_LEN);
-    let opened = read(&mut reader, &receivers[..1], &senders, MAX_RECIPIENTS).unwrap();
+    let opened = read(&mut reader, &receivers[..1], &senders).unwrap();
     assert_eq!(opened.identities.recipient, a_rec);
 
     struct Paused;
@@ -437,7 +436,7 @@ fn wire_order_precedes_identity_order() {
         }
     }
     let mut reader = FrameReader::new(header.as_slice().chain(Paused), crate::MAX_MESSAGE_LEN);
-    read(&mut reader, &receivers, &senders, MAX_RECIPIENTS).unwrap();
+    read(&mut reader, &receivers, &senders).unwrap();
 
     // Mutating the dummy entry in R must fail H_R verification.
     header[PREFIX + RECIPIENT_ENTRY_SIZE] ^= 1;
@@ -465,8 +464,7 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let trailer_pk = v.bytes::<WOTS_N>("trailer_pk");
     let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
 
-    let limit = 1024;
-    let header_size = PREFIX + limit * RECIPIENT_ENTRY_SIZE;
+    let header_size = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
     let pad = padding_len(header_size as u64 + empty_body.len() as u64 + TRAILER_SIZE as u64);
     let mut frame = vec![0; header_size];
     frame[..64].copy_from_slice(&keys.cm);
@@ -475,7 +473,7 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     reg.update(&frame[PREFIX..]);
     let fields = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: limit as u32,
+        padded_recipient_count: MAX_RECIPIENTS as u16,
         h_r: reg.finalize(),
         ht_root,
         trailer_pk,
@@ -491,68 +489,21 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     frame.extend_from_slice(empty_body);
     chunks::write_padding(&mut frame, &dem, pad).unwrap();
     frame.extend_from_slice(empty_trailer);
-    let opts = crate::DecryptOptions::new()
-        .with_max_recipients(limit)
-        .unwrap();
-    let opened =
-        crate::authenticate_with_options(&receivers, &senders, opts, frame.as_slice()).unwrap();
+
+    let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
     assert_eq!(opened.identities.recipient, expected_rec);
 
-    // Put the only match one entry beyond `limit`.
+    // Put the only match one entry beyond `MAX_RECIPIENTS`.
     let mut beyond = frame[..header_size].to_vec();
     beyond.extend_from_within(header_size - RECIPIENT_ENTRY_SIZE..);
     beyond[header_size - RECIPIENT_ENTRY_SIZE..header_size].fill(0);
     let mut input = beyond.as_slice();
     let mut reader = FrameReader::new(&mut input, crate::MAX_MESSAGE_LEN);
     assert!(matches!(
-        read(&mut reader, &receivers, &senders, limit),
+        read(&mut reader, &receivers, &senders),
         Err(Error::InvalidMessage)
     ));
     assert_eq!(input, &beyond[header_size..]);
-
-    // Full MAX_RECIPIENTS header succeeds by default and rejects immediately when s > max_recipients.
-    let max_header = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
-    let max_pad = padding_len(max_header as u64 + empty_body.len() as u64 + TRAILER_SIZE as u64);
-    let mut max_frame = vec![0; max_header];
-    max_frame[..64].copy_from_slice(&keys.cm);
-    max_frame[PREFIX..PREFIX + RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
-    let mut reg = region_hasher();
-    reg.update(&max_frame[PREFIX..]);
-    let max_fields = ManifestMetadata {
-        vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: MAX_RECIPIENTS as u32,
-        h_r: reg.finalize(),
-        ht_root,
-        trailer_pk,
-    }
-    .encode();
-    let sig = sign_bytes(
-        &sender,
-        &header_sign_message(&keys.cm, &max_fields),
-        HEADER_SIG_CTX,
-    )
-    .unwrap();
-    max_frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &max_fields, &sig));
-    max_frame.extend_from_slice(empty_body);
-    chunks::write_padding(&mut max_frame, &dem, max_pad).unwrap();
-    max_frame.extend_from_slice(empty_trailer);
-
-    let opened = crate::authenticate(&receivers, &senders, max_frame.as_slice()).unwrap();
-    assert_eq!(opened.identities.recipient, expected_rec);
-
-    let mut input = max_frame.as_slice();
-    let tighter = crate::DecryptOptions::new()
-        .with_max_recipients(MAX_RECIPIENTS - 1)
-        .unwrap();
-    assert!(matches!(
-        crate::authenticate_with_options(&receivers, &senders, tighter, &mut input),
-        Err(Error::InvalidMessage)
-    ));
-    // Immediate rejection without draining the remaining 138 MiB of R (§6.2).
-    assert_eq!(
-        input.len(),
-        max_frame.len() - (PREFIX + RECIPIENT_ENTRY_SIZE)
-    );
 }
 
 #[test]
@@ -586,12 +537,12 @@ fn rejected_openings_fail_immediately() {
     let ht_root = v.bytes::<WOTS_N>("ht_root");
     let trailer_pk = v.bytes::<WOTS_N>("trailer_pk");
     for s in [
-        0u32,
+        0u16,
         1,
         7,
         9,
-        MAX_RECIPIENTS as u32 - 1,
-        MAX_RECIPIENTS as u32 + 1,
+        MAX_RECIPIENTS as u16 - 1,
+        MAX_RECIPIENTS as u16 + 1,
     ] {
         let fields = ManifestMetadata {
             vk_s: sender.verifying_key().clone(),
@@ -629,7 +580,7 @@ fn signed_padded_recipient_count_must_include_the_selected_recipient() {
     reg.update(&frame[PREFIX..h]);
     let fields = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: s as u32,
+        padded_recipient_count: s as u16,
         h_r: reg.finalize(),
         ht_root: v.bytes("ht_root"),
         trailer_pk: v.bytes("trailer_pk"),
@@ -671,7 +622,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
 
     let fields = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: MIN_PADDED_RECIPIENTS as u32,
+        padded_recipient_count: MIN_PADDED_RECIPIENTS as u16,
         h_r: region,
         ht_root: altered_ht_root,
         trailer_pk,
@@ -693,7 +644,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     .unwrap();
     frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
     let mut reader = FrameReader::new(frame.as_slice(), crate::MAX_MESSAGE_LEN);
-    let opened = read(&mut reader, &receiver, &senders, MAX_RECIPIENTS).unwrap();
+    let opened = read(&mut reader, &receiver, &senders).unwrap();
     assert_eq!(opened.ht_root, altered_ht_root);
 }
 

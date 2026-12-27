@@ -10,7 +10,7 @@ use crate::{
     VerifyingKey256s,
     chunks::{self, ChunkBuf, SeekableState},
     header,
-    layout::{MIN_MESSAGE_LEN, MIN_PADDED_RECIPIENTS, padme},
+    layout::{MIN_MESSAGE_LEN, padme},
 };
 
 /// The authenticated sender verifying key and matched recipient target of a message (§6.2).
@@ -55,68 +55,6 @@ pub fn encrypt(
     output: impl Write,
 ) -> Result<(), Error> {
     header::encrypt_stream(sender, recipients, body, output)
-}
-
-/// Options controlling encrypted message decryption and verification (§6.2).
-///
-/// Defaults to accepting up to [`crate::MAX_RECIPIENTS`] padded recipients.
-/// Use [`Self::with_max_recipients`] to tighten the recipient discovery and
-/// header limit for callers that want stricter CPU or bandwidth bounds.
-///
-/// # Examples
-///
-/// ```
-/// use actual_trash::{DecryptOptions, MAX_RECIPIENTS};
-///
-/// let default = DecryptOptions::default();
-/// assert_eq!(default.max_recipients(), MAX_RECIPIENTS);
-///
-/// let tighter = DecryptOptions::new().with_max_recipients(1024)?;
-/// assert_eq!(tighter.max_recipients(), 1024);
-/// # Ok::<(), actual_trash::Error>(())
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DecryptOptions {
-    max_recipients: usize,
-}
-
-impl Default for DecryptOptions {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DecryptOptions {
-    /// Create options with the default limits ([`crate::MAX_RECIPIENTS`]
-    /// padded recipients).
-    pub const fn new() -> Self {
-        Self {
-            max_recipients: crate::MAX_RECIPIENTS,
-        }
-    }
-
-    /// Maximum padded recipient count to scan and accept.
-    pub const fn max_recipients(self) -> usize {
-        self.max_recipients
-    }
-
-    /// Limit recipient discovery and the signed padded recipient count `s` to
-    /// at most `max_recipients` entries (`8..=MAX_RECIPIENTS`).
-    ///
-    /// Messages whose signed padded recipient count exceeds `max_recipients`
-    /// fail with [`Error::InvalidMessage`] even if a matching entry appears
-    /// within the first `max_recipients` slots.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidRecipients`] if `max_recipients` is below `8`
-    /// or exceeds [`crate::MAX_RECIPIENTS`].
-    pub fn with_max_recipients(mut self, max_recipients: usize) -> Result<Self, Error> {
-        if !(MIN_PADDED_RECIPIENTS..=crate::MAX_RECIPIENTS).contains(&max_recipients) {
-            return Err(Error::InvalidRecipients);
-        }
-        self.max_recipients = max_recipients;
-        Ok(self)
-    }
 }
 
 /// The result of checking a whole message with [`authenticate`].
@@ -225,15 +163,11 @@ impl<R: Read> Read for FrameReader<R> {
 fn verify_message<S: Borrow<VerifyingKey256s>>(
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
-    options: DecryptOptions,
     input: impl Read,
     output: Option<&mut dyn Write>,
 ) -> Result<Authentication, Error> {
-    if receivers.is_empty() || senders.is_empty() {
-        return Err(Error::InvalidMessage);
-    }
     let mut reader = FrameReader::new(input, MAX_MESSAGE_LEN);
-    let mut opened = header::read(&mut reader, receivers, senders, options.max_recipients)?;
+    let mut opened = header::read(&mut reader, receivers, senders)?;
     let retained = std::mem::take(&mut opened.retained);
     let mut stream = reader.with_retained(retained);
     let payload_len = chunks::verify_body(&opened, &mut stream, output)?;
@@ -258,24 +192,7 @@ pub fn authenticate<S: Borrow<VerifyingKey256s>>(
     senders: &[S],
     input: impl Read,
 ) -> Result<Authentication, Error> {
-    authenticate_with_options(receivers, senders, DecryptOptions::default(), input)
-}
-
-/// Verify an entire encrypted message without decrypting the file contents,
-/// applying the caller-configured [`DecryptOptions`].
-///
-/// # Errors
-/// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
-/// truncated messages, missing matches, messages exceeding
-/// [`DecryptOptions::max_recipients`], or failed authentication, and
-/// [`Error::Io`] if reading fails.
-pub fn authenticate_with_options<S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
-    senders: &[S],
-    options: DecryptOptions,
-    input: impl Read,
-) -> Result<Authentication, Error> {
-    verify_message(receivers, senders, options, input, None)
+    verify_message(receivers, senders, input, None)
 }
 
 /// Verify and decrypt one complete message in a single pass (§6.2).
@@ -299,27 +216,9 @@ pub fn decrypt<S: Borrow<VerifyingKey256s>>(
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
-    output: impl Write,
-) -> Result<Identities, Error> {
-    decrypt_with_options(receivers, senders, DecryptOptions::default(), input, output)
-}
-
-/// Verify and decrypt one complete message in a single pass, applying the
-/// caller-configured [`DecryptOptions`].
-///
-/// # Errors
-/// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
-/// truncated messages, missing matches, messages exceeding
-/// [`DecryptOptions::max_recipients`], or failed authentication. Other read,
-/// write, and flush failures return [`Error::Io`].
-pub fn decrypt_with_options<S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
-    senders: &[S],
-    options: DecryptOptions,
-    input: impl Read,
     mut output: impl Write,
 ) -> Result<Identities, Error> {
-    let message = verify_message(receivers, senders, options, input, Some(&mut output))?;
+    let message = verify_message(receivers, senders, input, Some(&mut output))?;
     output.flush()?;
     Ok(message.identities)
 }
@@ -359,23 +258,6 @@ pub struct DecryptReader<R> {
 pub fn decrypt_reader<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
-    input: R,
-) -> Result<(Identities, DecryptReader<R>), Error> {
-    decrypt_reader_with_options(receivers, senders, DecryptOptions::default(), input)
-}
-
-/// Open an encrypted message for `O(1)` seekable range reads, applying the
-/// caller-configured [`DecryptOptions`].
-///
-/// # Errors
-/// Opening failures (including messages exceeding
-/// [`DecryptOptions::max_recipients`]) return [`Error::InvalidMessage`] or
-/// [`Error::Io`]. Subsequent reads report authentication failures as
-/// [`io::ErrorKind::InvalidData`].
-pub fn decrypt_reader_with_options<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
-    senders: &[S],
-    options: DecryptOptions,
     mut input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
     if receivers.is_empty() || senders.is_empty() {
@@ -389,7 +271,7 @@ pub fn decrypt_reader_with_options<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
     }
     input.seek(SeekFrom::Start(base))?;
     let mut reader = FrameReader::new((&mut input).take(frame_len), frame_len);
-    let opened = header::read(&mut reader, receivers, senders, options.max_recipients)?;
+    let opened = header::read(&mut reader, receivers, senders)?;
     let matched = opened.identities.clone();
     let state = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;
@@ -509,7 +391,7 @@ mod tests {
         let (_, mut reader) = decrypt_reader(&[(vk, &dk)], &[vk], Cursor::new(frame)).unwrap();
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
-        let h = crate::layout::header_len(MIN_PADDED_RECIPIENTS).unwrap();
+        let h = crate::layout::header_len(crate::layout::MIN_PADDED_RECIPIENTS).unwrap();
         let ct1_pos = (crate::layout::chunk_hdr_offset(h, 1)
             + crate::layout::CHUNK_HEADER_SIZE as u64) as usize;
         reader.input.get_mut()[ct1_pos] ^= 1;

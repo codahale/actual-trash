@@ -13,8 +13,8 @@ from tempfile import TemporaryDirectory
 SEGMENT = 1 << 20
 C_SIZE = 1 << 24
 MIN_PADDED_RECIPIENTS = 8
-MAX_RECIPIENTS = 1 << 16
-PREFIX = 30068
+MAX_RECIPIENTS = 1 << 12
+PREFIX = 30066
 ENTRY_SIZE = 2104
 HT_D = 4
 HT_H = 6
@@ -85,6 +85,10 @@ def pkh_kem(ek):
 
 def u8(n):
     return bytes([n])
+
+
+def u16(n):
+    return n.to_bytes(2, "big")
 
 
 def u32(n):
@@ -624,8 +628,8 @@ def encrypt(name, body, vk_s, private_pem, slots):
     active = {0: (0, levels_0)}
 
     recipient_digest = h(LABEL + b"hash:recipients" + region)
-    metadata_0 = vk_s + u32(len(slots)) + recipient_digest + ht_root + t_pk
-    if len(metadata_0) != 196:
+    metadata_0 = vk_s + u16(len(slots)) + recipient_digest + ht_root + t_pk
+    if len(metadata_0) != 194:
         raise ValueError("incorrect manifest metadata length")
     signature_0 = sign(private_pem, LABEL + b"sig:header", cm + metadata_0, rnd)
     manifest = seal(a, cm, metadata_0 + signature_0)
@@ -805,13 +809,13 @@ def generate(output):
 
     # Fixed assignments exercise dummy entries before, between, and after real entries,
     # mandatory Padmé recipient and message padding (including an exact fixed point with
-    # zero padding bytes at L = 783), multiple KEM keys for one identity, and chunk
+    # zero padding bytes at L = 785), multiple KEM keys for one identity, and chunk
     # boundaries sharing the same Padmé bucket.
     for n, entries in [
         (0, [a, None, None, None, None, None, None, None]),
         (1, [None, None, None, a, None, None, None, None]),
         (17, [None, None, None, None, None, None, None, a]),
-        (783, [a, None, None, None, None, None, None, None]),
+        (785, [a, None, None, None, None, None, None, None]),
         (C_SIZE - 1, [b, None, a, None, None, None, None, None]),
         (C_SIZE, [a, None, None, None, None, None, None, None]),
         (C_SIZE + 1, [a, None, None, None, None, None, None, None]),

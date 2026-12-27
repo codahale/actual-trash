@@ -5,10 +5,7 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
-    DecryptOptions, Error, authenticate, authenticate_with_options, decrypt_reader_with_options,
-    decrypt_with_options, encrypt,
-};
+use actual_trash::{Error, authenticate, decrypt, decrypt_reader, encrypt};
 
 use super::{
     fixtures::{payload, pools, receiver_pairs, recipient_id, recipient_pairs, test_keys},
@@ -19,7 +16,7 @@ pub const FIXTURES: [usize; 9] = [
     0,
     1,
     17,
-    783,
+    785,
     CHUNK - 1,
     CHUNK,
     CHUNK + 1,
@@ -170,19 +167,15 @@ pub fn check_damaged_message(
     let first = edits.iter().copied().fold(received, usize::min);
     let pool = if parallel { &pools().1 } else { &pools().0 };
 
-    // Fixtures have 8 padded recipients; cap discovery to 16 so corrupt headers
-    // still exercise batching past the recipient region without scanning 32 MiB
-    // of ciphertext/padding as tens of thousands of dummy recipient entries.
     let s = MIN_PADDED_RECIPIENTS;
-    let options = DecryptOptions::new().with_max_recipients(16).unwrap();
 
     pool.install(|| {
         let mut auth_in = Damaged::new(frame, edits, mask, received);
-        let auth = authenticate_with_options(keys, senders, options, &mut auth_in);
+        let auth = authenticate(keys, senders, &mut auth_in);
 
         let mut dec_in = Damaged::new(frame, edits, mask, received);
         let mut out = Vec::new();
-        let result = decrypt_with_options(keys, senders, options, &mut dec_in, &mut out);
+        let result = decrypt(keys, senders, &mut dec_in, &mut out);
 
         if first >= end && received == end {
             let auth = auth.unwrap();
@@ -212,12 +205,7 @@ pub fn check_damaged_message(
         let hdr_end = header_len(s);
         let open_damaged =
             received != end || edits.iter().any(|&at| at < hdr_end || at >= end - TRAILER);
-        let opened = decrypt_reader_with_options(
-            keys,
-            senders,
-            options,
-            Damaged::new(frame, edits, mask, received),
-        );
+        let opened = decrypt_reader(keys, senders, Damaged::new(frame, edits, mask, received));
         if open_damaged {
             assert!(matches!(opened, Err(Error::InvalidMessage)));
         } else {

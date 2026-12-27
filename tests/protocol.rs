@@ -438,7 +438,7 @@ fn padme_padding_and_exact_frame_boundaries() {
     let keys = [(sk.verifying_key(), &dk)];
     let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
     let senders = [sk.verifying_key().clone()];
-    for plain in [b"".as_slice(), b"data", &[0x5a; 783]] {
+    for plain in [b"".as_slice(), b"data", &[0x5a; 785]] {
         let mut msg = Vec::new();
         encrypt(&sk, &recipients, plain, &mut msg).unwrap();
         assert_eq!(msg.len(), 59_392);
@@ -446,7 +446,7 @@ fn padme_padding_and_exact_frame_boundaries() {
         let mut output = Vec::new();
         decrypt(&keys, &senders, msg.as_slice(), &mut output).unwrap();
         assert_eq!(output, plain);
-        if plain.len() < 783 {
+        if plain.len() < 785 {
             // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
             let pad_pos = body_end(MIN_PADDED_RECIPIENTS, plain.len());
             msg[pad_pos] ^= 1;
@@ -535,32 +535,12 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
 }
 
 #[test]
-fn maximum_recipient_count_and_decrypt_options() {
-    assert_eq!(actual_trash::MAX_RECIPIENTS, 1 << 16);
+fn maximum_recipient_count() {
+    assert_eq!(actual_trash::MAX_RECIPIENTS, 1 << 12);
     assert_eq!(actual_trash::MAX_PAYLOAD_LEN, 1 << 48);
     assert_eq!(actual_trash::MAX_MESSAGE_LEN, 65 * (1 << 42));
 
-    // DecryptOptions validates 8..=MAX_RECIPIENTS.
-    assert_eq!(
-        actual_trash::DecryptOptions::default().max_recipients(),
-        actual_trash::MAX_RECIPIENTS
-    );
-    for bad in [0, 1, 7, actual_trash::MAX_RECIPIENTS + 1] {
-        assert!(matches!(
-            actual_trash::DecryptOptions::new().with_max_recipients(bad),
-            Err(Error::InvalidRecipients)
-        ));
-    }
-    assert_eq!(
-        actual_trash::DecryptOptions::new()
-            .with_max_recipients(MIN_PADDED_RECIPIENTS)
-            .unwrap()
-            .max_recipients(),
-        MIN_PADDED_RECIPIENTS
-    );
-
-    // 9 real recipients pad to s = 10; tightening max_recipients below 10 rejects opaquely
-    // across all receiver APIs without draining the stream.
+    // 9 real recipients pad to s = 10 across encrypt, decrypt, authenticate, and decrypt_reader.
     let (sk, _) = generate_key();
     let dks: Vec<_> = (0u8..9)
         .map(|i| DecapsulationKey1024::from_seed(&[200 + i; 64]).unwrap())
@@ -584,55 +564,13 @@ fn maximum_recipient_count_and_decrypt_options() {
     );
     assert_eq!(output, b"nine recips");
 
-    let exact = actual_trash::DecryptOptions::new()
-        .with_max_recipients(10)
-        .unwrap();
-    let auth = actual_trash::authenticate_with_options(&receiver, &senders, exact, msg.as_slice())
-        .unwrap();
+    let auth = authenticate(&receiver, &senders, msg.as_slice()).unwrap();
     assert_eq!(auth.payload_len, 11);
-    let (_, mut reader) = actual_trash::decrypt_reader_with_options(
-        &receiver,
-        &senders,
-        exact,
-        io::Cursor::new(msg.as_slice()),
-    )
-    .unwrap();
+    let (_, mut reader) =
+        decrypt_reader(&receiver, &senders, io::Cursor::new(msg.as_slice())).unwrap();
     let mut range_out = Vec::new();
     reader.read_to_end(&mut range_out).unwrap();
     assert_eq!(range_out, b"nine recips");
-
-    for limit in [8, 9] {
-        let too_tight = actual_trash::DecryptOptions::new()
-            .with_max_recipients(limit)
-            .unwrap();
-        let mut remaining = msg.as_slice();
-        assert!(matches!(
-            actual_trash::authenticate_with_options(&receiver, &senders, too_tight, &mut remaining),
-            Err(Error::InvalidMessage)
-        ));
-        assert!(!remaining.is_empty());
-        let mut rejected_out = Vec::new();
-        assert!(matches!(
-            actual_trash::decrypt_with_options(
-                &receiver,
-                &senders,
-                too_tight,
-                msg.as_slice(),
-                &mut rejected_out
-            ),
-            Err(Error::InvalidMessage)
-        ));
-        assert!(rejected_out.is_empty());
-        assert!(matches!(
-            actual_trash::decrypt_reader_with_options(
-                &receiver,
-                &senders,
-                too_tight,
-                io::Cursor::new(msg.as_slice())
-            ),
-            Err(Error::InvalidMessage)
-        ));
-    }
 }
 
 #[test]
@@ -884,7 +822,13 @@ fn damaged_messages_boundaries() {
             let check_reader = small || idx == 0 || region[1] == end;
             let boundary = |at| {
                 check_damaged_message(case, &[], 1, at, false, check_reader);
-                check_damaged_message(case, &[at], 1, end, false, check_reader);
+                // Small fixtures test every header byte boundary (and the
+                // multi-chunk check below tests a large-frame header flip);
+                // skip redundant single-threaded 4,096-entry fallback scans on
+                // every large fixture's header bytes.
+                if small || at >= header_len(MIN_PADDED_RECIPIENTS) {
+                    check_damaged_message(case, &[at], 1, end, false, check_reader);
+                }
             };
             boundary(region[0]);
             // On smaller fixtures (< 1 chunk), also test the last byte of every region;

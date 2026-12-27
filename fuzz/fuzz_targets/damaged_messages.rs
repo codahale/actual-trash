@@ -2,6 +2,7 @@
 
 use actual_trash_fuzz::{
     Cursor,
+    layout::{CHUNK, MIN_PADDED_RECIPIENTS, header_len},
     messages::{FIXTURES, check_damaged_message, message_fixtures},
 };
 use libfuzzer_sys::fuzz_target;
@@ -25,9 +26,20 @@ fuzz_target!(
     let fixture = &fixtures[case];
     let end = fixture.frame.len();
     let boundaries = &fixture.boundaries;
-    let regions = boundaries.len() - 1;
-    let i = usize::from(region) % regions;
-    let j = (i + 1 + usize::from(other) % (regions - 1)) % regions;
+    // Keep truncations across all regions, but start bit-flips after the header
+    // on 16-32 MiB fixtures so corrupted headers don't trigger three 4,096-entry
+    // fallback scans per fuzz input; the four 58 KiB fixtures cover all header bytes.
+    let first_region = if fixture.body.len() >= CHUNK && change != 2 {
+        boundaries
+            .iter()
+            .position(|&b| b == header_len(MIN_PADDED_RECIPIENTS))
+            .unwrap()
+    } else {
+        0
+    };
+    let regions = boundaries.len() - 1 - first_region;
+    let i = first_region + usize::from(region) % regions;
+    let j = first_region + (i - first_region + 1 + usize::from(other) % (regions - 1)) % regions;
     let a = boundaries[i] + first_pos % (boundaries[i + 1] - boundaries[i]);
     let b = boundaries[j] + second_pos % (boundaries[j + 1] - boundaries[j]);
 

@@ -2,7 +2,7 @@
 use crate::{CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, kemeleon};
 
 pub(crate) const MIN_PADDED_RECIPIENTS: usize = 8;
-pub(crate) const PREFIX: usize = 30_068;
+pub(crate) const PREFIX: usize = 30_066;
 pub(crate) const RECIPIENT_ENTRY_SIZE: usize = kemeleon::ENCODED_SIZE + 64 + 64 + 16;
 pub(crate) const SUBTREE_CERT_SIZE: usize = 2_384;
 pub(crate) const CHUNK_HEADER_SIZE: usize = 2_389;
@@ -187,49 +187,49 @@ mod tests {
     #[test]
     fn appendix_a_table_and_limits() {
         let rows = [
-            (8, 0, 46_900, 1, 3, 9_541, 2_168, 58_609, 59_392, 783),
-            (8, 783, 46_900, 1, 3, 10_324, 2_168, 59_392, 59_392, 0),
+            (8, 0, 46_898, 1, 3, 9_541, 2_168, 58_607, 59_392, 785),
+            (8, 785, 46_898, 1, 3, 10_326, 2_168, 59_392, 59_392, 0),
             (
-                8, 16_777_216, 46_900, 1, 3, 16_786_757, 2_168, 16_835_825, 17_301_504, 465_679,
+                8, 16_777_216, 46_898, 1, 3, 16_786_757, 2_168, 16_835_823, 17_301_504, 465_681,
             ),
             (
-                8, 16_777_217, 46_900, 2, 3, 16_789_147, 2_168, 16_838_215, 17_301_504, 463_289,
+                8, 16_777_217, 46_898, 2, 3, 16_789_147, 2_168, 16_838_213, 17_301_504, 463_291,
             ),
             (
                 10,
                 1_073_741_824,
-                51_108,
+                51_106,
                 64,
                 3,
                 1_073_901_872,
                 2_168,
-                1_073_955_148,
+                1_073_955_146,
                 1_107_296_256,
-                33_341_108,
+                33_341_110,
             ),
             (
                 10,
                 1_073_741_825,
-                51_108,
+                51_106,
                 65,
                 4,
                 1_073_906_646,
                 2_168,
-                1_073_959_922,
+                1_073_959_920,
                 1_107_296_256,
-                33_336_334,
+                33_336_336,
             ),
             (
-                65_536,
+                4_096,
                 MAX_PAYLOAD_LEN,
-                137_917_812,
+                8_648_050,
                 16_777_216,
                 266_304,
                 281_515_692_348_416,
                 2_168,
-                281_515_830_268_396,
+                281_515_700_998_634,
                 MAX_MESSAGE_LEN,
-                4_357_192_953_364,
+                4_357_322_223_126,
             ),
         ];
         for (s, l, h, n, certs, b, t, m, p, pad) in rows {
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(chunk_size(0, 0).unwrap(), 0);
         assert!(chunk_size(0, 1).is_err());
         assert!(chunk_size(MAX_PAYLOAD_LEN, u64::MAX).is_err());
-        for bad_s in [0, 1, 7, 9, 11, 63_489, 65_535, MAX_RECIPIENTS + 1] {
+        for bad_s in [0, 1, 7, 9, 11, 3_969, 4_095, MAX_RECIPIENTS + 1] {
             assert!(header_len(bad_s).is_err(), "bad_s={bad_s}");
         }
     }
@@ -340,14 +340,14 @@ mod tests {
         assert_eq!(padme(MIN_MESSAGE_LEN), MIN_MESSAGE_LEN);
         assert_eq!(padme(MAX_MESSAGE_LEN), MAX_MESSAGE_LEN);
 
-        // Recipient padding with floor 8 and exact power-of-two ceiling 65,536.
+        // Recipient padding with floor 8 and exact power-of-two ceiling 4,096.
         for r in 1..=8 {
             assert_eq!(padded_recipient_count(r).unwrap(), 8);
         }
         assert_eq!(padded_recipient_count(9).unwrap(), 10);
         assert_eq!(padded_recipient_count(1023).unwrap(), 1024);
-        assert_eq!(padded_recipient_count(63_488).unwrap(), 63_488);
-        assert_eq!(padded_recipient_count(63_489).unwrap(), MAX_RECIPIENTS);
+        assert_eq!(padded_recipient_count(3_968).unwrap(), 3_968);
+        assert_eq!(padded_recipient_count(3_969).unwrap(), MAX_RECIPIENTS);
         assert_eq!(
             padded_recipient_count(MAX_RECIPIENTS).unwrap(),
             MAX_RECIPIENTS
