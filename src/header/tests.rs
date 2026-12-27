@@ -5,7 +5,7 @@ mod properties;
 use super::*;
 use crate::{
     CHUNK_SIZE, chunks,
-    hypertree::{WOTS_N, open_and_verify_subtree_cert, seal_subtree_cert},
+    hypertree::{WOTS_N, open_and_verify_subtree_cert},
     layout::{
         CHUNK_HEADER_SIZE, MIN_PADDED_RECIPIENTS, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len,
         chunk_count, chunk_hdr_offset, chunk_record_offset, padding_len, padme,
@@ -884,5 +884,4 @@ fn subtree_rollover_and_cache_invalidation_in_seekable_reader() {
         state.read_chunk(&mut stream, 4096, &mut out),
         Err(Error::InvalidMessage)
     ));
-    let _ = seal_subtree_cert;
 }
