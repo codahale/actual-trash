@@ -1,5 +1,5 @@
 //! Recipient placement, wrapping, and ordered discovery (§§5.2, 6.2).
-use std::{collections::HashSet, io::Write};
+use std::io::Write;
 
 use rayon::prelude::*;
 use subtle::ConstantTimeEq;
@@ -209,7 +209,6 @@ pub(super) fn find(
     cm: &[u8; 64],
     manifest_sealed: &[u8; MANIFEST_SIZE],
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])],
-    senders: &HashSet<[u8; 64]>,
 ) -> Result<Option<Box<Matched>>, Error> {
     let (encoded, rest) = entry.split_first_chunk::<ENCODED_SIZE>().unwrap();
     let (rcm, wrapped) = rest.split_at(64);
@@ -243,17 +242,15 @@ pub(super) fn find(
         if !bool::from(cm_check.ct_eq(cm)) {
             continue;
         }
-        if senders.contains(vk_s_bytes) {
-            return Ok(Some(Box::new(Matched {
-                identities: Identities {
-                    sender: vk_s,
-                    recipient: ((*vk).clone(), dk.encapsulation_key().clone()),
-                },
-                dem: Dem::new(&stream_key),
-                metadata_0: *metadata_0,
-                signature_0: boxed::from_slice(sig_slice),
-            })));
-        }
+        return Ok(Some(Box::new(Matched {
+            identities: Identities {
+                sender: vk_s,
+                recipient: ((*vk).clone(), dk.encapsulation_key().clone()),
+            },
+            dem: Dem::new(&stream_key),
+            metadata_0: *metadata_0,
+            signature_0: boxed::from_slice(sig_slice),
+        })));
     }
     Ok(None)
 }
@@ -288,30 +285,17 @@ mod tests {
         let (vk, dk) = v.recipient_secret(0);
         let pkh = pkh_kem(dk.encapsulation_key());
         let pairs = [(&vk, &dk, pkh)];
-        let sender = *SigningKey256s::from_seed(&v.bytes("sender_slh_seed"))
-            .verifying_key()
-            .as_bytes();
         let cm = v.bytes("cm");
         let manifest: [u8; MANIFEST_SIZE] = v.bytes_at("header", 64);
         let keys = derive(&v.bytes("ss_0"), &cm, &vk, &pkh);
         let encoded = v.bytes_at::<ENCODED_SIZE>("header", PREFIX);
         let original = wrap(&encoded, &keys, &cm, &v.bytes("z"));
-        let mut senders = HashSet::new();
-        senders.insert(sender);
-        assert!(
-            find(&original, &cm, &manifest, &pairs, &senders)
-                .unwrap()
-                .is_some()
-        );
+        assert!(find(&original, &cm, &manifest, &pairs).unwrap().is_some());
 
         let mut changed_z = v.bytes::<64>("z");
         changed_z[0] ^= 1;
         let rewrapped = wrap(&encoded, &keys, &cm, &changed_z);
-        assert!(
-            find(&rewrapped, &cm, &manifest, &pairs, &senders)
-                .unwrap()
-                .is_none()
-        );
+        assert!(find(&rewrapped, &cm, &manifest, &pairs).unwrap().is_none());
     }
 
     #[test]

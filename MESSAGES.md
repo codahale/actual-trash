@@ -541,7 +541,7 @@ Require a nonempty ordered list of local receiver pairs `(vk_R, kem_seed_R)` (or
 
 **Bounds and rejection.** Validate caller arguments before reading from the input: a nonempty receiver pair list, a nonempty list of 64-byte acceptable sender identities `vk_S`, and well-formed receiver pairs—each `(vk_R, kem_seed_R)` is `64 + 64` bytes, or each directly supplied `(vk_R, ek_R, dk_R)` has a 64-byte `vk_R`, `ek_R` passing FIPS 203 §7.2, `dk_R` passing the FIPS 203 §7.3 decapsulation-key check, and `ek_R = dk_R[1536..3104]`. The caller supplies the frame boundary (an explicit `frame_len` or EOF). The lengths in the manifest or trailer do not define the boundary. Reject immediately with the opaque error if an explicit `frame_len` lies outside `[MIN_MESSAGE, MAX_MESSAGE]` or fails `frame_len = Padmé(frame_len)`, if an unframed input exceeds `MAX_MESSAGE`, or as soon as any check below fails.
 
-**Recipient search.** Read `cm` and the sealed manifest. Index the acceptable sender identities `vk_S` in a set. Starting at `PREFIX`, examine at most `MAX_RECIPIENTS` consecutive candidates (without crossing an explicit frame boundary). Accumulate short reads until each candidate contains `RECIPIENT_ENTRY_SIZE` bytes or the frame ends. Test only complete candidates. A partial candidate at the boundary ends the search without adding a match or invalidating an earlier one.
+**Recipient search.** Read `cm` and the sealed manifest. Starting at `PREFIX`, examine at most `MAX_RECIPIENTS` consecutive candidates (without crossing an explicit frame boundary). Accumulate short reads until each candidate contains `RECIPIENT_ENTRY_SIZE` bytes or the frame ends. Test only complete candidates. A partial candidate at the boundary ends the search without adding a match or invalidating an earlier one.
 
 Until the receiver opens the manifest, it does not know where the recipient region ends. Because header verification requires `i < s`, every candidate `0..=i` up to a valid match lies inside `R = msg[PREFIX..h]`: a sequential search can hash each tested candidate directly into `H_R` and discard its bytes (using `O(RECIPIENT_ENTRY_SIZE)` search memory). Only a parallel or speculative read-ahead search that reads past the earliest unresolved candidate can cross `h` into chunk `0` or padding, and it MUST bound its read-ahead window and retain those speculative bytes (including any partial candidate) until `h` is known.
 
@@ -555,7 +555,7 @@ require rcm_i′ = rcm_i
 Z             = AES-256-GCM.Open(w_i, u96(0), cm ‖ rcm_i, wrapped_i)
 ```
 
-For each successful unwrap, derive the message keys, open the manifest, read `vk_S` from the first 64 bytes of `metadata_0`, check the message commitment against `vk_S`, and test whether `vk_S` is in the acceptable sender set. Every recipient knows `a`, so opening the manifest alone cannot authenticate the sender.
+For each successful unwrap, derive the message keys, open the manifest, read `vk_S` from the first 64 bytes of `metadata_0`, and check the message commitment against `vk_S`. Every recipient knows `a`, so opening the manifest alone cannot authenticate the sender.
 
 ```
 k ‖ a            = HKDF(IKM=Z, info=Label("kdf:message"), L=64)
@@ -565,7 +565,7 @@ cm′              = HKDF(IKM=Z, info=Label("kdf:commitment") ‖ vk_S, L=64)
 require cm′ = cm
 ```
 
-Count a match only if the manifest opens, `cm′ = cm` (compared in constant time), and `vk_S` is in the acceptable sender set.
+Count a match if the manifest opens and `cm′ = cm` (compared in constant time).
 
 Select the first match in order of entry index, then receiver pair. Parallel searches MUST preserve this order (a match at `(i, r_idx)` cannot be selected until every earlier pair has failed). Duplicate receiver pairs or acceptable sender identities have no effect. Reject if no match exists.
 
@@ -573,7 +573,7 @@ Once the receiver selects a match, discard all later speculative results. If any
 
 **Header and sender verification.** Using the opened `metadata_0 = vk_S ‖ u16(s) ‖ H_R_claimed ‖ ht_root ‖ trailer_pk` and selected `(i, (vk_R, ek_R), vk_S)`:
 
-1. Require `MIN_PADDED_RECIPIENTS ≤ s ≤ MAX_RECIPIENTS`, `s = Padmé(s)`, and `i < s`. Compute `h` (§5.1). If the caller supplied an explicit frame length `frame_len`, require `Padmé(h + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ frame_len ≤ MAX_MESSAGE`.
+1. Require `vk_S` to be in the acceptable sender set, `MIN_PADDED_RECIPIENTS ≤ s ≤ MAX_RECIPIENTS`, `s = Padmé(s)`, and `i < s`. Compute `h` (§5.1). If the caller supplied an explicit frame length `frame_len`, require `Padmé(h + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ frame_len ≤ MAX_MESSAGE`.
 2. Finish computing `H_R = SHA-512(Label("hash:recipients") ‖ R)` over exactly `msg[PREFIX..h]`. Hash every byte once in wire order, including all dummy entries. If the search read past `h`, hash only the part before `h` and retain the remaining bytes for certificate, chunk, padding, and trailer verification. Require `H_R = H_R_claimed`.
 3. Require `SLH-DSA-SHAKE-256s.Verify(vk_S, cm ‖ metadata_0, σ_0, ctx=Label("sig:header"))`.
 

@@ -1,7 +1,6 @@
 //! Message header, manifest, and ordered recipient search (§§5.2, 5.4, 6).
 use std::{
     borrow::Borrow,
-    collections::HashSet,
     io::{Read, Write},
 };
 
@@ -217,10 +216,6 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
         .iter()
         .map(|&(vk, dk)| (vk, dk, crate::keys::pkh_kem(dk.encapsulation_key())))
         .collect();
-    let mut sender_set = HashSet::with_capacity(senders.len());
-    for sender in senders {
-        sender_set.insert(*sender.borrow().as_bytes());
-    }
 
     let mut cm = [0; 64];
     let mut sealed = boxed::zeroed::<MANIFEST_SIZE>();
@@ -238,7 +233,7 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
             partial + read_at_least(input, &mut batch[partial..], RECIPIENT_ENTRY_SIZE - partial)?;
         let (candidates, tail) = batch[..n].as_chunks::<RECIPIENT_ENTRY_SIZE>();
         let check = |(i, entry): (usize, &[u8; RECIPIENT_ENTRY_SIZE])| {
-            recipients::find(entry, &cm, &sealed, &receiver_entries, &sender_set)
+            recipients::find(entry, &cm, &sealed, &receiver_entries)
                 .transpose()
                 .map(|result| (i, result))
         };
@@ -274,7 +269,11 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
     debug_assert_eq!(meta.vk_s, matched.identities.sender);
     let s = usize::from(meta.padded_recipient_count);
 
-    if index >= s {
+    if !senders
+        .iter()
+        .any(|sender| sender.borrow() == &matched.identities.sender)
+        || index >= s
+    {
         return Err(Error::InvalidMessage);
     }
     let h = header_len(s).map_err(|_| Error::InvalidMessage)?;

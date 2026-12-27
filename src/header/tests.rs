@@ -434,6 +434,18 @@ fn wire_order_precedes_identity_order() {
     }
     read(&mut header.as_slice().chain(Paused), &receivers, &senders).unwrap();
 
+    // An unacceptable sender halts search at the first matching entry without
+    // scanning remaining entries (§6.2).
+    let wrong_sender = SigningKey256s::from_seed(&[99; 96]).verifying_key().clone();
+    assert!(matches!(
+        read(
+            &mut header[..PREFIX + RECIPIENT_ENTRY_SIZE].chain(Paused),
+            &receivers,
+            &[&wrong_sender],
+        ),
+        Err(Error::InvalidMessage)
+    ));
+
     // Mutating the dummy entry in R must fail H_R verification.
     header[PREFIX + RECIPIENT_ENTRY_SIZE] ^= 1;
     assert!(matches!(
