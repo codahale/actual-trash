@@ -531,7 +531,7 @@ Read the plaintext once, in order, and write the ciphertext once, in order. Neit
    - Stream exactly `p` padding bytes (§5.3).
    - Sign `d_end` over `u64(L)` under `(0xFF, 0, 0)`, seal `trailer` (§5.3), write `trailer`, discard `tree_seed` and all ephemeral state, and flush.
 
-Implementations MAY process independent chunks and subtree leaves in parallel while emitting subtree certificates and chunks in wire order. Each chunk key, CTR keystream position, and WOTS+ leaf MUST be used at most once. On failure, discard all single-use key material including `tree_seed`.
+Implementations MAY process independent chunks and subtree leaves in parallel while emitting subtree certificates and chunks in wire order. Each chunk key, CTR keystream position, and WOTS+ leaf MUST be used at most once. On completion or failure, implementations MUST discard (and SHOULD zeroize) all single-use key material, including `Z`, `tree_seed`, and derived keys.
 
 The completed frame occupies exactly `P` bytes.
 
@@ -699,7 +699,7 @@ All unpredictable values—`SLH-DSA` key generation, every `kem_seed`, detached 
 
 The sender derives trailing padding deterministically from `k` (§5.3).
 
-A sender MUST NOT reuse `Z`, `tree_seed`, encapsulation state, or manifest/subtree/chunk encryption state, including after interrupted writes, retries, or VM snapshot rollbacks/clones. Reusing `Z` or any subkey breaks AES-GCM integrity and AES-CTR confidentiality (since every GCM seal uses `u96(0)` and every CTR stream starts at `u128(0)`), and reusing `tree_seed` with a different message or chunk breaks one-time WOTS+ unforgeability. Discard `tree_seed` immediately upon completion or failure. Each CTR keystream position and each WOTS+ leaf is strictly single-use (§5.3).
+A sender MUST NOT reuse `Z`, `tree_seed`, encapsulation state, or manifest/subtree/chunk encryption state, including after interrupted writes, retries, or VM snapshot rollbacks/clones. Reusing `Z` or any subkey breaks AES-GCM integrity and AES-CTR confidentiality (since every GCM seal uses `u96(0)` and every CTR stream starts at `u128(0)`), and reusing `tree_seed` with a different message or chunk breaks one-time WOTS+ unforgeability. Implementations MUST discard (and SHOULD zeroize) `tree_seed` and other single-use key material immediately upon completion or failure. Each CTR keystream position and each WOTS+ leaf is strictly single-use (§5.3).
 
 ## 8. Versioning
 
