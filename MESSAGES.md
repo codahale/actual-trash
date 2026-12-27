@@ -112,7 +112,7 @@ The following targets concern the transmitted bytes for a given `P`. The protoco
 - **Receiver exposure.** Applications control access to plaintext, metadata, and receiver operations. Even an opaque response to a replayed message can confirm a recipient's membership or the sender's identity. Similarly, returning a distinct out-of-range error on a range read (§6.2.2) reveals that authentication succeeded and exposes bounds on `L`.
 - **Length.** The transmitted length `P = Padmé(M)` bounds the possible plaintext lengths and recipient counts (leaking `O(log log M)` bits). Recipients learn the exact plaintext length `L` and the padded recipient count `s = max(8, Padmé(r))`, which groups `1 ≤ r ≤ 8` into `s = 8` and larger counts into Padmé buckets of size at least 2 (bounding `r` within that bucket). For short plaintexts (`L ≪ h`), distinct padded recipient counts above 8 land in distinct `P` buckets for outside observers because `RECIPIENT_ENTRY_SIZE = 2,104` exceeds the Padmé step in `[32 KiB, 64 KiB)`. Because message padding is always applied, the 2,389-byte chunk header increments and 2,384-byte subtree certificate increments are absorbed within Padmé buckets (except where `M` happens to sit right beside a bucket boundary). A malicious sender can also supply unusable recipient entries.
 - **Partial results.** In streaming decryption and indexed detached verification (§6.4), verification can fail after a receiver releases authenticated bytes. A successful range read authenticates only part of the message or file. Applications and CLIs that require a complete, verified file should default to atomic/staged output (waiting for all checks to pass before making output available) and gate incremental streaming behind explicit opt-in, since Unix pipelines without `pipefail` can silently exit successfully after a partial release and an aborted sender can leave a valid signed prefix.
-- **Timing and side channels.** Online execution timing, rejection latency, and local or physical side channels (such as cache, power, electromagnetic, or microarchitectural observations) are outside the protocol's threat model (§2.2). Both sender operations (such as real-entry encapsulations scaling with `r`, Kemeleon rejection sampling, and digest-dependent WOTS+ chain lengths) and receiver operations can leak timing information. In particular, recipient search stops at the first matching candidate (§6.2), so receiver search time scales as `O((i + 1) · |local_keys|)` on a match (at most `O(s · |local_keys|)`) and up to `O(min(MAX_RECIPIENTS, ⌊(frame_len − PREFIX) / RECIPIENT_ENTRY_SIZE⌋) · |local_keys|)` when no match exists (since `s` is hidden until a match opens the manifest). Constant-time comparisons on secret-derived checks (`rcm_i`, `cm′`, GCM tags, padding verification) are specified as standard cryptographic implementation hygiene rather than a protocol-level timing or side-channel guarantee.
+- **Timing and side channels.** Online execution timing, rejection latency, and local or physical side channels (such as cache, power, electromagnetic, or microarchitectural observations) are outside the protocol's threat model (§2.2). Both sender operations (such as real-entry encapsulations scaling with `r` and digest-dependent WOTS+ chain lengths) and receiver operations can leak timing information. In particular, recipient search stops at the first matching candidate (§6.2), so receiver search time scales as `O((i + 1) · |local_keys|)` on a match (at most `O(s · |local_keys|)`) and up to `O(min(MAX_RECIPIENTS, ⌊(frame_len − PREFIX) / RECIPIENT_ENTRY_SIZE⌋) · |local_keys|)` when no match exists (since `s` is hidden until a match opens the manifest). Constant-time comparisons on secret-derived checks (`rcm_i`, `cm′`, GCM tags, padding verification) are specified as standard cryptographic implementation hygiene rather than a protocol-level timing or side-channel guarantee.
 - **Availability and local failures.** Resource use and local I/O failures are outside these cryptographic targets.
 - **Replay, reflection, and missing context.** An authentic message remains valid on replay, including when sent back to a sender who was also a recipient. A receiver's response can reveal membership or the sender's identity. Encrypted messages carry no protocol-level associated data, filename, path, purpose, intended audience/channel, file or application version, or timestamp binding and provide no rollback protection (for example, a co-recipient can forward a group message into a one-to-one channel because co-recipient privacy intentionally hides other recipients); applications requiring context, audience, or rollback defense (such as backup or messaging systems) should bind that metadata inside the plaintext envelope and verify it upon decryption (noting that naming other recipients in the plaintext trades off co-recipient privacy).
 - **Detached signatures.** The signature authenticates the file's bytes and length. It provides no binding to a name, version, or time and no rollback protection. Both encodings begin with a 1-byte encoding tag followed by the signer's 64-byte identity `vk_S`, so detached signatures produced by the same identity are linkable and anyone can inspect `vk_S` or test a candidate file against either encoding.
@@ -131,7 +131,7 @@ The following targets concern the transmitted bytes for a given `P`. The protoco
 | Stream cipher (chunk payloads and padding) | AES-256-CTR with HKDF-SHA-512 rekeying every 16 MiB | [FIPS197], [SP800-38A], [RFC5869] |
 | Hash | SHA-512 (full 64-byte output, or truncated to first 32 bytes where specified) | [FIPS180-4] |
 | KDF | HKDF-SHA-512 | [RFC5869] |
-| Randomness | The operating system's RBG | — |
+| Randomness | `RBG` (operating system random bit generator) | §7 |
 
 Header signatures cover `cm ‖ metadata_0` (§5.4). Detached signatures cover `salt ‖ u64(L) ‖ root` (§6.3). Both use pure `SLH-DSA-SHAKE-256s` with domain-separated contexts [FIPS205, §10.2].
 
@@ -199,6 +199,7 @@ Quoted strings are ASCII. `MIN_MESSAGE` and `MAX_MESSAGE` are the exact Padmé-p
 - Length calculations use exact integers. Implementations MUST check bounds and prevent overflow and underflow before using lengths for allocation, indexing, or I/O.
 - `HKDF` denotes HKDF-SHA-512 [RFC5869] with an empty salt in all calls.
 - `SHA-512_256t(x)` denotes `SHA-512(x)[0..32]` (standard SHA-512 truncated to its first 32 bytes, preserving the standard SHA-512 initial value [FIPS180-4]).
+- `RBG` denotes the operating system's random bit generator (§7), and `RBG(n)` draws `n` fresh bytes from `RBG`.
 
 **AES-256-GCM.**
 - `AES-256-GCM.Seal(key, nonce, ad, plaintext)` returns `C ‖ tag`, the concatenation of SP 800-38D Algorithm 4's outputs, with a 16-byte tag.
@@ -207,7 +208,7 @@ Quoted strings are ASCII. `MIN_MESSAGE` and `MAX_MESSAGE` are the exact Padmé-p
 
 **AES-256-CTR.** For segment key `k_j`, keystream byte `t` within the segment is byte `t mod 16` of `AES(k_j, u128(⌊t/16⌋))`. The counter spans the full 128-bit block and starts at zero in each segment.
 
-**SLH-DSA.** `SLH-DSA-SHAKE-256s.Sign(sk, M, ctx)` MUST use the hedged pure variant of FIPS 205 Algorithm 22 (`slh_sign`) with 32 fresh random bytes for `addrnd` on every call (§7). `SLH-DSA-SHAKE-256s.Verify(vk, M, σ, ctx)` is FIPS 205 Algorithm 24 (`slh_verify`).
+**SLH-DSA.** `SLH-DSA-SHAKE-256s.Sign(sk, M, ctx)` MUST use the hedged pure variant of FIPS 205 Algorithm 22 (`slh_sign`) with `addrnd ← RBG(32)` on every call (§7). `SLH-DSA-SHAKE-256s.Verify(vk, M, σ, ctx)` is FIPS 205 Algorithm 24 (`slh_verify`).
 
 ### 3.2 Sizes
 
@@ -350,7 +351,7 @@ cm    = HKDF(IKM=Z, info=Label("kdf:commitment") ‖ vk_S, L=64)
 k ‖ a = HKDF(IKM=Z, info=Label("kdf:message"),           L=64)
 ```
 
-**Real entries.** Assign the `r` distinct recipient targets `(vk_R, ek_R)` to distinct positions among the `s` entries, choosing uniformly among all such assignments using unbiased rejection sampling (never naive modulo reduction). Entry `i` starts at frame offset `PREFIX + i·RECIPIENT_ENTRY_SIZE` for `0 ≤ i < s`. For each real entry, independently encapsulate a shared secret to `ek_R` and bind the recipient derivation to `cm`, the recipient's identity `vk_R`, and `pkh_kem(ek_R)`:
+**Real entries.** Assign the `r` distinct recipient targets `(vk_R, ek_R)` to distinct positions among the `s` entries, choosing uniformly among all such assignments from `RBG` using unbiased rejection sampling (never naive modulo reduction). Entry `i` starts at frame offset `PREFIX + i·RECIPIENT_ENTRY_SIZE` for `0 ≤ i < s`. For each real entry, independently encapsulate a shared secret to `ek_R` and bind the recipient derivation to `cm`, the recipient's identity `vk_R`, and `pkh_kem(ek_R)`:
 
 ```
 (ss_i, ct_i) = ML-KEM-1024.Encaps(ek_R)
@@ -367,9 +368,9 @@ entry_i      = ec_i ‖ rcm_i ‖ wrapped_i
 | 2024 | 64 | Encrypted `Z` |
 | 2088 | 16 | GCM tag |
 
-**Dummy entries.** Fill each remaining position with `RECIPIENT_ENTRY_SIZE` random bytes drawn from the OS RBG (§7). The recipient region `R = msg[PREFIX..h]` consists of exactly `s` entries in wire order. No marker distinguishes a real recipient entry from a dummy recipient entry.
+**Dummy entries.** Fill each remaining position with `RBG(RECIPIENT_ENTRY_SIZE)` (§7). The recipient region `R = msg[PREFIX..h]` consists of exactly `s` entries in wire order. No marker distinguishes a real recipient entry from a dummy recipient entry.
 
-**Kemeleon encoding.** Encode ML-KEM-1024 ciphertexts using the Kemeleon construction [Kemeleon, §§4.1, 4.3] parameterized with statistical-distance parameter `t = 140` (`b + t = 3136` bits, 392 bytes per polynomial) and fresh secret randomness, following the self-contained rules below. Encapsulation keys are not Kemeleon-encoded and retain their standard FIPS 203 encoding (§4.1).
+**Kemeleon encoding.** Encode ML-KEM-1024 ciphertexts using the Kemeleon construction [Kemeleon, §§4.1, 4.3] parameterized with statistical-distance parameter `t = 140` (`b + t = 3136` bits, 392 bytes per polynomial), drawing all sampling randomness from `RBG` (§7) and following the self-contained rules below. Encapsulation keys are not Kemeleon-encoded and retain their standard FIPS 203 encoding (§4.1).
 
 1. Split the 1568-byte ML-KEM ciphertext into four 352-byte strings followed by one 160-byte string. Apply `ByteDecode_11` to each of the first four and `ByteDecode_5` to the last [FIPS203, Algorithm 6]. These are the compressed coefficients for `u[0], u[1], u[2], u[3], v`, in that order.
 2. For each compressed coefficient `c` at width `d` (`d = 11` for `u[0..3]`, `d = 5` for `v`), sample `a[j]` independently and uniformly from its FIPS 203 preimage set `{y ∈ [0, q) : Compress_d(y) = c}` where `q = 3329` [FIPS203, Eq. 4.7], using unbiased rejection sampling (never naive modulo reduction; for `d = 11`, each set has size 1 or 2; for `d = 5`, `c = 0` has 105 preimages and every other value has 104).
@@ -637,7 +638,7 @@ On success, return the requested plaintext bytes together with the authenticated
 
 The signer computes one detached signature under its `SLH-DSA-SHAKE-256s` identity key `sk` (requiring no ML-KEM key) and chooses either the **flat** encoding (the default) or the **indexed** encoding. Anyone with the file can add the index later. Anyone can remove it.
 
-**File tree.** Draw a fresh 32-byte public `salt` (§7). Read the file once, accumulating short reads until each leaf is full or the file ends. Let `L` be the file length in bytes and `n = floor(L / S) + [L mod S ≠ 0]` (`ceil(L / S)` computed without `u64` overflow). Require `0 ≤ L ≤ 2^64 − 1`. The smaller `MAX_LENGTH` limit applies only to encrypted bodies.
+**File tree.** Draw a fresh 32-byte public `salt ← RBG(32)` (§7). Read the file once, accumulating short reads until each leaf is full or the file ends. Let `L` be the file length in bytes and `n = floor(L / S) + [L mod S ≠ 0]` (`ceil(L / S)` computed without `u64` overflow). Require `0 ≤ L ≤ 2^64 − 1`. The smaller `MAX_LENGTH` limit applies only to encrypted bodies.
 
 For `0 ≤ i < n`, leaf `i` contains the `min(S, L − i·S)` bytes `X_i` starting at file offset `i·S`. Use the same salt throughout the tree. Distinct `Label("hash:detached:*")` prefixes separate versions and distinguish leaves, internal nodes, and the empty file.
 
@@ -698,7 +699,7 @@ Read the entire leaf (`min(S, L − i·S)` bytes) at file offset `i·S`, verify 
 
 ## 7. Randomness
 
-Use the operating system's random bit generator (RBG) for `SLH-DSA` key generation, every `kem_seed`, detached signature salt, master secret `Z`, ephemeral hypertree `tree_seed`, every per-chunk `salt_i` (drawn after reading `pt_i`), recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entries (§5.2), and `SLH-DSA` hedged `addrnd`. Draw fresh randomness for each use. All uniform draws over non-power-of-two ranges (recipient placement and Kemeleon encoding) MUST use unbiased rejection sampling rather than naive modulo reduction. Each detached signing operation MUST draw its salt independently of `addrnd`. Adding or removing an index uses no randomness. Kemeleon encoding randomness MUST remain secret [Kemeleon, §6.2]. An RBG failure or short read MUST fail the operation.
+All unpredictable values—`SLH-DSA` key generation, every `kem_seed`, detached signature `salt`, master secret `Z`, ephemeral hypertree `tree_seed`, every per-chunk `salt_i` (drawn after reading `pt_i`), recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entries (§5.2), and `SLH-DSA` hedged `addrnd`—MUST be drawn freshly from `RBG` (§3.1). All uniform draws over non-power-of-two ranges (recipient placement and Kemeleon encoding) MUST use unbiased rejection sampling from `RBG` rather than naive modulo reduction. Each detached signing operation MUST draw its `salt` independently of `addrnd`. Adding or removing an index uses no randomness. Drawing Kemeleon encoding randomness from `RBG` (rather than a public or deterministic source) satisfies [Kemeleon, §6.2]; because `a[j]` and `m` are deterministically recoverable from the public wire bytes `ec_i`, Kemeleon encoding does not require constant-time arithmetic, and predicting or disclosing that randomness affects only ciphertext pseudorandomness (distinguishing real encodings from uniform random bytes), not confidentiality or authenticity. An `RBG` failure or short read MUST fail the operation.
 
 The sender derives trailing padding deterministically from `k` (§5.3).
 
