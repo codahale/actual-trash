@@ -1,5 +1,5 @@
 //! 16 MiB chunks authenticated by ephemeral WOTS+ hypertrees, deterministic padding,
-//! and multi-chunk trailer (§§5.3–5.4, 6).
+//! and trailer (§§5.3–5.4, 6).
 mod pipeline;
 mod seek;
 mod stream;
@@ -25,10 +25,9 @@ use crate::{
 };
 
 pub(crate) use seek::SeekableState;
-pub(crate) use stream::{EncryptParams, encrypt_body, verify_body};
+pub(crate) use stream::{encrypt_body, verify_body};
 
-const FIRST_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:first";
-const NEXT_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:next";
+const CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunk";
 const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
 
 pub(crate) const CHUNK_META_SIZE: usize = 4 + 1;
@@ -48,17 +47,6 @@ const _: () = assert!(TRAILER_PLAIN == 2_152);
 const _: () = assert!(TRAILER_PLAIN + AesGcm::TAG_SIZE == TRAILER_SIZE);
 const _: () = assert!(CHUNK_SIZE.is_multiple_of(PAD_BUF_SIZE));
 const _: () = assert!(PAD_BUF_SIZE.is_multiple_of(16));
-
-pub(crate) fn first_chunk_hash(ct_0: &[u8]) -> [u8; 64] {
-    let mut h = Sha512::default();
-    h.update(FIRST_CHUNK_HASH_LABEL);
-    h.update(ct_0);
-    h.finalize()
-}
-
-pub(crate) fn empty_chunk_hash() -> [u8; 64] {
-    first_chunk_hash(&[])
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChunkMeta {
@@ -98,7 +86,7 @@ pub(crate) fn chunk_digest(
     ct_i: &[u8],
 ) -> [u8; WOTS_N] {
     let mut h = Sha512::default();
-    h.update(NEXT_CHUNK_HASH_LABEL);
+    h.update(CHUNK_HASH_LABEL);
     h.update(cm);
     h.update(&i.to_be_bytes());
     h.update(salt);

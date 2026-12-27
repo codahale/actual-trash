@@ -178,9 +178,9 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 let len = (ENC_END - start).min(CHUNK);
                 reader.fill_buf().unwrap();
                 reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                // Chunks i >= 1 have a 2,389-byte chunk header before the ciphertext.
-                let prefix = if next_chunk == 0 { 0 } else { CHUNK_HEADER };
-                arm(prefix + n % len);
+                // Every chunk has a 2,389-byte chunk header before the ciphertext
+                // (the subtree certificates for tree 0 are already cached from fill_buf above).
+                arm(CHUNK_HEADER + n % len);
                 let mut byte = [0x55];
                 assert_eq!(
                     reader.read(&mut byte).unwrap_err().kind(),
@@ -446,12 +446,10 @@ fn check_encrypted_range(
                 expected_fail = true;
             }
             RangeDamage::TargetMetadata => {
-                if end_chunk > 0 {
-                    // Corrupt chunk header of `end_chunk`.
-                    flip = Some(chunk_ranges[end_chunk].start - CHUNK_HEADER);
-                    stop = (end_chunk * CHUNK).max(start as usize);
-                    expected_fail = true;
-                }
+                // Corrupt chunk header of `end_chunk`.
+                flip = Some(chunk_ranges[end_chunk].start - CHUNK_HEADER);
+                stop = (end_chunk * CHUNK).max(start as usize);
+                expected_fail = true;
             }
             RangeDamage::Unrelated => {
                 // Corrupt padding (always present since pad > 0) or an unread chunk: must SUCCEED!

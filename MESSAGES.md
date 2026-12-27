@@ -21,12 +21,12 @@ Actual Trash is a public-key protocol for signing and encrypting asynchronous me
 
 Each participant uses a 64-byte post-quantum **identity** (`SLH-DSA-SHAKE-256s` verification key) and, for encryption and decryption, an independent **confidentiality key** (`ML-KEM-1024` encapsulation key).
 
-The sender encrypts the file once and wraps the same master secret separately for each recipient encapsulation key. An encrypted manifest near the beginning of the message carries the sender's `SLH-DSA-SHAKE-256s` header signature, covering the message commitment, the recipient entries, the padded recipient count, the first 16 MiB chunk, and—for multi-chunk messages—an ephemeral hash-based hypertree root and one-time trailer verification key. Larger files stream as a flat sequence of independently authenticated 16 MiB chunks using ephemeral WOTS+ signatures ending with a signed trailer.
+The sender encrypts the file once and wraps the same master secret separately for each recipient encapsulation key. An encrypted manifest near the beginning of the message carries the sender's `SLH-DSA-SHAKE-256s` header signature, covering the message commitment, the recipient entries, the padded recipient count, an ephemeral hash-based hypertree root, and a one-time trailer verification key. Files stream as a flat sequence of independently authenticated 16 MiB chunks using ephemeral WOTS+ signatures, followed by Padmé padding and a signed trailer.
 
 A receiver can verify the header signature first, then authenticate and decrypt chunks as they arrive on a pipe or seek directly to any chunk in `O(1)`.
 
 - **Fixed suites.** Each version specifies its algorithms and encodings. Distinct protocol labels separate versions (§8).
-- **Post-quantum only.** The public-key algorithms are exclusively post-quantum (`ML-KEM-1024` and `SLH-DSA-SHAKE-256s`, with ephemeral hash-based signatures for multi-chunk bodies). CNSA 2.0 [CNSA2] guides the choice of security level and symmetric primitives but is not a compliance requirement.
+- **Post-quantum only.** The public-key algorithms are exclusively post-quantum (`ML-KEM-1024` and `SLH-DSA-SHAKE-256s`, with ephemeral hash-based signatures for chunk authentication). CNSA 2.0 [CNSA2] guides the choice of security level and symmetric primitives but is not a compliance requirement.
 - **Standard primitives.** Use standard primitives wherever possible.
 - **Decoupled identity and confidentiality.** A 64-byte `SLH-DSA-SHAKE-256s` public key identifies a participant independently of `ML-KEM-1024` confidentiality keys, so signing and encryption keys can be managed separately.
 - **Signcryption.** Sign every encrypted message and encrypt the file only once, regardless of the number of recipient keys.
@@ -108,7 +108,7 @@ The following targets concern the transmitted bytes for a given `P`. The protoco
 ### 2.5 Known limitations
 
 - **Receiver exposure.** Applications control access to plaintext, metadata, and receiver operations. Even an opaque response to a replayed message can confirm a recipient's membership or the sender's identity. Similarly, returning a distinct out-of-range error on a range read (§6.2.2) reveals that authentication succeeded and exposes bounds on `L`.
-- **Length.** The transmitted length `P = Padmé(M)` bounds the possible plaintext lengths and recipient counts (leaking `O(log log M)` bits). Recipients learn the exact plaintext length `L` and the padded recipient count `s = max(8, Padmé(r))`, which groups `1 ≤ r ≤ 8` into `s = 8` and larger counts into Padmé buckets of size at least 2 (bounding `r` within that bucket). For short plaintexts (`L ≪ h`), distinct padded recipient counts above 8 land in distinct `P` buckets for outside observers because `RECIPIENT_ENTRY_SIZE = 2,104` exceeds the Padmé step in `[32 KiB, 64 KiB)`. Because message padding is always applied, the 11,709-byte single-to-multi-chunk transition at `L = C_SIZE + 1`, 2,389-byte chunk header increments, and 2,384-byte subtree certificate increments are absorbed within Padmé buckets (except where `M` happens to sit right beside a bucket boundary). A malicious sender can also supply unusable recipient entries.
+- **Length.** The transmitted length `P = Padmé(M)` bounds the possible plaintext lengths and recipient counts (leaking `O(log log M)` bits). Recipients learn the exact plaintext length `L` and the padded recipient count `s = max(8, Padmé(r))`, which groups `1 ≤ r ≤ 8` into `s = 8` and larger counts into Padmé buckets of size at least 2 (bounding `r` within that bucket). For short plaintexts (`L ≪ h`), distinct padded recipient counts above 8 land in distinct `P` buckets for outside observers because `RECIPIENT_ENTRY_SIZE = 2,104` exceeds the Padmé step in `[32 KiB, 64 KiB)`. Because message padding is always applied, the 2,389-byte chunk header increments and 2,384-byte subtree certificate increments are absorbed within Padmé buckets (except where `M` happens to sit right beside a bucket boundary). A malicious sender can also supply unusable recipient entries.
 - **Partial results.** In streaming decryption and indexed detached verification (§6.4), verification can fail after a receiver releases authenticated bytes. A successful range read authenticates only part of the message or file. Applications and CLIs that require a complete, verified file should default to atomic/staged output (waiting for all checks to pass before making output available) and gate incremental streaming behind explicit opt-in, since Unix pipelines without `pipefail` can silently exit successfully after a partial release and an aborted sender can leave a valid signed prefix.
 - **Timing.** Recipient search stops at the first matching candidate (§6.2), so execution time depends on whether a match exists, the matching entry index `i`, and the number of local decapsulation keys: `O((i + 1) · |local_keys|)` on a match (at most `O(s · |local_keys|)`, including early rejections when `s > max_recipients`), and up to `O(min(max_recipients, ⌊(frame_len − PREFIX) / RECIPIENT_ENTRY_SIZE⌋) · |local_keys|)` when no match exists (since `s` is hidden until a match opens the manifest). Constant-time comparisons on secret-derived checks (`rcm_i`, `cm′`, GCM tags, padding verification) prevent byte-by-byte tag or padding forging, but the protocol is not designed to hide execution timing or rejection latency from an online observer.
 - **Availability and local failures.** Resource use and local I/O failures are outside these cryptographic targets.
@@ -124,7 +124,7 @@ The following targets concern the transmitted bytes for a given `P`. The protoco
 | KEM | ML-KEM-1024 | [FIPS203] |
 | KEM ciphertext encoding | Kemeleon (`t = 140`, 392 bytes per polynomial) | [Kemeleon] |
 | Identity, header, and detached signatures | SLH-DSA-SHAKE-256s, pure, default hedged mode | [FIPS205] |
-| Ephemeral multi-chunk and trailer signatures | WOTS+ (`n = 32`, `w = 16`, `len = 67`) and 4-layer, height-6 lazy hypertree (`64^4 = 2^24` leaves) over truncated SHA-512 | §5.3, [FIPS205], [RFC8391] |
+| Ephemeral chunk and trailer signatures | WOTS+ (`n = 32`, `w = 16`, `len = 67`) and 4-layer, height-6 lazy hypertree (`64^4 = 2^24` leaves) over truncated SHA-512 | §5.3, [FIPS205], [RFC8391] |
 | AEAD (recipient entries, manifest, subtree certs, chunk headers, trailer) | AES-256-GCM, 96-bit nonce, 128-bit tag | [SP800-38D] |
 | Stream cipher (chunk payloads and padding) | AES-256-CTR with HKDF-SHA-512 rekeying every 16 MiB | [FIPS197], [SP800-38A], [RFC5869] |
 | Hash | SHA-512 (full 64-byte output, or truncated to first 32 bytes where specified) | [FIPS180-4] |
@@ -142,7 +142,7 @@ NAME                  = "actual-trash"
 MIN_PADDED_RECIPIENTS = 8                ; 2^3, minimum padded recipient count s
 MAX_RECIPIENTS        = 65536            ; 2^16, maximum real and padded recipient count
 MAX_LENGTH            = 2^48             ; plaintext bytes
-PREFIX                = 30137            ; cm (64) + sealed manifest (30073)
+PREFIX                = 30068            ; cm (64) + sealed manifest (30004)
 RECIPIENT_ENTRY_SIZE  = 2104
 C_SIZE                = 2^24             ; encrypted chunk and padding segment size, 16 MiB
 HT_D                  = 4                ; ephemeral hypertree layers (0..3)
@@ -153,9 +153,9 @@ WOTS_LEN              = 67               ; len_1 = 64, len_2 = 3
 WOTS_SIG_SIZE         = 2144             ; 67 * 32
 HT_AUTH_SIZE          = 192              ; 6 * 32
 SUBTREE_CERT_SIZE     = 2384             ; sealed subtree root cert (32 + 2144 + 192 + 16)
-CHUNK_HEADER_SIZE     = 2389             ; sealed header for chunk i >= 1 (5 + 32 + 2144 + 192 + 16)
-TRAILER_SIZE          = 2168             ; sealed EOF trailer for multi-chunk messages (8 + 2144 + 16)
-MIN_MESSAGE           = 47104            ; Padmé(PREFIX + 8·RECIPIENT_ENTRY_SIZE), 46 KiB
+CHUNK_HEADER_SIZE     = 2389             ; sealed header for chunk i >= 0 (5 + 32 + 2144 + 192 + 16)
+TRAILER_SIZE          = 2168             ; sealed EOF trailer (8 + 2144 + 16)
+MIN_MESSAGE           = 59392            ; Padmé(PREFIX + 8·RECIPIENT_ENTRY_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE), 58 KiB
 MAX_MESSAGE           = 285873023221760  ; 65·2^42 (260 TiB), Padmé(M_max)
 S                     = 2^20             ; detached tree leaf size, 1 MiB
 D                     = 128              ; detached tree internal node size
@@ -174,12 +174,11 @@ All `purpose` strings in this document follow a `<role>:<name>` hierarchy (`kdf:
 | HKDF | `kdf:subtree` | Subtree boundary certificate GCM key (§5.3) |
 | HKDF | `kdf:chunk` | Chunk header and body keys (§5.3) |
 | HKDF | `kdf:padding` | Padding segment CTR key (§5.3) |
-| HKDF | `kdf:trailer` | Multi-chunk trailer GCM key (§5.3) |
+| HKDF | `kdf:trailer` | Trailer GCM key (§5.3) |
 | SHA-512 | `actual-trash hash:kem-key` | Encapsulation key hash `pkh_kem(ek)` (unversioned, §4.2) |
 | SHA-512 | `hash:recipients` | Recipient region digest `H_R` (§5.4) |
-| SHA-512 | `hash:chunks:first` | Chunk 0 ciphertext digest `H_0` (§5.4) |
-| SHA-512 | `hash:chunks:next` | Chunk `i ≥ 1` digest `d_i` (truncated to 32 bytes, §5.3) |
-| SHA-512 | `hash:trailer` | Multi-chunk trailer digest `d_end` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:chunk` | Chunk `i ≥ 0` digest `d_i` (truncated to 32 bytes, §5.3) |
+| SHA-512 | `hash:trailer` | Trailer digest `d_end` (truncated to 32 bytes, §5.3) |
 | SHA-512 | `hash:wots:sk` | WOTS+ chain secret derivation `PRF_sk` (truncated to 32 bytes, §5.3) |
 | SHA-512 | `hash:wots:f` | WOTS+ chain step `F` (truncated to 32 bytes, §5.3) |
 | SHA-512 | `hash:wots:pk` | WOTS+ public key compression `T_pk` (truncated to 32 bytes, §5.3) |
@@ -216,17 +215,17 @@ Quoted strings are ASCII. `MIN_MESSAGE` and `MAX_MESSAGE` are the exact Padmé-p
 | ML-KEM-1024 encapsulation key `ek` / ciphertext / shared secret / seed `d ‖ z` | 1,568 / 1,568 / 32 / 64 |
 | Ephemeral hypertree seed `tree_seed` | 32 |
 | Master secret `Z` | 64 |
-| Key hash `pkh_kem(ek)` / commitments `cm`, `rcm_i` / digests `H_R`, `H_0` | 64 each |
+| Key hash `pkh_kem(ek)` / commitments `cm`, `rcm_i` / digest `H_R` | 64 each |
 | WOTS+ digests `d_i`, `d_end` / `ht_root`, `trailer_pk`, subtree roots | 32 each |
 | Kemeleon-encoded ciphertext | 1,960 |
 | Recipient entry | 2,104 (`1,960 + 64 + 64 + 16`) |
-| Sealed manifest | 30,073 (`265 + 29,792 + 16`) |
-| Fixed prefix | 30,137 (`64 + 30,073`) |
-| Header including the prefix (`8 ≤ s ≤ 65536`, `s = Padmé(s)`) | 46,969 through 137,917,881 |
+| Sealed manifest | 30,004 (`196 + 29,792 + 16`) |
+| Fixed prefix | 30,068 (`64 + 30,004`) |
+| Header including the prefix (`8 ≤ s ≤ 65536`, `s = Padmé(s)`) | 46,900 through 137,917,812 |
 | Sealed subtree boundary certificate | 2,384 (`32 + 2,144 + 192 + 16`) |
-| Sealed chunk header (`i ≥ 1`) | 2,389 (`5 + 32 + 2,144 + 192 + 16`) |
-| Sealed multi-chunk trailer | 2,168 (`8 + 2,144 + 16`) |
-| Smallest message (`s = 8`, empty body, 135 B padding) | 47,104 (46 KiB) |
+| Sealed chunk header (`i ≥ 0`) | 2,389 (`5 + 32 + 2,144 + 192 + 16`) |
+| Sealed trailer | 2,168 (`8 + 2,144 + 16`) |
+| Smallest message (`s = 8`, empty body, 783 B padding) | 59,392 (58 KiB) |
 | Largest message (`s = 65536`, `L = 2^48`, Padmé padding) | `65·2^42` (`285,873,023,221,760`, 260 TiB) |
 | Detached internal node | 128 (`64 + 64`) |
 | Flat detached signature | 29,889 (`1 + 64 + 32 + 29,792`) |
@@ -265,29 +264,25 @@ Identities use the 64-byte `vk` directly without an additional hash layer or tru
 
 A **frame** is the byte sequence occupied by one encrypted message. All offsets below are byte offsets from the start of that frame. The frame ends at EOF or at an explicit length supplied by the caller (§6.2).
 
-Files up to `C_SIZE` (16 MiB), including empty files, fit in a single chunk covered by the manifest's `SLH-DSA-SHAKE-256s` header signature with no subtree certificates, no chunk headers, and no trailer. Larger files stream as a sequence of `n = ceil(L / C_SIZE)` chunks (`n ≥ 2`), where chunks `1` through `n − 1` are authenticated by an ephemeral 4-layer WOTS+ hypertree (with boundary certificates at fixed subtree boundaries), followed by trailing padding and a fixed-size WOTS+-signed trailer at EOF.
+Every encrypted message—including empty files—uses one uniform streaming layout of `n = max(1, ceil(L / C_SIZE))` chunk records (`1 ≤ n ≤ 2^24`), authenticated by an ephemeral 4-layer WOTS+ hypertree (with boundary certificates at fixed subtree boundaries), followed by trailing Padmé padding and a fixed-size WOTS+-signed trailer at EOF.
 
 ```
-Single-chunk (0 ≤ L ≤ C_SIZE, is_final = 1 in manifest):
-  msg = cm ‖ manifest ‖ R ‖ ct_0 ‖ padding
-
-Multi-chunk (L > C_SIZE, is_final = 0 in manifest):
-  msg = cm ‖ manifest ‖ R ‖ ct_0 ‖ rec_1 ‖ … ‖ rec_{n−1} ‖ padding ‖ trailer
+msg = cm ‖ manifest ‖ R ‖ rec_0 ‖ rec_1 ‖ … ‖ rec_{n−1} ‖ padding ‖ trailer
 
 offset       length                    field
      0       64                        message commitment cm
-    64       30057                     encrypted manifest metadata and header signature σ_0
- 30121       16                        manifest GCM tag
- 30137       s·RECIPIENT_ENTRY_SIZE    recipient region R
-     h       B                         encrypted body (ct_0, plus rec_1…rec_{n−1} if n ≥ 2)
+    64       29988                     encrypted manifest metadata and header signature σ_0
+ 30052       16                        manifest GCM tag
+ 30068       s·RECIPIENT_ENTRY_SIZE    recipient region R
+     h       B                         encrypted body (rec_0 … rec_{n−1})
  h + B       p                         padding
- P − T       T                         trailer (T = 0 if L ≤ C_SIZE, T = TRAILER_SIZE otherwise)
+ P − T       T                         trailer (T = TRAILER_SIZE = 2168)
      P       end                       of message
 ```
 
-The **header** consists of the fixed prefix and the recipient region `R`. The prefix contains `cm` and the sealed manifest. Because the manifest always starts at offset 64 and has fixed length `30,073` bytes for both single-chunk and multi-chunk messages, the receiver can read it before searching for a matching recipient entry without learning whether the message is single- or multi-chunk. Opening the manifest gives `vk_S`, `s`, the first chunk's length, `H_R`, `H_0`, `ht_root`, `trailer_pk`, and whether additional chunks follow. The frame has no separate unencrypted fields for the actual recipient count, body offset, plaintext length, or padding length, and carries no explicit padding-length or total-length fields anywhere because both `s` and `P` are determined by Padmé (§5.1). The version is implicit (§8).
+The **header** consists of the fixed prefix and the recipient region `R`. The prefix contains `cm` and the sealed manifest. Because the manifest always starts at offset 64 and has fixed length `30,004` bytes, the receiver can read it before searching for a matching recipient entry. Opening the manifest gives `vk_S`, `s`, `H_R`, `ht_root`, and `trailer_pk`. The frame has no separate unencrypted fields for the actual recipient count, body offset, plaintext length, or padding length, and carries no explicit padding-length or total-length fields anywhere because both `s` and `P` are determined by Padmé (§5.1). The version is implicit (§8).
 
-The **signed opening** is the header `msg[0..h]` for every message, whether empty, single-chunk, or multi-chunk. It never includes body ciphertext, subtree certificates, chunk headers, padding, or the trailer.
+The **signed opening** is the header `msg[0..h]` for every message. It never includes body ciphertext, subtree certificates, chunk headers, padding, or the trailer.
 
 ### 5.1 Lengths and padding
 
@@ -311,38 +306,35 @@ Because `Padmé(MAX_RECIPIENTS) = Padmé(2^16) = 2^16`, `s` always satisfies `8 
 
 The receiver MUST check `MIN_PADDED_RECIPIENTS ≤ s ≤ MAX_RECIPIENTS`, `s = Padmé(s)`, and that the selected entry index is less than `s`. It need not determine which other entries are real.
 
-**Subtree certificate counts.** For a multi-chunk message with `n ≥ 2` chunks (`m = n − 1` post-chunk-0 chunks, `1 ≤ m < 2^24`), each chunk `i ≥ 1` has 0-based hypertree leaf index `j = i − 1`. Subtree boundary certificates (§5.3) are emitted immediately before `chunk_hdr_i` at layer boundaries `64^3 = 262,144`, `64^2 = 4,096`, and `64^1 = 64`:
+**Subtree certificate counts.** A message with `n = max(1, ceil(L / C_SIZE))` chunk records (`1 ≤ n ≤ 2^24`) uses hypertree leaf index `i ∈ [0, n)` directly for chunk `i`. Subtree boundary certificates (§5.3) are emitted immediately before `chunk_hdr_i` at layer boundaries `64^3 = 262,144`, `64^2 = 4,096`, and `64^1 = 64`:
 
 ```
-certs_at(j)     = [j mod 262144 = 0] + [j mod 4096 = 0] + [j mod 64 = 0]
+certs_at(i)     = [i mod 262144 = 0] + [i mod 4096 = 0] + [i mod 64 = 0]
 certs_before(0) = 0
-certs_before(j) = (⌊(j − 1) / 262144⌋ + 1) + (⌊(j − 1) / 4096⌋ + 1) + (⌊(j − 1) / 64⌋ + 1)   for j ≥ 1
-total_certs(n)  = 0                                                                           if n ≤ 1
-                  ⌈(n − 1) / 262144⌉ + ⌈(n − 1) / 4096⌉ + ⌈(n − 1) / 64⌉                      if n ≥ 2
+certs_before(i) = (⌊(i − 1) / 262144⌋ + 1) + (⌊(i − 1) / 4096⌋ + 1) + (⌊(i − 1) / 64⌋ + 1)   for i ≥ 1
+total_certs(n)  = ⌈n / 262144⌉ + ⌈n / 4096⌉ + ⌈n / 64⌉                                        for n ≥ 1
 ```
 
-Notice that `certs_before(j) + certs_at(j) = certs_before(j + 1)` and `certs_before(n − 1) = total_certs(n)` for all `n ≥ 2`.
+Notice that `certs_before(i) + certs_at(i) = certs_before(i + 1)` and `certs_before(n) = total_certs(n)` for all `n ≥ 1`.
 
-**Body and trailer length.** Let `L` be the plaintext length in bytes and `n = ceil(L / C_SIZE)` the number of nonempty chunks. For `L ≤ C_SIZE`, the body contains only `ct_0` and no trailer is emitted (`T = 0`). For `L > C_SIZE` (`n ≥ 2`), each chunk `i ≥ 1` is preceded by `certs_at(i − 1)` sealed subtree certificates (`SUBTREE_CERT_SIZE` bytes each) and one `CHUNK_HEADER_SIZE`-byte sealed chunk header, and the frame ends with a `TRAILER_SIZE`-byte sealed trailer (`T = TRAILER_SIZE`). The header, body, and trailer together occupy `M` bytes before trailing padding.
+**Body and trailer length.** Let `L` be the plaintext length in bytes and `n = max(1, ceil(L / C_SIZE))` the number of chunk records (`n = 1` for an empty file, whose single record `rec_0` carries an empty `ct_0`). Each chunk `i ≥ 0` is preceded by `certs_at(i)` sealed subtree certificates (`SUBTREE_CERT_SIZE` bytes each) and one `CHUNK_HEADER_SIZE`-byte sealed chunk header, and every frame ends with a `TRAILER_SIZE`-byte sealed trailer (`T = TRAILER_SIZE`). The header, body, and trailer together occupy `M` bytes before trailing padding.
 
 ```
 0 ≤ L ≤ MAX_LENGTH
-n = ceil(L / C_SIZE)
-B = L                                                                                 if L ≤ C_SIZE
-    L + (n − 1)·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE                  if L > C_SIZE
-T = 0                                                                                 if L ≤ C_SIZE
-    TRAILER_SIZE                                                                      if L > C_SIZE
+n = max(1, ceil(L / C_SIZE))
+B = L + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE
+T = TRAILER_SIZE
 M = h + B + T
 ```
 
-**Message padding.** At the end of the plaintext (before writing the final chunk), the sender knows `M` and derives the total transmitted length `P` and trailing padding length `p` deterministically:
+**Message padding.** At the end of the plaintext (after writing the final chunk), the sender knows `M` and derives the total transmitted length `P` and trailing padding length `p` deterministically:
 
 ```
 P = Padmé(M)
 p = P − M
 ```
 
-The sender appends exactly `p` deterministic padding bytes after the final chunk ciphertext (§5.3), before the trailer if `T > 0`. For an empty plaintext with `1 ≤ r ≤ 8` recipients (`s = 8`), `M = h = 46,969`, `P = Padmé(46,969) = 47,104` (`MIN_MESSAGE`), and `p = 135`. For the maximum valid message (`s = 65,536`, `L = 2^48`), `M = 281,515,830,266,076` and `P = Padmé(M) = 65·2^42 = 285,873,023,221,760` (`MAX_MESSAGE`), so every valid message satisfies `MIN_MESSAGE ≤ P ≤ MAX_MESSAGE` and `p < 2^42` (at most `2^18` padding segments).
+The sender appends exactly `p` deterministic padding bytes after the final chunk ciphertext (§5.3), immediately before the trailer. For an empty plaintext with `1 ≤ r ≤ 8` recipients (`s = 8`), `h = 46,900`, `B = 9,541` (`3` boundary certificates plus `chunk_hdr_0`), `T = 2,168`, `M = 58,609`, `P = Padmé(58,609) = 59,392` (`MIN_MESSAGE`), and `p = 783`. For the maximum valid message (`s = 65,536`, `L = 2^48`), `M = 281,515,830,268,396` and `P = Padmé(M) = 65·2^42 = 285,873,023,221,760` (`MAX_MESSAGE`), so every valid message satisfies `MIN_MESSAGE ≤ P ≤ MAX_MESSAGE` and `p < 2^42` (at most `2^18` padding segments).
 
 Because `P` and `p` are deterministic functions of `(s, L)`, neither is carried on the wire; the receiver derives `P = Padmé(M)` and `p = P − M` itself and MUST reject any frame whose length or padding does not match.
 
@@ -385,7 +377,7 @@ entry_i      = ec_i ‖ rcm_i ‖ wrapped_i
 
 ### 5.3 Ephemeral WOTS+ hypertree, signed chunks, padding, and trailer
 
-**Ephemeral WOTS+ (`n = 32`, `w = 16`, `len = 67`).** For multi-chunk messages (`L > C_SIZE`), the sender draws a fresh 32-byte secret `tree_seed ← RBG(32)` (§7) that is never shared with recipients and is discarded at EOF. Let `pub_seed = cm[0..32]`. Every WOTS+ and hypertree hash uses `SHA-512_256t` with a distinct `Label(...)` prefix and only its active address fields:
+**Ephemeral WOTS+ (`n = 32`, `w = 16`, `len = 67`).** For every message, the sender draws a fresh 32-byte secret `tree_seed ← RBG(32)` (§7) that is never shared with recipients and is discarded at EOF. Let `pub_seed = cm[0..32]`. Every WOTS+ and hypertree hash uses `SHA-512_256t` with a distinct `Label(...)` prefix and only its active address fields:
 
 ```
 PRF_sk(tree_seed, cm, layer, tree, leaf, chain) =
@@ -419,23 +411,22 @@ Define `chain(x, start, steps, cm, layer, tree, leaf, c)` by setting `y = x` and
 
 The hypertree root committed in `metadata_0` is `ht_root = root(0, 0)`. The dedicated one-time trailer verification key committed in `metadata_0` is `trailer_pk = wots_pk(0xFF, 0, 0)`.
 
-**Chunking and layout offsets.** Split the plaintext into consecutive chunks of `C_SIZE` bytes (16 MiB). Chunk `i` holds plaintext bytes `[i·C_SIZE, min((i+1)·C_SIZE, L))`. For `L = 0`, `ct_0` is empty (`|ct_0| = 0`, `is_final = 1`). For `L > 0`, every non-final chunk (`is_final = 0`) MUST have length `C_SIZE`, and the final chunk (`is_final = 1`) MUST have length in `[1, C_SIZE]`.
+**Chunking and layout offsets.** Split the plaintext into `n = max(1, ceil(L / C_SIZE))` consecutive chunks of up to `C_SIZE` bytes (16 MiB). Chunk `i` (`0 ≤ i < n`) holds plaintext bytes `[i·C_SIZE, min((i+1)·C_SIZE, L))`. For `L = 0`, `n = 1` and `ct_0` is empty (`|ct_0| = 0`, `is_final = 1`). For `L > 0`, every non-final chunk (`is_final = 0`) MUST have length `C_SIZE`, and the final chunk (`is_final = 1`) MUST have length in `[1, C_SIZE]` (so `|ct_i| = 0` is permitted only when `i = 0` and `is_final = 1`).
 
-Chunk `0` starts immediately after `R` at offset `h` and has no separate chunk header (`H_0` and `σ_0` live in the manifest, §5.4). For a multi-chunk file (`L > C_SIZE`), each post-chunk-0 record `rec_i` (`i ≥ 1`, hypertree index `j = i − 1`) consists of `certs_at(j)` subtree certificates in top-down order (`ℓ = 1`, then `ℓ = 2`, then `ℓ = 3`, emitting layer `ℓ` whenever `j mod 64^(4 − ℓ) = 0`), immediately followed by `chunk_hdr_i` and `ct_i`:
+Each chunk record `rec_i` (`i ≥ 0`) uses hypertree leaf index `i` directly and consists of `certs_at(i)` subtree certificates in top-down order (`ℓ = 1`, then `ℓ = 2`, then `ℓ = 3`, emitting layer `ℓ` whenever `i mod 64^(4 − ℓ) = 0`), immediately followed by `chunk_hdr_i` and `ct_i`:
 
 ```
 chunk_size(i)          = min(C_SIZE, L − i·C_SIZE)
-chunk_record_offset(i) = h + C_SIZE + (i − 1)·(CHUNK_HEADER_SIZE + C_SIZE)
-                         + certs_before(i − 1)·SUBTREE_CERT_SIZE               for i ≥ 1
-chunk_hdr_offset(i)    = chunk_record_offset(i) + certs_at(i − 1)·SUBTREE_CERT_SIZE
+chunk_record_offset(i) = h + i·(CHUNK_HEADER_SIZE + C_SIZE) + certs_before(i)·SUBTREE_CERT_SIZE
+chunk_hdr_offset(i)    = chunk_record_offset(i) + certs_at(i)·SUBTREE_CERT_SIZE
 ```
 
-For any chunk `i ≥ 1` (`j = i − 1`), let `t_3 = ⌊j / 64⌋`, `t_2 = ⌊j / 4096⌋`, and `t_1 = ⌊j / 262144⌋`. The exact offsets of the three subtree certificates authenticating chunk `i` are:
+For any chunk `i ≥ 0`, let `t_3 = ⌊i / 64⌋`, `t_2 = ⌊i / 4096⌋`, and `t_1 = ⌊i / 262144⌋`. The exact offsets of the three subtree certificates authenticating chunk `i` are:
 
 ```
-cert_offset(1, t_1) = chunk_record_offset(1 + t_1·262144)
-cert_offset(2, t_2) = chunk_record_offset(1 + t_2·4096) + [t_2 mod 64 = 0]·SUBTREE_CERT_SIZE
-cert_offset(3, t_3) = chunk_record_offset(1 + t_3·64)
+cert_offset(1, t_1) = chunk_record_offset(t_1·262144)
+cert_offset(2, t_2) = chunk_record_offset(t_2·4096) + [t_2 mod 64 = 0]·SUBTREE_CERT_SIZE
+cert_offset(3, t_3) = chunk_record_offset(t_3·64)
                       + ([t_3 mod 4096 = 0] + [t_3 mod 64 = 0])·SUBTREE_CERT_SIZE
 ```
 
@@ -448,8 +439,6 @@ padding_key(b)                       = HKDF(IKM=k, info=Label("kdf:padding") ‖
 trailer_key                          = HKDF(IKM=k, info=Label("kdf:trailer"),                    L=32)
 ```
 
-Chunk `0` uses `chunk_body_key(0)` and leaves `chunk_hdr_key(0)` unused.
-
 **Chunk payload encryption.** Define `CTR(key, counter, X)` as AES-256-CTR applied to `X` starting at `u128(counter)` (§3.1):
 
 ```
@@ -458,19 +447,19 @@ ct_i = CTR(chunk_body_key(i), 0, plaintext_chunk(i))
 
 Each chunk has its own key and at most `2^20` AES blocks.
 
-**Subtree boundary certificates (`ℓ ∈ {1, 2, 3}`).** Whenever `j = i − 1` satisfies `j mod 64^(4 − ℓ) = 0`, let `t_ℓ = j / 64^(4 − ℓ)`, parent tree `p_tree = ⌊t_ℓ / 64⌋`, and parent leaf `p_leaf = t_ℓ mod 64`. Sign the 32-byte `root(ℓ, t_ℓ)` with WOTS+ at `(ℓ − 1, p_tree, p_leaf)` along with its 192-byte authentication path `auth_path` in `(ℓ − 1, p_tree)`, and seal under `subtree_cert_key(ℓ, t_ℓ)`:
+**Subtree boundary certificates (`ℓ ∈ {1, 2, 3}`).** Whenever `i` satisfies `i mod 64^(4 − ℓ) = 0`, let `t_ℓ = i / 64^(4 − ℓ)`, parent tree `p_tree = ⌊t_ℓ / 64⌋`, and parent leaf `p_leaf = t_ℓ mod 64`. Sign the 32-byte `root(ℓ, t_ℓ)` with WOTS+ at `(ℓ − 1, p_tree, p_leaf)` along with its 192-byte authentication path `auth_path` in `(ℓ − 1, p_tree)`, and seal under `subtree_cert_key(ℓ, t_ℓ)`:
 
 ```
 cert_plain = root(ℓ, t_ℓ) ‖ wots_sig ‖ auth_path                                    ; 2368 bytes
 cert(ℓ, t_ℓ) = AES-256-GCM.Seal(subtree_cert_key(ℓ, t_ℓ), u96(0), cm ‖ u8(ℓ) ‖ u32(t_ℓ), cert_plain)
 ```
 
-**Chunk headers (`i ≥ 1`).** For each chunk `i ≥ 1` (`j = i − 1`, `t_3 = ⌊j / 64⌋`, `leaf = j mod 64`), `is_final` is `1` for chunk `n − 1` and `0` otherwise. After reading `pt_i`, draw a fresh 32-byte `salt_i ← RBG(32)` (§7), compute the salted truncated ciphertext digest `d_i`, sign `d_i` with WOTS+ at `(3, t_3, leaf)` along with its 192-byte authentication path `auth_path_i` in `(3, t_3)`, and seal under `chunk_hdr_key(i)`:
+**Chunk headers (`i ≥ 0`).** For each chunk `i ≥ 0` (`t_3 = ⌊i / 64⌋`, `leaf = i mod 64`), `is_final` is `1` for chunk `n − 1` and `0` otherwise. After reading `pt_i`, draw a fresh 32-byte `salt_i ← RBG(32)` (§7), compute the salted truncated ciphertext digest `d_i`, sign `d_i` with WOTS+ at `(3, t_3, leaf)` along with its 192-byte authentication path `auth_path_i` in `(3, t_3)`, and seal under `chunk_hdr_key(i)`:
 
 ```
 chunk_meta_i = u32(|ct_i|) ‖ u8(is_final)                                           ; 5 bytes
 salt_i       ← RBG(32)
-d_i          = SHA-512_256t(Label("hash:chunks:next") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)
+d_i          = SHA-512_256t(Label("hash:chunk") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)
 wots_sig_i   = WOTS+.Sign(tree_seed, cm, 3, t_3, leaf, d_i)
 chunk_hdr_i  = AES-256-GCM.Seal(chunk_hdr_key(i), u96(0), cm ‖ u64(i), chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i)
 ```
@@ -483,7 +472,7 @@ padding_segment(b) = CTR(padding_key(b), 0, zeroes(min(C_SIZE, p − b·C_SIZE))
 
 Concatenate the segments to form `padding`. For `p = 0` the string is empty. The last segment may end inside an AES block [SP800-38A, §6.5]. Complete acceptance requires regenerating and checking every byte (§6.2).
 
-**Trailer (`L > C_SIZE` only).** After `padding`, a multi-chunk message ends with a `TRAILER_SIZE`-byte sealed trailer authenticating the plaintext length `L` (which together with `s` determines `M`, `P = Padmé(M)`, and `p = P − M`) using the one-time WOTS+ key `(0xFF, 0, 0)` committed by `trailer_pk`:
+**Trailer.** After `padding`, every message ends with a `TRAILER_SIZE`-byte sealed trailer authenticating the plaintext length `L` (which together with `s` determines `M`, `P = Padmé(M)`, and `p = P − M`) using the one-time WOTS+ key `(0xFF, 0, 0)` committed by `trailer_pk`:
 
 ```
 d_end        = SHA-512_256t(Label("hash:trailer") ‖ cm ‖ u64(L))
@@ -493,25 +482,24 @@ trailer      = AES-256-GCM.Seal(trailer_key, u96(0), cm, u64(L) ‖ wots_sig_end
 
 ### 5.4 Manifest and header signature
 
-The 30,057-byte manifest plaintext consists of `metadata_0` (265 bytes) and the 29,792-byte `SLH-DSA-SHAKE-256s` header signature `σ_0`. Set `is_final = 1`, `ht_root = 0^32`, and `trailer_pk = 0^32` when `0 ≤ L ≤ C_SIZE`; set `is_final = 0`, `|ct_0| = C_SIZE`, `ht_root = root(0, 0)`, and `trailer_pk = wots_pk(0xFF, 0, 0)` when `L > C_SIZE`.
+The 29,988-byte manifest plaintext consists of `metadata_0` (196 bytes) and the 29,792-byte `SLH-DSA-SHAKE-256s` header signature `σ_0`, committing to `ht_root = root(0, 0)` and `trailer_pk = wots_pk(0xFF, 0, 0)`.
 
-Compute the recipient digest `H_R` over `Label("hash:recipients")` followed by the exact wire bytes of `R`, including the original Kemeleon encodings and every dummy entry. Compute `H_0` over `Label("hash:chunks:first")` followed by `ct_0` (which is empty when `L = 0`). Placing both `H_R` and `H_0` inside `metadata_0` lets a seekable range reader verify `σ_0` without reading `ct_0` and binds `R` to the sealed manifest directly via SHA-512 collision resistance without relying on `SLH-DSA` message-boundness (§B.1).
+Compute the recipient digest `H_R` over `Label("hash:recipients")` followed by the exact wire bytes of `R`, including the original Kemeleon encodings and every dummy entry. Placing `H_R` inside `metadata_0` binds `R` to the sealed manifest directly via SHA-512 collision resistance without relying on `SLH-DSA` message-boundness (§B.1), and because `metadata_0` does not depend on any plaintext bytes, the sender can sign and emit the entire header before reading the body.
 
 ```
 H_R        = SHA-512(Label("hash:recipients") ‖ R)
-H_0        = SHA-512(Label("hash:chunks:first") ‖ ct_0)
-metadata_0 = vk_S ‖ u32(s) ‖ u32(|ct_0|) ‖ u8(is_final) ‖ H_R ‖ H_0 ‖ ht_root ‖ trailer_pk
+metadata_0 = vk_S ‖ u32(s) ‖ H_R ‖ ht_root ‖ trailer_pk
 σ_0        = SLH-DSA-SHAKE-256s.Sign(sk_S, cm ‖ metadata_0, ctx=Label("sig:header"))
 manifest   = AES-256-GCM.Seal(a, u96(0), cm, metadata_0 ‖ σ_0)
 ```
 
 ### 5.5 Security properties and concrete limits
 
-**Binding.** Under the collision resistance assumptions in §B.1, `cm` binds `(Z, vk_S)` and each real entry's `rcm_i` binds `(ss_i, cm, vk_R, ek_R)`. Placing `H_R` inside `metadata_0` binds the sealed manifest directly to `R` under SHA-512 collision resistance even when `sk_S` is disclosed. For a fixed sender identity `vk_S`, `σ_0` signs `cm ‖ metadata_0` directly—binding `cm`, `vk_S`, `s`, `R`, the first chunk's metadata and `H_0`, `ht_root`, and `trailer_pk`. For multi-chunk messages, the ephemeral WOTS+ hypertree binds every subtree certificate, chunk header, `ct_i`, and trailer to `(ht_root, trailer_pk)`.
+**Binding.** Under the collision resistance assumptions in §B.1, `cm` binds `(Z, vk_S)` and each real entry's `rcm_i` binds `(ss_i, cm, vk_R, ek_R)`. Placing `H_R` inside `metadata_0` binds the sealed manifest directly to `R` under SHA-512 collision resistance even when `sk_S` is disclosed. For a fixed sender identity `vk_S`, `σ_0` signs `cm ‖ metadata_0` directly—binding `cm`, `vk_S`, `s`, `R`, `ht_root`, and `trailer_pk`. The ephemeral WOTS+ hypertree binds every subtree certificate, chunk header, `ct_i`, and trailer to `(ht_root, trailer_pk)`.
 
 **Ciphertext pseudorandomness.** For protected recipient targets, the finished frame should be indistinguishable to an outsider from `P` uniform bytes (Appendix F). The argument uses ML-KEM strong pseudorandomness and Kemeleon encoding (§§B.2–B.3), idealized hash models for ML-KEM and HKDF (§§B.2, C.4), and AES pseudorandomness (§C.4).
 
-**Concrete limits.** The Kemeleon encoding term scales with the actual number of real recipient entries `r` (`5·E[r]·δ` per side, §B.4), clearing 128-bit concrete statistical bounds (`≤ 2^-128`) up to `r ≤ 9736` in one-sided games (Appendix F) and `r ≤ 4868` in two-sided games (§C.4, Appendix E) or across two disjoint `r`-recipient sets (Appendix D). At `MAX_RECIPIENTS = 65536`, the Kemeleon encoding term is at most `2^-125.249` one-sided and `≤ 2^-124.249` two-sided (or across two disjoint 65,536-recipient sets). At the maximum frame size (`65·2^42` bytes), the total AES permutation-to-function switching term across all recipient wraps, the manifest, subtree certificates, chunk headers, chunk payloads, padding segments, and the trailer remains strictly below `2^-64.97` per frame (`< 2^-63.97` across two-sided full-frame comparisons, §B.4). Common-`s` recipient privacy (Appendix D) avoids bulk AES-CTR and manifest switching (incurring at most `~2^-107.09` in recipient-wrap GCM switching across two disjoint 65,536-recipient sets); sender anonymity (Appendix E) avoids bulk AES-CTR, chunk-header, subtree-cert, and trailer switching for **both** single-chunk and multi-chunk messages (incurring only manifest switching `~2^-107.25`, wrap switching `≤ 2^-108.09`, and the manifest GHASH integrity term `1880·Q/2^128` per side); and full-frame pseudorandomness at `65·2^42` bytes remains limited by AES-256's 128-bit block size (`< 2^-64.97`).
+**Concrete limits.** The Kemeleon encoding term scales with the actual number of real recipient entries `r` (`5·E[r]·δ` per side, §B.4), clearing 128-bit concrete statistical bounds (`≤ 2^-128`) up to `r ≤ 9736` in one-sided games (Appendix F) and `r ≤ 4868` in two-sided games (§C.4, Appendix E) or across two disjoint `r`-recipient sets (Appendix D). At `MAX_RECIPIENTS = 65536`, the Kemeleon encoding term is at most `2^-125.249` one-sided and `≤ 2^-124.249` two-sided (or across two disjoint 65,536-recipient sets). At the maximum frame size (`65·2^42` bytes), the total AES permutation-to-function switching term across all recipient wraps, the manifest, subtree certificates, chunk headers, chunk payloads, padding segments, and the trailer remains strictly below `2^-64.97` per frame (`< 2^-63.97` across two-sided full-frame comparisons, §B.4). Common-`s` recipient privacy (Appendix D) avoids bulk AES-CTR and manifest switching (incurring at most `~2^-107.09` in recipient-wrap GCM switching across two disjoint 65,536-recipient sets); sender anonymity (Appendix E) avoids bulk AES-CTR, chunk-header, subtree-cert, and trailer switching (incurring only manifest switching `~2^-107.25`, wrap switching `≤ 2^-108.09`, and the manifest GHASH integrity term `1876·Q/2^128` per side); and full-frame pseudorandomness at `65·2^42` bytes remains limited by AES-256's 128-bit block size (`< 2^-64.97`).
 
 ## 6. Procedures
 
@@ -521,23 +509,21 @@ An operation MUST fail on a read, write, seek, or flush error and on invalid inp
 
 Read the plaintext once, in order, and write the ciphertext once, in order. Neither input nor output needs to be seekable; encryption can run from pipe to pipe without knowing the plaintext length in advance and uses `O(C_SIZE + s·RECIPIENT_ENTRY_SIZE)` memory—one 16 MiB chunk buffer, the `s` recipient entries needed to compute `H_R` before writing `manifest`, and active subtree state.
 
-**Initialization and first chunk.**
+**Header.**
 
 1. Validate every recipient target `(vk_R, ek_R)`: each `vk_R` is 64 bytes and each `ek_R` passes the FIPS 203 §7.2 encapsulation-key check. Require `1 ≤ r ≤ MAX_RECIPIENTS` targets and reject the operation if the list contains duplicate recipient targets `(vk_R, ek_R)`. One identity `vk_R` MAY appear in multiple targets with distinct encapsulation keys, and one encapsulation key `ek_R` MAY appear under distinct identities. Include the sender as a recipient only if explicitly listed.
 2. Compute `s = max(MIN_PADDED_RECIPIENTS, Padmé(r))` and `h = PREFIX + s·RECIPIENT_ENTRY_SIZE` (§5.1).
 3. Obtain `vk_S = sk_S[64..128]`, generate `Z`, derive `cm, k, a` (§5.2), and construct the `s` recipient entries `R` in wire order along with `H_R = SHA-512(Label("hash:recipients") ‖ R)`.
-4. Read up to `C_SIZE` bytes of plaintext (accumulating short reads until `C_SIZE` bytes are filled or EOF), and if `C_SIZE` bytes were read, attempt to read one lookahead byte to determine whether more plaintext follows.
-   - If EOF was reached with `0 ≤ |pt_0| ≤ C_SIZE` bytes (`is_final = 1`): encrypt `pt_0` into `ct_0`, compute `H_0`, set `L = |ct_0|`, `M = h + L`, `P = Padmé(M)`, `p = P − M`, `ht_root = 0^32`, and `trailer_pk = 0^32`. Sign `σ_0` and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`, then stream `p` padding bytes (§5.3) and flush. Done.
-   - If a lookahead byte arrived (`is_final = 0`): draw fresh `tree_seed ← RBG(32)`, build root subtree `(0, 0)` to obtain `ht_root = root(0, 0)`, and compute `trailer_pk = wots_pk(0xFF, 0, 0)` (§5.3). Encrypt the full `C_SIZE`-byte `pt_0` into `ct_0`, compute `H_0`, sign `σ_0`, and seal `manifest` (§5.4). Write `cm ‖ manifest ‖ R ‖ ct_0`. Keep the lookahead byte as the first byte of chunk `1`, with running total `L = C_SIZE`.
+4. Draw fresh `tree_seed ← RBG(32)`, build root subtree `(0, 0)` to obtain `ht_root = root(0, 0)`, and compute `trailer_pk = wots_pk(0xFF, 0, 0)` (§5.3). Sign `σ_0`, seal `manifest` (§5.4), and write `cm ‖ manifest ‖ R`.
 
-**Subsequent chunks (`i = 1, 2, …`, multi-chunk only).**
+**Chunks (`i = 0, 1, …`), padding, and trailer.** Initialize running plaintext total `L = 0` and no carried lookahead byte:
 
-1. Starting with the carried lookahead byte, accumulate up to `C_SIZE` plaintext bytes. Reject any byte that would push `L + |pt_i|` beyond `MAX_LENGTH`. If `C_SIZE` bytes were filled, attempt to read one lookahead byte; if `L + |pt_i| = MAX_LENGTH` and a lookahead byte arrives, fail encryption immediately before emitting chunk `i`.
-2. Let `j = i − 1`. For `ℓ = 1, 2, 3` in order, if `j mod 64^(4 − ℓ) = 0`: lazily build subtree `(ℓ, t_ℓ)` where `t_ℓ = j / 64^(4 − ℓ)`, construct and seal `cert(ℓ, t_ℓ)` using the active parent subtree `(ℓ − 1, ⌊t_ℓ / 64⌋)`, and write `cert(ℓ, t_ℓ)` (§5.3).
+1. Starting with any carried lookahead byte (none for `i = 0`), accumulate up to `C_SIZE` plaintext bytes (accepting short reads until `C_SIZE` bytes are filled or EOF). Reject any byte that would push `L + |pt_i|` beyond `MAX_LENGTH`. If `C_SIZE` bytes were filled, attempt to read one lookahead byte; if `L + |pt_i| = MAX_LENGTH` and a lookahead byte arrives, fail encryption immediately before emitting chunk `i`.
+2. For `ℓ = 1, 2, 3` in order, if `i mod 64^(4 − ℓ) = 0`: lazily build subtree `(ℓ, t_ℓ)` where `t_ℓ = i / 64^(4 − ℓ)`, construct and seal `cert(ℓ, t_ℓ)` using the active parent subtree `(ℓ − 1, ⌊t_ℓ / 64⌋)`, and write `cert(ℓ, t_ℓ)` (§5.3).
 3. Add `|pt_i|` to `L`, draw a fresh 32-byte `salt_i ← RBG(32)` (§7), and encrypt `pt_i` into `ct_i` under `chunk_body_key(i)` (§5.3).
-4. If a lookahead byte arrived (`is_final = 0`), sign `d_i` with WOTS+ at `(3, ⌊j / 64⌋, j mod 64)`, seal `chunk_hdr_i`, write `chunk_hdr_i ‖ ct_i`, and continue to chunk `i + 1` with the lookahead byte.
+4. If a lookahead byte arrived (`is_final = 0`), sign `d_i` with WOTS+ at `(3, ⌊i / 64⌋, i mod 64)`, seal `chunk_hdr_i`, write `chunk_hdr_i ‖ ct_i`, and continue to chunk `i + 1` with the lookahead byte.
 5. Otherwise (`is_final = 1`, EOF reached with `n = i + 1` chunks):
-   - Compute `B = L + (n − 1)·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, `P = Padmé(M)`, and `p = P − M` (§5.1).
+   - Compute `B = L + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, `P = Padmé(M)`, and `p = P − M` (§5.1).
    - Sign `d_i`, seal `chunk_hdr_i`, and write `chunk_hdr_i ‖ ct_i`.
    - Stream exactly `p` padding bytes (§5.3).
    - Sign `d_end` over `u64(L)` under `(0xFF, 0, 0)`, seal `trailer` (§5.3), write `trailer`, discard `tree_seed` and all ephemeral state, and flush.
@@ -582,32 +568,29 @@ Select the first match in order of entry index, then receiver pair. Parallel sea
 
 Once the receiver selects a match, discard all later speculative results. If any subsequent check fails, reject the message without trying another match.
 
-**Header and sender verification.** Using the opened `metadata_0 = vk_S ‖ u32(s) ‖ u32(len_0) ‖ u8(is_final_0) ‖ H_R_claimed ‖ H_0 ‖ ht_root ‖ trailer_pk` and selected `(i, (vk_R, ek_R), vk_S)`:
+**Header and sender verification.** Using the opened `metadata_0 = vk_S ‖ u32(s) ‖ H_R_claimed ‖ ht_root ‖ trailer_pk` and selected `(i, (vk_R, ek_R), vk_S)`:
 
-1. Require `MIN_PADDED_RECIPIENTS ≤ s ≤ max_recipients`, `s = Padmé(s)`, `i < s`, and `is_final_0 ∈ {0, 1}`. Compute `h` (§5.1).
-   - If `is_final_0 = 1`: require `len_0 ≤ C_SIZE`, `ht_root = 0^32`, `trailer_pk = 0^32`, set `L = len_0`, `M = h + L`, `P = Padmé(M)`, and `p = P − M`. If `len_0 = 0`, also require `H_0 = SHA-512(Label("hash:chunks:first"))`. If the caller supplied an explicit frame length `frame_len`, require `frame_len = P`.
-   - If `is_final_0 = 0`: require `len_0 = C_SIZE`. If the caller supplied an explicit frame length `frame_len`, require `Padmé(h + C_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + 1 + TRAILER_SIZE) ≤ frame_len ≤ MAX_MESSAGE`.
-2. Finish computing `H_R = SHA-512(Label("hash:recipients") ‖ R)` over exactly `msg[PREFIX..h]`. Hash every byte once in wire order, including all dummy entries. If the search read past `h`, hash only the part before `h` and retain the remaining bytes for chunk, certificate, padding, and frame verification. Require `H_R = H_R_claimed`.
+1. Require `MIN_PADDED_RECIPIENTS ≤ s ≤ max_recipients`, `s = Padmé(s)`, and `i < s`. Compute `h` (§5.1). If the caller supplied an explicit frame length `frame_len`, require `Padmé(h + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ frame_len ≤ MAX_MESSAGE`.
+2. Finish computing `H_R = SHA-512(Label("hash:recipients") ‖ R)` over exactly `msg[PREFIX..h]`. Hash every byte once in wire order, including all dummy entries. If the search read past `h`, hash only the part before `h` and retain the remaining bytes for certificate, chunk, padding, and trailer verification. Require `H_R = H_R_claimed`.
 3. Require `SLH-DSA-SHAKE-256s.Verify(vk_S, cm ‖ metadata_0, σ_0, ctx=Label("sig:header"))`.
 
 Steps 2 and 3 MAY be performed in either order (verifying `σ_0` before hashing the rest of `R` avoids reading up to `h` on a forged signature). Until all three steps succeed, implementations MUST NOT release plaintext, manifest metadata, a claimed sender, a matching receiver pair, or an entry index.
 
-**Chunk verification and decryption.** Read using retained bytes first. Implementations MUST decrypt only chunk ciphertext verified in the same buffer. If an implementation pipelines chunk verification and decryption in parallel, it MUST NOT speculatively decrypt any chunk before its `H_0` or WOTS+/hypertree check passes, and it MUST release plaintext strictly in chunk index order `0, 1, 2, …`.
+**Chunk verification and decryption.** Read using retained bytes first. Implementations MUST decrypt only chunk ciphertext verified in the same buffer. If an implementation pipelines chunk verification and decryption in parallel, it MUST NOT speculatively decrypt any chunk before its WOTS+/hypertree check passes, and it MUST release plaintext strictly in chunk index order `0, 1, 2, …`.
 
-- **Chunk `0`:** Read exactly `len_0` bytes into `ct_0`. Require `SHA-512(Label("hash:chunks:first") ‖ ct_0) = H_0`. If `len_0 > 0`, decrypt `ct_0` under `chunk_body_key(0)` and release its plaintext.
-- **Single-chunk completion (`is_final_0 = 1`):** Regenerate `p = Padmé(h + len_0) − (h + len_0)` padding bytes (§5.3) and compare every byte with the supplied suffix in constant time per buffer. Reject any mismatch, truncation, or trailing data; the frame MUST end at exact byte `P`.
-- **Subsequent chunks (`is_final_0 = 0`):** Initialize `cur_root[0] = ht_root`, running plaintext length `L_seen = len_0`, and chunk count `n_seen = 1`. For `i = 1, 2, …` (`j = i − 1`) until a chunk has `is_final_i = 1`:
-  1. For `ℓ = 1, 2, 3` in order, if `j mod 64^(4 − ℓ) = 0`: let `t_ℓ = j / 64^(4 − ℓ)`, read `SUBTREE_CERT_SIZE` bytes into `cert_bytes`, open `root_ℓ ‖ wots_sig ‖ auth_path = AES-256-GCM.Open(subtree_cert_key(ℓ, t_ℓ), u96(0), cm ‖ u8(ℓ) ‖ u32(t_ℓ), cert_bytes)`, verify `(root_ℓ, wots_sig, auth_path)` at `(ℓ − 1, ⌊t_ℓ / 64⌋, t_ℓ mod 64)` against `cur_root[ℓ − 1]` (§5.3), and set `cur_root[ℓ] = root_ℓ`.
-  2. Read `CHUNK_HEADER_SIZE` bytes into `chunk_hdr_i`, derive `chunk_hdr_key(i) ‖ chunk_body_key(i)` (§5.3), and open `chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i = AES-256-GCM.Open(chunk_hdr_key(i), u96(0), cm ‖ u64(i), chunk_hdr_i)`.
-  3. Parse `u32(len_i) ‖ u8(is_final_i)`. Require `is_final_i ∈ {0, 1}`.
-     - If `is_final_i = 0`: require `len_i = C_SIZE`, `L_seen + len_i < MAX_LENGTH`, and (if an explicit `frame_len` was supplied) `Padmé(h + (L_seen + C_SIZE) + (n_seen + 1)·CHUNK_HEADER_SIZE + total_certs(n_seen + 2)·SUBTREE_CERT_SIZE + 1 + TRAILER_SIZE) ≤ frame_len`.
-     - If `is_final_i = 1`: require `1 ≤ len_i ≤ C_SIZE`, `L_seen + len_i ≤ MAX_LENGTH`, and (if an explicit `frame_len` was supplied) `Padmé(h + (L_seen + len_i) + n_seen·CHUNK_HEADER_SIZE + total_certs(n_seen + 1)·SUBTREE_CERT_SIZE + TRAILER_SIZE) = frame_len`.
-  4. Read exactly `len_i` bytes into `ct_i`. Recompute `d_i` (§5.3) and verify `(d_i, wots_sig_i, auth_path_i)` at `(3, ⌊j / 64⌋, j mod 64)` against `cur_root[3]` (§5.3).
-  5. Decrypt `ct_i` from the verified buffer under `chunk_body_key(i)` and release its plaintext. Add `len_i` to `L_seen` and increment `n_seen`.
-- **Multi-chunk completion (`is_final_0 = 0`):** Compute `B = L_seen + (n_seen − 1)·CHUNK_HEADER_SIZE + total_certs(n_seen)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, `P = Padmé(M)`, and `p = P − M` (§5.1).
-  1. Regenerate all `p` padding bytes (§5.3) and compare every byte with the supplied suffix in constant time per buffer.
-  2. Read `TRAILER_SIZE` bytes into `trailer`, open `u64(L) ‖ wots_sig_end = AES-256-GCM.Open(trailer_key, u96(0), cm, trailer)`, recompute `d_end` (§5.3), and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk`.
-  3. Require `L = L_seen` and that the supplied frame ends at exact byte `P`, with no trailing data.
+Initialize `cur_root[0] = ht_root` and running plaintext length `L_seen = 0`. For `i = 0, 1, …` until a chunk has `is_final_i = 1`:
+1. For `ℓ = 1, 2, 3` in order, if `i mod 64^(4 − ℓ) = 0`: let `t_ℓ = i / 64^(4 − ℓ)`, read `SUBTREE_CERT_SIZE` bytes into `cert_bytes`, open `root_ℓ ‖ wots_sig ‖ auth_path = AES-256-GCM.Open(subtree_cert_key(ℓ, t_ℓ), u96(0), cm ‖ u8(ℓ) ‖ u32(t_ℓ), cert_bytes)`, verify `(root_ℓ, wots_sig, auth_path)` at `(ℓ − 1, ⌊t_ℓ / 64⌋, t_ℓ mod 64)` against `cur_root[ℓ − 1]` (§5.3), and set `cur_root[ℓ] = root_ℓ`.
+2. Read `CHUNK_HEADER_SIZE` bytes into `chunk_hdr_i`, derive `chunk_hdr_key(i) ‖ chunk_body_key(i)` (§5.3), and open `chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i = AES-256-GCM.Open(chunk_hdr_key(i), u96(0), cm ‖ u64(i), chunk_hdr_i)`.
+3. Parse `u32(len_i) ‖ u8(is_final_i)`. Require `is_final_i ∈ {0, 1}`.
+   - If `is_final_i = 0`: require `len_i = C_SIZE`, `L_seen + len_i < MAX_LENGTH`, and (if an explicit `frame_len` was supplied) `Padmé(h + (L_seen + C_SIZE) + (i + 2)·CHUNK_HEADER_SIZE + total_certs(i + 2)·SUBTREE_CERT_SIZE + 1 + TRAILER_SIZE) ≤ frame_len`.
+   - If `is_final_i = 1`: require `(i = 0 ∨ len_i > 0)`, `len_i ≤ C_SIZE`, `L_seen + len_i ≤ MAX_LENGTH`, and (if an explicit `frame_len` was supplied) `Padmé(h + (L_seen + len_i) + (i + 1)·CHUNK_HEADER_SIZE + total_certs(i + 1)·SUBTREE_CERT_SIZE + TRAILER_SIZE) = frame_len`.
+4. Read exactly `len_i` bytes into `ct_i`. Recompute `d_i` (§5.3) and verify `(d_i, wots_sig_i, auth_path_i)` at `(3, ⌊i / 64⌋, i mod 64)` against `cur_root[3]` (§5.3).
+5. If `len_i > 0`, decrypt `ct_i` from the verified buffer under `chunk_body_key(i)` and release its plaintext. Add `len_i` to `L_seen`.
+
+**Completion.** Let `n = max(1, ceil(L_seen / C_SIZE))` (equal to the number of verified chunks), `B = L_seen + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, `P = Padmé(M)`, and `p = P − M` (§5.1).
+1. Regenerate all `p` padding bytes (§5.3) and compare every byte with the supplied suffix in constant time per buffer.
+2. Read `TRAILER_SIZE` bytes into `trailer`, open `u64(L) ‖ wots_sig_end = AES-256-GCM.Open(trailer_key, u96(0), cm, trailer)`, recompute `d_end` (§5.3), and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk`.
+3. Require `L = L_seen` and that the supplied frame ends at exact byte `P`, with no trailing data.
 
 An authenticated prefix MAY be released before the entire frame arrives. A caller requiring atomic publication must stage the result until completion. A sequential reader MUST finish all completion checks before reporting successful EOF, including for empty plaintext.
 
@@ -617,18 +600,17 @@ All message rejections MUST give the same opaque error, including premature EOF 
 
 #### 6.2.1 Authentication without plaintext output
 
-Follow §6.2 through completion, including subtree certificates, chunk WOTS+ proofs, padding, trailer (when multi-chunk), and frame boundary verification. Verify `H_0` over `ct_0` and every chunk's WOTS+/hypertree proof over `ct_i`, but skip AES-256-CTR decryption of the chunk payloads. Return `vk_S`, `(vk_R, ek_R)`, and `L` only on complete success.
+Follow §6.2 through completion, including subtree certificates, chunk WOTS+ proofs, padding, trailer, and frame boundary verification. Verify every chunk's WOTS+/hypertree proof over `ct_i`, but skip AES-256-CTR decryption of the chunk payloads. Return `vk_S`, `(vk_R, ek_R)`, and `L` only on complete success.
 
 #### 6.2.2 Authenticated range reads
 
-On seekable input, all offsets and seeks below are relative to the frame's starting stream position `start_pos`; require `eof_pos ≥ start_pos`. On an unframed seekable input, `frame_len = eof_pos − start_pos`; on a framed seekable input, require `eof_pos − start_pos ≥ frame_len` (without overflowing `start_pos + frame_len`). Require `MIN_MESSAGE ≤ frame_len ≤ MAX_MESSAGE` and `frame_len = Padmé(frame_len)` before recipient search. Recipient search MUST NOT read past `frame_len`. First verify the header and sender (`σ_0`) as in §6.2 (including `H_0 = SHA-512(Label("hash:chunks:first"))` when `len_0 = 0`).
+On seekable input, all offsets and seeks below are relative to the frame's starting stream position `start_pos`; require `eof_pos ≥ start_pos`. On an unframed seekable input, `frame_len = eof_pos − start_pos`; on a framed seekable input, require `eof_pos − start_pos ≥ frame_len` (without overflowing `start_pos + frame_len`). Require `MIN_MESSAGE ≤ frame_len ≤ MAX_MESSAGE` and `frame_len = Padmé(frame_len)` before recipient search. Recipient search MUST NOT read past `frame_len`. First verify the header and sender (`σ_0`) as in §6.2.
 
-- **Single-chunk (`is_final_0 = 1`):** `L = len_0` and `P = Padmé(h + L)` are authenticated by `σ_0`. Require `frame_len = P`.
-- **Multi-chunk (`is_final_0 = 0`):** Require `Padmé(h + C_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + 1 + TRAILER_SIZE) ≤ frame_len ≤ MAX_MESSAGE`. Seek to `frame_len − TRAILER_SIZE`, open `trailer` under `trailer_key` with AD `cm`, and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk` (§5.3). Require `C_SIZE < L ≤ MAX_LENGTH`, derive `n = ceil(L / C_SIZE)`, `B = L + (n − 1)·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, and `P = Padmé(M)`, and require `frame_len = P`.
+Then require `Padmé(h + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ frame_len ≤ MAX_MESSAGE`, seek to `frame_len − TRAILER_SIZE`, open `trailer` under `trailer_key` with AD `cm`, and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk` (§5.3). Require `0 ≤ L ≤ MAX_LENGTH`, derive `n = max(1, ceil(L / C_SIZE))`, `B = L + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, and `P = Padmé(M)`, and require `frame_len = P`.
 
 These checks apply even to an empty range. Until they (and the range-bound checks below) succeed, implementations MUST NOT release plaintext, identities, `P`, `L`, or manifest metadata.
 
-A request specifies a plaintext byte offset `x` and an optional length. Check `0 ≤ x ≤ L` and `0 ≤ length ≤ L − x` only *after* header (and multi-chunk trailer) authentication succeeds—never short-circuiting on `x > MAX_LENGTH` before authentication. Require `0 ≤ x ≤ L` before computing `remaining = L − x`. An omitted length means `remaining`. Require `0 ≤ length ≤ remaining`. Reject an offset past EOF even for a zero-length request. Because header and trailer authentication have already succeeded for an authorized receiver, range-bound failures (`x > L` or `length > L − x`) MAY be reported as distinct out-of-range errors rather than opaque message rejections.
+A request specifies a plaintext byte offset `x` and an optional length. Check `0 ≤ x ≤ L` and `0 ≤ length ≤ L − x` only *after* header and trailer authentication succeeds—never short-circuiting on `x > MAX_LENGTH` before authentication. Require `0 ≤ x ≤ L` before computing `remaining = L − x`. An omitted length means `remaining`. Require `0 ≤ length ≤ remaining`. Reject an offset past EOF even for a zero-length request. Because header and trailer authentication have already succeeded for an authorized receiver, range-bound failures (`x > L` or `length > L − x`) MAY be reported as distinct out-of-range errors rather than opaque message rejections.
 
 The requested bytes are `[x, x + length)`. A zero-length range, including one at `x = L`, returns an empty result after the checks above without reading any subtree certificate or chunk body. For a nonempty range (`length > 0`), for each chunk `i` from `floor(x / C_SIZE)` through `floor((x + length − 1) / C_SIZE)`, compute the requested slice within chunk `i`:
 
@@ -637,20 +619,17 @@ start_i = max(x, i·C_SIZE) − i·C_SIZE
 end_i   = min(x + length, i·C_SIZE + chunk_size(i)) − i·C_SIZE
 ```
 
-Decrypting `ct_i[start_i..end_i]` under `chunk_body_key(i)` uses AES-256-CTR keystream bytes `[start_i..end_i)` (starting at block `floor(start_i / 16)` and discarding the leading `start_i mod 16` keystream bytes of that block, §3.1):
+Decrypting `ct_i[start_i..end_i]` under `chunk_body_key(i)` uses AES-256-CTR keystream bytes `[start_i..end_i)` (starting at block `floor(start_i / 16)` and discarding the leading `start_i mod 16` keystream bytes of that block, §3.1). Let `t_3 = ⌊i / 64⌋`, `t_2 = ⌊i / 4096⌋`, and `t_1 = ⌊i / 262144⌋`. For `ℓ = 1, 2, 3` in order, if `root(ℓ, t_ℓ)` is not already verified and cached, seek to `cert_offset(ℓ, t_ℓ)` (§5.3), read `SUBTREE_CERT_SIZE` bytes, open `cert(ℓ, t_ℓ)` under `subtree_cert_key(ℓ, t_ℓ)` with AD `cm ‖ u8(ℓ) ‖ u32(t_ℓ)`, verify its WOTS+ signature and authentication path at `(ℓ − 1, ⌊t_ℓ / 64⌋, t_ℓ mod 64)` against `root(ℓ − 1, ⌊t_ℓ / 64⌋)` (where `root(0, 0) = ht_root`), and cache `root(ℓ, t_ℓ)`. Then seek to `chunk_hdr_offset(i)` (§5.3), read and open `chunk_hdr_i` (`chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i`) under `chunk_hdr_key(i)` with AD `cm ‖ u64(i)`, and require `len_i = chunk_size(i)` and `is_final_i = 1` if `i = n − 1` else `0`. Read `len_i` bytes at `chunk_hdr_offset(i) + CHUNK_HEADER_SIZE`, recompute `d_i` with `salt_i`, verify `(d_i, wots_sig_i, auth_path_i)` at `(3, t_3, i mod 64)` against `root(3, t_3)`, and decrypt `ct_i[start_i..end_i]` from the same buffer under `chunk_body_key(i)`.
 
-- **Chunk `0`:** Read `len_0` bytes at offset `h`, verify `SHA-512(Label("hash:chunks:first") ‖ ct_0) = H_0`, and decrypt `ct_0[start_0..end_0]` from the same buffer under `chunk_body_key(0)`.
-- **Chunk `i ≥ 1`:** Let `j = i − 1`, `t_3 = ⌊j / 64⌋`, `t_2 = ⌊j / 4096⌋`, `t_1 = ⌊j / 262144⌋`. For `ℓ = 1, 2, 3` in order, if `root(ℓ, t_ℓ)` is not already verified and cached, seek to `cert_offset(ℓ, t_ℓ)` (§5.3), read `SUBTREE_CERT_SIZE` bytes, open `cert(ℓ, t_ℓ)` under `subtree_cert_key(ℓ, t_ℓ)` with AD `cm ‖ u8(ℓ) ‖ u32(t_ℓ)`, verify its WOTS+ signature and authentication path at `(ℓ − 1, ⌊t_ℓ / 64⌋, t_ℓ mod 64)` against `root(ℓ − 1, ⌊t_ℓ / 64⌋)` (where `root(0, 0) = ht_root`), and cache `root(ℓ, t_ℓ)`. Then seek to `chunk_hdr_offset(i)` (§5.3), read and open `chunk_hdr_i` (`chunk_meta_i ‖ salt_i ‖ wots_sig_i ‖ auth_path_i`) under `chunk_hdr_key(i)` with AD `cm ‖ u64(i)`, and require `len_i = chunk_size(i)` and `is_final_i = 1` if `i = n − 1` else `0`. Read `len_i` bytes at `chunk_hdr_offset(i) + CHUNK_HEADER_SIZE`, recompute `d_i` with `salt_i`, verify `(d_i, wots_sig_i, auth_path_i)` at `(3, t_3, j mod 64)` against `root(3, t_3)`, and decrypt `ct_i[start_i..end_i]` from the same buffer under `chunk_body_key(i)`.
+A reader MAY cache verified subtree roots and verified chunk buffers. It MUST reverify any reloaded ciphertext against `d_i`.
 
-A reader MAY cache verified subtree roots and verified chunk buffers. It MUST reverify any reloaded ciphertext against `H_0` or `d_i`.
-
-On success, return the requested plaintext bytes together with the authenticated sender identity `vk_S`, matching recipient target `(vk_R, ek_R)`, and authenticated plaintext length `L`. Range success authenticates only the requested range (plus the header, accessed subtree certificates, and trailer when multi-chunk). It does not check unread chunks or padding and MUST NOT be reported as verification of the complete message.
+On success, return the requested plaintext bytes together with the authenticated sender identity `vk_S`, matching recipient target `(vk_R, ek_R)`, and authenticated plaintext length `L`. Range success authenticates only the requested range (plus the header, accessed subtree certificates, and trailer). It does not check unread chunks or padding and MUST NOT be reported as verification of the complete message.
 
 **Seekable reader interface.** Implementations MAY expose authenticated range access as a stateful seekable cursor (`Read`/`BufRead`/`Seek`) over plaintext offsets `0..=L`:
 
-- **Opening:** Authenticate the header, sender (`σ_0`), and (when multi-chunk) trailer and frame length as above, then return `(vk_S, (vk_R, ek_R))` and a cursor positioned at offset `0` with authenticated length `L`, without reading any subtree certificate or chunk body.
+- **Opening:** Authenticate the header, sender (`σ_0`), trailer, and frame length as above, then return `(vk_S, (vk_R, ek_R))` and a cursor positioned at offset `0` with authenticated length `L`, without reading any subtree certificate or chunk body.
 - **Seeking:** Accept any target offset `0 ≤ pos ≤ L` (relative to start, current position, or `L`) without performing chunk I/O, and report out-of-range targets (`pos < 0` or `pos > L`) as distinct invalid-input errors.
-- **Buffered reading and caching:** At `pos = L`, reads return EOF (`0` bytes). At `pos < L`, compute `i = floor(pos / C_SIZE)`. On a cache miss, load chunk `i`, verify its subtree certificate path (caching at most one verified `(t_ℓ, root(ℓ, t_ℓ))` per layer `ℓ ∈ {1, 2, 3}` and invalidating deeper layers when switching subtrees) and `H_0` or `(chunk_hdr_i, d_i)` before decrypting the full chunk `i` into a single-chunk cache (up to `C_SIZE` bytes), then serve slices from the cache and advance `pos`. On any authentication failure, invalidate the chunk cache and fail the read without releasing unverified plaintext. As with one-shot range reads, the reader verifies only the subtree certificates and chunks actually read and skips padding even when read through `L`.
+- **Buffered reading and caching:** At `pos = L`, reads return EOF (`0` bytes). At `pos < L`, compute `i = floor(pos / C_SIZE)`. On a cache miss, load chunk `i`, verify its subtree certificate path (caching at most one verified `(t_ℓ, root(ℓ, t_ℓ))` per layer `ℓ ∈ {1, 2, 3}` and invalidating deeper layers when switching subtrees) and `(chunk_hdr_i, d_i)` before decrypting the full chunk `i` into a single-chunk cache (up to `C_SIZE` bytes), then serve slices from the cache and advance `pos`. On any authentication failure, invalidate the chunk cache and fail the read without releasing unverified plaintext. As with one-shot range reads, the reader verifies only the subtree certificates and chunks actually read and skips padding even when read through `L`.
 
 ### 6.3 Sign(sk, file, encoding)
 
@@ -769,21 +748,21 @@ For detached signatures, record `sk`, `salt`, `SLH-DSA` `addrnd`, file length, l
 
 To generate additional independent test vectors for encrypted messages, record enough information to reproduce each message:
 
-- Record the sender `sk_S`, recipient targets `(vk_R, ek_R)` and positions, `Z`, `tree_seed` and each `salt_i` (when multi-chunk), encapsulation inputs, Kemeleon encoding randomness, dummy entry contents, `SLH-DSA` `addrnd` for `σ_0`, `P`, `L`, and `s`.
-- Compare intermediate keys, `H_R`, `H_0`, `ht_root`, `trailer_pk`, subtree roots, boundary certificates, chunk offsets, chunk headers, ciphertext, padding, trailer, manifest, and complete message.
-- Include empty files, partial and full single-chunk files (`L = C_SIZE`), multi-chunk boundaries (`L = C_SIZE + 1`, and a 64-chunk layer-3 subtree boundary at `L = 65·C_SIZE + 1`), identity-misbinding rejections (`ek_R` paired with wrong `vk_R`), corrupted subtree certificates, chunk headers, padding, or trailers, and truncation before and after the last plaintext byte.
+- Record the sender `sk_S`, recipient targets `(vk_R, ek_R)` and positions, `Z`, `tree_seed`, each `salt_i`, encapsulation inputs, Kemeleon encoding randomness, dummy entry contents, `SLH-DSA` `addrnd` for `σ_0`, `P`, `L`, and `s`.
+- Compare intermediate keys, `H_R`, `ht_root`, `trailer_pk`, subtree roots, boundary certificates, chunk offsets, chunk headers, ciphertext, padding, trailer, manifest, and complete message.
+- Include empty files, an exact zero-padding boundary (`L = 783` at `s = 8`), partial and full chunk boundaries (`L = C_SIZE` and `L = C_SIZE + 1`), a 64-chunk layer-3 subtree boundary (`L = 64·C_SIZE + 1`), identity-misbinding rejections (`ek_R` paired with wrong `vk_R`), corrupted subtree certificates, chunk headers, padding, or trailers, and truncation before and after the last plaintext byte.
 
-These layout examples use byte lengths with mandatory Padmé padding (`s = max(8, Padmé(r))` and `P = Padmé(M)`). At `L = C_SIZE` (16 MiB), the file fits in a single chunk with no subtree certificates, no chunk header, and no trailer; adding one plaintext byte transitions to multi-chunk mode, introducing three boundary certificates (`3 × 2,384 = 7,152` bytes), one chunk header (`2,389` bytes), and the trailer (`2,168` bytes)—an 11,709-byte overhead jump absorbed within the same 512 KiB Padmé bucket (`P = 17,301,504`). Crossing chunk `65` (`j = 64`, `L = 65·C_SIZE + 1`) adds one new layer-3 subtree certificate (`2,384` bytes), also absorbed within the same 32 MiB Padmé bucket (`P = 1,107,296,256`).
+These layout examples use byte lengths with mandatory Padmé padding (`s = max(8, Padmé(r))` and `P = Padmé(M)`). Adding one plaintext byte at `L = C_SIZE` (16 MiB) introduces only a new chunk header (`2,389` bytes), absorbed within the same 512 KiB Padmé bucket (`P = 17,301,504`). Crossing chunk `64` (`L = 64·C_SIZE + 1`) adds one new layer-3 subtree certificate (`2,384` bytes) and chunk header (`2,389` bytes), also absorbed within the same 32 MiB Padmé bucket (`P = 1,107,296,256`).
 
 | Padded recipient count s | Plaintext L | Header h | Chunks n | Subtree certs | Body B | Trailer T | Unpadded M | Total P | Padding p |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8 | 0 | 46969 | 0 | 0 | 0 | 0 | 46969 | 47104 | 135 |
-| 8 | 135 | 46969 | 1 | 0 | 135 | 0 | 47104 | 47104 | 0 |
-| 8 | 16777216 | 46969 | 1 | 0 | 16777216 | 0 | 16824185 | 17301504 | 477319 |
-| 8 | 16777217 | 46969 | 2 | 3 | 16786758 | 2168 | 16835895 | 17301504 | 465609 |
-| 10 | 1090519040 | 51177 | 65 | 3 | 1090679088 | 2168 | 1090732433 | 1107296256 | 16563823 |
-| 10 | 1090519041 | 51177 | 66 | 4 | 1090683862 | 2168 | 1090737207 | 1107296256 | 16559049 |
-| 65536 | 281474976710656 | 137917881 | 16777216 | 266304 | 281515692346027 | 2168 | 281515830266076 | 285873023221760 | 4357192955684 |
+| 8 | 0 | 46900 | 1 | 3 | 9541 | 2168 | 58609 | 59392 | 783 |
+| 8 | 783 | 46900 | 1 | 3 | 10324 | 2168 | 59392 | 59392 | 0 |
+| 8 | 16777216 | 46900 | 1 | 3 | 16786757 | 2168 | 16835825 | 17301504 | 465679 |
+| 8 | 16777217 | 46900 | 2 | 3 | 16789147 | 2168 | 16838215 | 17301504 | 463289 |
+| 10 | 1073741824 | 51108 | 64 | 3 | 1073901872 | 2168 | 1073955148 | 1107296256 | 33341108 |
+| 10 | 1073741825 | 51108 | 65 | 4 | 1073906646 | 2168 | 1073959922 | 1107296256 | 33336334 |
+| 65536 | 281474976710656 | 137917812 | 16777216 | 266304 | 281515692348416 | 2168 | 281515830268396 | 285873023221760 | 4357192953364 |
 
 ## Appendix B. Supporting security arguments
 
@@ -792,7 +771,7 @@ Appendices C–H use four supporting results. Section B.1 covers binding. Sectio
 ### B.1 Commitment and signed opening binding
 
 - **Binding with adversarial keys.** With a fixed extract salt, HKDF's first full output block binds the input secret and `info` under collision resistance of the underlying hash [BCFG25, Appendix E.3]. Both `cm` and `rcm_i` retain that entire 64-byte block [RFC5869, §2.3]. Since `info` includes raw `vk_S` for `cm` and `cm ‖ vk_R ‖ pkh_kem(ek_R)` for `rcm_i`, SHA-512 collision resistance against the §2.2 adversary binds `cm` to `(Z, vk_S)` and `rcm_i` to `(ss_i, cm, vk_R, ek_R)`, even for adversarially chosen inputs. Recipient binding therefore requires no GCM key commitment.
-- **Signed opening without signature message-boundness.** `metadata_0` directly carries `H_R = SHA-512(Label("hash:recipients") ‖ R)` alongside `vk_S`, `s`, `|ct_0|`, `is_final`, `H_0`, `ht_root`, and `trailer_pk` (§5.4). Keeping the original sealed `manifest` (under fixed `a` and `cm`) therefore fixes `metadata_0` and `σ_0` by deterministic GCM opening, and `H_R` directly fixes the exact bytes of `R` under SHA-512 collision resistance—even when `sk_S` is disclosed—without relying on message-boundness of `SLH-DSA`'s `H_msg` compression. Conversely, for fixed `cm ‖ metadata_0` and `σ_0`, sealing `metadata_0 ‖ σ_0` under `(a, u96(0), cm)` reproduces the exact signed opening `msg[0..h]` (§C.2).
+- **Signed opening without signature message-boundness.** `metadata_0` directly carries `H_R = SHA-512(Label("hash:recipients") ‖ R)` alongside `vk_S`, `s`, `ht_root`, and `trailer_pk` (§5.4). Keeping the original sealed `manifest` (under fixed `a` and `cm`) therefore fixes `metadata_0` and `σ_0` by deterministic GCM opening, and `H_R` directly fixes the exact bytes of `R` under SHA-512 collision resistance—even when `sk_S` is disclosed—without relying on message-boundness of `SLH-DSA`'s `H_msg` compression. Conversely, for fixed `cm ‖ metadata_0` and `σ_0`, sealing `metadata_0 ‖ σ_0` under `(a, u96(0), cm)` reproduces the exact signed opening `msg[0..h]` (§C.2).
 - **Ephemeral WOTS+ and hypertree binding.** For a fixed `cm` and fresh 32-byte `tree_seed`, each WOTS+ leaf `(layer, tree, leaf)` signs at most one 32-byte digest (`root(ℓ, t_ℓ)`, `d_i`, or `d_end`). Under PRF security of `PRF_sk`, tweakable one-wayness/undetectability and decisional second-preimage resistance of `F` (`SM-UD` and `SM-DSPR`), and tweakable second-preimage resistance (`SM-TCR`) of `F`, `T_pk`, and `H_node` [BHK+19] (all satisfied when `SHA-512_256t` is modeled as a QRO, with QRO programming of `cm = HKDF(Z, ...)` in insider authenticity where `Z` is disclosed), WOTS+ and the 4-layer hypertree are strongly unforgeable (SUF-CMA): given the one legitimate signature on `M`, forging a signature on `M′ ≠ M` requires either inverting a hidden chain step in `F` or finding a second preimage in `F`, `T_pk`, or `H_node`, and forging a distinct `(wots_sig′, auth_path′) ≠ (wots_sig, auth_path)` on the same `M` requires finding a second preimage in `F`, `T_pk`, or `H_node` under the fixed `cm[0..32]` and address.
 
 ### B.2 ML-KEM strong pseudorandomness
@@ -831,12 +810,12 @@ Within each residue class the conditional distribution agrees with uniform bytes
 
 **AES switching.** Let `b_j` count the AES blocks used under each `chunk_body_key` and `padding_key` segment. Each `b_j ≤ 2^20`, and the total across all payload and padding segments is at most `65·2^38` because `P ≤ 65·2^42` and the header exceeds the partial-block rounding allowances, contributing at most `65·2^38·(2^20 − 1)/2^129 = (65/128)·2^-64 − 65·2^-91`. For GCM seals under independent keys:
 - Each 64-byte recipient wrap uses 6 AES blocks (`6·5/2^129 ≈ 2^-124.09`, summing to `E[r]·30/2^129 ≤ 65536·30/2^129 ≈ 2^-108.09` per side without scaling with `N`).
-- The 30,057-byte manifest uses 1,881 AES blocks (`1881·1880/2^129 ≈ 2^-107.25` per seal).
-- Each sealed chunk header (`i ≥ 1`, at most `2^24 − 1` chunks) uses 151 AES blocks under `chunk_hdr_key(i)`, each sealed subtree certificate (at most `266,304` certificates) uses 150 AES blocks under `subtree_cert_key(ℓ, t_ℓ)`, and the trailer uses 137 AES blocks under `trailer_key`, contributing at most `((2^24 − 1)·151·150 + 266304·150·149 + 137·136)/2^129 < 2^-90.5`.
+- The 29,988-byte manifest uses 1,877 AES blocks (`1877·1876/2^129 ≈ 2^-107.25` per seal).
+- Each sealed chunk header (`i ≥ 0`, at most `2^24` chunks) uses 151 AES blocks under `chunk_hdr_key(i)`, each sealed subtree certificate (at most `266,304` certificates) uses 150 AES blocks under `subtree_cert_key(ℓ, t_ℓ)`, and the trailer uses 137 AES blocks under `trailer_key`, contributing at most `(2^24·151·150 + 266304·150·149 + 137·136)/2^129 < 2^-90.5`.
 
 Because the `65·2^-91 ≈ 2^-84.98` margin absorbs all GCM switching terms, the combined permutation-to-function switching term per frame remains strictly below `(65/128)·2^-64 < 2^-64.97`. (In the computational AES reduction, a `65·2^42`-byte frame uses up to `~2^25.1` independent AES-256 keys across payload, padding, chunk headers, and subtree certificates, incurring a `~2^25.1 · Adv_AES` multi-key factor.)
 
-These terms accumulate across frames and across both sides of a two-sided comparison. Common-`s` recipient privacy (Appendix D) avoids bulk AES-CTR and manifest switching, incurring up to `131072·30/2^129 ≈ 2^-107.09` in recipient-wrap GCM switching across two disjoint 65,536-recipient sets. Sender anonymity (Appendix E) avoids bulk AES-CTR, chunk-header, subtree-certificate, and trailer switching for **both** single-chunk and multi-chunk messages (since the ephemeral hypertree is independent of the sender identity), incurring per side only manifest switching (`~2^-107.25`), wrap switching (`≤ 2^-108.09` at 65,536 recipients), and the manifest GHASH integrity term (`1880·Q/2^128` in `RF_{a*}`). Full-frame switching at `65·2^42` bytes remains `< 2^-64.97` per frame (`< 2^-63.97` across two-sided full-frame comparisons).
+These terms accumulate across frames and across both sides of a two-sided comparison. Common-`s` recipient privacy (Appendix D) avoids bulk AES-CTR and manifest switching, incurring up to `131072·30/2^129 ≈ 2^-107.09` in recipient-wrap GCM switching across two disjoint 65,536-recipient sets. Sender anonymity (Appendix E) avoids bulk AES-CTR, chunk-header, subtree-certificate, and trailer switching (since the ephemeral hypertree is independent of the sender identity), incurring per side only manifest switching (`~2^-107.25`), wrap switching (`≤ 2^-108.09` at 65,536 recipients), and the manifest GHASH integrity term (`1876·Q/2^128` in `RF_{a*}`). Full-frame switching at `65·2^42` bytes remains `< 2^-64.97` per frame (`< 2^-63.97` across two-sided full-frame comparisons).
 
 ## Appendix C. Confidentiality
 
@@ -858,7 +837,7 @@ The definitions in Appendices C–H give the adversary the most permissive appli
 
 For each privacy target in Appendices C–F, the adversary chooses two valid alternatives with the same transmitted length `P`. It receives a fresh sample from one of them, chosen with equal probability. It can make requests before and after receiving the sample. The target is that it can do no better than guess which alternative was chosen, apart from a negligible advantage.
 
-**Signed opening.** As defined in §5, the opening is the header `msg[0..h]` for every message, whether empty, single-chunk, or multi-chunk. Body ciphertext, subtree certificates, chunk headers, padding, and the trailer are outside the opening.
+**Signed opening.** As defined in §5, the opening is the header `msg[0..h]` for every message. Body ciphertext, subtree certificates, chunk headers, padding, and the trailer are outside the opening.
 
 **Exclusion length.** Before sampling either alternative, set `t` to the shorter of the two signed opening lengths. For ciphertext pseudorandomness (Appendix F), use the opening length of the candidate encryption. In both cases the same `t` applies whichever alternative the experiment samples.
 
@@ -873,7 +852,7 @@ Fix an honest sender identity `vk_S` generated under §4.1. After seeing the pub
 - **Outsider confidentiality.** The adversary receives no honest identity signing key or KEM seed.
 - **Insider confidentiality.** The adversary receives every honest identity signing key (including the sender's and targeted recipients') and every non-targeted KEM seed. Only the KEM seeds and decapsulation keys `dk_R` of the protected recipient targets remain secret.
 
-After these disclosures, the adversary chooses two plaintexts whose unpadded message sizes `M_0, M_1` map to the same transmitted length `P = Padmé(M_0) = Padmé(M_1)` under the fixed recipient target set (§5.1). The alternatives may differ in content and plaintext length—including one single-chunk and one multi-chunk plaintext—as long as both yield the same `P`. The sample is an encryption of one alternative.
+After these disclosures, the adversary chooses two plaintexts whose unpadded message sizes `M_0, M_1` map to the same transmitted length `P = Padmé(M_0) = Padmé(M_1)` under the fixed recipient target set (§5.1). The alternatives may differ in content and plaintext length as long as both yield the same `P`. The sample is an encryption of one alternative.
 
 ### C.4 Confidentiality argument sketches
 
@@ -912,11 +891,11 @@ Compare this with the same experiment after programming the two displayed inputs
 
 #### GCM under an independent key
 
-**AES comparison.** Assume AES-256 is a pseudorandom permutation against the §2.2 adversary with classical queries to the challenge oracle. Each wrap (6 blocks), subtree certificate (150 blocks), chunk header (151 blocks), trailer (137 blocks), manifest (1,881 blocks), or CTR segment (at most `2^20` blocks) uses its own independent key.
+**AES comparison.** Assume AES-256 is a pseudorandom permutation against the §2.2 adversary with classical queries to the challenge oracle. Each wrap (6 blocks), subtree certificate (150 blocks), chunk header (151 blocks), trailer (137 blocks), manifest (1,877 blocks), or CTR segment (at most `2^20` blocks) uses its own independent key.
 
 **Ciphertext and tag.** Switch the permutation to a random function, charging the switching cost (§B.4). With the 96-bit zero nonce, the GHASH key, tag mask, and payload masks use distinct AES inputs starting at counters 0, 1, and 2 [SP800-38D, Algorithms 4–5], making ciphertext and tag independent uniform bytes.
 
-**Integrity.** In the random function comparison, apply the forgery bound for almost XOR universal hashing to GHASH after one seal at the same nonce [MV04, Lemmas 2 and 5]. Because every recorded manifest uses the same 64-byte associated data `cm*` and fixed 30,057-byte ciphertext length (1,879 padded blocks), the 4 associated-data blocks and length block cancel in the GHASH difference polynomial, giving forgery probability at most `1880·2^-128` per recorded manifest (or `1884·2^-128` without cancellation). Switching once and taking a union bound over all `≤ Q` recorded manifests gives `Adv_AES + 1881·1880/2^129 + 1880·Q/2^128`.
+**Integrity.** In the random function comparison, apply the forgery bound for almost XOR universal hashing to GHASH after one seal at the same nonce [MV04, Lemmas 2 and 5]. Because every recorded manifest uses the same 64-byte associated data `cm*` and fixed 29,988-byte ciphertext length (1,875 padded blocks), the 4 associated-data blocks and length block cancel in the GHASH difference polynomial, giving forgery probability at most `1876·2^-128` per recorded manifest (or `1880·2^-128` without cancellation). Switching once and taking a union bound over all `≤ Q` recorded manifests gives `Adv_AES + 1877·1876/2^129 + 1876·Q/2^128`.
 
 #### Key hiding and receiver simulation
 
@@ -940,10 +919,10 @@ This simulator is causal even when `vk_S*` is chosen adaptively after pre-sample
 Let `Win` be the adversary's output event (`b′ = 1`). Because `G_0` and `G_1` agree identically whenever `¬Bad` holds outside `Pred`, `Z`/commitment repetition, and SHA-512 collisions (combined probability `ε_coll`), `Pr[Win ∧ ¬Bad in G_1] − ε_coll ≤ Pr[Win in G_0] ≤ Pr[Win ∨ Bad in G_1] + ε_coll` (where `Win` and `Bad` are `0` on `Pred` abort). Carry the hybrid chain below from `G_1` to the `RF_{a*}` world (`G_2`) separately for the single event `Win ∨ Bad` (upper bound) and `Win ∧ ¬Bad` (lower bound); because both events share the same single-distinguisher hop loss `Δ`, combining them yields `|Pr[Win in G_0] − Pr[Win in G_2]| ≤ Δ + Pr[Bad in G_2] + ε_coll` with only `1×` hop cost per side:
 
 1. **Hide the recipient entries.** Order the `N` eligible honest confidentiality keys `ek` by key generation and, for each `ek`, order any distinct targets `(vk_R, ek)` using that key canonically by `vk_R` (occurrences `1, …, m ≤ MAX_RECIPIENTS`). Because each `ek` is generated directly from its own uniform 64-byte `(d, z)` independently of all identity keys and every recipient entry uses independent ML-KEM encapsulation randomness (§5.2), step through `(ek, occurrence)` pairs: embed the target `ek` at generation and answer requests from the start with single-challenge SPR-CCA (§B.2) on `(c*, K*)` for the active occurrence (already-processed occurrences for `ek` are replaced with `S_compr()` and uniform wraps, later occurrences for `ek` encapsulate normally using public `ek`, and receiver candidates with `DecodeCtxt(ec′) = c*` route to `K*`, incurring real-branch ML-KEM failure `δ_PKE`). Once the adversary selects the recipient set, if the targeted `(ek, occurrence)` is absent the reduction aborts outputting `0` before disclosing any non-targeted KEM seed (in the `S_compr` branch, the unseen `c*` is hit during pre-sample queries or other encapsulations to `ek` with probability at most `(Q + 1)·MAX_RECIPIENTS·(2/q)^256`, outside which the adjacent hybrids coincide). Otherwise the target's KEM seed remains secret and the reduction discloses every identity signing key and non-targeted KEM seed. Keeping `c*`-routing active throughout, apply the recipient HKDF comparison forward (`HKDF(U, ·) → RF(·)`, where `G_1` guarantees `cm ≠ cm*` on every active receiver query in non-aborted runs, avoiding unwrap skipping), replace `rcm*` and `wrapped*` with uniform bytes, resample `RF` at `cm*`, and apply the **reverse** recipient HKDF comparison (`RF(·) → HKDF(U′, ·)` for a fresh uniform `U′` independent of the sample). Then restore ordinary decapsulation via two-step `RF_J` decoupling using [AHU19, Theorem 3]: (a) replace `J(z ‖ ct′)` on invalid `ct′ ≠ c*` with an independent random function `RF_J(ct′)` (`2·q_J·2^-128`, leaving `z` unused), (b) swap `U′` with `RF_J(c*)` (`0` loss), (c) restore `RF_J(·) → J(z ‖ ·)` for all invalid `ct′` including `c*` (`2·q_J·2^-128`), and (d) restore `ML-KEM.Decaps(dk, c*)` via statistical disjointness `(4/q)^256` (§B.2)—totaling `4·q_J·2^-128 + (4/q)^256`. After all `(ek, occurrence)` hybrids (at most `N·MAX_RECIPIENTS`, or `N` when each `ek` appears at most once), switch all `r` selected `EncodeCtxt(S_compr())` encodings to uniform 1960-byte strings in one step (`≤ 5·E[r]·δ`, §B.4).
-2. **Hide the message keys and manifest.** With every copy of `Z` hidden, replace `(cm*, k*, a*)` by independent uniform values via the message HKDF comparison. Switch `AES_{a*}` once to a random function `RF_{a*}` (costing `Adv_AES + 1881·1880/2^129`, arriving at `G_2`): in `G_2`, the sealed manifest is uniform random bytes and the manifest GHASH integrity argument above bounds `Pr[Bad in G_2] ≤ 1880·Q/2^128`. Drop the private `Bad` test for step 3.
+2. **Hide the message keys and manifest.** With every copy of `Z` hidden, replace `(cm*, k*, a*)` by independent uniform values via the message HKDF comparison. Switch `AES_{a*}` once to a random function `RF_{a*}` (costing `Adv_AES + 1877·1876/2^129`, arriving at `G_2`): in `G_2`, the sealed manifest is uniform random bytes and the manifest GHASH integrity argument above bounds `Pr[Bad in G_2] ≤ 1876·Q/2^128`. Drop the private `Bad` test for step 3.
 3. **Hide the body, subtree certificates, chunk headers, padding, and trailer.** Apply the joint key replacement under uniform `k*` for all `subtree_cert_key(ℓ, t_ℓ)`, `chunk_hdr_key(i) ‖ chunk_body_key(i)`, `padding_key(b)`, and `trailer_key`, then replace every CTR stream and every GCM seal under its independent key by uniform random bytes (§B.4).
 
-The entire frame becomes `P` independent uniform bytes even when one alternative is single-chunk and the other is multi-chunk. Summing the costs for both alternatives establishes insider confidentiality, and outsider confidentiality follows immediately by withholding the disclosed secrets.
+The entire frame becomes `P` independent uniform bytes. Summing the costs for both alternatives establishes insider confidentiality, and outsider confidentiality follows immediately by withholding the disclosed secrets.
 
 ## Appendix D. Recipient privacy
 
@@ -962,7 +941,7 @@ Use §C.4's causal receiver simulator (running §6.2 normally on pre-sample requ
 
 ### D.2 Removing recipients and reducing to the intersection
 
-Keep the simulated receiver from §D.1 and replace each real entry for a target in `A ∖ I` (on side `A`) or `B ∖ I` (on side `B`) with a uniform dummy entry using step 1 of §C.4—scoping the `(ek, occurrence)` ordering strictly to `A ∖ I` (resp. `B ∖ I`), leaving any `(vk_I, ek) ∈ I` untouched as normal encapsulations using public `ek`, and keeping `sk_S` withheld internally to recompute `σ_0` (SPR-CCA under `S_compr`, recipient HKDF comparison, wrap GCM replacement, implicit rejection restoration, and a single final Kemeleon encoding switch costing `≤ 5·E[|A △ B|]·δ ≤ 10·MAX_RECIPIENTS·δ` across both sides). Recompute `H_R`, `metadata_0`, `σ_0`, and `manifest` for each hybrid while keeping `s`, `L`, `P`, `k`, `tree_seed`, chunk `0`, all subtree certificates, chunk headers, chunks, padding, and the trailer identical.
+Keep the simulated receiver from §D.1 and replace each real entry for a target in `A ∖ I` (on side `A`) or `B ∖ I` (on side `B`) with a uniform dummy entry using step 1 of §C.4—scoping the `(ek, occurrence)` ordering strictly to `A ∖ I` (resp. `B ∖ I`), leaving any `(vk_I, ek) ∈ I` untouched as normal encapsulations using public `ek`, and keeping `sk_S` withheld internally to recompute `σ_0` (SPR-CCA under `S_compr`, recipient HKDF comparison, wrap GCM replacement, implicit rejection restoration, and a single final Kemeleon encoding switch costing `≤ 5·E[|A △ B|]·δ ≤ 10·MAX_RECIPIENTS·δ` across both sides). Recompute `H_R`, `metadata_0`, `σ_0`, and `manifest` for each hybrid while keeping `s`, `L`, `P`, `k`, `tree_seed`, all subtree certificates, chunk headers, chunks, padding, and the trailer identical.
 
 By uniform placement, removing one recipient entry leaves the remaining placements uniform among the `s` entries. After replacing `A ∖ I` and `B ∖ I`, both sides have identical distributions (a fresh encryption to `I` at `(s, P)`, or all-uniform `R` if `I = ∅`).
 
@@ -976,7 +955,7 @@ By uniform placement, removing one recipient entry leaves the remaining placemen
 2. **Recipient entries (step 1).** Replace every protected recipient entry with uniform bytes as in §C.4 (`≤ 5·E[r]·δ` encoding loss per side).
 3. **Message keys and manifest (step 2).** Replace `(cm*, k*, a*)` by independent uniform values, switch `AES_{a*}` to `RF_{a*}`, bound `Pr[Bad]` in `RF_{a*}`, and observe that the sealed manifest is uniform random bytes—hiding `vk_S`, `σ_0`, `ht_root`, and `trailer_pk` even given both `sk_0` and `sk_1`.
 
-**Common distribution (single-chunk and multi-chunk).** Unlike schemes that sign chunks with the sender's long-term key, here every subtree certificate, chunk header, and trailer depends solely on `(plaintext, cm*, k*, tree_seed, {salt_i}, layout)` where `cm*`, `k*`, `tree_seed`, and every `salt_i` are uniform and completely independent of `vk_S` and `sk_S`. Both candidates therefore already have the **exact same joint distribution** on the entire frame, disclosed keys, and simulated receiver responses—for both single-chunk and multi-chunk messages—without replacing any chunk header, subtree certificate, trailer, or CTR stream.
+**Common distribution.** Unlike schemes that sign chunks with the sender's long-term key, here every subtree certificate, chunk header, and trailer depends solely on `(plaintext, cm*, k*, tree_seed, {salt_i}, layout)` where `cm*`, `k*`, `tree_seed`, and every `salt_i` are uniform and completely independent of `vk_S` and `sk_S`. Both candidates therefore already have the **exact same joint distribution** on the entire frame, disclosed keys, and simulated receiver responses without replacing any chunk header, subtree certificate, trailer, or CTR stream.
 
 ## Appendix F. Ciphertext pseudorandomness
 
@@ -999,13 +978,12 @@ By uniform placement, removing one recipient entry leaves the remaining placemen
 
 **Adaptive sender selection.** For each of the `N` eligible honest identities `S`, target `S` at key generation, answer all requests using the hedged `SLH-DSA-SHAKE-256s` signing oracle (§D.1), and disclose all KEM seeds and all other identity signing keys when `S` is selected. Stop immediately at any violation for `S`, summing `Σ_S ε_S ≤ N·ε` across eligible senders.
 
-For every encryption by `S`, record `cm`, `Z`, `tree_seed`, recipient targets, header `(cm ‖ metadata_0, σ_0)`, every subtree certificate `(ℓ, t_ℓ, cert(ℓ, t_ℓ))`, every chunk `(i, salt_i, d_i, chunk_hdr_i, ct_i)`, any trailer `(d_end, trailer)`, and the complete frame.
+For every encryption by `S`, record `cm`, `Z`, `tree_seed`, recipient targets, header `(cm ‖ metadata_0, σ_0)`, every subtree certificate `(ℓ, t_ℓ, cert(ℓ, t_ℓ))`, every chunk `(i, salt_i, d_i, chunk_hdr_i, ct_i)`, trailer `(d_end, trailer)`, and the complete frame.
 
-- **Header and signed opening.** Complete acceptance under `S` verifies `(cm ‖ metadata_0, σ_0)` in `Label("sig:header")`. If absent from `S`'s records, the reduction outputs a strong `SLH-DSA-SHAKE-256s` forgery. Otherwise fix the matching record. This directly fixes `cm` and `metadata_0` (`vk_S`, `s`, `|ct_0|`, `is_final`, `H_R`, `H_0`, `ht_root`, `trailer_pk`); `cm` binds `Z` (§B.1, fixing `k` and `a`); `H_R` fixes `R` byte for byte under SHA-512 collision resistance; and deterministic GCM sealing under `(a, u96(0), cm)` fixes `manifest`—hence the exact signed opening `msg[0..h]`.
-- **Chunk `0` and single-chunk completion.** `H_0` fixes `ct_0` byte for byte (absent SHA-512 collision). When `is_final_0 = 1`, `metadata_0` fixes `L = |ct_0|`, `M = h + L`, `P = Padmé(M)`, and `p = P − M`, `k` and `p` fix the exact padding bytes, and the frame boundary fixes `P`.
-- **Multi-chunk body, subtree certificates, and trailer (`is_final_0 = 0`).** Across `q_enc` encryptions by `S`, outside a pairwise commitment collision (`q_enc·(q_enc − 1)/2 · 2^-512` plus binding failure), `cm` belongs to a unique encryption by `S` with a unique fresh secret `tree_seed` never shared with any recipient, and outside a pairwise 256-bit prefix collision on `pub_seed = cm[0..32]` (`q_enc·(q_enc − 1)/2 · 2^-256` plus message-derivation loss), distinct `pub_seed` values separate instances. Every WOTS+ leaf `(layer, tree, leaf)` in that message's hypertree and trailer key `(0xFF, 0, 0)` is used at most once. By WOTS+/hypertree SUF-CMA (§B.1, incurring at most a `q_enc` multi-instance factor and modeling `SHA-512` as a QRO so `cm = HKDF(Z, ...)` can be programmed even with `Z` disclosed):
+- **Header and signed opening.** Complete acceptance under `S` verifies `(cm ‖ metadata_0, σ_0)` in `Label("sig:header")`. If absent from `S`'s records, the reduction outputs a strong `SLH-DSA-SHAKE-256s` forgery. Otherwise fix the matching record. This directly fixes `cm` and `metadata_0` (`vk_S`, `s`, `H_R`, `ht_root`, `trailer_pk`); `cm` binds `Z` (§B.1, fixing `k` and `a`); `H_R` fixes `R` byte for byte under SHA-512 collision resistance; and deterministic GCM sealing under `(a, u96(0), cm)` fixes `manifest`—hence the exact signed opening `msg[0..h]`.
+- **Body, subtree certificates, padding, and trailer.** Across `q_enc` encryptions by `S`, outside a pairwise commitment collision (`q_enc·(q_enc − 1)/2 · 2^-512` plus binding failure), `cm` belongs to a unique encryption by `S` with a unique fresh secret `tree_seed` never shared with any recipient, and outside a pairwise 256-bit prefix collision on `pub_seed = cm[0..32]` (`q_enc·(q_enc − 1)/2 · 2^-256` plus message-derivation loss), distinct `pub_seed` values separate instances. Every WOTS+ leaf `(layer, tree, leaf)` in that message's hypertree and trailer key `(0xFF, 0, 0)` is used at most once. By WOTS+/hypertree SUF-CMA (§B.1, incurring at most a `q_enc` multi-instance factor and modeling `SHA-512` as a QRO so `cm = HKDF(Z, ...)` can be programmed even with `Z` disclosed):
   1. Each layer-1, layer-2, and layer-3 subtree certificate verifying against `ht_root` (inductively by layer) must match the recorded `(root(ℓ, t_ℓ), wots_sig, auth_path)`, and deterministic GCM sealing under `subtree_cert_key(ℓ, t_ℓ)` fixes `cert(ℓ, t_ℓ)` byte for byte.
-  2. Each chunk `i ≥ 1` verifying against `root(3, ⌊(i − 1) / 64⌋)` must match the recorded `(d_i, wots_sig_i, auth_path_i)`. Because `salt_i` is drawn fresh after reading `pt_i` (in addition to `cm`), finding any differing `(salt_i′, chunk_meta_i′, ct_i′)` with the same 32-byte `d_i = SHA-512_256t(Label("hash:chunks:next") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)` across `T` total signed chunks requires breaking multi-target collision / second-preimage resistance of `SHA-512_256t` (256-bit classical / 128-bit quantum, scaling by `T` classically or `√T` quantumly), even if a co-recipient observes `cm` and influences `pt_i` during streaming. Outside that event, `salt_i`, `chunk_meta_i`, and `ct_i` are fixed, and deterministic GCM sealing under `chunk_hdr_key(i)` fixes `chunk_hdr_i` byte for byte.
+  2. Each chunk `i ≥ 0` verifying against `root(3, ⌊i / 64⌋)` must match the recorded `(d_i, wots_sig_i, auth_path_i)`. Because `salt_i` is drawn fresh after reading `pt_i` (in addition to `cm`), finding any differing `(salt_i′, chunk_meta_i′, ct_i′)` with the same 32-byte `d_i = SHA-512_256t(Label("hash:chunk") ‖ cm ‖ u64(i) ‖ salt_i ‖ chunk_meta_i ‖ ct_i)` across `T` total signed chunks requires breaking multi-target collision / second-preimage resistance of `SHA-512_256t` (256-bit classical / 128-bit quantum, scaling by `T` classically or `√T` quantumly), even if a co-recipient observes `cm` and influences `pt_i` during streaming. Outside that event, `salt_i`, `chunk_meta_i`, and `ct_i` are fixed, and deterministic GCM sealing under `chunk_hdr_key(i)` fixes `chunk_hdr_i` byte for byte.
   3. The `is_final = 1` chunk fixes `n` and `L`, and hence `M`, `P = Padmé(M)`, `p = P − M`, and the exact deterministic padding bytes; verifying the trailer against `trailer_pk` fixes `(d_end, wots_sig_end)`, `L` (by target-collision / second-preimage resistance of `d_end` in §C.1's non-streaming model—and even in a streaming model where `cm` is observed before EOF, valid `L` values occupy at most `2^48 + 1` inputs), and the exact sealed `trailer` bytes under `trailer_key`.
   Checking the frame boundary forces complete byte-for-byte agreement with the recorded frame, even when payload decryption is skipped (§6.2.1).
 - **Selected recipient target and dummy entries.** For a real entry `i < s`, reproducing `rcm_i` binds `(ss_i, cm, vk_R, ek_R)` (§B.1), so the matched `(vk_R, ek_R)` was an intended recipient target. For dummy entries, each dummy `rcm_i` is a fresh uniform 512-bit string independent of `ec_i` and `cm`, so matching it under any `(vk_R, ek_R, dk_R)` requires finding a 512-bit preimage on `HKDF-SHA-512`'s first output block (`O((q_f + 1)^2 · 2^-512)` per dummy entry in the §C.4 QRO model).
@@ -1016,7 +994,7 @@ Outsider authenticity follows immediately by withholding the disclosed secrets.
 
 **Success condition.** At every authenticated release (metadata, empty ranges, or partial plaintext), all results released so far must agree with a single earlier encryption by the claimed sender `vk_S` to the matched `(vk_R, ek_R)`, matching `msg[0..h]`, identities, entry position, `s`, any released `P` and `L`, and every released byte at its claimed offset.
 
-**Argument sketch.** Run §G.1's insider reduction and check each release as it occurs. By the first release, `(cm ‖ metadata_0, σ_0)` has verified under `vk_S`, fixing one matching record, `msg[0..h]`, `k`, `H_0`, `ht_root`, `trailer_pk`, and the intended recipient target `(vk_R, ek_R)`. For multi-chunk range reads (§6.2.2), verifying `trailer` against `trailer_pk` fixes `P` and `L` before any empty or nonempty range release. Each verified chunk `0` (via `H_0`) or chunk `i ≥ 1` (via its verified subtree certificate chain from `ht_root` and its WOTS+/auth-path check on `d_i`) matches the same record's `ct_i` and is decrypted from the verified buffer at the exact CTR offset for chunk `i`.
+**Argument sketch.** Run §G.1's insider reduction and check each release as it occurs. By the first release, `(cm ‖ metadata_0, σ_0)` has verified under `vk_S`, fixing one matching record, `msg[0..h]`, `k`, `ht_root`, `trailer_pk`, and the intended recipient target `(vk_R, ek_R)`. For range reads (§6.2.2), verifying `trailer` against `trailer_pk` fixes `P` and `L` before any empty or nonempty range release. Each verified chunk `i ≥ 0` (via its verified subtree certificate chain from `ht_root` and its WOTS+/auth-path check on `d_i`) matches the same record's `ct_i` and is decrypted from the verified buffer at the exact CTR offset for chunk `i`.
 
 ### G.3 Binding and consistency
 
@@ -1025,7 +1003,7 @@ Outsider authenticity follows immediately by withholding the disclosed secrets.
 - **Message binding.** It should be infeasible to exhibit two different pairs `(Z, vk_S)` yielding the same `cm` (§5.2).
 - **Multi-recipient consistency.** Any two complete acceptances of the same frame (§6.2 or §6.2.1) should agree on `vk_S`, `Z`, and the underlying plaintext.
 
-**Argument sketches.** By §B.1, SHA-512 collision resistance binds `rcm_i` to `(ss_i, cm, vk_R, ek_R)` (fixing `w_i` and `Z` on unwrap) and binds `cm` to `(Z, vk_S)` (fixing `k` and `a`). Two receivers accepting the same frame must reproduce the same `cm`, hence the same `vk_S`, `Z`, `k`, and `a`. Opening `manifest` under `a` fixes `metadata_0`, `h`, and chunk `0`; when `is_final_0 = 0`, opening every `cert(ℓ, t_ℓ)`, `chunk_hdr_i`, and `trailer` under the `k`-derived keys fixes every chunk boundary and `L` (and thus `M`, `P = Padmé(M)`, and `p = P − M`), so both receivers decrypt the exact same ciphertext bytes under the exact same `chunk_body_key(i)` streams and verify the exact same padding suffix—without relying on signature unforgeability or honest senders.
+**Argument sketches.** By §B.1, SHA-512 collision resistance binds `rcm_i` to `(ss_i, cm, vk_R, ek_R)` (fixing `w_i` and `Z` on unwrap) and binds `cm` to `(Z, vk_S)` (fixing `k` and `a`). Two receivers accepting the same frame must reproduce the same `cm`, hence the same `vk_S`, `Z`, `k`, and `a`. Opening `manifest` under `a` fixes `metadata_0` and `h`, and opening every `cert(ℓ, t_ℓ)`, `chunk_hdr_i`, and `trailer` under the `k`-derived keys fixes every chunk boundary and `L` (and thus `M`, `P = Padmé(M)`, and `p = P − M`), so both receivers decrypt the exact same ciphertext bytes under the exact same `chunk_body_key(i)` streams and verify the exact same padding suffix—without relying on signature unforgeability or honest senders.
 
 ## Appendix H. Detached signatures
 

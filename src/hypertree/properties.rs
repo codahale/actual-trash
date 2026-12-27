@@ -129,7 +129,7 @@ fn wots_subtree_proofs_verify_and_reject_tampering() {
 
 #[test]
 fn hypertree_certificate_counts_and_offsets_hold_across_range() {
-    let j_gen = prop_oneof![
+    let i_gen = prop_oneof![
         prop::sample::select(
             &[
                 0u64,
@@ -143,22 +143,21 @@ fn hypertree_certificate_counts_and_offsets_hold_across_range() {
                 262_143,
                 262_144,
                 262_145,
-                (1 << 24) - 2,
+                (1 << 24) - 1,
             ][..],
         ),
-        0u64..((1 << 24) - 1),
+        0u64..(1 << 24),
     ];
-    proptest!(crate::proptest_config(64, file!()), |(j in j_gen)| {
-        assert_eq!(certs_before(j) + certs_at(j), certs_before(j + 1));
-        assert_eq!(certs_before(j + 1), total_certs(j + 2));
+    proptest!(crate::proptest_config(64, file!()), |(i in i_gen)| {
+        assert_eq!(certs_before(i) + certs_at(i), certs_before(i + 1));
+        assert_eq!(certs_before(i + 1), total_certs(i + 1));
         let h = header_len(MIN_PADDED_RECIPIENTS).unwrap();
-        let i = j + 1;
         let rec = chunk_record_offset(h, i);
         let hdr = chunk_hdr_offset(h, i);
-        assert_eq!(hdr, rec + certs_at(j) * SUBTREE_CERT_SIZE as u64);
-        let t1 = (j / L1_STRIDE) as u32;
-        let t2 = (j / L2_STRIDE) as u32;
-        let t3 = (j / L3_STRIDE) as u32;
+        assert_eq!(hdr, rec + certs_at(i) * SUBTREE_CERT_SIZE as u64);
+        let t1 = (i / L1_STRIDE) as u32;
+        let t2 = (i / L2_STRIDE) as u32;
+        let t3 = (i / L3_STRIDE) as u32;
         assert!(cert_offset(h, 1, t1) < cert_offset(h, 2, t2));
         assert!(cert_offset(h, 2, t2) < cert_offset(h, 3, t3));
         assert!(cert_offset(h, 3, t3) + SUBTREE_CERT_SIZE as u64 <= hdr);

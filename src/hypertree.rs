@@ -65,11 +65,10 @@ impl WotsAddr {
     }
 
     pub(crate) const fn chunk(i: u64) -> Self {
-        let j = i - 1;
         Self {
             layer: 3,
-            tree: (j / L3_STRIDE) as u32,
-            leaf: (j % L3_STRIDE) as u8,
+            tree: (i / L3_STRIDE) as u32,
+            leaf: (i % L3_STRIDE) as u8,
         }
     }
 
@@ -482,7 +481,7 @@ pub(crate) fn open_and_verify_subtree_cert(
     Ok(*root)
 }
 
-/// Lazy single-pass 4-layer ephemeral hypertree signer for multi-chunk encryption (§5.3).
+/// Lazy single-pass 4-layer ephemeral hypertree signer for chunk authentication (§5.3).
 pub(crate) struct HypertreeSigner {
     tree_seed: Zeroizing<[u8; WOTS_N]>,
     pub_seed: [u8; WOTS_N],

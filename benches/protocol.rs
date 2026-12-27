@@ -105,23 +105,23 @@ fn recipient_work(op: &str, count: usize) {
 // Reconstruct the independent empty frames from vectors/generate.py. The
 // measured operation includes the full header read and signature check on hits.
 fn discovery(op: &str) {
-    use layout::{ENTRY as RECIPIENT_ENTRY_SIZE, PREFIX, padding_len};
+    use layout::{ENTRY as RECIPIENT_ENTRY_SIZE, PREFIX, header_len, message_len};
     let (case, index) = match op {
         "first" | "miss" => (0, 0),
         "middle" => (1, 511),
         "last" => (2, 1023),
         _ => unreachable!(),
     };
-    let pad_len = padding_len(DISCOVERY_ENTRIES, 0);
-    let record_len = PREFIX + RECIPIENT_ENTRY_SIZE + pad_len;
+    let hdr_len = header_len(DISCOVERY_ENTRIES);
+    let suffix_len = message_len(DISCOVERY_ENTRIES, 0) - hdr_len;
+    let record_len = PREFIX + RECIPIENT_ENTRY_SIZE + suffix_len;
     let fixture = include_bytes!("../vectors/discovery.bin")
         .chunks_exact(record_len)
         .nth(case)
         .unwrap();
-    let header_len = PREFIX + DISCOVERY_ENTRIES * RECIPIENT_ENTRY_SIZE;
-    let mut frame = Vec::with_capacity(header_len + pad_len);
+    let mut frame = Vec::with_capacity(hdr_len + suffix_len);
     frame.extend_from_slice(&fixture[..PREFIX]);
-    frame.resize(header_len, 0);
+    frame.resize(hdr_len, 0);
     // Match the fixture label used by vectors/generate.py.
     let name = format!("slot-{index}");
     for (i, recipient_entry) in frame[PREFIX..]

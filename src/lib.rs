@@ -2,7 +2,7 @@
 //!
 //! This is an experimental post-quantum protocol combining `SLH-DSA-SHAKE-256s`
 //! identities, `ML-KEM-1024` confidentiality keys (with Kemeleon ciphertext
-//! encoding), ephemeral 4-layer WOTS+ hypertrees for multi-chunk bodies,
+//! encoding), ephemeral 4-layer WOTS+ hypertrees for chunk authentication,
 //! `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, and `HKDF-SHA-512`. Neither the
 //! protocol nor this implementation has been independently reviewed or audited.
 //! Use disposable keys and test data. See `MESSAGES.md` in the repository root
@@ -112,13 +112,13 @@
 //!
 //! # Performance and memory
 //!
-//! Multi-chunk [`encrypt`], [`decrypt`], and [`authenticate`] run a bounded
-//! Rayon pipeline with up to four workers and at most five 16 MiB chunk
-//! buffers (80 MiB total), growing incrementally from 64 KiB on smaller
-//! inputs. [`DecryptReader`] caches one verified chunk of up to 16 MiB plus up
-//! to three verified hypertree subtree roots. Whole-file detached signing and
-//! verification buffer up to 8 MiB of 1 MiB leaves across Rayon workers;
-//! [`verify_stream`] and [`verify_range`] buffer one 1 MiB leaf at a time.
+//! [`encrypt`], [`decrypt`], and [`authenticate`] run a bounded Rayon pipeline
+//! with up to four workers and at most five 16 MiB chunk buffers (80 MiB total),
+//! growing incrementally from 64 KiB on smaller inputs. [`DecryptReader`] caches
+//! one verified chunk of up to 16 MiB plus up to three verified hypertree subtree
+//! roots. Whole-file detached signing and verification buffer up to 8 MiB of 1 MiB
+//! leaves across Rayon workers; [`verify_stream`] and [`verify_range`] buffer one
+//! 1 MiB leaf at a time.
 #![forbid(unsafe_code)]
 
 mod boxed;

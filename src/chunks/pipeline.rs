@@ -95,12 +95,12 @@ where
     T: Send + 'scope,
     F: FnMut(T) -> Result<ChunkBuf, Error>,
 {
-    pub(super) fn sync(sensitive: bool, initial_allocated: usize, on_ready: F) -> Self {
+    pub(super) fn sync(sensitive: bool, on_ready: F) -> Self {
         Self {
             par: None,
             free: Vec::with_capacity(1),
             max_buffers: 1,
-            allocated: initial_allocated,
+            allocated: 0,
             sensitive,
             on_ready,
         }
@@ -110,7 +110,6 @@ where
         scope: &'a rayon::Scope<'scope>,
         workers: usize,
         sensitive: bool,
-        initial_allocated: usize,
         on_ready: F,
     ) -> Self {
         let max_buffers = workers + 1;
@@ -126,7 +125,7 @@ where
             }),
             free: Vec::with_capacity(max_buffers),
             max_buffers,
-            allocated: initial_allocated,
+            allocated: 0,
             sensitive,
             on_ready,
         }

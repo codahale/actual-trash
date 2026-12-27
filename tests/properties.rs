@@ -392,8 +392,11 @@ fn signcryption_propagates_io_failures() {
                 // corrupt chunk 1 and simultaneously fail the read inside chunk 2.
                 if body.len() > 2 * CHUNK {
                     let mut bad = msg.clone();
-                    let chunk1_ct =
-                        header_len(MIN_PADDED_RECIPIENTS) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
+                    let chunk1_ct = header_len(MIN_PADDED_RECIPIENTS)
+                        + 3 * SUBTREE_CERT
+                        + CHUNK_HEADER
+                        + CHUNK
+                        + CHUNK_HEADER;
                     let chunk2_start = chunk1_ct + CHUNK;
                     bad[chunk1_ct] ^= 1;
                     let mut out = Vec::new();

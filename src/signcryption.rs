@@ -332,8 +332,8 @@ pub fn decrypt_with_options<S: Borrow<VerifyingKey256s>>(
 ///
 /// The reader caches one decrypted chunk of up to 16 MiB and verified hypertree
 /// subtree roots. Each time it loads a chunk, it verifies its subtree
-/// certificates (when multi-chunk) and WOTS+ proof or `H_0` before decrypting
-/// it, reporting authentication failures as [`io::ErrorKind::InvalidData`].
+/// certificates and WOTS+ proof before decrypting it, reporting authentication
+/// failures as [`io::ErrorKind::InvalidData`].
 pub struct DecryptReader<R> {
     input: R,
     state: SeekableState,
@@ -346,9 +346,8 @@ pub struct DecryptReader<R> {
 ///
 /// Use the same keys as for [`decrypt`]. The message must occupy the rest of
 /// `input` from its current position. This function checks the sender's header
-/// signature, trailer WOTS+ signature (for multi-chunk messages), and encrypted
-/// message size, then returns the matched identities and a reader at the start
-/// of the original file.
+/// signature, trailer WOTS+ signature, and encrypted message size, then returns
+/// the matched identities and a reader at the start of the original file.
 ///
 /// The reader verifies only the subtree certificates and chunks you read. It
 /// skips padding even if you read to the end. Use [`authenticate`] or

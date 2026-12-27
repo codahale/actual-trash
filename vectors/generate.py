@@ -14,7 +14,7 @@ SEGMENT = 1 << 20
 C_SIZE = 1 << 24
 MIN_PADDED_RECIPIENTS = 8
 MAX_RECIPIENTS = 1 << 16
-PREFIX = 30137
+PREFIX = 30068
 ENTRY_SIZE = 2104
 HT_D = 4
 HT_H = 6
@@ -435,25 +435,21 @@ def certs_before(j):
 
 
 def total_certs(n):
-    if n <= 1:
-        return 0
-    m = n - 1
-    return ((m + 262143) // 262144) + ((m + 4095) // 4096) + ((m + 63) // 64)
+    if n < 1:
+        raise ValueError("chunk count must be at least 1")
+    return ((n + 262143) // 262144) + ((n + 4095) // 4096) + ((n + 63) // 64)
 
 
 def chunk_record_offset(header, i):
-    if i == 0:
-        return header
     return (
         header
-        + C_SIZE
-        + (i - 1) * (CHUNK_HEADER_SIZE + C_SIZE)
-        + certs_before(i - 1) * SUBTREE_CERT_SIZE
+        + i * (CHUNK_HEADER_SIZE + C_SIZE)
+        + certs_before(i) * SUBTREE_CERT_SIZE
     )
 
 
 def chunk_hdr_offset(header, i):
-    return chunk_record_offset(header, i) + certs_at(i - 1) * SUBTREE_CERT_SIZE
+    return chunk_record_offset(header, i) + certs_at(i) * SUBTREE_CERT_SIZE
 
 
 def seal_subtree_cert(k, cm, tree_seed, parent_levels, layer, tree, child_root):
@@ -618,40 +614,18 @@ def encrypt(name, body, vk_s, private_pem, slots):
         raise ValueError("incorrect recipient region size")
 
     body_offset = PREFIX + len(region)
-    multi = len(body) > C_SIZE
-    chunks = (len(body) + C_SIZE - 1) // C_SIZE
-
-    _, body_key_0 = chunk_keys(k, 0)
-    ct_0 = ctr(body_key_0, body[:C_SIZE])
-    h_0 = h(LABEL + b"hash:chunks:first" + ct_0)
-    fields.update(chunk_body_key_0=body_key_0, chunk_offset_0=u64(body_offset), h_0=h_0)
+    chunks = max(1, (len(body) + C_SIZE - 1) // C_SIZE)
 
     pub_seed = cm[:32]
-    if multi:
-        tree_seed = h(b"tree seed" + case)[:32]
-        ht_root, levels_0 = build_subtree(tree_seed, pub_seed, 0, 0)
-        t_pk = wots_pk(tree_seed, pub_seed, 0xFF, 0, 0)
-        fields.update(tree_seed=tree_seed, ht_root=ht_root, trailer_pk=t_pk)
-        active = {0: (0, levels_0)}
-    else:
-        tree_seed = None
-        ht_root = bytes(32)
-        t_pk = bytes(32)
-        active = {}
+    tree_seed = h(b"tree seed" + case)[:32]
+    ht_root, levels_0 = build_subtree(tree_seed, pub_seed, 0, 0)
+    t_pk = wots_pk(tree_seed, pub_seed, 0xFF, 0, 0)
+    fields.update(tree_seed=tree_seed, ht_root=ht_root, trailer_pk=t_pk)
+    active = {0: (0, levels_0)}
 
-    is_final_0 = 0 if multi else 1
     recipient_digest = h(LABEL + b"hash:recipients" + region)
-    metadata_0 = (
-        vk_s
-        + u32(len(slots))
-        + u32(len(ct_0))
-        + u8(is_final_0)
-        + recipient_digest
-        + h_0
-        + ht_root
-        + t_pk
-    )
-    if len(metadata_0) != 265:
+    metadata_0 = vk_s + u32(len(slots)) + recipient_digest + ht_root + t_pk
+    if len(metadata_0) != 196:
         raise ValueError("incorrect manifest metadata length")
     signature_0 = sign(private_pem, LABEL + b"sig:header", cm + metadata_0, rnd)
     manifest = seal(a, cm, metadata_0 + signature_0)
@@ -659,72 +633,70 @@ def encrypt(name, body, vk_s, private_pem, slots):
         raise ValueError("incorrect manifest length")
     header = cm + manifest + region
 
-    body_bytes = bytearray(ct_0)
-    if multi:
-        for i in range(1, chunks):
-            j = i - 1
-            rec_off = chunk_record_offset(body_offset, i)
-            if body_offset + len(body_bytes) != rec_off:
-                raise ValueError("incorrect chunk record offset")
-            for layer, stride in ((1, 262144), (2, 4096), (3, 64)):
-                if j % stride == 0:
-                    t_l = j // stride
-                    child_root, child_levels = build_subtree(tree_seed, pub_seed, layer, t_l)
-                    p_tree = t_l // HT_BRANCH
-                    parent_tree_idx, parent_levels = active[layer - 1]
-                    assert parent_tree_idx == p_tree
-                    cert, _, _ = seal_subtree_cert(
-                        k, cm, tree_seed, parent_levels, layer, t_l, child_root
-                    )
-                    active[layer] = (t_l, child_levels)
-                    fields[f"root_{layer}_{t_l}"] = child_root
-                    fields[f"cert_{layer}_{t_l}"] = cert
-                    body_bytes.extend(cert)
+    body_bytes = bytearray()
+    for i in range(chunks):
+        rec_off = chunk_record_offset(body_offset, i)
+        if body_offset + len(body_bytes) != rec_off:
+            raise ValueError("incorrect chunk record offset")
+        for layer, stride in ((1, 262144), (2, 4096), (3, 64)):
+            if i % stride == 0:
+                t_l = i // stride
+                child_root, child_levels = build_subtree(tree_seed, pub_seed, layer, t_l)
+                p_tree = t_l // HT_BRANCH
+                parent_tree_idx, parent_levels = active[layer - 1]
+                assert parent_tree_idx == p_tree
+                cert, _, _ = seal_subtree_cert(
+                    k, cm, tree_seed, parent_levels, layer, t_l, child_root
+                )
+                active[layer] = (t_l, child_levels)
+                fields[f"root_{layer}_{t_l}"] = child_root
+                fields[f"cert_{layer}_{t_l}"] = cert
+                body_bytes.extend(cert)
 
-            hdr_off = chunk_hdr_offset(body_offset, i)
-            if body_offset + len(body_bytes) != hdr_off:
-                raise ValueError("incorrect chunk header offset")
-            hdr_key_i, body_key_i = chunk_keys(k, i)
-            ct_i = ctr(body_key_i, body[i * C_SIZE:(i + 1) * C_SIZE])
-            is_final_i = 1 if i == chunks - 1 else 0
-            chunk_meta_i = u32(len(ct_i)) + u8(is_final_i)
-            salt_i = h(b"chunk salt" + u64(i) + case)[:32]
-            chunk_d_i = h256(
-                LABEL + b"hash:chunks:next" + cm + u64(i) + salt_i + chunk_meta_i + ct_i
-            )
-            t_3 = j // HT_BRANCH
-            leaf = j % HT_BRANCH
-            cur_t3, levels_3 = active[3]
-            assert cur_t3 == t_3
-            wots_sig_i = wots_sign(tree_seed, pub_seed, 3, t_3, leaf, chunk_d_i)
-            auth_path_i = auth_path(levels_3, leaf)
-            if not verify_subtree_proof(
-                pub_seed, 3, t_3, leaf, chunk_d_i, wots_sig_i, auth_path_i, levels_3[HT_H][0]
-            ):
-                raise ValueError("chunk WOTS+ self-check failed")
-            chunk_hdr_i = seal(
-                hdr_key_i,
-                cm + u64(i),
-                chunk_meta_i + salt_i + wots_sig_i + auth_path_i,
-            )
-            if len(chunk_hdr_i) != CHUNK_HEADER_SIZE:
-                raise ValueError("incorrect chunk header length")
-            fields.update({
-                f"chunk_hdr_key_{i}": hdr_key_i,
-                f"chunk_body_key_{i}": body_key_i,
-                f"chunk_record_offset_{i}": u64(rec_off),
-                f"chunk_hdr_offset_{i}": u64(hdr_off),
-                f"chunk_meta_{i}": chunk_meta_i,
-                f"chunk_salt_{i}": salt_i,
-                f"chunk_d_{i}": chunk_d_i,
-                f"chunk_wots_sig_{i}": wots_sig_i,
-                f"chunk_auth_path_{i}": auth_path_i,
-                f"chunk_hdr_{i}": chunk_hdr_i,
-            })
-            body_bytes.extend(chunk_hdr_i)
-            body_bytes.extend(ct_i)
+        hdr_off = chunk_hdr_offset(body_offset, i)
+        if body_offset + len(body_bytes) != hdr_off:
+            raise ValueError("incorrect chunk header offset")
+        hdr_key_i, body_key_i = chunk_keys(k, i)
+        ct_i = ctr(body_key_i, body[i * C_SIZE:(i + 1) * C_SIZE])
+        is_final_i = 1 if i == chunks - 1 else 0
+        chunk_meta_i = u32(len(ct_i)) + u8(is_final_i)
+        salt_i = h(b"chunk salt" + u64(i) + case)[:32]
+        chunk_d_i = h256(
+            LABEL + b"hash:chunk" + cm + u64(i) + salt_i + chunk_meta_i + ct_i
+        )
+        t_3 = i // HT_BRANCH
+        leaf = i % HT_BRANCH
+        cur_t3, levels_3 = active[3]
+        assert cur_t3 == t_3
+        wots_sig_i = wots_sign(tree_seed, pub_seed, 3, t_3, leaf, chunk_d_i)
+        auth_path_i = auth_path(levels_3, leaf)
+        if not verify_subtree_proof(
+            pub_seed, 3, t_3, leaf, chunk_d_i, wots_sig_i, auth_path_i, levels_3[HT_H][0]
+        ):
+            raise ValueError("chunk WOTS+ self-check failed")
+        chunk_hdr_i = seal(
+            hdr_key_i,
+            cm + u64(i),
+            chunk_meta_i + salt_i + wots_sig_i + auth_path_i,
+        )
+        if len(chunk_hdr_i) != CHUNK_HEADER_SIZE:
+            raise ValueError("incorrect chunk header length")
+        fields.update({
+            f"chunk_hdr_key_{i}": hdr_key_i,
+            f"chunk_body_key_{i}": body_key_i,
+            f"chunk_record_offset_{i}": u64(rec_off),
+            f"chunk_hdr_offset_{i}": u64(hdr_off),
+            f"chunk_meta_{i}": chunk_meta_i,
+            f"chunk_salt_{i}": salt_i,
+            f"chunk_d_{i}": chunk_d_i,
+            f"chunk_wots_sig_{i}": wots_sig_i,
+            f"chunk_auth_path_{i}": auth_path_i,
+            f"chunk_hdr_{i}": chunk_hdr_i,
+        })
+        body_bytes.extend(chunk_hdr_i)
+        body_bytes.extend(ct_i)
 
-    unpadded = len(header) + len(body_bytes) + (TRAILER_SIZE if multi else 0)
+    unpadded = len(header) + len(body_bytes) + TRAILER_SIZE
     total = padme(unpadded)
     pad = total - unpadded
 
@@ -733,29 +705,23 @@ def encrypt(name, body, vk_s, private_pem, slots):
         key = fields[f"padding_key_{b}"] = padding_key(k, b)
         padding += ctr(key, bytes(min(C_SIZE, pad - start)))
 
-    trailer = b""
-    if multi:
-        tkey = trailer_key(k)
-        trailer_d = h256(LABEL + b"hash:trailer" + cm + u64(len(body)))
-        trailer_sig = wots_sign(tree_seed, pub_seed, 0xFF, 0, 0, trailer_d)
-        if wots_recover_pk(pub_seed, 0xFF, 0, 0, trailer_d, trailer_sig) != t_pk:
-            raise ValueError("trailer WOTS+ self-check failed")
-        trailer = seal(tkey, cm, u64(len(body)) + trailer_sig)
-        if len(trailer) != TRAILER_SIZE:
-            raise ValueError("incorrect trailer length")
-        fields.update(
-            trailer_key=tkey,
-            trailer_d=trailer_d,
-            trailer_wots_sig=trailer_sig,
-            trailer=trailer,
-        )
+    tkey = trailer_key(k)
+    trailer_d = h256(LABEL + b"hash:trailer" + cm + u64(len(body)))
+    trailer_sig = wots_sign(tree_seed, pub_seed, 0xFF, 0, 0, trailer_d)
+    if wots_recover_pk(pub_seed, 0xFF, 0, 0, trailer_d, trailer_sig) != t_pk:
+        raise ValueError("trailer WOTS+ self-check failed")
+    trailer = seal(tkey, cm, u64(len(body)) + trailer_sig)
+    if len(trailer) != TRAILER_SIZE:
+        raise ValueError("incorrect trailer length")
+    fields.update(
+        trailer_key=tkey,
+        trailer_d=trailer_d,
+        trailer_wots_sig=trailer_sig,
+        trailer=trailer,
+    )
 
     message = header + bytes(body_bytes) + padding + trailer
-    expected_body = (
-        len(body) + (chunks - 1) * CHUNK_HEADER_SIZE + total_certs(chunks) * SUBTREE_CERT_SIZE
-        if multi
-        else len(body)
-    )
+    expected_body = len(body) + chunks * CHUNK_HEADER_SIZE + total_certs(chunks) * SUBTREE_CERT_SIZE
     if len(body_bytes) != expected_body or len(message) != total:
         raise ValueError("incorrect frame size")
     fields.update(
@@ -822,15 +788,16 @@ def generate(output):
     a2 = (a[0], bytes([0x11]) * 64, *kem_keypair(bytes([0x11]) * 64))
     b = make_recipient(2, 2)
 
-    # Keep the prefix, real entry, and Padmé padding suffix. The benchmark regenerates dummy entries.
+    # Keep the prefix, real entry, and post-header suffix (body, Padmé padding, and trailer).
+    # The benchmark regenerates dummy entries.
     discovery = bytearray()
     for i in (0, 511, 1023):
         entries = [None] * 1024
         entries[i] = a
         fields, _, frame, _ = encrypt(f"slot-{i}", b"", vk_s, private_s, entries)
-        pad_len = int.from_bytes(fields["padding_length"], "big")
+        header_len = PREFIX + 1024 * ENTRY_SIZE
         start = PREFIX + i * ENTRY_SIZE
-        discovery.extend(frame[:PREFIX] + frame[start:start + ENTRY_SIZE] + frame[len(frame) - pad_len:])
+        discovery.extend(frame[:PREFIX] + frame[start:start + ENTRY_SIZE] + frame[header_len:])
     if output:
         (output / "discovery.bin").write_bytes(discovery)
     elif (Path(__file__).parent / "discovery.bin").read_bytes() != discovery:
@@ -838,13 +805,13 @@ def generate(output):
 
     # Fixed assignments exercise dummy entries before, between, and after real entries,
     # mandatory Padmé recipient and message padding (including an exact fixed point with
-    # zero padding bytes at L = 135), multiple KEM keys for one identity, and single-chunk
-    # vs. multi-chunk boundaries sharing the same Padmé bucket.
+    # zero padding bytes at L = 783), multiple KEM keys for one identity, and chunk
+    # boundaries sharing the same Padmé bucket.
     for n, entries in [
         (0, [a, None, None, None, None, None, None, None]),
         (1, [None, None, None, a, None, None, None, None]),
         (17, [None, None, None, None, None, None, None, a]),
-        (135, [a, None, None, None, None, None, None, None]),
+        (783, [a, None, None, None, None, None, None, None]),
         (C_SIZE - 1, [b, None, a, None, None, None, None, None]),
         (C_SIZE, [a, None, None, None, None, None, None, None]),
         (C_SIZE + 1, [a, None, None, None, None, None, None, None]),
@@ -882,8 +849,8 @@ def generate(output):
                 cm + u8(3) + u32(0),
                 fields["root_3_0"] + bad_cert_sig + auth_path(levels_2, 0),
             )
-            # Valid-GCM chunk_hdr_1 signed with wrong WOTS+ leaf index (1 instead of 0).
-            bad_chunk_sig = wots_sign(tree_seed, pub_seed, 3, 0, 1, fields["chunk_d_1"])
+            # Valid-GCM chunk_hdr_1 signed with wrong WOTS+ leaf index (0 instead of 1).
+            bad_chunk_sig = wots_sign(tree_seed, pub_seed, 3, 0, 0, fields["chunk_d_1"])
             reject["chunk_hdr_wrong_addr"] = seal(
                 fields["chunk_hdr_key_1"],
                 cm + u64(1),

@@ -32,7 +32,7 @@ pub(super) struct Matched {
 }
 
 /// Serialized recipient region `R` stored in wire order (§§5.2, 6.1).
-pub(crate) struct Region {
+pub(super) struct Region {
     entries: Vec<[u8; RECIPIENT_ENTRY_SIZE]>,
 }
 

@@ -19,7 +19,7 @@ pub const FIXTURES: [usize; 9] = [
     0,
     1,
     17,
-    135,
+    783,
     CHUNK - 1,
     CHUNK,
     CHUNK + 1,
@@ -110,21 +110,23 @@ pub fn message_fixtures() -> &'static [MessageFixture; 9] {
             let body = bytes[..len].to_vec();
             let padding = padding_len(s, len);
             let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(s)];
+            if len == 0 {
+                boundaries.push(header_len(s) + 3 * SUBTREE_CERT);
+            }
             for (i, chunk) in ciphertext_chunks(s, len).enumerate() {
-                if i > 0 {
-                    let certs = certs_at(i) * SUBTREE_CERT;
-                    if certs > 0 {
-                        boundaries.push(chunk.start - CHUNK_HEADER - certs);
-                    }
-                    boundaries.push(chunk.start - CHUNK_HEADER);
+                let certs = certs_at(i) * SUBTREE_CERT;
+                if certs > 0 {
+                    boundaries.push(chunk.start - CHUNK_HEADER - certs);
                 }
+                boundaries.push(chunk.start - CHUNK_HEADER);
                 boundaries.extend([chunk.start, chunk.end]);
             }
             let body_finish = body_end(s, len);
             let pad_end = body_finish + padding;
+            boundaries.push(body_finish);
             boundaries.extend((body_finish..pad_end).step_by(CHUNK));
             boundaries.push(pad_end);
-            let end = pad_end + trailer_len(len);
+            let end = pad_end + TRAILER;
             boundaries.push(end);
             boundaries.dedup();
 
@@ -205,14 +207,11 @@ pub fn check_damaged_message(
             return;
         }
 
-        // Check DecryptReader: opening validates header, trailer (multi-chunk), and exact frame_len,
+        // Check DecryptReader: opening validates header, trailer, and exact frame_len,
         // while ignoring padding and unread chunks.
         let hdr_end = header_len(s);
-        let t_len = trailer_len(body.len());
-        let open_damaged = received != end
-            || edits
-                .iter()
-                .any(|&at| at < hdr_end || (t_len > 0 && at >= end - t_len));
+        let open_damaged =
+            received != end || edits.iter().any(|&at| at < hdr_end || at >= end - TRAILER);
         let opened = decrypt_reader_with_options(
             keys,
             senders,
@@ -229,16 +228,12 @@ pub fn check_damaged_message(
             // Check every chunk that contains an edit (must fail InvalidData) plus one
             // undamaged chunk (must decrypt cleanly), avoiding redundant 32 MiB reads.
             let mut checked_clean = false;
-            let certs_start = hdr_end + CHUNK;
+            let certs_start = hdr_end;
             let certs_end = certs_start + 3 * SUBTREE_CERT;
             let certs_damaged = edits.iter().any(|&at| at >= certs_start && at < certs_end);
             for (i, ct_range) in ciphertext_chunks(s, body.len()).enumerate() {
-                let wire_start = if i == 0 {
-                    ct_range.start
-                } else {
-                    ct_range.start - CHUNK_HEADER
-                };
-                let chunk_damaged = (i > 0 && certs_damaged)
+                let wire_start = ct_range.start - CHUNK_HEADER;
+                let chunk_damaged = certs_damaged
                     || edits
                         .iter()
                         .any(|&at| at >= wire_start && at < ct_range.end);

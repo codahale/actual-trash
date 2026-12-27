@@ -228,7 +228,7 @@ fn into_inner_preserves_the_ciphertext_position() {
     reader.seek(SeekFrom::End(0)).unwrap();
     assert_eq!(
         reader.into_inner().position(),
-        (header_len(MIN_PADDED_RECIPIENTS) + CHUNK) as u64
+        body_end(MIN_PADDED_RECIPIENTS, CHUNK) as u64
     );
 }
 
@@ -375,7 +375,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
         reject(&receivers, &senders, &msg);
         msg[i] ^= 1;
     }
-    for i in [body, body + 6] {
+    for i in [body, body + 3 * SUBTREE_CERT + CHUNK_HEADER + 6] {
         msg[i] ^= 1;
         assert!(matches!(
             authenticate(&receivers, &senders, msg.as_slice()),
@@ -408,7 +408,8 @@ fn verified_prefix_and_independent_range_reads() {
     let mut msg = Vec::new();
     encrypt(&sk, &recipients, first.as_slice().chain(&[8][..]), &mut msg).unwrap();
     // Corrupt chunk 1's ciphertext byte.
-    let chunk1_byte = header_len(MIN_PADDED_RECIPIENTS) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
+    let chunk1_byte =
+        header_len(MIN_PADDED_RECIPIENTS) + 3 * SUBTREE_CERT + CHUNK_HEADER + CHUNK + CHUNK_HEADER;
     msg[chunk1_byte] ^= 1;
     let mut output = Vec::new();
     assert!(matches!(
@@ -437,18 +438,18 @@ fn padme_padding_and_exact_frame_boundaries() {
     let keys = [(sk.verifying_key(), &dk)];
     let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
     let senders = [sk.verifying_key().clone()];
-    for plain in [b"".as_slice(), b"data", &[0x5a; 135]] {
+    for plain in [b"".as_slice(), b"data", &[0x5a; 783]] {
         let mut msg = Vec::new();
         encrypt(&sk, &recipients, plain, &mut msg).unwrap();
-        assert_eq!(msg.len(), 47_104);
+        assert_eq!(msg.len(), 59_392);
         assert_eq!(msg.len(), message_len(MIN_PADDED_RECIPIENTS, plain.len()));
         let mut output = Vec::new();
         decrypt(&keys, &senders, msg.as_slice(), &mut output).unwrap();
         assert_eq!(output, plain);
-        let end = msg.len() - 1;
-        if plain.len() < 135 {
+        if plain.len() < 783 {
             // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
-            msg[end] ^= 1;
+            let pad_pos = body_end(MIN_PADDED_RECIPIENTS, plain.len());
+            msg[pad_pos] ^= 1;
             assert!(matches!(
                 authenticate(&keys, &senders, msg.as_slice()),
                 Err(Error::InvalidMessage)
@@ -457,13 +458,11 @@ fn padme_padding_and_exact_frame_boundaries() {
             let mut range_out = Vec::new();
             reader.read_to_end(&mut range_out).unwrap();
             assert_eq!(range_out, plain);
-            msg[end] ^= 1;
+            msg[pad_pos] ^= 1;
         }
+        let end = msg.len() - 1;
         msg.push(0);
-        for (frame, expect_out) in [
-            (msg.as_slice(), plain),
-            (&msg[..end], if plain.len() < 135 { plain } else { &[] }),
-        ] {
+        for frame in [msg.as_slice(), &msg[..end]] {
             assert!(matches!(
                 authenticate(&keys, &senders, frame),
                 Err(Error::InvalidMessage)
@@ -477,11 +476,11 @@ fn padme_padding_and_exact_frame_boundaries() {
                 decrypt(&keys, &senders, frame, &mut out),
                 Err(Error::InvalidMessage)
             ));
-            assert_eq!(out, expect_out);
+            assert_eq!(out, plain);
         }
     }
 
-    // Single-chunk (16 MiB) and multi-chunk (16 MiB + 1) land in the same Padmé bucket.
+    // 1-chunk (16 MiB) and 2-chunk (16 MiB + 1) messages land in the same Padmé bucket.
     let mut single = Vec::new();
     let mut multi = Vec::new();
     encrypt(
@@ -730,7 +729,7 @@ fn reader_recovers_after_a_partial_chunk_read() {
         let (_, mut reader) = decrypt_reader(receivers, senders, input).unwrap();
         assert!(reader.fill_buf().unwrap() == &body[..CHUNK]);
         reader.consume(CHUNK);
-        arm(3 * SUBTREE_CERT + CHUNK_HEADER + 7);
+        arm(CHUNK_HEADER + 7);
         assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(reader.stream_position().unwrap(), CHUNK as u64);
 

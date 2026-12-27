@@ -7,7 +7,7 @@ pub const NODE: usize = 128;
 
 pub const MIN_PADDED_RECIPIENTS: usize = 8;
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 30_137;
+pub const PREFIX: usize = 30_068;
 pub const ENTRY: usize = 2_104;
 pub const SUBTREE_CERT: usize = 2_384;
 pub const CHUNK_HEADER: usize = 2_389;
@@ -36,30 +36,18 @@ pub const fn header_len(entries: usize) -> usize {
     PREFIX + entries * ENTRY
 }
 
-pub fn trailer_len(payload: usize) -> usize {
-    if payload > CHUNK { TRAILER } else { 0 }
-}
-
 pub fn certs_at(chunk_index: usize) -> usize {
-    if chunk_index == 0 {
-        return 0;
-    }
-    let j = chunk_index - 1;
-    usize::from(j.is_multiple_of(64))
-        + usize::from(j.is_multiple_of(4_096))
-        + usize::from(j.is_multiple_of(262_144))
+    usize::from(chunk_index.is_multiple_of(64))
+        + usize::from(chunk_index.is_multiple_of(4_096))
+        + usize::from(chunk_index.is_multiple_of(262_144))
 }
 
-pub fn certs_before(chunk_index: usize) -> usize {
-    if chunk_index == 0 {
-        return 0;
-    }
-    let j = chunk_index - 1;
-    3 + j / 64 + j / 4_096 + j / 262_144
+pub fn total_certs(chunks: usize) -> usize {
+    chunks.div_ceil(64) + chunks.div_ceil(4_096) + chunks.div_ceil(262_144)
 }
 
-// Chunk 0 immediately follows the header; chunks i >= 1 are preceded by any
-// subtree boundary certificates for leaf j = i - 1 and a 2,389-byte chunk header.
+// Every chunk i >= 0 is preceded by any subtree boundary certificates for
+// leaf i and a 2,389-byte chunk header.
 pub fn ciphertext_chunks(
     entries: usize,
     payload: usize,
@@ -69,28 +57,22 @@ pub fn ciphertext_chunks(
         .step_by(CHUNK)
         .enumerate()
         .map(move |(i, start)| {
-            let first = if i == 0 {
-                header
-            } else {
-                header
-                    + CHUNK
-                    + (i - 1) * (CHUNK_HEADER + CHUNK)
-                    + certs_before(i) * SUBTREE_CERT
-                    + CHUNK_HEADER
-            };
+            let first = header
+                + i * (CHUNK_HEADER + CHUNK)
+                + total_certs(i + 1) * SUBTREE_CERT
+                + CHUNK_HEADER;
             let end = first + CHUNK.min(payload - start);
             first..end
         })
 }
 
 pub fn body_end(entries: usize, payload: usize) -> usize {
-    ciphertext_chunks(entries, payload)
-        .last()
-        .map_or(header_len(entries), |chunk| chunk.end)
+    let n = payload.div_ceil(CHUNK).max(1);
+    header_len(entries) + payload + n * CHUNK_HEADER + total_certs(n) * SUBTREE_CERT
 }
 
 pub fn unpadded_message_len(entries: usize, payload: usize) -> usize {
-    body_end(entries, payload) + trailer_len(payload)
+    body_end(entries, payload) + TRAILER
 }
 
 pub fn message_len(entries: usize, payload: usize) -> usize {

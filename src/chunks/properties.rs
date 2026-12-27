@@ -1,7 +1,7 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::{
-    stream::{read_subsequent_chunk, verify_chunk},
+    stream::{read_chunk, verify_chunk},
     *,
 };
 use crate::{
@@ -9,8 +9,8 @@ use crate::{
     header::Opened,
     hypertree::{HypertreeSigner, Subtree, WOTS_N, WotsAddr, pub_seed_of, wots_sign},
     layout::{
-        MIN_MESSAGE_LEN, MIN_PADDED_RECIPIENTS, SUBTREE_CERT_SIZE, body_len, cert_offset,
-        chunk_hdr_offset, header_len, min_multi_chunk_frame_len, padme,
+        MIN_PADDED_RECIPIENTS, SUBTREE_CERT_SIZE, body_len, cert_offset, chunk_hdr_offset,
+        header_len, min_frame_len, padme,
     },
     signcryption::FrameReader,
     vectors::ENCRYPTION,
@@ -23,7 +23,6 @@ struct ChunkTestFixture {
     cm: [u8; 64],
     stream_key: [u8; 32],
     header_len: u64,
-    h_0: [u8; 64],
     tree_seed: [u8; WOTS_N],
     ht_root: [u8; WOTS_N],
     trailer_pk: [u8; WOTS_N],
@@ -36,7 +35,7 @@ struct ChunkTestFixture {
 
 fn chunk_fixture() -> &'static ChunkTestFixture {
     static FIXTURE: std::sync::LazyLock<ChunkTestFixture> = std::sync::LazyLock::new(|| {
-        let v = &ENCRYPTION[6]; // 16777217 (multi-chunk)
+        let v = &ENCRYPTION[6];
         let sender_id = SigningKey256s::from_seed(&v.bytes("sender_slh_seed"))
             .verifying_key()
             .clone();
@@ -45,7 +44,6 @@ fn chunk_fixture() -> &'static ChunkTestFixture {
         let cm = v.bytes("cm");
         let stream_key = v.bytes("k");
         let dem = Dem::new(&stream_key);
-        let h_0 = v.bytes("h_0");
         let header_len = header_len(MIN_PADDED_RECIPIENTS).unwrap();
         let tree_seed = v.bytes("tree_seed");
         let (mut ht, ht_root, trailer_pk) =
@@ -60,7 +58,6 @@ fn chunk_fixture() -> &'static ChunkTestFixture {
             cm,
             stream_key,
             header_len,
-            h_0,
             tree_seed,
             ht_root,
             trailer_pk,
@@ -85,9 +82,6 @@ impl ChunkTestFixture {
             dem: Dem::new(&self.stream_key),
             padded_recipient_count: MIN_PADDED_RECIPIENTS,
             header_len: self.header_len,
-            len_0: CHUNK_SIZE as u32,
-            is_final_0: false,
-            h_0: self.h_0,
             ht_root: self.ht_root,
             trailer_pk: self.trailer_pk,
             retained: Vec::new(),
@@ -179,11 +173,9 @@ impl Seek for SparseFrame {
     }
 }
 
-fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_byte: u8) {
+fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
     let f = chunk_fixture();
     let opened = f.opened();
-    let i = n_seen;
-    let j = i - 1;
     let valid = match is_final_byte {
         0 => {
             len_i as usize == CHUNK_SIZE
@@ -192,7 +184,7 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
                     .is_some_and(|next| next < MAX_PAYLOAD_LEN)
         }
         1 => {
-            len_i > 0
+            (i == 0 || len_i > 0)
                 && len_i as usize <= CHUNK_SIZE
                 && l_seen
                     .checked_add(u64::from(len_i))
@@ -201,7 +193,7 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
         _ => false,
     };
 
-    let ct_len = if valid && is_final_byte == 1 && len_i <= 64 && j < 64 {
+    let ct_len = if valid && is_final_byte == 1 && len_i <= 64 && i < 64 {
         len_i as usize
     } else {
         0
@@ -210,7 +202,7 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
     let hdr = f.signed_chunk_hdr(i, len_i, is_final_byte, &ct);
     let mut wire = Vec::new();
     let mut cur_roots = [f.ht_root, f.root_1_0, f.root_2_0, f.root_3_0];
-    if j == 0 {
+    if i == 0 {
         for cert in &f.certs_0 {
             wire.extend_from_slice(cert);
         }
@@ -221,11 +213,11 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
     let mut cursor = Cursor::new(wire.as_slice());
     let mut reader = FrameReader::new(&mut cursor, MAX_MESSAGE_LEN);
     let mut data = ChunkBuf::new(Vec::new(), false);
-    let res = read_subsequent_chunk(&opened, &mut reader, &mut cur_roots, i, l_seen, &mut data);
-    if valid && ct_len == len_i as usize && (j == 0 || !j.is_multiple_of(64)) {
-        let (got_len, got_final, kind) = res.unwrap();
+    let res = read_chunk(&opened, &mut reader, &mut cur_roots, i, l_seen, &mut data);
+    if valid && ct_len == len_i as usize && (i == 0 || !i.is_multiple_of(64)) {
+        let (got_len, got_final, proof) = res.unwrap();
         assert_eq!((got_len, got_final), (len_i, true));
-        assert!(verify_chunk(&opened, false, i, &kind, &mut data));
+        assert!(verify_chunk(&opened, false, i, &proof, &mut data));
     } else {
         assert!(matches!(res, Err(Error::InvalidMessage)));
         if !valid {
@@ -237,7 +229,7 @@ fn check_subsequent_chunk_meta(l_seen: u64, n_seen: u64, len_i: u32, is_final_by
 fn check_seekable_trailer(frame_len: u64, l_trailer: u64) {
     let f = chunk_fixture();
     let opened = f.opened();
-    let min_frame = min_multi_chunk_frame_len(opened.header_len);
+    let min_frame = min_frame_len(opened.header_len);
     let trailer_off = frame_len.saturating_sub(TRAILER_SIZE as u64);
     let trailer = f.signed_trailer(l_trailer);
     let mut input = SparseFrame {
@@ -246,10 +238,8 @@ fn check_seekable_trailer(frame_len: u64, l_trailer: u64) {
         overlays: vec![(trailer_off, trailer.to_vec())],
     };
 
-    let valid = (MIN_MESSAGE_LEN..=MAX_MESSAGE_LEN).contains(&frame_len)
+    let valid = (min_frame..=MAX_MESSAGE_LEN).contains(&frame_len)
         && padme(frame_len) == frame_len
-        && frame_len >= min_frame
-        && l_trailer > CHUNK_SIZE as u64
         && l_trailer <= MAX_PAYLOAD_LEN
         && body_len(l_trailer).is_ok_and(|b| {
             let m = opened.header_len + b + TRAILER_SIZE as u64;
@@ -315,28 +305,36 @@ fn signed_chunk_and_trailer_boundaries() {
     let c = CHUNK_SIZE as u32;
     let h = f.header_len;
     let max_chunks = MAX_PAYLOAD_LEN / CHUNK_SIZE as u64;
-    let min_multi = min_multi_chunk_frame_len(h);
+    let min_frame = min_frame_len(h);
     let max_frame = padme(h + body_len(MAX_PAYLOAD_LEN).unwrap() + TRAILER_SIZE as u64);
 
     for delta in -1..=1i32 {
-        check_subsequent_chunk_meta(CHUNK_SIZE as u64, 1, 17u32.saturating_add_signed(delta), 1);
-        check_subsequent_chunk_meta(CHUNK_SIZE as u64, 1, c.saturating_add_signed(delta), 0);
-        check_subsequent_chunk_meta(MAX_PAYLOAD_LEN - CHUNK_SIZE as u64, max_chunks - 1, c, 0);
-        check_subsequent_chunk_meta(
+        check_chunk_meta(0, 0, 17u32.saturating_add_signed(delta), 1);
+        check_chunk_meta(0, 0, c.saturating_add_signed(delta), 0);
+        check_chunk_meta(CHUNK_SIZE as u64, 1, 17u32.saturating_add_signed(delta), 1);
+        check_chunk_meta(CHUNK_SIZE as u64, 1, c.saturating_add_signed(delta), 0);
+        check_chunk_meta(MAX_PAYLOAD_LEN - CHUNK_SIZE as u64, max_chunks - 1, c, 0);
+        check_chunk_meta(
             MAX_PAYLOAD_LEN - CHUNK_SIZE as u64,
             max_chunks - 1,
             c.saturating_add_signed(delta),
             1,
         );
     }
-    check_subsequent_chunk_meta(CHUNK_SIZE as u64, 1, 0, 1);
-    check_subsequent_chunk_meta(CHUNK_SIZE as u64, 1, 17, 2);
+    check_chunk_meta(0, 0, 0, 1);
+    check_chunk_meta(0, 0, 0, 0);
+    check_chunk_meta(CHUNK_SIZE as u64, 1, 0, 1);
+    check_chunk_meta(CHUNK_SIZE as u64, 1, 17, 2);
 
     for delta in -1..=1i64 {
-        let fl = min_multi.saturating_add_signed(delta);
-        check_seekable_trailer(fl, CHUNK_SIZE as u64 + 1);
+        let fl = min_frame.saturating_add_signed(delta);
+        check_seekable_trailer(fl, 0);
     }
-    check_seekable_trailer(min_multi, CHUNK_SIZE as u64);
+    check_seekable_trailer(min_frame, 17);
+    check_seekable_trailer(
+        padme(h + body_len(CHUNK_SIZE as u64).unwrap() + TRAILER_SIZE as u64),
+        CHUNK_SIZE as u64,
+    );
     check_seekable_trailer(max_frame, MAX_PAYLOAD_LEN);
     check_seekable_trailer(max_frame + 1, MAX_PAYLOAD_LEN);
     check_seekable_trailer(MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN + 1);
@@ -349,12 +347,13 @@ fn signed_chunk_and_trailer_boundaries() {
 }
 
 #[test]
-fn subsequent_chunk_meta_validation() {
+fn chunk_meta_validation() {
     const C: u32 = CHUNK_SIZE as u32;
     const MAX_CHUNKS: u64 = MAX_PAYLOAD_LEN / CHUNK_SIZE as u64;
 
     let seen = prop::sample::select(
         &[
+            (0u64, 0u64),
             (CHUNK_SIZE as u64, 1),
             (2 * CHUNK_SIZE as u64, 2),
             (MAX_PAYLOAD_LEN - CHUNK_SIZE as u64, MAX_CHUNKS - 1),
@@ -367,12 +366,12 @@ fn subsequent_chunk_meta_validation() {
         0u32..=64,
     ];
     let inputs = (seen, len_i, flag_strategy())
-        .prop_map(|((l_seen, n_seen), len_i, flag)| (l_seen, n_seen, len_i, flag));
+        .prop_map(|((l_seen, i), len_i, flag)| (l_seen, i, len_i, flag));
 
     proptest!(
         crate::proptest_config(64, file!()),
-        |((l_seen, n_seen, len_i, flag) in inputs)| {
-            check_subsequent_chunk_meta(l_seen, n_seen, len_i, flag);
+        |((l_seen, i, len_i, flag) in inputs)| {
+            check_chunk_meta(l_seen, i, len_i, flag);
         }
     );
 }
@@ -381,7 +380,7 @@ fn subsequent_chunk_meta_validation() {
 fn seekable_trailer_validation() {
     let f = chunk_fixture();
     let h = f.header_len;
-    let min_multi = min_multi_chunk_frame_len(h);
+    let min_frame = min_frame_len(h);
 
     let l_trailer = (
         prop::sample::select(
@@ -401,10 +400,10 @@ fn seekable_trailer_validation() {
     let inputs = l_trailer.prop_flat_map(move |l_trailer| {
         let expected_frame = body_len(l_trailer)
             .map(|bl| padme(h + bl + TRAILER_SIZE as u64))
-            .unwrap_or(min_multi);
+            .unwrap_or(min_frame);
         let frame_len = (
             prop::sample::select(vec![
-                min_multi.saturating_sub(1),
+                min_frame.saturating_sub(1),
                 expected_frame,
                 MAX_MESSAGE_LEN,
                 MAX_MESSAGE_LEN + 1,
