@@ -59,7 +59,7 @@ This section states the security goals and the limits on what the protocol can h
 
 An **identity** is a 64-byte `SLH-DSA-SHAKE-256s` verification key `vk` (§4.1). A **confidentiality key** is a 1568-byte `ML-KEM-1024` encapsulation key `ek`, identified internally by `pkh_kem(ek)`. Each identity key pair and each confidentiality key pair is generated independently (§4.1).
 
-A **recipient target** is a pair `(vk_R, ek_R)` to which the sender addresses a recipient entry. One identity `vk_R` may appear in multiple recipient targets with distinct encapsulation keys, and one encapsulation key `ek_R` may appear under distinct identities; each recipient target `(vk_R, ek_R)` appears at most once in a message. A **receiver** processes a message with one or more local `(vk_R, dk_R)` pairs and a list of acceptable sender identities `vk_S`. The sender's identity may also appear among the recipients.
+A **recipient target** is a pair `(vk_R, ek_R)` to which the sender addresses a recipient entry. One identity `vk_R` may appear in multiple recipient targets with distinct encapsulation keys, and one encapsulation key `ek_R` may appear under distinct identities (sharing one `ek_R` across distinct principals forfeits co-recipient privacy among them); each recipient target `(vk_R, ek_R)` appears at most once in a message. A **receiver** processes a message with one or more local `(vk_R, dk_R)` pairs and a list of acceptable sender identities `vk_S`. The sender's identity may also appear among the recipients.
 
 An **honest identity** keeps its `SLH-DSA-SHAKE-256s` signing key `sk` secret. A **protected confidentiality key** is honestly generated and keeps its KEM seed `(d, z)` and decapsulation key `dk` secret. A **protected recipient target** `(vk_R, ek_R)` uses a protected confidentiality key `ek_R` (even if `vk_R`'s signing key is disclosed).
 
@@ -110,7 +110,7 @@ The following targets concern the transmitted bytes for a given `P`. The protoco
 ### 2.5 Known limitations
 
 - **Receiver exposure.** Applications control access to plaintext, metadata, and receiver operations. Even an opaque response to a replayed message can confirm a recipient's membership or the sender's identity. Similarly, returning a distinct out-of-range error on a range read (§6.2.2) reveals that authentication succeeded and exposes bounds on `L`.
-- **Length.** The transmitted length `P = Padmé(M)` bounds the possible plaintext lengths and recipient counts (leaking `O(log log M)` bits). Recipients learn the exact plaintext length `L` and the padded recipient count `s = max(8, Padmé(r))`, which groups `1 ≤ r ≤ 8` into `s = 8` and larger counts into Padmé buckets of size at least 2 (bounding `r` within that bucket). For short plaintexts (`L ≪ h`), distinct padded recipient counts above 8 land in distinct `P` buckets for outside observers because `RECIPIENT_ENTRY_SIZE = 2,104` exceeds the Padmé step in `[32 KiB, 64 KiB)`. Because message padding is always applied, the 2,389-byte chunk header increments and 2,384-byte subtree certificate increments are absorbed within Padmé buckets (except where `M` happens to sit right beside a bucket boundary). A malicious sender can also supply unusable recipient entries.
+- **Length.** The transmitted length `P = Padmé(M)` bounds the possible plaintext lengths and recipient counts (leaking `O(log log M)` bits). Recipients learn the exact plaintext length `L` and the padded recipient count `s = max(8, Padmé(r))`, which groups `1 ≤ r ≤ 8` into `s = 8` and larger counts into Padmé buckets of size at least 2 (bounding `r` within that bucket). For short plaintexts (`L ≪ h`), distinct padded recipient counts above 8 land in distinct `P` buckets for outside observers because each Padmé step in `s` increases `h` by more than the corresponding Padmé step in `P` across all `8 < s ≤ 4,096`. Because message padding is always applied, the 2,389-byte chunk header increments and 2,384-byte subtree certificate increments are absorbed within Padmé buckets (except where `M` happens to sit right beside a bucket boundary). A malicious sender can also supply unusable recipient entries.
 - **Partial results.** In streaming decryption (§6.2) and indexed detached verification (§6.4), verification can fail after a receiver releases authenticated bytes—for example, if the input is truncated or corrupted after a valid signed prefix. A successful range read authenticates only the requested range. Applications that require a complete, verified message or file should stage output and withhold it until all verification checks succeed.
 - **Timing and side channels.** Online execution timing, rejection latency, and local or physical side channels (such as cache, power, electromagnetic, or microarchitectural observations) are outside the protocol's threat model (§2.2). Both sender operations (such as real-entry encapsulations scaling with `r` and digest-dependent WOTS+ chain lengths) and receiver operations can leak timing information. In particular, recipient search stops at the first matching candidate (§6.2), so receiver search time scales as `O((i + 1) · |local_keys|)` on a match (at most `O(s · |local_keys|)`) and up to `O(min(MAX_RECIPIENTS, ⌊(frame_len − PREFIX) / RECIPIENT_ENTRY_SIZE⌋) · |local_keys|)` when no match exists (since `s` is hidden until a match opens the manifest). Constant-time comparisons on secret-derived checks (`rcm_i`, `cm′`, GCM tags, padding verification) are specified as standard cryptographic implementation hygiene rather than a protocol-level timing or side-channel guarantee.
 - **Availability and local failures.** Resource use and local I/O failures are outside these cryptographic targets.
@@ -215,7 +215,7 @@ Quoted strings are ASCII. `MIN_MESSAGE` and `MAX_MESSAGE` are the exact Padmé-p
 | Item | Bytes |
 |---|---|
 | SLH-DSA-SHAKE-256s public key `vk` / secret key `sk` / signature `σ` | 64 / 128 / 29,792 |
-| ML-KEM-1024 encapsulation key `ek` / ciphertext / shared secret / seed `d ‖ z` | 1,568 / 1,568 / 32 / 64 |
+| ML-KEM-1024 encapsulation key `ek` / decapsulation key `dk` / ciphertext / shared secret / seed `d ‖ z` | 1,568 / 3,168 / 1,568 / 32 / 64 |
 | Ephemeral hypertree seed `tree_seed` | 32 |
 | Master secret `Z` | 64 |
 | Key hash `pkh_kem(ek)` / commitments `cm`, `rcm_i` / digest `H_R` | 64 each |
@@ -296,7 +296,7 @@ Padmé(x) = x                if x < 8
            ceil(x / q)·q    if x ≥ 8, where e = floor(log2 x), b = floor(log2 e) + 1, q = 2^(e − b)
 ```
 
-`Padmé` is monotone, idempotent (`Padmé(Padmé(x)) = Padmé(x)`), and adds strictly less than 12% overhead (at most 6.25% for `x ≥ 32,768`, 3.125% for `x ≥ 65,536`, and 1.5625% for `x ≥ 2^32`).
+`Padmé` is monotone, idempotent (`Padmé(Padmé(x)) = Padmé(x)`), and adds strictly less than 12% overhead (at most 6.25% for `x ≥ 256`, 3.125% for `x ≥ 65,536`, and 1.5625% for `x ≥ 2^32`).
 
 **Recipient padding.** For `r` distinct recipient targets `(vk_R, ek_R)` with `1 ≤ r ≤ MAX_RECIPIENTS`, the sender computes the padded recipient count `s` before reading any plaintext by applying Padmé with a floor of `MIN_PADDED_RECIPIENTS = 8`:
 
@@ -343,7 +343,7 @@ Because `P` and `p` are deterministic functions of `(s, L)`, neither is carried 
 
 ### 5.2 Message keys and recipient entries
 
-**Message keys.** Generate a fresh 64-byte master secret `Z`. Derive the 64-byte message commitment `cm` using the sender's 64-byte identity `vk_S`, and derive the 32-byte stream key `k` and 32-byte manifest key `a` under a distinct label. Both derivations share `PRK = HKDF-Extract("", Z)`.
+**Message keys.** Generate a fresh 64-byte master secret `Z`. Derive the 64-byte message commitment `cm` using the sender's 64-byte identity `vk_S`, and derive the 32-byte stream key `k` and 32-byte manifest key `a` under a distinct label. Both derivations share `PRK = HKDF-Extract("", Z)`. (Under a malicious sender, `cm` and the signed opening bind `(Z, vk_S, R, ht_root, trailer_pk)` but do not commit to the body ciphertext or plaintext.)
 
 ```
 Z     ← RBG(64)
@@ -351,7 +351,7 @@ cm    = HKDF(IKM=Z, info=Label("kdf:commitment") ‖ vk_S, L=64)
 k ‖ a = HKDF(IKM=Z, info=Label("kdf:message"),           L=64)
 ```
 
-**Real entries.** Assign the `r` distinct recipient targets `(vk_R, ek_R)` to distinct positions among the `s` entries, choosing uniformly among all such assignments from `RBG` using unbiased rejection sampling (never naive modulo reduction). Entry `i` starts at frame offset `PREFIX + i·RECIPIENT_ENTRY_SIZE` for `0 ≤ i < s`. For each real entry, independently encapsulate a shared secret to `ek_R` and bind the recipient derivation to `cm`, the recipient's identity `vk_R`, and `pkh_kem(ek_R)`:
+**Real entries.** Assign the `r` distinct recipient targets `(vk_R, ek_R)` to distinct positions among the `s` entries, choosing uniformly among all such assignments from `RBG` using unbiased rejection sampling (never naive modulo reduction). Entry `i` starts at frame offset `PREFIX + i·RECIPIENT_ENTRY_SIZE` for `0 ≤ i < s`. For each real entry, independently encapsulate a shared secret to `ek_R` and derive the 64-byte recipient commitment `rcm_i` and 32-byte wrap key `w_i`, binding the derivation to `cm`, the recipient's identity `vk_R`, and `pkh_kem(ek_R)`:
 
 ```
 (ss_i, ct_i) = ML-KEM-1024.Encaps(ek_R)
@@ -374,7 +374,7 @@ entry_i      = ec_i ‖ rcm_i ‖ wrapped_i
 
 1. Split the 1568-byte ML-KEM ciphertext into four 352-byte strings followed by one 160-byte string. Apply `ByteDecode_11` to each of the first four and `ByteDecode_5` to the last [FIPS203, Algorithm 6]. These are the compressed coefficients for `u[0], u[1], u[2], u[3], v`, in that order.
 2. For each compressed coefficient `c` at width `d` (`d = 11` for `u[0..3]`, `d = 5` for `v`), sample `a[j]` independently and uniformly from its FIPS 203 preimage set `{y ∈ [0, q) : Compress_d(y) = c}` where `q = 3329` [FIPS203, Eq. 4.7], using unbiased rejection sampling (never naive modulo reduction; for `d = 11`, each set has size 1 or 2; for `d = 5`, `c = 0` has 105 preimages and every other value has 104).
-3. For each vector of 256 coefficients, let `x = Σ a[j]·q^j` for `0 ≤ j < 256`. Sample `m` uniformly from `0` through `floor((2^3136 − 1 − x) / q^256)`, inclusive, using unbiased rejection sampling (never naive modulo reduction) so that `x + m·q^256` always fits in 392 bytes. Serialize that integer in exactly 392 little-endian bytes. Concatenate the five encodings in the order above. An encoding error MUST fail encryption.
+3. For each vector of 256 coefficients, let `x = Σ a[j]·q^j` for `0 ≤ j < 256`. Sample `m` uniformly from `0` through `floor((2^3136 − 1 − x) / q^256)`, inclusive, using unbiased rejection sampling (never naive modulo reduction) so that `x + m·q^256` always fits in 392 bytes. Serialize that integer in exactly 392 little-endian bytes. Concatenate the five encodings in the order above. An encoding error (such as an `RBG` failure) MUST fail encryption.
 
 **Kemeleon decoding.** Accept any 1960-byte string. Read five consecutive 392-byte little-endian unsigned integers `Y_0, …, Y_4`. For each `Y`, reduce `x = Y mod q^256` and expand `x` in base `q` into 256 coefficients `a[0], …, a[255] ∈ [0, q)` (least-significant digit first, `x = Σ a[j]·q^j`). For each of the first four vectors apply `Compress_11` followed by `ByteEncode_11`. For the last apply `Compress_5` followed by `ByteEncode_5` [FIPS203, Algorithm 5]. Concatenate the five results in the same order to obtain the 1568 bytes supplied to `ML-KEM-1024.Decaps`.
 
@@ -410,7 +410,7 @@ Define `chain(x, start, steps, cm, layer, tree, leaf, c)` by setting `y = x` and
 - For `height = 1, …, 6` and `0 ≤ pos < 2^(6 − height)`: `node(height, pos) = H_node(cm, layer, tree, height, pos, node(height − 1, 2·pos), node(height − 1, 2·pos + 1))`.
 - The subtree root is `root(layer, tree) = node(6, 0)` (32 bytes).
 - The 192-byte authentication path `auth_path` for leaf `leaf ∈ [0, 64)` is `sib_0 ‖ … ‖ sib_5`, where `sib_r = node(r, (leaf >> r) ⊕ 1)`.
-- To verify `(M, wots_sig, auth_path)` at `(layer, tree, leaf)` against an expected 32-byte `expected_root`, compute `acc = pk′` via WOTS+ verification above, then for `r = 0, …, 5` set `pos = leaf >> (r + 1)` and update `acc = H_node(cm, layer, tree, r + 1, pos, acc, sib_r)` if bit `r` of `leaf` is `0`, or `H_node(cm, layer, tree, r + 1, pos, sib_r, acc)` if bit `r` of `leaf` is `1`. Require `acc = expected_root`.
+- To verify `(M, wots_sig, auth_path)` at `(layer, tree, leaf)` against an expected 32-byte `expected_root`, compute `acc = pk′` via WOTS+ verification above, then for `r = 0, …, 5` set `pos = leaf >> (r + 1)` and update `acc = H_node(cm, layer, tree, r + 1, pos, acc, sib_r)` if `((leaf >> r) & 1) = 0`, or `H_node(cm, layer, tree, r + 1, pos, sib_r, acc)` if `((leaf >> r) & 1) = 1`. Require `acc = expected_root`.
 
 The hypertree root committed in `metadata_0` is `ht_root = root(0, 0)`. The dedicated one-time trailer verification key committed in `metadata_0` is `trailer_pk = wots_pk(0xFF, 0, 0)`.
 
@@ -433,7 +433,7 @@ cert_offset(3, t_3) = chunk_record_offset(t_3·64)
                       + ([t_3 mod 4096 = 0] + [t_3 mod 64 = 0])·SUBTREE_CERT_SIZE
 ```
 
-**Subkeys.** Derive per-subtree, per-chunk, per-padding-segment, and trailer keys from `k` using pairwise prefix-free HKDF labels [RFC5869, §3.2]:
+**Subkeys.** Derive 32-byte per-subtree, per-chunk (`chunk_hdr_key(i)` and `chunk_body_key(i)`), per-padding-segment, and trailer keys from `k` using pairwise prefix-free HKDF labels [RFC5869, §3.2]:
 
 ```
 subtree_cert_key(ℓ, t_ℓ)             = HKDF(IKM=k, info=Label("kdf:subtree") ‖ u8(ℓ) ‖ u32(t_ℓ), L=32)
@@ -539,11 +539,11 @@ The completed frame occupies exactly `P` bytes.
 
 Require a nonempty ordered list of local receiver pairs `(vk_R, kem_seed_R)` (or directly supplied `(vk_R, ek_R, dk_R)` triples, referred to as receiver pairs below) and a nonempty ordered list of 64-byte acceptable sender identities `vk_S`. Derive each receiver `(ek_R, dk_R)` using §4.1. Read one frame in order. The input may be a pipe and its length need not be known in advance.
 
-**Bounds and rejection.** Validate caller arguments before reading from the input: a nonempty receiver pair list, a nonempty list of 64-byte acceptable sender identities `vk_S`, and well-formed receiver pairs—each `(vk_R, kem_seed_R)` is `64 + 64` bytes, or each directly supplied `(vk_R, ek_R, dk_R)` has a 64-byte `vk_R`, `ek_R` passing FIPS 203 §7.2, `dk_R` passing the FIPS 203 §7.3 decapsulation-key check, and `ek_R = dk_R[1536..3104]`. The caller supplies the frame boundary (an explicit `frame_len` or EOF). The lengths in the manifest or trailer do not define the boundary. Implementations MUST NOT read past an explicit `frame_len` and MUST reject premature EOF before it. Reject immediately with the opaque error if an explicit `frame_len` lies outside `[MIN_MESSAGE, MAX_MESSAGE]` or fails `frame_len = Padmé(frame_len)`, if an unframed input exceeds `MAX_MESSAGE`, or as soon as any check below fails.
+**Bounds and rejection.** Validate caller arguments before reading from the input: a nonempty receiver pair list, a nonempty list of 64-byte acceptable sender identities `vk_S`, and well-formed receiver pairs—each `(vk_R, kem_seed_R)` is `64 + 64` bytes, or each directly supplied `(vk_R, ek_R, dk_R)` (or `(vk_R, dk_R)` with `ek_R = dk_R[1536..3104]`) has a 64-byte `vk_R`, `ek_R` passing FIPS 203 §7.2, `dk_R` passing the FIPS 203 §7.3 decapsulation-key check, and `ek_R = dk_R[1536..3104]`. The caller supplies the frame boundary (an explicit `frame_len` or EOF). The lengths in the manifest or trailer do not define the boundary. Implementations MUST NOT read past an explicit `frame_len` and MUST reject premature EOF before it. Reject immediately with the opaque error if an explicit `frame_len` lies outside `[MIN_MESSAGE, MAX_MESSAGE]` or fails `frame_len = Padmé(frame_len)`, if an unframed input exceeds `MAX_MESSAGE`, or as soon as any check below fails.
 
 **Recipient search.** Read `cm` and the sealed manifest. Starting at `PREFIX`, examine at most `MAX_RECIPIENTS` consecutive candidates (without crossing an explicit frame boundary). Accumulate short reads until each candidate contains `RECIPIENT_ENTRY_SIZE` bytes or the frame ends. Test only complete candidates. A partial candidate at the boundary ends the search without adding a match or invalidating an earlier one.
 
-Until the receiver opens the manifest, it does not know where the recipient region ends. Because header verification requires `i < s`, every candidate `0..=i` up to a valid match lies inside `R = msg[PREFIX..h]`: a sequential search can hash each tested candidate directly into `H_R` and discard its bytes (using `O(RECIPIENT_ENTRY_SIZE)` search memory). Only a parallel or speculative read-ahead search that reads past the earliest unresolved candidate can cross `h` into chunk `0` or padding, and it MUST bound its read-ahead window and retain those speculative bytes (including any partial candidate) until `h` is known.
+Until the receiver opens the manifest, it does not know where the recipient region ends. Because header verification requires `i < s`, every candidate `0..=i` up to a valid match lies inside `R = msg[PREFIX..h]`: a sequential search can hash each tested candidate directly into `H_R` and discard its bytes (using `O(RECIPIENT_ENTRY_SIZE)` search memory). Only a parallel or speculative read-ahead search that reads past the earliest unresolved candidate can cross `h` into the body (subtree certificates and chunks), padding, or trailer, and it MUST bound its read-ahead window and retain those speculative bytes (including any partial candidate) until `h` is known.
 
 Split candidate `i` as in §5.2. Decode `ec_i` once, then try each local receiver pair `(vk_R, ek_R, dk_R)`. Implementations MUST compare commitments in constant time. If `rcm_i` fails to match or the unwrap fails, skip only this combination of candidate and receiver pair.
 
