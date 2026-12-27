@@ -9,7 +9,7 @@ use verified_garbage::{
     mlkem1024::EncapsulationKey1024,
     slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::Error;
 
@@ -22,6 +22,12 @@ const _: () = assert!(SigningKey256s::SEED_SIZE == 96);
 const _: () = assert!(SLH_SIGNATURE_SIZE == 29_792);
 
 const KEM_HASH_LABEL: &[u8] = b"actual-trash hash:kem-key";
+
+pub(crate) fn hkdf_extract(ikm: &[u8]) -> Hkdf<Sha512> {
+    let (mut prk, hkdf) = Hkdf::<Sha512>::extract(None, ikm);
+    prk.zeroize();
+    hkdf
+}
 
 pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Zeroizing<[u8; N]> {
     const { assert!(N <= 255 * Sha512::OUTPUT_SIZE) };

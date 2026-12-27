@@ -10,7 +10,7 @@ use crate::{
     VerifyingKey256s,
     chunks::{self, ChunkBuf, SeekableState},
     header,
-    layout::{MIN_MESSAGE_LEN, padme},
+    layout::{MIN_MESSAGE_LEN, max_padded_recipients_for_frame, padme},
 };
 
 /// The authenticated sender verifying key and matched recipient target of a message (§6.2).
@@ -264,9 +264,10 @@ pub fn decrypt_reader<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
     if !(MIN_MESSAGE_LEN..=MAX_MESSAGE_LEN).contains(&frame_len) || padme(frame_len) != frame_len {
         return Err(Error::InvalidMessage);
     }
+    let max_candidates = max_padded_recipients_for_frame(frame_len);
     input.seek(SeekFrom::Start(base))?;
     let mut limited = (&mut input).take(frame_len);
-    let opened = header::read(&mut limited, receivers, senders)?;
+    let opened = header::read_capped(&mut limited, receivers, senders, max_candidates)?;
     let matched = opened.identities.clone();
     let state = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;

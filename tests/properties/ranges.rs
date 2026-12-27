@@ -407,7 +407,9 @@ fn check_signed_range(
         assert!(matches!(result, Err(Error::InvalidSignature)));
         assert!(out == body[start as usize..stop]);
     } else {
-        assert!(std::ptr::eq(result.unwrap(), &senders[0]));
+        let verified = result.unwrap();
+        assert!(std::ptr::eq(verified.signer, &senders[0]));
+        assert_eq!(verified.file_len, size as u64);
         assert!(out == body[start as usize..stop]);
     }
 }

@@ -5,8 +5,6 @@ use rayon::prelude::*;
 use subtle::ConstantTimeEq;
 use verified_garbage::{
     error::MlKemError,
-    hashes::sha512::Sha512,
-    kdf::hkdf::Hkdf,
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
     slhdsa_shake_256s::VerifyingKey256s,
 };
@@ -17,7 +15,7 @@ use crate::{
     Error, Identities, boxed,
     dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
-    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, pkh_kem},
+    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, hkdf_extract, pkh_kem},
     layout::RECIPIENT_ENTRY_SIZE,
 };
 
@@ -136,7 +134,7 @@ fn derive(
     vk: &VerifyingKey256s,
     pkh: &[u8; 64],
 ) -> Zeroizing<[u8; 96]> {
-    hkdf_expand(&Hkdf::new(None, ss), &recipient_info(cm, vk, pkh))
+    hkdf_expand(&hkdf_extract(ss), &recipient_info(cm, vk, pkh))
 }
 
 fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
@@ -216,7 +214,7 @@ pub(super) fn find(
     for (vk, dk, pkh) in receivers {
         let ss = Zeroizing::new(dk.decapsulate(&ct).map_err(|_| Error::InvalidMessage)?);
         let info = recipient_info(cm, vk, pkh);
-        let hkdf = Hkdf::<Sha512>::new(None, &*ss);
+        let hkdf = hkdf_extract(&*ss);
         // Check the first 64-byte HKDF block (rcm_i) before expanding the wrap key block.
         let expected = hkdf_expand::<64>(&hkdf, &info);
         if !bool::from(expected.ct_eq(rcm)) {
@@ -229,7 +227,7 @@ pub(super) fn find(
             continue;
         };
         let z: &[u8; 64] = z_slice.try_into().unwrap();
-        let z_hkdf = Hkdf::<Sha512>::new(None, z);
+        let z_hkdf = hkdf_extract(z);
         let (stream_key, manifest_key) = MessageKeys::derive_keys_from(&z_hkdf);
         let mut manifest_buf = manifest_sealed.to_vec();
         let Ok(plain) = open_gcm(&manifest_key, cm, &mut manifest_buf) else {

@@ -69,8 +69,9 @@
 //! let signers = [key.verifying_key()];
 //! let file = b"release notes".as_slice();
 //! let signature = sign(&key, file)?;
-//! let signer = verify(&signers, file, signature.as_slice())?;
-//! assert_eq!(*signer, signers[0]);
+//! let verified = verify(&signers, file, signature.as_slice())?;
+//! assert_eq!(*verified.signer, signers[0]);
+//! assert_eq!(verified.file_len, file.len() as u64);
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
 //!
@@ -137,8 +138,8 @@ mod signcryption;
 
 pub use error::Error;
 pub use signature::{
-    FLAT_SIGNATURE_SIZE, index_signature, sign, sign_indexed, strip_index, verify, verify_range,
-    verify_reader, verify_stream,
+    FLAT_SIGNATURE_SIZE, Verification, index_signature, sign, sign_indexed, strip_index, verify,
+    verify_range, verify_reader, verify_stream,
 };
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,

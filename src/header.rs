@@ -19,7 +19,7 @@ use crate::{
     dem::Dem,
     hypertree::{HypertreeSigner, WOTS_N},
     io_util::{read_at_least, read_exact},
-    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, sign_bytes, verify_bytes},
+    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, hkdf_extract, sign_bytes, verify_bytes},
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
 };
 
@@ -63,7 +63,7 @@ impl MessageKeys {
     }
 
     fn derive(z: &[u8; 64], sender: &VerifyingKey256s) -> Self {
-        let hkdf = Hkdf::<Sha512>::new(None, z);
+        let hkdf = hkdf_extract(z);
         let cm = Self::derive_cm_from(&hkdf, sender);
         let (stream, manifest) = Self::derive_keys_from(&hkdf);
         Self {
@@ -209,7 +209,17 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
 ) -> Result<Opened, Error> {
-    if receivers.is_empty() || senders.is_empty() {
+    read_capped(input, receivers, senders, MAX_RECIPIENTS)
+}
+
+pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
+    input: &mut impl Read,
+    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+    senders: &[S],
+    max_candidates: usize,
+) -> Result<Opened, Error> {
+    let max_candidates = max_candidates.min(MAX_RECIPIENTS);
+    if receivers.is_empty() || senders.is_empty() || max_candidates == 0 {
         return Err(Error::InvalidMessage);
     }
     let receiver_entries: Vec<(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])> = receivers
@@ -254,14 +264,14 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
             break (count + i, result?, updated);
         }
         count += candidates.len();
-        if count == MAX_RECIPIENTS {
+        if count == max_candidates {
             return Err(Error::InvalidMessage);
         }
         region = updated;
         partial = tail.len();
         batch.copy_within(n - partial..n, 0);
         let next = (batch.len() / RECIPIENT_ENTRY_SIZE * 4).clamp(8, BATCH);
-        batch.resize(next.min(MAX_RECIPIENTS - count) * RECIPIENT_ENTRY_SIZE, 0);
+        batch.resize(next.min(max_candidates - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
 
     let manifest_meta = &matched.manifest_meta;
@@ -273,6 +283,7 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
         .iter()
         .any(|sender| sender.borrow() == &matched.identities.sender)
         || index >= s
+        || s > max_candidates
     {
         return Err(Error::InvalidMessage);
     }

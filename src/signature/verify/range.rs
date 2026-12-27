@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
-use super::{Index, Opened, next_byte};
+use super::{Index, Opened, Verification, next_byte};
 use crate::{
     Error, LEAF_SIZE, VerifyingKey256s,
     digest::{self, Hash},
@@ -68,7 +68,7 @@ fn copy_range<S, R: Read>(
 
 /// Verify a byte range of a signed file using an indexed signature, write only
 /// the requested bytes to `output`, and return the first matching signer in
-/// `signers` (§7.3.1).
+/// `signers` along with the authenticated file length (§7.3.1).
 ///
 /// Each input starts at its current position and extends to EOF. `offset` must
 /// be at most the signed file length; an omitted `length` reads through EOF. A
@@ -76,12 +76,10 @@ fn copy_range<S, R: Read>(
 /// file length, and index length without reading file data. `output` is flushed
 /// on success.
 ///
-/// # Panics
-/// Panics if `signers` is empty.
-///
 /// # Errors
-/// Returns [`Error::InvalidLength`] for an out-of-bounds range, or the
-/// verification and I/O errors described in [`super::verify_reader`].
+/// Returns [`Error::InvalidLength`] for an out-of-bounds range or a `file`
+/// starting past EOF, or the verification and I/O errors described in
+/// [`super::verify_reader`].
 pub fn verify_range<S: Borrow<VerifyingKey256s>>(
     signers: &[S],
     mut file: impl Read + Seek,
@@ -89,7 +87,7 @@ pub fn verify_range<S: Borrow<VerifyingKey256s>>(
     offset: u64,
     length: Option<u64>,
     mut output: impl Write,
-) -> Result<&S, Error> {
+) -> Result<Verification<'_, S>, Error> {
     let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
         return Err(Error::InvalidSignature);
     };
@@ -122,11 +120,15 @@ pub fn verify_range<S: Borrow<VerifyingKey256s>>(
         )?;
     }
     output.flush()?;
-    Ok(index.key)
+    Ok(Verification {
+        signer: index.key,
+        file_len: size,
+    })
 }
 
 /// Verify an indexed signature, copy authenticated 1 MiB leaves to `output` as
-/// they arrive, and return the first matching signer in `signers` (§7.3).
+/// they arrive, and return the first matching signer in `signers` along with
+/// the authenticated file length (§7.3).
 ///
 /// Flat signatures are rejected; use [`super::verify_reader`] to accept either
 /// encoding with staging. `output` is flushed on success. A later failure,
@@ -145,24 +147,23 @@ pub fn verify_range<S: Borrow<VerifyingKey256s>>(
 /// sign_indexed(&key, file, Cursor::new(Vec::new()), &mut indexed)?;
 ///
 /// let mut verified = Vec::new();
-/// let signer = verify_stream(&signers, file, indexed.as_slice(), &mut verified)?;
-/// assert_eq!(*signer, signers[0]);
+/// let result = verify_stream(&signers, file, indexed.as_slice(), &mut verified)?;
+/// assert_eq!(*result.signer, signers[0]);
+/// assert_eq!(result.file_len, file.len() as u64);
 /// assert_eq!(verified, b"release notes");
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
-/// # Panics
-/// Panics if `signers` is empty.
-///
 /// # Errors
 /// Returns the errors described in [`super::verify_reader`], including
-/// [`Error::InvalidSignature`] if the signature is flat or invalid.
+/// [`Error::InvalidSignature`] if `signers` is empty or the signature is flat
+/// or invalid.
 pub fn verify_stream<S: Borrow<VerifyingKey256s>>(
     signers: &[S],
     mut file: impl Read,
     signature: impl Read,
     mut output: impl Write,
-) -> Result<&S, Error> {
+) -> Result<Verification<'_, S>, Error> {
     let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
         return Err(Error::InvalidSignature);
     };
@@ -182,5 +183,8 @@ pub fn verify_stream<S: Borrow<VerifyingKey256s>>(
     }
     index.finish(size)?;
     output.flush()?;
-    Ok(index.key)
+    Ok(Verification {
+        signer: index.key,
+        file_len: size,
+    })
 }

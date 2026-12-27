@@ -22,8 +22,8 @@ pub enum Error {
     /// (Out-of-bounds seeks on [`crate::DecryptReader`] return
     /// [`io::ErrorKind::InvalidInput`] instead.)
     InvalidLength,
-    /// A detached signature or index is invalid, or no acceptable signer
-    /// identity matched.
+    /// A detached signature or index is invalid, no acceptable signer identity
+    /// matched, or the acceptable signer list was empty.
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,

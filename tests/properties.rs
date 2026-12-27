@@ -205,10 +205,12 @@ fn first_acceptable_signer() {
             signers.insert(i, fixture_keys.verifying[0].clone());
             signers.insert(j, fixture_keys.verifying[0].clone());
             let matched = verify(&signers, file, sig).unwrap();
-            assert!(std::ptr::eq(matched, &signers[i.min(j)]));
+            assert!(std::ptr::eq(matched.signer, &signers[i.min(j)]));
+            assert_eq!(matched.file_len, file.len() as u64);
             let mut out = Vec::new();
             let staged = verify_reader(&signers, file, sig, &mut out).unwrap();
-            assert!(std::ptr::eq(staged, &signers[i.min(j)]));
+            assert!(std::ptr::eq(staged.signer, &signers[i.min(j)]));
+            assert_eq!(staged.file_len, file.len() as u64);
             assert_eq!(out, file);
         }
     );

@@ -144,7 +144,10 @@ denotes a dummy entry.
   remove bytes from the trailer. Complete verification must fail even if all
   plaintext has been released. Corrupting or truncating chunk `1` allows the
   receiver to release at most chunk `0`.
-- In case `16777215`, a receiver holding both identities must select B even
-  when A comes first in its key list.
-- In case `33554433`, receiver A holding both KEM seeds (`A` and `A2`) must
-  select `A2` at entry index 2 before `A` at entry index 3.
+- In case `16777215`, a receiver holding both identities selects B in wire order
+  even when A comes first in its key list (per [§6.2](../MESSAGES.md#62-decryptreceiver-pairs-acceptable-sender-identities-msg),
+  any compliant receiver may select either matching entry and must recover the
+  same sender and plaintext).
+- In case `33554433`, receiver A holding both KEM seeds (`A` and `A2`) selects
+  `A2` at entry index 2 before `A` at entry index 3 in wire order (any
+  compliant receiver may select either matching entry).

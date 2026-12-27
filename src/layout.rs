@@ -34,7 +34,8 @@ const _: () = {
 
 /// Padmé rounding function (§5.1): returns `len` for `len < 8`, and
 /// `ceil(len / 2^(e - b)) * 2^(e - b)` otherwise (`e = floor(log2 len)`,
-/// `b = floor(log2 e) + 1`), saturating at `u64::MAX`.
+/// `b = floor(log2 e) + 1`). Inputs whose exact rounded value exceeds
+/// `u64::MAX` trigger a debug assertion and saturate in release builds.
 pub(crate) const fn padme(len: u64) -> u64 {
     if len < 8 {
         return len;
@@ -44,7 +45,10 @@ pub(crate) const fn padme(len: u64) -> u64 {
     let mask = (1u64 << (e - b)) - 1;
     match len.checked_add(mask) {
         Some(rounded) => rounded & !mask,
-        None => u64::MAX,
+        None => {
+            debug_assert!(false, "padme input exceeds representable u64 range");
+            u64::MAX
+        }
     }
 }
 
@@ -142,6 +146,41 @@ pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
 
 pub(crate) const fn min_frame_len(header: u64) -> u64 {
     padme(header + 3 * SUBTREE_CERT_SIZE as u64 + CHUNK_HEADER_SIZE as u64 + TRAILER_SIZE as u64)
+}
+
+/// Largest valid padded recipient count `s` whose minimum frame length fits in `frame_len` (§6.2.2).
+pub(crate) const fn max_padded_recipients_for_frame(frame_len: u64) -> usize {
+    const FIXED_OVERHEAD: u64 = PREFIX as u64
+        + 3 * SUBTREE_CERT_SIZE as u64
+        + CHUNK_HEADER_SIZE as u64
+        + TRAILER_SIZE as u64;
+    if frame_len < MIN_MESSAGE_LEN {
+        return 0;
+    }
+    let mut raw = (frame_len - FIXED_OVERHEAD) / RECIPIENT_ENTRY_SIZE as u64;
+    if raw > MAX_RECIPIENTS as u64 {
+        raw = MAX_RECIPIENTS as u64;
+    }
+    if raw < MIN_PADDED_RECIPIENTS as u64 {
+        return 0;
+    }
+    let e = raw.ilog2();
+    let b = e.ilog2() + 1;
+    let mask = (1u64 << (e - b)) - 1;
+    let mut s = (raw & !mask) as usize;
+    while s >= MIN_PADDED_RECIPIENTS
+        && min_frame_len((PREFIX + s * RECIPIENT_ENTRY_SIZE) as u64) > frame_len
+    {
+        let prev = (s - 1) as u64;
+        if prev < MIN_PADDED_RECIPIENTS as u64 {
+            return 0;
+        }
+        let e = prev.ilog2();
+        let b = e.ilog2() + 1;
+        let mask = (1u64 << (e - b)) - 1;
+        s = (prev & !mask) as usize;
+    }
+    if s < MIN_PADDED_RECIPIENTS { 0 } else { s }
 }
 
 #[cfg(test)]
@@ -305,12 +344,13 @@ mod tests {
             prev = got;
         }
 
+        let max_exact = 0xfe00_0000_0000_0000u64;
         for e in 3u32..64 {
             let base = 1u64 << e;
             let b = e.ilog2() + 1;
             let q = 1u64 << (e - b);
             let top = if e == 63 {
-                u64::MAX
+                max_exact
             } else {
                 (1u64 << (e + 1)) - 1
             };
@@ -325,18 +365,15 @@ mod tests {
                 top - 1,
                 top,
             ] {
-                let expected = reference(len).min(u128::from(u64::MAX)) as u64;
+                let expected = reference(len) as u64;
                 let got = padme(len);
                 assert_eq!(got, expected, "e={e}, len={len:#x}");
                 assert_eq!(padme(got), got, "not idempotent at e={e}, len={len:#x}");
             }
         }
 
-        let max_exact = 0xfe00_0000_0000_0000u64;
         assert_eq!(padme(max_exact - 1), max_exact);
         assert_eq!(padme(max_exact), max_exact);
-        assert_eq!(padme(max_exact + 1), u64::MAX);
-        assert_eq!(padme(u64::MAX), u64::MAX);
         assert_eq!(padme(MIN_MESSAGE_LEN), MIN_MESSAGE_LEN);
         assert_eq!(padme(MAX_MESSAGE_LEN), MAX_MESSAGE_LEN);
 
@@ -360,5 +397,55 @@ mod tests {
         }
         assert!(padded_recipient_count(0).is_err());
         assert!(padded_recipient_count(MAX_RECIPIENTS + 1).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "padme input exceeds representable u64 range")]
+    fn padme_overflow_panics_in_debug() {
+        let _ = padme(0xfe00_0000_0000_0001);
+    }
+
+    #[test]
+    fn max_padded_recipients_for_frame_matches_exhaustive_search() {
+        let valid_counts: Vec<usize> = (MIN_PADDED_RECIPIENTS..=MAX_RECIPIENTS)
+            .filter(|&s| is_valid_padded_recipient_count(s))
+            .collect();
+        let brute = |frame_len: u64| -> usize {
+            valid_counts
+                .iter()
+                .copied()
+                .rev()
+                .find(|&s| min_frame_len(header_len(s).unwrap()) <= frame_len)
+                .unwrap_or(0)
+        };
+        for frame_len in [
+            0u64,
+            MIN_MESSAGE_LEN - 1,
+            MIN_MESSAGE_LEN,
+            MIN_MESSAGE_LEN + 1,
+            MAX_MESSAGE_LEN,
+        ] {
+            assert_eq!(
+                max_padded_recipients_for_frame(frame_len),
+                brute(frame_len),
+                "frame_len={frame_len}"
+            );
+        }
+        assert_eq!(max_padded_recipients_for_frame(MIN_MESSAGE_LEN), 8);
+        assert_eq!(
+            max_padded_recipients_for_frame(MAX_MESSAGE_LEN),
+            MAX_RECIPIENTS
+        );
+        for &s in &valid_counts {
+            let min_fl = min_frame_len(header_len(s).unwrap());
+            for fl in [min_fl - 1, min_fl, min_fl + 1] {
+                assert_eq!(
+                    max_padded_recipients_for_frame(fl),
+                    brute(fl),
+                    "s={s}, fl={fl}"
+                );
+            }
+        }
     }
 }

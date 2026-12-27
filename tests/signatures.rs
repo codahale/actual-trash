@@ -37,18 +37,42 @@ fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
             &mut staged,
         )
         .unwrap();
-        assert!(std::ptr::eq(matched, &signers[expected_idx]));
+        assert!(std::ptr::eq(matched.signer, &signers[expected_idx]));
+        assert_eq!(matched.file_len, file.len() as u64);
         assert_eq!(staged, file);
     }
 }
 
 #[test]
-#[should_panic(expected = "signers must not be empty")]
-fn verify_panics_on_empty_signer_list() {
+fn verify_rejects_empty_signer_list() {
     let key = SigningKey256s::from_seed(&[1; 96]);
     let file = b"data".as_slice();
     let flat = sign(&key, file).unwrap();
-    let _ = verify_reader::<VerifyingKey256s>(&[], file, flat.as_slice(), io::sink());
+    let idx = indexed(&key, file);
+    let empty: &[VerifyingKey256s] = &[];
+    assert!(matches!(
+        verify(empty, file, flat.as_slice()),
+        Err(Error::InvalidSignature)
+    ));
+    assert!(matches!(
+        verify_reader(empty, file, flat.as_slice(), io::sink()),
+        Err(Error::InvalidSignature)
+    ));
+    assert!(matches!(
+        verify_stream(empty, file, idx.as_slice(), io::sink()),
+        Err(Error::InvalidSignature)
+    ));
+    assert!(matches!(
+        verify_range(
+            empty,
+            Cursor::new(file),
+            Cursor::new(idx.as_slice()),
+            0,
+            None,
+            io::sink()
+        ),
+        Err(Error::InvalidSignature)
+    ));
 }
 
 #[test]
@@ -122,10 +146,9 @@ fn release_precedes_later_read_and_end_checks() {
     out.clear();
     let reader = Scheduled::new(sig.as_slice(), &[0, 131, 13]);
     let file = Scheduled::new(data.as_slice(), &[37, 0, 1017]);
-    assert!(std::ptr::eq(
-        verify_stream(&keys, file, reader, &mut out).unwrap(),
-        &keys[0]
-    ));
+    let verified = verify_stream(&keys, file, reader, &mut out).unwrap();
+    assert!(std::ptr::eq(verified.signer, &keys[0]));
+    assert_eq!(verified.file_len, data.len() as u64);
     assert_eq!(out, data);
 }
 
@@ -190,7 +213,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
         (6 * S, 37),
     ] {
         let mut out = Vec::new();
-        verify_range(
+        let verified = verify_range(
             &keys,
             Cursor::new(&file),
             Cursor::new(&sig),
@@ -199,6 +222,8 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
             &mut out,
         )
         .unwrap();
+        assert!(std::ptr::eq(verified.signer, &keys[0]));
+        assert_eq!(verified.file_len, file.len() as u64);
         assert_eq!(out, &file[x..x + n]);
     }
     // The last leaf needs only the root and its right child on this path.

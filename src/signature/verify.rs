@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-    DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, find_signer,
+    DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, Verification, find_signer,
     index::{left_count, read_field},
     split, transcript,
 };
@@ -35,7 +35,9 @@ enum Opened<'a, S, R> {
 
 impl<'a, S: Borrow<VerifyingKey256s>, R: Read> Opened<'a, S, R> {
     fn read(signers: &'a [S], mut input: R) -> Result<Self, Error> {
-        assert!(!signers.is_empty(), "signers must not be empty");
+        if signers.is_empty() {
+            return Err(Error::InvalidSignature);
+        }
         let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
         read_field(&mut input, &mut *flat)?;
         let (tag, vk, salt, sig) = split(&flat);
@@ -116,7 +118,7 @@ impl<S, R: Read> Index<'_, S, R> {
 
 /// Verify a flat or indexed signature from a reader, copy the checked file
 /// bytes to `staging` in one pass, and return the first matching signer in
-/// `signers` (§7.3).
+/// `signers` along with the authenticated file length (§7.3).
 ///
 /// For flat signatures, bytes are written to `staging` before the signature can
 /// be checked at EOF; for indexed signatures, a later leaf or trailing byte can
@@ -135,25 +137,24 @@ impl<S, R: Read> Index<'_, S, R> {
 /// let file = b"release notes".as_slice();
 /// let signature = sign(&key, file)?;
 /// let mut verified = Vec::new();
-/// let signer = verify_reader(&signers, file, signature.as_slice(), &mut verified)?;
-/// assert_eq!(*signer, signers[0]);
+/// let result = verify_reader(&signers, file, signature.as_slice(), &mut verified)?;
+/// assert_eq!(*result.signer, signers[0]);
+/// assert_eq!(result.file_len, file.len() as u64);
 /// assert_eq!(verified, b"release notes");
 /// # Ok::<(), actual_trash::Error>(())
 /// ```
 ///
-/// # Panics
-/// Panics if `signers` is empty.
-///
 /// # Errors
-/// Returns [`Error::InvalidSignature`] if the signature or index is invalid or
-/// no identity matches, [`Error::Io`] on a read, write, or flush failure, or
-/// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
+/// Returns [`Error::InvalidSignature`] if `signers` is empty, the signature or
+/// index is invalid, or no identity matches, [`Error::Io`] on a read, write, or
+/// flush failure, or [`Error::InvalidLength`] for files larger than `u64::MAX`
+/// bytes.
 pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
     signers: &[S],
     mut file: impl Read,
     signature: impl Read,
     mut staging: impl Write,
-) -> Result<&S, Error> {
+) -> Result<Verification<'_, S>, Error> {
     let opened = Opened::read(signers, signature)?;
     match opened {
         Opened::Flat { key, flat } => {
@@ -176,7 +177,10 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
                 sig,
             )?;
             staging.flush()?;
-            Ok(key)
+            Ok(Verification {
+                signer: key,
+                file_len: length,
+            })
         }
         Opened::Indexed(mut index) => {
             let mut hashes = Vec::new();
@@ -196,7 +200,10 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
             }
             index.finish(length)?;
             staging.flush()?;
-            Ok(index.key)
+            Ok(Verification {
+                signer: index.key,
+                file_len: length,
+            })
         }
     }
 }
@@ -214,6 +221,7 @@ mod tests {
         let sig = sign(&key, b"hello".as_slice()).unwrap();
         let matched =
             verify_reader(&signers, b"hello".as_slice(), sig.as_slice(), io::sink()).unwrap();
-        assert!(std::ptr::eq(matched, &signers[0]));
+        assert!(std::ptr::eq(matched.signer, &signers[0]));
+        assert_eq!(matched.file_len, 5);
     }
 }

@@ -313,6 +313,30 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
 }
 
 #[test]
+fn decrypt_reader_caps_recipient_search_to_largest_fitting_count() {
+    let (sk, dk) = generate_key();
+    let (other_sk, other_dk) = generate_key();
+    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
+    let senders = [sk.verifying_key()];
+    let mut msg = Vec::new();
+    encrypt(&sk, &recipients, io::empty(), &mut msg).unwrap();
+    assert_eq!(msg.len(), 59_392);
+
+    // For a 59,392-byte frame, at most s = 8 recipients fit; recipient search
+    // must stop at 8 entries instead of reading into the body.
+    let mut input = Counted(Cursor::new(msg), 0);
+    assert!(matches!(
+        decrypt_reader(
+            &[(other_sk.verifying_key(), &other_dk)],
+            &senders,
+            &mut input
+        ),
+        Err(Error::InvalidMessage)
+    ));
+    assert_eq!(input.1, header_len(MIN_PADDED_RECIPIENTS));
+}
+
+#[test]
 fn authentication_failures_are_opaque_and_release_nothing() {
     let (sender, sender_dk) = generate_key();
     let (r_sk, r_dk) = generate_key();

@@ -18,6 +18,23 @@ pub use verify::{verify_range, verify_reader, verify_stream};
 pub(crate) const TAG_FLAT: u8 = 0;
 pub(crate) const TAG_INDEXED: u8 = 1;
 
+/// The result of checking a detached signature (§7.3).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verification<'a, S> {
+    /// The first acceptable signer in `signers` that verified the signature.
+    pub signer: &'a S,
+    /// Authenticated size of the signed file in bytes.
+    pub file_len: u64,
+}
+
+impl<S> Clone for Verification<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for Verification<'_, S> {}
+
 /// Length of a flat detached signature in bytes: a 1-byte encoding tag (`0`),
 /// 64-byte verifying key `vk`, 32-byte public salt, and 29,792-byte
 /// `SLH-DSA-SHAKE-256s` signature (29,889 bytes total).
@@ -128,25 +145,22 @@ pub fn sign_indexed(
 }
 
 /// Check a detached signature and return the first acceptable signer in
-/// `signers` that verifies it (§7.3).
+/// `signers` that verifies it along with the authenticated file length (§7.3).
 ///
 /// Supply the original file, acceptable signers (`VerifyingKey256s` or
 /// `&VerifyingKey256s`), and either a flat or an indexed signature. This
 /// function reads the file once. To check an encrypted message with a
 /// recipient's decapsulation key, use [`crate::authenticate`].
 ///
-/// # Panics
-/// Panics if `signers` is empty.
-///
 /// # Errors
-/// Returns [`Error::InvalidSignature`] if the signature or index is invalid or
-/// no identity matches, [`Error::Io`] on read failure, or
+/// Returns [`Error::InvalidSignature`] if `signers` is empty, the signature or
+/// index is invalid, or no identity matches, [`Error::Io`] on read failure, or
 /// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn verify<'a, S: Borrow<VerifyingKey256s>>(
     signers: &'a [S],
     file: impl Read,
     signature: &[u8],
-) -> Result<&'a S, Error> {
+) -> Result<Verification<'a, S>, Error> {
     verify_reader(signers, file, signature, io::sink())
 }
 
@@ -171,7 +185,8 @@ mod tests {
             assert_eq!(&*vector.sign(&key, DETACHED_SIG_CTX, &message), raw);
             let file = vector.file();
             let matched = verify(&signers, file.as_slice(), &sig).unwrap();
-            assert!(std::ptr::eq(matched, &signers[1]));
+            assert!(std::ptr::eq(matched.signer, &signers[1]));
+            assert_eq!(matched.file_len, file.len() as u64);
             assert!(matches!(
                 verify(&signers[..1], file.as_slice(), &sig),
                 Err(Error::InvalidSignature)

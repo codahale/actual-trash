@@ -2,7 +2,10 @@
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
-use crate::{CHUNK_SIZE, keys::hkdf_expand};
+use crate::{
+    CHUNK_SIZE,
+    keys::{hkdf_expand, hkdf_extract},
+};
 
 pub(crate) struct Dem(Hkdf<Sha512>);
 
@@ -12,7 +15,7 @@ const TRAILER_LABEL: &[u8] = b"actual-trash-v1 kdf:trailer";
 
 impl Dem {
     pub(crate) fn new(key: &[u8; 32]) -> Self {
-        Self(Hkdf::new(None, key))
+        Self(hkdf_extract(key))
     }
 
     pub(crate) fn subtree_cert_key(&self, layer: u8, tree: u32) -> Zeroizing<[u8; 32]> {
