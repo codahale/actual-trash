@@ -90,10 +90,7 @@ pub(super) fn assign<'a>(
     // may appear under distinct identities (§§2.1, 6.1).
     recipient_entries
         .sort_unstable_by_key(|recipient| recipient.map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes())));
-    if recipient_entries.windows(2).any(|pair| {
-        pair[0].map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes()))
-            == pair[1].map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes()))
-    }) {
+    if recipient_entries.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Error::InvalidRecipients);
     }
     recipient_entries.resize(padded_recipient_count, None);

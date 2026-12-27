@@ -97,7 +97,7 @@ fn property_command(extra: &[&str], release: bool, iterations: Option<usize>) ->
 
 fn vectors(output: Option<PathBuf>) -> io::Result<()> {
     let mut command = Command::new("python3");
-    command.arg("vectors/generate.py");
+    command.args(["-B", "vectors/generate.py"]);
     if let Some(dir) = output {
         command.arg("--output").arg(path::absolute(dir)?);
     }

@@ -146,14 +146,7 @@ mod tests {
             let mut indexed = Vec::new();
             index_signature(&flat, file.as_slice(), &mut scratch, &mut indexed).unwrap();
             verify(&signers, file.as_slice(), &indexed).unwrap();
-            let expected = vector.field("indexed");
-            assert_eq!(indexed.len() * 2, expected.len());
-            for (i, byte) in indexed.iter().enumerate() {
-                assert_eq!(
-                    *byte,
-                    u8::from_str_radix(&expected[2 * i..2 * i + 2], 16).unwrap()
-                );
-            }
+            assert_eq!(indexed, vector.bytes_vec("indexed"));
             let mut input = indexed.as_slice();
             assert_eq!(*strip_index(&mut input).unwrap(), flat);
             assert_eq!(input, &indexed[FLAT_SIGNATURE_SIZE..]);
