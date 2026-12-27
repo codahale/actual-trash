@@ -577,7 +577,7 @@ Once the receiver selects a match, it MUST discard all later speculative results
 2. Finish computing `H_R = SHA-512(Label("hash:recipients") ‖ R)` over exactly `msg[PREFIX..h]`. Hash every byte once in wire order, including all dummy entries. If the search read past `h`, hash only the part before `h` and retain the remaining bytes for certificate, chunk, padding, and trailer verification. Require `H_R = H_R_claimed`.
 3. Require `SLH-DSA-SHAKE-256s.Verify(vk_S, cm ‖ metadata_0, σ_0, ctx=Label("sig:header"))`.
 
-Steps 2 and 3 MAY be performed in either order (verifying `σ_0` before hashing the rest of `R` avoids reading up to `h` on a forged signature). Until all three steps succeed, implementations MUST NOT release plaintext, manifest metadata, a claimed sender, a matching receiver pair, or an entry index.
+Steps 2 and 3 MAY be performed in either order, and implementations SHOULD verify `σ_0` (step 3) before hashing the rest of `R` (step 2) to avoid reading up to `h` on a forged signature. Until all three steps succeed, implementations MUST NOT release plaintext, manifest metadata, a claimed sender, a matching receiver pair, or an entry index.
 
 **Chunk verification and decryption.** Read using retained bytes first. Implementations MUST decrypt only chunk ciphertext verified in the same buffer. If an implementation pipelines chunk verification and decryption in parallel, it MUST NOT speculatively decrypt any chunk before its WOTS+/hypertree check passes, and it MUST release plaintext strictly in chunk index order `0, 1, 2, …`.
 
