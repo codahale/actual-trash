@@ -219,9 +219,9 @@ pub(super) fn verify_chunk(
     ok
 }
 
-pub(super) fn read_chunk<R: Read>(
+pub(super) fn read_chunk(
     opened: &Opened,
-    stream: &mut FrameReader<R>,
+    stream: &mut impl Read,
     cur_roots: &mut [[u8; WOTS_N]; 4],
     i: u64,
     l_seen: u64,
@@ -279,9 +279,9 @@ pub(super) fn read_chunk<R: Read>(
     ))
 }
 
-fn drive_verify<'a, 'scope, R: Read, F>(
+fn drive_verify<'a, 'scope, F>(
     opened: &'scope Opened,
-    stream: &mut FrameReader<R>,
+    stream: &mut impl Read,
     decrypt: bool,
     pipe: &mut Pipeline<'a, 'scope, VerifiedChunk, F>,
 ) -> Result<u64, Error>

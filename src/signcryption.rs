@@ -103,11 +103,6 @@ impl<R: Read> FrameReader<R> {
         Ok(n > 0 || self.exceeded)
     }
 
-    #[cfg(test)]
-    pub(crate) fn inner(&self) -> &R {
-        &self.inner
-    }
-
     /// Prepend `retained` lookahead bytes ahead of the unread tail while
     /// preserving `max_frame` enforcement even if `inner` already crossed it.
     pub(crate) fn with_retained(mut self, retained: Vec<u8>) -> Self {
@@ -270,8 +265,8 @@ pub fn decrypt_reader<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
         return Err(Error::InvalidMessage);
     }
     input.seek(SeekFrom::Start(base))?;
-    let mut reader = FrameReader::new((&mut input).take(frame_len), frame_len);
-    let opened = header::read(&mut reader, receivers, senders)?;
+    let mut limited = (&mut input).take(frame_len);
+    let opened = header::read(&mut limited, receivers, senders)?;
     let matched = opened.identities.clone();
     let state = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;

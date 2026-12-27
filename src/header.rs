@@ -22,7 +22,6 @@ use crate::{
     io_util::{read_at_least, read_exact},
     keys::{SLH_SIGNATURE_SIZE, hkdf_expand, sign_bytes, verify_bytes},
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
-    signcryption::FrameReader,
 };
 
 mod recipients;
@@ -206,8 +205,8 @@ pub(crate) struct Opened {
     pub(crate) retained: Vec<u8>,
 }
 
-pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
-    input: &mut FrameReader<R>,
+pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
+    input: &mut impl Read,
     receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
     senders: &[S],
 ) -> Result<Opened, Error> {

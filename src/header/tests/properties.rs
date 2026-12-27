@@ -145,8 +145,7 @@ fn check_signed_fields(count: u16) {
         chunk: usize::MAX,
     };
     let receivers = [(&f.receiver_vk, &f.receiver_dk)];
-    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    let result = read(&mut reader, &receivers, &f.senders);
+    let result = read(&mut input, &receivers, &f.senders);
 
     if valid {
         let opened = result.unwrap();
@@ -425,8 +424,7 @@ fn check_discovery(
         (&receiver_pair[0].0, &receiver_pair[0].1),
         (&receiver_pair[1].0, &receiver_pair[1].1),
     ];
-    let mut reader = FrameReader::new(&mut input, MAX_MESSAGE_LEN);
-    let result = pool.install(|| read(&mut reader, &receivers, &senders));
+    let result = pool.install(|| read(&mut input, &receivers, &senders));
     if scenario == DiscoveryScenario::TruncatedRegion {
         assert!(matches!(result, Err(Error::InvalidMessage)));
         return;
@@ -435,9 +433,9 @@ fn check_discovery(
     assert_eq!(opened.identities.recipient, f.first);
     assert_eq!(opened.identities.sender, *f.sender.verifying_key());
     assert_eq!(opened.retained, suffix[..opened.retained.len()]);
-    assert_eq!(reader.inner().bytes, &suffix[opened.retained.len()..]);
-    let retained = opened.retained.clone();
-    let mut stream = reader.with_retained(retained);
+    assert_eq!(input.bytes, &suffix[opened.retained.len()..]);
+    let mut stream =
+        FrameReader::new(&mut input, MAX_MESSAGE_LEN).with_retained(opened.retained.clone());
     let mut out = Vec::new();
     chunks::verify_body(&opened, &mut stream, Some(&mut out)).unwrap();
     assert!(out == f.plain);

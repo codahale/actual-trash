@@ -10,6 +10,7 @@ use crate::{
         CHUNK_HEADER_SIZE, MIN_PADDED_RECIPIENTS, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len,
         chunk_count, chunk_hdr_offset, chunk_record_offset, padding_len, padme,
     },
+    signcryption::FrameReader,
     vectors::{ENCRYPTION, REJECT, Vector},
 };
 
@@ -286,7 +287,7 @@ fn random_assignment_and_streaming_round_trip() {
 
     for (receiver, &(exp_vk, exp_ek)) in receivers.iter().zip(&recipients) {
         let (first, rest) = message.split_at(PREFIX + 17);
-        let mut reader = FrameReader::new(first.chain(rest), crate::MAX_MESSAGE_LEN);
+        let mut reader = first.chain(rest);
         let opened = read(
             &mut reader,
             std::slice::from_ref(receiver),
@@ -299,8 +300,8 @@ fn random_assignment_and_streaming_round_trip() {
         );
         assert_eq!(opened.identities.sender, *sender.verifying_key());
         assert_eq!(opened.padded_recipient_count, MIN_PADDED_RECIPIENTS);
-        let retained = opened.retained.clone();
-        let mut stream = reader.with_retained(retained);
+        let mut stream =
+            FrameReader::new(reader, crate::MAX_MESSAGE_LEN).with_retained(opened.retained.clone());
         let mut plain = Vec::new();
         chunks::verify_body(&opened, &mut stream, Some(&mut plain)).unwrap();
         assert_eq!(plain, b"hello");
@@ -380,8 +381,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     )
     .unwrap();
 
-    let mut r1_reader = FrameReader::new(frame.as_slice(), crate::MAX_MESSAGE_LEN);
-    let first = read(&mut r1_reader, &keys, &senders).unwrap();
+    let first = read(&mut frame.as_slice(), &keys, &senders).unwrap();
     let second = if first.identities.recipient == (k0_vk.clone(), k0_dk.encapsulation_key().clone())
     {
         &keys[1..]
@@ -389,8 +389,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
         &keys[..1]
     };
     let mut input = frame.as_slice();
-    let mut r2 = FrameReader::new(&mut input, crate::MAX_MESSAGE_LEN);
-    let opened = read(&mut r2, second, &senders).unwrap();
+    let opened = read(&mut input, second, &senders).unwrap();
     let body = &frame[PREFIX + MIN_PADDED_RECIPIENTS * RECIPIENT_ENTRY_SIZE..];
     // Batch 1 reads slot 0; batch 2 reads slots 1..9 (7 remaining header entries + 1 body entry).
     assert_eq!(opened.retained, &body[..RECIPIENT_ENTRY_SIZE]);
@@ -418,15 +417,13 @@ fn wire_order_precedes_identity_order() {
         header.len(),
     ] {
         let (first, rest) = header.split_at(split);
-        let mut reader = FrameReader::new(first.chain(rest), crate::MAX_MESSAGE_LEN);
-        let opened = read(&mut reader, &receivers, &senders).unwrap();
+        let opened = read(&mut first.chain(rest), &receivers, &senders).unwrap();
         assert_eq!(opened.identities.recipient, b_rec);
         assert!(opened.retained.is_empty());
     }
 
     let (first, rest) = header.split_at(PREFIX + 2 * RECIPIENT_ENTRY_SIZE + 7);
-    let mut reader = FrameReader::new(first.chain(rest), crate::MAX_MESSAGE_LEN);
-    let opened = read(&mut reader, &receivers[..1], &senders).unwrap();
+    let opened = read(&mut first.chain(rest), &receivers[..1], &senders).unwrap();
     assert_eq!(opened.identities.recipient, a_rec);
 
     struct Paused;
@@ -435,8 +432,7 @@ fn wire_order_precedes_identity_order() {
             panic!("read past the opening")
         }
     }
-    let mut reader = FrameReader::new(header.as_slice().chain(Paused), crate::MAX_MESSAGE_LEN);
-    read(&mut reader, &receivers, &senders).unwrap();
+    read(&mut header.as_slice().chain(Paused), &receivers, &senders).unwrap();
 
     // Mutating the dummy entry in R must fail H_R verification.
     header[PREFIX + RECIPIENT_ENTRY_SIZE] ^= 1;
@@ -498,9 +494,8 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     beyond.extend_from_within(header_size - RECIPIENT_ENTRY_SIZE..);
     beyond[header_size - RECIPIENT_ENTRY_SIZE..header_size].fill(0);
     let mut input = beyond.as_slice();
-    let mut reader = FrameReader::new(&mut input, crate::MAX_MESSAGE_LEN);
     assert!(matches!(
-        read(&mut reader, &receivers, &senders),
+        read(&mut input, &receivers, &senders),
         Err(Error::InvalidMessage)
     ));
     assert_eq!(input, &beyond[header_size..]);
@@ -643,8 +638,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     )
     .unwrap();
     frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
-    let mut reader = FrameReader::new(frame.as_slice(), crate::MAX_MESSAGE_LEN);
-    let opened = read(&mut reader, &receiver, &senders).unwrap();
+    let opened = read(&mut frame.as_slice(), &receiver, &senders).unwrap();
     assert_eq!(opened.ht_root, altered_ht_root);
 }
 

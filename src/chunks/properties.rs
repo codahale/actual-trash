@@ -12,7 +12,6 @@ use crate::{
         MIN_PADDED_RECIPIENTS, SUBTREE_CERT_SIZE, body_len, cert_offset, chunk_hdr_offset,
         header_len, min_frame_len, padme,
     },
-    signcryption::FrameReader,
     vectors::ENCRYPTION,
 };
 use proptest::prelude::*;
@@ -211,9 +210,8 @@ fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
     wire.extend_from_slice(&ct);
 
     let mut cursor = Cursor::new(wire.as_slice());
-    let mut reader = FrameReader::new(&mut cursor, MAX_MESSAGE_LEN);
     let mut data = ChunkBuf::new(Vec::new(), false);
-    let res = read_chunk(&opened, &mut reader, &mut cur_roots, i, l_seen, &mut data);
+    let res = read_chunk(&opened, &mut cursor, &mut cur_roots, i, l_seen, &mut data);
     if valid && ct_len == len_i as usize && (i == 0 || !i.is_multiple_of(64)) {
         let (got_len, got_final, proof) = res.unwrap();
         assert_eq!((got_len, got_final), (len_i, true));
