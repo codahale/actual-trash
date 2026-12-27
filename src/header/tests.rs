@@ -44,7 +44,7 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     let trailer_pk = v.bytes::<WOTS_N>("trailer_pk");
 
     let padding = v.u64("padding_length");
-    let metadata_0 = ManifestMetadata {
+    let manifest_meta = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
         padded_recipient_count: v.padded_recipient_count() as u16,
         h_r: region_digest,
@@ -52,9 +52,9 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
         trailer_pk,
     }
     .encode();
-    assert_eq!(metadata_0, v.bytes("metadata_0"));
+    assert_eq!(manifest_meta, v.bytes("manifest_meta"));
     assert_eq!(
-        *seal_manifest(&keys, &metadata_0, &v.bytes("signature_0")),
+        *seal_manifest(&keys, &manifest_meta, &v.bytes("header_sig")),
         v.bytes_at::<MANIFEST_SIZE>("header", 64)
     );
 
@@ -530,7 +530,7 @@ fn rejected_openings_fail_immediately() {
         frame[pos] ^= 1;
     }
 
-    // Sign malformed metadata_0 layouts so that only metadata checks reject.
+    // Sign malformed manifest_meta layouts so that only metadata checks reject.
     let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.verifying_key());
     let region = v.bytes("recipient_digest");
     let ht_root = v.bytes::<WOTS_N>("ht_root");
@@ -616,7 +616,7 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     let mut altered_ht_root = v.bytes::<WOTS_N>("ht_root");
     altered_ht_root[0] ^= 1;
     let trailer_pk = v.bytes::<WOTS_N>("trailer_pk");
-    let original_signature = v.bytes("signature_0");
+    let original_signature = v.bytes("header_sig");
     let senders = [sender.verifying_key()];
 
     let fields = ManifestMetadata {

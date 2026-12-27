@@ -27,8 +27,8 @@ const WRAPPED_SIZE: usize = 64 + 16;
 pub(super) struct Matched {
     pub(super) identities: Identities,
     pub(super) dem: Dem,
-    pub(super) metadata_0: [u8; METADATA_SIZE],
-    pub(super) signature_0: Box<[u8; SLH_SIGNATURE_SIZE]>,
+    pub(super) manifest_meta: [u8; METADATA_SIZE],
+    pub(super) header_sig: Box<[u8; SLH_SIGNATURE_SIZE]>,
 }
 
 /// Serialized recipient region `R` stored in wire order (§§5.2, 6.1).
@@ -235,8 +235,8 @@ pub(super) fn find(
         let Ok(plain) = open_gcm(&manifest_key, cm, &mut manifest_buf) else {
             continue;
         };
-        let (metadata_0, sig_slice) = plain.split_first_chunk::<METADATA_SIZE>().unwrap();
-        let vk_s_bytes: &[u8; 64] = metadata_0[..64].try_into().unwrap();
+        let (manifest_meta, sig_slice) = plain.split_first_chunk::<METADATA_SIZE>().unwrap();
+        let vk_s_bytes: &[u8; 64] = manifest_meta[..64].try_into().unwrap();
         let vk_s = VerifyingKey256s::from_bytes(vk_s_bytes);
         let cm_check = MessageKeys::derive_cm_from(&z_hkdf, &vk_s);
         if !bool::from(cm_check.ct_eq(cm)) {
@@ -248,8 +248,8 @@ pub(super) fn find(
                 recipient: ((*vk).clone(), dk.encapsulation_key().clone()),
             },
             dem: Dem::new(&stream_key),
-            metadata_0: *metadata_0,
-            signature_0: boxed::from_slice(sig_slice),
+            manifest_meta: *manifest_meta,
+            header_sig: boxed::from_slice(sig_slice),
         })));
     }
     Ok(None)

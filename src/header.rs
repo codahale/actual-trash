@@ -104,11 +104,11 @@ pub(super) fn region_hasher() -> Sha512 {
 
 fn header_sign_message(
     cm: &[u8; 64],
-    metadata_0: &[u8; METADATA_SIZE],
+    manifest_meta: &[u8; METADATA_SIZE],
 ) -> [u8; 64 + METADATA_SIZE] {
     let mut msg = [0u8; 64 + METADATA_SIZE];
     msg[..64].copy_from_slice(cm);
-    msg[64..].copy_from_slice(metadata_0);
+    msg[64..].copy_from_slice(manifest_meta);
     msg
 }
 
@@ -144,12 +144,12 @@ impl ManifestMetadata {
 
 fn seal_manifest(
     keys: &MessageKeys,
-    metadata_0: &[u8; METADATA_SIZE],
-    signature_0: &[u8; SLH_SIGNATURE_SIZE],
+    manifest_meta: &[u8; METADATA_SIZE],
+    header_sig: &[u8; SLH_SIGNATURE_SIZE],
 ) -> Box<[u8; MANIFEST_SIZE]> {
     let mut bytes = boxed::zeroed::<MANIFEST_SIZE>();
-    bytes[..METADATA_SIZE].copy_from_slice(metadata_0);
-    bytes[METADATA_SIZE..METADATA_SIZE + SLH_SIGNATURE_SIZE].copy_from_slice(signature_0);
+    bytes[..METADATA_SIZE].copy_from_slice(manifest_meta);
+    bytes[METADATA_SIZE..METADATA_SIZE + SLH_SIGNATURE_SIZE].copy_from_slice(header_sig);
     seal_gcm(&keys.manifest, &keys.cm, &mut *bytes);
     bytes
 }
@@ -171,7 +171,7 @@ pub(crate) fn encrypt_stream(
     let dem = Dem::new(&keys.stream);
 
     let (ht, ht_root, trailer_pk) = HypertreeSigner::generate(&keys.cm)?;
-    let metadata_0 = ManifestMetadata {
+    let manifest_meta = ManifestMetadata {
         vk_s: sender.verifying_key().clone(),
         padded_recipient_count: padded_recipient_count as u16,
         h_r: region_digest,
@@ -179,9 +179,9 @@ pub(crate) fn encrypt_stream(
         trailer_pk,
     }
     .encode();
-    let sig_msg = header_sign_message(&keys.cm, &metadata_0);
-    let sig_0 = sign_bytes(sender, &sig_msg, HEADER_SIG_CTX)?;
-    let manifest = seal_manifest(&keys, &metadata_0, &sig_0);
+    let sig_msg = header_sign_message(&keys.cm, &manifest_meta);
+    let header_sig = sign_bytes(sender, &sig_msg, HEADER_SIG_CTX)?;
+    let manifest = seal_manifest(&keys, &manifest_meta, &header_sig);
 
     output.write_all(&keys.cm)?;
     output.write_all(&*manifest)?;
@@ -190,7 +190,7 @@ pub(crate) fn encrypt_stream(
     chunks::encrypt_body(&keys.cm, &dem, h, ht, body, output)
 }
 
-/// Verified header state returned only after `σ_0` and `H_R` pass (§6.2).
+/// Verified header state returned only after `σ_hdr` and `H_R` pass (§6.2).
 /// Pass `opened.retained` to `FrameReader::with_retained` for sequential reads.
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
@@ -264,8 +264,8 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
         batch.resize(next.min(MAX_RECIPIENTS - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
 
-    let metadata_0 = &matched.metadata_0;
-    let meta = ManifestMetadata::decode(metadata_0);
+    let manifest_meta = &matched.manifest_meta;
+    let meta = ManifestMetadata::decode(manifest_meta);
     debug_assert_eq!(meta.vk_s, matched.identities.sender);
     let s = usize::from(meta.padded_recipient_count);
 
@@ -278,14 +278,14 @@ pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
     }
     let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
 
-    // Verify σ_0 before reading the remaining bytes of R so a forged signature
+    // Verify σ_hdr before reading the remaining bytes of R so a forged signature
     // rejects immediately without reading up to h (§6.2).
-    let sig_msg = header_sign_message(&cm, metadata_0);
+    let sig_msg = header_sign_message(&cm, manifest_meta);
     verify_bytes(
         &matched.identities.sender,
         &sig_msg,
         HEADER_SIG_CTX,
-        &matched.signature_0,
+        &matched.header_sig,
     )
     .map_err(|_| Error::InvalidMessage)?;
 

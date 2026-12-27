@@ -133,7 +133,7 @@ fn check_signed_fields(count: u16) {
     }
     .encode();
 
-    // Metadata bounds reject before verifying σ_0; only sign valid combinations
+    // Metadata bounds reject before verifying σ_hdr; only sign valid combinations
     // and reuse cached signatures across identical manifests.
     let sealed = f
         .signed_manifests

@@ -1,4 +1,4 @@
-//! Detached signatures (§§6.3–6.4).
+//! Detached signatures (§7).
 use std::{
     borrow::Borrow,
     io::{self, Read, Seek, Write},
@@ -72,7 +72,7 @@ fn sign_file(
     Ok((flat, length, root))
 }
 
-/// Read the file once and return a flat detached signature (§6.3).
+/// Read the file once and return a flat detached signature (§7.2).
 ///
 /// Each call generates a fresh public salt. Use [`sign_indexed`] to include
 /// the file length and tree hashes.
@@ -88,7 +88,7 @@ pub fn sign(
     sign_file(signer, file, &mut io::sink()).map(|(flat, _, _)| flat)
 }
 
-/// Sign a file once and write its indexed signature to `output` (§6.3).
+/// Sign a file once and write its indexed signature to `output` (§7.2).
 ///
 /// Supply dedicated, seekable scratch storage (for example, a temporary
 /// file) opened for reading and writing. This overwrites it from offset
@@ -128,7 +128,7 @@ pub fn sign_indexed(
 }
 
 /// Check a detached signature and return the first acceptable signer in
-/// `signers` that verifies it (§6.4).
+/// `signers` that verifies it (§7.3).
 ///
 /// Supply the original file, acceptable signers (`VerifyingKey256s` or
 /// `&VerifyingKey256s`), and either a flat or an indexed signature. This

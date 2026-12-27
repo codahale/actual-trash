@@ -1,4 +1,4 @@
-//! Detached signature verification (§6.4).
+//! Detached signature verification (§7.3).
 mod range;
 pub use range::{verify_range, verify_stream};
 
@@ -116,7 +116,7 @@ impl<S, R: Read> Index<'_, S, R> {
 
 /// Verify a flat or indexed signature from a reader, copy the checked file
 /// bytes to `staging` in one pass, and return the first matching signer in
-/// `signers` (§6.4).
+/// `signers` (§7.3).
 ///
 /// For flat signatures, bytes are written to `staging` before the signature can
 /// be checked at EOF; for indexed signatures, a later leaf or trailing byte can

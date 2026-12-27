@@ -69,7 +69,7 @@ impl Vector {
     }
 
     pub fn padded_recipient_count(&self) -> usize {
-        u16::from_be_bytes(self.bytes_at("metadata_0", 64)) as usize
+        u16::from_be_bytes(self.bytes_at("manifest_meta", 64)) as usize
     }
 
     pub fn recipient_indices(&self) -> impl Iterator<Item = usize> {
@@ -131,9 +131,9 @@ fn message_primitive_vectors() {
         let sender = crate::SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
         let mut header_msg = Vec::with_capacity(64 + 194);
         header_msg.extend_from_slice(&v.bytes::<64>("cm"));
-        header_msg.extend_from_slice(&v.bytes::<194>("metadata_0"));
+        header_msg.extend_from_slice(&v.bytes::<194>("manifest_meta"));
         let signature = v.sign(&sender, b"actual-trash-v1 sig:header", &header_msg);
-        assert_eq!(*signature, v.bytes("signature_0"));
+        assert_eq!(*signature, v.bytes("header_sig"));
         for i in v.recipient_indices() {
             let (_, dk) = v.recipient_secret(i);
             let (ss, ct) = dk

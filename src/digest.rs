@@ -1,4 +1,4 @@
-//! Salted detached signature tree (§6.3).
+//! Salted detached signature tree (§7.1).
 use std::io::{self, Read, Write};
 
 use rayon::prelude::*;

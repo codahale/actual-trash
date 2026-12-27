@@ -85,8 +85,8 @@ denotes a dummy entry.
 
 - `sender_slh_seed`, `vk_s`, `z`, and `rnd` are the 96-byte sender SLH-DSA
   seed, 64-byte sender identity, 64-byte master secret, and 32-byte header
-  signing randomness. `metadata_0` is 194 bytes:
-  `vk_S ‖ u16(s) ‖ H_R ‖ ht_root ‖ trailer_pk`.
+  signing randomness. `manifest_meta` is 194 bytes:
+  `vk_S ‖ u16(s) ‖ H_R ‖ ht_root ‖ trailer_pk`, signed by `header_sig`.
   The 30,002-byte sealed manifest occupies `header[64..30066]`.
 - For each assigned entry `i`, `recipient_vk_i` is the 64-byte recipient
   identity, `recipient_kem_seed_i` the 64-byte ML-KEM seed, `pkh_kem_i` the
@@ -112,8 +112,8 @@ denotes a dummy entry.
   `cert_{l}_{t}` and roots `root_{l}_{t}`, `chunk_hdr_key_i`,
   `chunk_body_key_i`, `chunk_record_offset_i`, `chunk_hdr_offset_i`, 5-byte
   `chunk_meta_i`, 32-byte `chunk_d_i`, 2,144-byte `chunk_wots_sig_i`, 192-byte
-  `chunk_auth_path_i`, and 2,357-byte sealed `chunk_hdr_i` for `i ≥ 0`, along
-  with `trailer_key`, 32-byte `trailer_d`, 2,144-byte `trailer_wots_sig`, and
+  `chunk_auth_path_i`, and 2,357-byte sealed `chunk_hdr_i`, along with
+  `trailer_key`, 32-byte `trailer_d`, 2,144-byte `trailer_wots_sig`, and
   the 2,168-byte sealed `trailer`.
 - `discovery.bin` holds three compact benchmark fixtures for empty messages
   with 1,024 entries. Each record contains the 30,066-byte prefix, A's

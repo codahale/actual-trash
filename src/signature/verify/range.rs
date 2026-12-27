@@ -1,4 +1,4 @@
-//! Incremental output and authenticated ranges (§§6.4–6.4.1).
+//! Incremental output and authenticated ranges (§§7.3–7.3.1).
 use std::{
     borrow::Borrow,
     io::{Read, Seek, SeekFrom, Write},
@@ -68,7 +68,7 @@ fn copy_range<S, R: Read>(
 
 /// Verify a byte range of a signed file using an indexed signature, write only
 /// the requested bytes to `output`, and return the first matching signer in
-/// `signers` (§6.4.1).
+/// `signers` (§7.3.1).
 ///
 /// Each input starts at its current position and extends to EOF. `offset` must
 /// be at most the signed file length; an omitted `length` reads through EOF. A
@@ -126,7 +126,7 @@ pub fn verify_range<S: Borrow<VerifyingKey256s>>(
 }
 
 /// Verify an indexed signature, copy authenticated 1 MiB leaves to `output` as
-/// they arrive, and return the first matching signer in `signers` (§6.4).
+/// they arrive, and return the first matching signer in `signers` (§7.3).
 ///
 /// Flat signatures are rejected; use [`super::verify_reader`] to accept either
 /// encoding with staging. `output` is flushed on success. A later failure,

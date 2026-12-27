@@ -73,7 +73,7 @@ pub(super) fn write(
     Ok(())
 }
 
-/// Rebuild an indexed signature from a flat signature and the signed file (§6.3).
+/// Rebuild an indexed signature from a flat signature and the signed file (§7.1).
 ///
 /// Requires `flat[0] == 0` (flat encoding tag), writes leading tag `1`
 /// followed by `vk ‖ salt ‖ σ ‖ u64(L) ‖ root ‖ outboard`, and flushes
@@ -98,7 +98,7 @@ pub fn index_signature(
 }
 
 /// Extract the [`FLAT_SIGNATURE_SIZE`]-byte flat signature from a flat or
-/// indexed signature (§6.3).
+/// indexed signature (§7.1).
 ///
 /// Reads exactly [`FLAT_SIGNATURE_SIZE`] bytes, requires the leading encoding
 /// tag to be `0` or `1`, rewrites the leading tag to `0` (flat), and leaves

@@ -628,11 +628,11 @@ def encrypt(name, body, vk_s, private_pem, slots):
     active = {0: (0, levels_0)}
 
     recipient_digest = h(LABEL + b"hash:recipients" + region)
-    metadata_0 = vk_s + u16(len(slots)) + recipient_digest + ht_root + t_pk
-    if len(metadata_0) != 194:
+    manifest_meta = vk_s + u16(len(slots)) + recipient_digest + ht_root + t_pk
+    if len(manifest_meta) != 194:
         raise ValueError("incorrect manifest metadata length")
-    signature_0 = sign(private_pem, LABEL + b"sig:header", cm + metadata_0, rnd)
-    manifest = seal(a, cm, metadata_0 + signature_0)
+    header_sig = sign(private_pem, LABEL + b"sig:header", cm + manifest_meta, rnd)
+    manifest = seal(a, cm, manifest_meta + header_sig)
     if len(manifest) != PREFIX - 64:
         raise ValueError("incorrect manifest length")
     header = cm + manifest + region
@@ -733,9 +733,9 @@ def encrypt(name, body, vk_s, private_pem, slots):
         total_length=u64(total),
         chunks=u64(chunks),
         subtree_certs=u64(total_certs(chunks)),
-        metadata_0=metadata_0,
+        manifest_meta=manifest_meta,
         recipient_digest=recipient_digest,
-        signature_0=signature_0,
+        header_sig=header_sig,
         header=header,
         body_sha512=h(body_bytes),
         padding_sha512=h(padding),
@@ -827,10 +827,10 @@ def generate(output):
         save(f"encrypt-{name}.txt", fields)
         if name == "0":
             # Exchanged SLH-DSA contexts with valid GCM tags.
-            header_msg = fields["cm"] + fields["metadata_0"]
+            header_msg = fields["cm"] + fields["manifest_meta"]
             wrong_detached = sign(private_s, LABEL + b"sig:detached", header_msg, fields["rnd"])
             reject["manifest_detached_ctx"] = seal(
-                fields["a"], fields["cm"], fields["metadata_0"] + wrong_detached
+                fields["a"], fields["cm"], fields["manifest_meta"] + wrong_detached
             )
             # Identity misbinding: valid frame addressed to (vk_B, ek_A) must fail for (vk_A, dk_A).
             misbound_target = (b[0], a[1], a[2], a[3])
