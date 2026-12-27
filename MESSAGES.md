@@ -18,7 +18,7 @@ The key words "MUST", "MUST NOT", "SHOULD", and "MAY" in this document are to be
 
 ## 1. Goals and design overview
 
-Actual Trash is a post-quantum public-key protocol for signing and encrypting offline asynchronous messages and files, such as stored files, archives, and emails. This document specifies the encrypted-message and detached-signature wire formats and procedures, assuming the caller already holds trusted keys. Key storage, distribution, trust management, rotation, and revocation are out of scope.
+Actual Trash is a post-quantum public-key protocol for signing and encrypting offline asynchronous messages and files, such as stored files, archives, and emails. This document specifies the encrypted-message and detached-signature wire formats and procedures, assuming the caller already holds trusted keys. Key generation, derivation, provenance, secret-key serialization, storage, distribution, trust management, rotation, and revocation are out of scope.
 
 - **Fixed suites.** Each version specifies its algorithms and encodings. Distinct protocol labels separate versions (§9).
 - **Post-quantum only.** The public-key algorithms are exclusively post-quantum (`ML-KEM-1024` and `SLH-DSA-SHAKE-256s`, with ephemeral hash-based signatures for chunk authentication). CNSA 2.0 [CNSA2] guides the choice of security level and symmetric primitives but is not a compliance requirement.
@@ -53,7 +53,7 @@ Actual Trash is a post-quantum public-key protocol for signing and encrypting of
 - Hiding the total transmitted length, access patterns, execution timing, local or physical side channels (§§2.2, 2.5), endpoints, or repeated transmission of identical bytes.
 - Resilience to a broken random bit generator (RBG).
 - Replay protection and signed message timestamps.
-- Key storage at rest, trust management, key distribution, rotation, and revocation.
+- Key generation, derivation, provenance, encoding or storage at rest, trust management, key distribution, rotation, and revocation.
 - Interoperability with OpenPGP or between protocol versions.
 - A text encoding (armor) for messages.
 
@@ -63,11 +63,11 @@ This section states the security goals and the limits on what the protocol can h
 
 ### 2.1 Actors and keys
 
-An **identity** is a 64-byte `SLH-DSA-SHAKE-256s` verification key `vk` (§4.1). A **confidentiality key** is a 1,568-byte `ML-KEM-1024` encapsulation key `ek`, identified internally by `pkh_kem(ek)` (§4.2). Each identity key pair and each confidentiality key pair is generated independently (§4.1).
+An **identity** is a 64-byte `SLH-DSA-SHAKE-256s` verification key `vk` (§4.1). A **confidentiality key** is a 1,568-byte `ML-KEM-1024` encapsulation key `ek`, identified internally by `pkh_kem(ek)` (§4.2).
 
 A **recipient target** is a pair `(vk_R, ek_R)` to which the sender addresses a recipient entry. One identity `vk_R` may appear in multiple recipient targets with distinct encapsulation keys, and one encapsulation key `ek_R` may appear under distinct identities (sharing one `ek_R` across distinct principals forfeits confidentiality and co-recipient privacy among them); each recipient target `(vk_R, ek_R)` appears at most once in a message. A **receiver** processes an encrypted message with one or more local **receiver pairs** `(vk_R, dk_R)` (§4.1) and a list of acceptable sender identities `vk_S`. The sender's identity may also appear among the recipients.
 
-An **honest identity** keeps its `SLH-DSA-SHAKE-256s` signing key `sk` secret. A **protected confidentiality key** is honestly generated and keeps its KEM seed `(d, z)` and decapsulation key `dk` secret. A **protected recipient target** `(vk_R, ek_R)` uses a protected confidentiality key `ek_R` (even if `vk_R`'s signing key is disclosed).
+Key generation and provenance are outside the protocol; the security targets below assume that each **honest identity** and each **honest confidentiality key** is drawn from (or computationally indistinguishable from) standard FIPS 205 or FIPS 203 key generation independently of every other key, with its signing key `sk` or decapsulation key `dk` (and any underlying derivation material) kept secret unless explicitly disclosed by an insider target. A **protected confidentiality key** is an honest confidentiality key whose `dk` (and any underlying derivation material) is never disclosed. A **protected recipient target** `(vk_R, ek_R)` uses a protected confidentiality key `ek_R` (even if `vk_R` is adversarial or its signing key is disclosed).
 
 - An **outside observer** sees the transmitted bytes, their total length, and all public keys. It has no access to the receiver's private results for the message under consideration.
 - A **co-recipient** can decrypt a message addressed to its own `(vk_R, ek_R)` and share everything it learns with other recipients.
@@ -75,12 +75,12 @@ An **honest identity** keeps its `SLH-DSA-SHAKE-256s` signing key `sk` secret. A
 
 The adversary may generate its own identity and confidentiality key pairs arbitrarily, introduce dependencies between them, or pair an honest encapsulation key `ek` with an adversarial identity `vk`.
 
-The adversary receives all public keys. Because identity keys and KEM keys are generated independently (§4.1), disclosing an honest identity signing key `sk` reveals nothing about any decapsulation key `dk`, and disclosing a decapsulation key `dk` or KEM seed `(d, z)` reveals nothing about any identity signing key `sk` or any other confidentiality key.
+The adversary receives all public keys. Under the independence assumption above, disclosing an honest identity's signing key `sk` reveals nothing about any decapsulation key `dk`, and disclosing an honest confidentiality key's decapsulation key `dk` reveals nothing about any identity signing key `sk` or any other confidentiality key. (If an external key-management layer derives multiple keys from a shared secret, insider targets hold only against disclosure of individual derived keys, not of the shared secret itself.)
 
-- **Outsider** targets disclose no honest identity secrets and no protected KEM secrets.
-- **Insider confidentiality (§C.1)** discloses every non-targeted KEM seed and every identity signing key (including the sender's and the targeted recipients' identity signing keys), while keeping each protected recipient target's KEM seed and `dk` secret.
-- **Insider authenticity (§§G.1–G.2, Appendix H)** discloses every KEM seed and every other identity secret, while keeping the target sender's `sk_S` secret.
-- **Sender anonymity (Appendix E)** discloses both candidate senders' identity signing keys (and any non-targeted KEM seeds), while keeping each protected recipient target's KEM seed and `dk` secret.
+- **Outsider** targets disclose no honest identity signing keys and no honest decapsulation keys.
+- **Insider confidentiality (§C.1)** discloses every non-targeted decapsulation key and every identity signing key (including the sender's and the targeted recipients' identity signing keys), while keeping each protected recipient target's `dk` secret.
+- **Insider authenticity (§§G.1–G.2, Appendix H)** discloses every decapsulation key and every other identity signing key, while keeping the target sender's `sk_S` secret.
+- **Sender anonymity (Appendix E)** discloses both candidate senders' identity signing keys (and any non-targeted decapsulation keys), while keeping each protected recipient target's `dk` secret.
 
 ### 2.2 Adversary behavior and observations
 
@@ -101,7 +101,7 @@ Consider an encrypted message of `P` bytes addressed to `r` distinct recipient t
 The following targets concern the transmitted bytes for a given `P`. The protocol's Padmé padding bounds the length and count information revealed (§2.5).
 
 - **Ciphertext pseudorandomness (Appendix F).** To an outside observer, an honest sender's message to protected recipient targets should be indistinguishable from `P` independent uniform bytes.
-- **Confidentiality (Appendix C).** For a message addressed exclusively to protected recipient targets, an outsider should learn nothing about the plaintext or its length from the ciphertext beyond what `P` implies. The same protection should hold for an insider who knows all non-targeted KEM seeds and all identity signing keys (including the sender's).
+- **Confidentiality (Appendix C).** For a message addressed exclusively to protected recipient targets, an outsider should learn nothing about the plaintext or its length from the ciphertext beyond what `P` implies. The same protection should hold for an insider who knows all non-targeted decapsulation keys and all identity signing keys (including the sender's).
 - **Sender anonymity (Appendix E).** An outside observer should be unable to tell which of two senders encrypted the same plaintext to the same protected recipient targets, even given both senders' identity signing keys. Either sender's identity may also appear among the protected recipient targets.
 - **Recipient anonymity (Appendix D).** For a given honest sender and plaintext, an outside observer should learn nothing about the identities, encapsulation keys, or number of protected recipient targets, or about `s`, beyond what the known plaintext and `P` imply.
 - **Privacy against co-recipients (Appendix D).** Colluding recipients of an honest sender's message should learn neither the identities, encapsulation keys, nor number of other protected recipient targets beyond what the plaintext, `P`, `s`, and their own membership imply. This applies even if they choose their own keys and know the shared message secrets (§5.2).
@@ -110,7 +110,7 @@ The following targets concern the transmitted bytes for a given `P`. The protoco
 
 **Encrypted messages (Appendix G):**
 
-- **Authenticity.** A receiver should accept a complete message under an honest sender identity `vk_S` only if that sender produced those exact bytes for a recipient target set including the matched `(vk_R, ek_R)`. This applies to outsiders and to insiders who know every KEM seed and every other identity's secret key. Exact replays are allowed.
+- **Authenticity.** A receiver should accept a complete message under an honest sender identity `vk_S` only if that sender produced those exact bytes for a recipient target set including the matched `(vk_R, ek_R)`. This applies to outsiders and to insiders who know every decapsulation key and every other identity's signing key. Exact replays are allowed.
 - **Incremental authenticity.** Whenever a receiver releases authenticated metadata or plaintext under an honest sender identity `vk_S`, all results so far in that operation should agree with a single message the sender produced for the matched `(vk_R, ek_R)`. This includes the exact header (§5), sender identity, matched `(vk_R, ek_R)`, matched entry index, padded recipient count, any released lengths, and every released byte at its claimed plaintext offset. The guarantee covers metadata alone and successful empty ranges. It still applies if verification later fails.
 - **Key binding.** For a given message commitment `cm`, a recipient entry should open for at most one `(vk_R, ek_R)` pair—preventing identity misbinding if an adversary republishes an honest `ek_R` under a different identity `vk_M`. The commitment `cm` should bind a unique pair `(Z, vk_S)` of master secret and sender identity (§§5.2, 6.2), even for adversarially chosen keys.
 - **Multi-recipient consistency.** Receivers that accept the same complete message should agree on the sender identity `vk_S`, `Z`, and the underlying plaintext. This holds even if the sender is malicious or the receivers verify the message without decrypting the file contents. Other receivers may reject it.
@@ -235,8 +235,8 @@ Quoted strings are ASCII. `MIN_MESSAGE` and `MAX_MESSAGE` are the exact Padmé-p
 | Item | Bytes |
 |---|---|
 | **Keys and primitives** | |
-| SLH-DSA-SHAKE-256s public key `vk` / secret key `sk` / signature `σ`, `σ_hdr` | 64 / 128 / 29,792 |
-| ML-KEM-1024 `ek` / `dk` / ciphertext / shared secret / seed `d ‖ z` | 1,568 / 3,168 / 1,568 / 32 / 64 |
+| SLH-DSA-SHAKE-256s verification key `vk` / signature `σ`, `σ_hdr` | 64 / 29,792 |
+| ML-KEM-1024 encapsulation key `ek` / ciphertext / shared secret | 1,568 / 1,568 / 32 |
 | Ephemeral hypertree seed `tree_seed` | 32 |
 | Master secret `Z` | 64 |
 | Key hash `pkh_kem(ek)` / commitments `cm`, `rcm_i` / digests `H_R`, `H_pad` | 64 each |
@@ -259,26 +259,18 @@ Quoted strings are ASCII. `MIN_MESSAGE` and `MAX_MESSAGE` are the exact Padmé-p
 
 ## 4. Keys
 
-Versions using the same algorithm pair share keys. Changing either algorithm requires a new key format. Identity keys and confidentiality keys are generated independently.
+Versions using the same algorithms can reuse the same keys; changing either algorithm requires keys for the new algorithm.
 
-This section defines the raw key material and well-formedness rules assumed by §§5–7. Key storage, distribution, and trust management are out of scope.
+This specification treats `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` keys abstractly by the cryptographic operations they perform—signing, verifying, encapsulating, and decapsulating—together with the canonical FIPS 205 and FIPS 203 public-key byte encodings needed for wire fields and hashes (§§4.2, 5.2, 5.4, 7.1). It does not serialize, parse, or inspect secret keys. How keys are generated, derived, represented, stored, distributed, trusted, rotated, or revoked (including whether secret keys are backed by raw FIPS encodings, seeds, or an HSM/KMS) is out of scope.
 
-### 4.1 Key generation and well-formedness
+### 4.1 Key roles and well-formedness
 
-Generate the identity key pair and each confidentiality key pair directly using their standard FIPS 205 and FIPS 203 key generation procedures:
-
-```
-(vk, sk) = SLH-DSA-SHAKE-256s.KeyGen()                      ; vk = PK.seed ‖ PK.root (64 B), sk = SK.seed ‖ SK.prf ‖ vk (128 B)
-
-d ‖ z    ← RBG(64)
-(ek, dk) = ML-KEM-1024.KeyGen_internal(d, z)
-```
-
-- **Identity keys:** A well-formed verification key `vk` is 64 bytes. A well-formed signing key `sk` is 128 bytes generated by `SLH-DSA-SHAKE-256s.KeyGen()`, with `vk = sk[64..128]` (signing procedures assume a valid `sk` and need not recompute `PK.root`).
-- **Confidentiality public keys:** A well-formed encapsulation key `ek` is 1,568 bytes passing the FIPS 203 §7.2 encapsulation-key check.
-- **Confidentiality secret keys:** A confidentiality secret key may be represented either compactly as its standard 64-byte FIPS 203 seed `kem_seed = d ‖ z` [PQCFAQ] (expanding to `(ek, dk)` via `ML-KEM-1024.KeyGen_internal(d, z)`) or directly as an expanded 3,168-byte decapsulation key `dk` passing the FIPS 203 §7.3 decapsulation-key check whose embedded encapsulation key `ek = dk[1536..3104]` passes FIPS 203 §7.2. The encapsulation key `ek` associated with `dk` (used in `pkh_kem(ek)`) MUST equal `dk[1536..3104]`.
-- **Recipient targets and receiver pairs:** A **recipient target** is a pair `(vk_R, ek_R)` of well-formed public keys. A **receiver pair** is a pair `(vk_R, dk_R)` of a well-formed identity `vk_R` and a well-formed confidentiality secret key `dk_R` (supplied directly or expanded from a 64-byte `kem_seed_R`), with `ek_R = dk_R[1536..3104]`.
-- Detached signing and verification (§7) require only an identity key pair `(vk, sk)`; encryption and decryption (§§5–6) additionally require an independent confidentiality key pair `(ek, dk)`.
+- **Identity verification keys (`vk`):** A well-formed `SLH-DSA-SHAKE-256s` verification key `vk` has its standard 64-byte FIPS 205 public-key encoding [FIPS205] and supports `SLH-DSA-SHAKE-256s.Verify(vk, M, σ, ctx)`.
+- **Identity signing keys (`sk`):** A signing key `sk` is an abstract handle or key corresponding to a well-formed verification key `vk` that supports hedged pure `SLH-DSA-SHAKE-256s.Sign(sk, M, ctx)` (§3.1) producing signatures verifiable under `vk`.
+- **Confidentiality encapsulation keys (`ek`):** A well-formed `ML-KEM-1024` encapsulation key `ek` has its standard 1,568-byte FIPS 203 encoding passing the FIPS 203 §7.2 encapsulation-key check [FIPS203] and supports `ML-KEM-1024.Encaps(ek)`.
+- **Confidentiality decapsulation keys (`dk`):** A decapsulation key `dk` is an abstract handle or key corresponding to a well-formed encapsulation key `ek` that supports `ML-KEM-1024.Decaps(dk, ct)` [FIPS203] for ciphertexts encapsulated to `ek`. The `ek` used in `pkh_kem(ek)` (§6.2) MUST be the encapsulation key corresponding to `dk`.
+- **Recipient targets and receiver pairs:** A well-formed **recipient target** is a pair `(vk_R, ek_R)` of well-formed public keys. A well-formed **receiver pair** is a pair `(vk_R, dk_R)` of a well-formed identity `vk_R` and a confidentiality decapsulation key `dk_R` corresponding to a well-formed encapsulation key `ek_R`.
+- Detached signing (§7.2) uses an identity signing key `sk_S` and detached verification (§7.3) uses acceptable verification keys `vk`; encryption (§6.1) uses a sender signing key `sk_S` and recipient targets `(vk_R, ek_R)`; decryption (§6.2) uses local receiver pairs `(vk_R, dk_R)` and acceptable sender identities `vk_S`.
 
 ### 4.2 Encapsulation key hash
 
@@ -532,9 +524,9 @@ Read the plaintext once, in order, and write the ciphertext once, in order. Neit
 
 **Header.**
 
-1. Validate `sk_S` and every recipient target `(vk_R, ek_R)` (§4.1). Require `1 ≤ r ≤ MAX_RECIPIENTS` targets and reject the operation if the list contains duplicate recipient targets `(vk_R, ek_R)`. One identity `vk_R` MAY appear in multiple targets with distinct encapsulation keys, and one encapsulation key `ek_R` MAY appear under distinct identities. Include the sender as a recipient only if explicitly listed.
+1. Require a sender signing key `sk_S` with a well-formed associated verification key `vk_S` and well-formed recipient targets `(vk_R, ek_R)` (§4.1). Require `1 ≤ r ≤ MAX_RECIPIENTS` targets and reject the operation if the list contains duplicate recipient targets `(vk_R, ek_R)`. One identity `vk_R` MAY appear in multiple targets with distinct encapsulation keys, and one encapsulation key `ek_R` MAY appear under distinct identities. Include the sender as a recipient only if explicitly listed.
 2. Compute `s = max(MIN_PADDED_RECIPIENTS, Padmé(r))` and `h = PREFIX + s·RECIPIENT_ENTRY_SIZE` (§5.1).
-3. Obtain `vk_S = sk_S[64..128]`, generate `Z`, derive `cm, k, a` (§5.2), and construct the `s` recipient entries `R` in wire order along with `H_R = SHA-512(Label("hash:recipients") ‖ R)`.
+3. Using `sk_S`'s associated verification key `vk_S`, generate `Z`, derive `cm, k, a` (§5.2), and construct the `s` recipient entries `R` in wire order along with `H_R = SHA-512(Label("hash:recipients") ‖ R)`.
 4. Draw fresh `tree_seed ← RBG(32)`, build root subtree `(0, 0)` to obtain `ht_root = root(0, 0)`, and compute `trailer_pk = wots_pk(0xFF, 0, 0)` (§5.3). Sign `σ_hdr`, seal `manifest` (§5.4), and write `cm ‖ manifest ‖ R`.
 
 **Chunks (`i = 0, 1, …`), padding, and trailer.** Partition the plaintext (total length `L`, rejecting any input exceeding `MAX_LENGTH`) into `n = max(1, ceil(L / C_SIZE))` consecutive chunks `pt_0, …, pt_{n−1}` (§5.3), with `is_final = 1` for chunk `n − 1` and `is_final = 0` otherwise. (On a non-seekable input of unknown length, an implementation can detect whether a full `C_SIZE`-byte chunk is final by reading one lookahead byte before emitting it.)
@@ -557,15 +549,15 @@ The completed message occupies exactly `P` bytes.
 
 ### 6.2 Decrypt(receiver pairs, acceptable sender identities, msg)
 
-Require a nonempty set of local receiver pairs `(vk_R, dk_R)` (or `(vk_R, kem_seed_R)`, expanded via §4.1) and a nonempty set of 64-byte acceptable sender identities `vk_S`. Read one message in order. The input may be a pipe and its length need not be known in advance.
+Require a nonempty set of well-formed local receiver pairs `(vk_R, dk_R)` and a nonempty set of well-formed acceptable sender identities `vk_S` (§4.1). Read one message in order. The input may be a pipe and its length need not be known in advance.
 
-**Bounds and rejection.** Require valid receiver pairs (§4.1) and valid 64-byte acceptable sender identities `vk_S`. The message ends at EOF; the lengths in the manifest or trailer do not define its boundary. Reject with the opaque error if the message length is known up front and lies outside `[MIN_MESSAGE, MAX_MESSAGE]` or fails `msg_len = Padmé(msg_len)`, if the input exceeds `MAX_MESSAGE`, or if any check below fails.
+**Bounds and rejection.** The message ends at EOF; the lengths in the manifest or trailer do not define its boundary. Reject with the opaque error if the message length is known up front and lies outside `[MIN_MESSAGE, MAX_MESSAGE]` or fails `msg_len = Padmé(msg_len)`, if the input exceeds `MAX_MESSAGE`, or if any check below fails.
 
 **Recipient search.** Read `cm` and the sealed manifest. Starting at `PREFIX`, examine at most `MAX_RECIPIENTS` consecutive complete `RECIPIENT_ENTRY_SIZE`-byte candidates up to EOF. A partial candidate at EOF ends the search without adding a match or invalidating an earlier one.
 
 Until the receiver opens the manifest, it does not know where the recipient region ends. Because header verification requires `i < s`, every candidate `0..=i` up to a valid match lies inside `R = msg[PREFIX..h]`: a sequential search can hash each tested candidate directly from memory into `H_R` and discard its bytes without re-reading it from the input. A parallel or speculative read-ahead search that reads past `h` MUST retain any bytes read past `h` (including any partial candidate) for subsequent certificate, chunk, padding, trailer, and EOF verification.
 
-For candidate `i` (split as in §5.2) and each local receiver pair `(vk_R, dk_R)` (with `ek_R = dk_R[1536..3104]`), compare `rcm_i′ = rcm_i` (which SHOULD be constant-time); if the commitment check or unwrap fails, skip only this combination of candidate and receiver pair.
+For candidate `i` (split as in §5.2) and each local receiver pair `(vk_R, dk_R)` (with `ek_R` the encapsulation key associated with `dk_R`), compare `rcm_i′ = rcm_i` (which SHOULD be constant-time); if the commitment check or unwrap fails, skip only this combination of candidate and receiver pair.
 
 ```
 ct_i          = Kemeleon.DecodeCtxt(ec_i)
@@ -625,7 +617,7 @@ Follow §6.2 through completion, including subtree certificates, chunk WOTS+ pro
 
 #### 6.2.2 Authenticated range reads
 
-Require valid receiver pairs and acceptable sender identities as in §6.2. On seekable input, the message extends from the current stream position to EOF, with total length `msg_len` and all offsets below relative to the start of the message. Require `MIN_MESSAGE ≤ msg_len ≤ MAX_MESSAGE` and `msg_len = Padmé(msg_len)` before recipient search. Because `msg_len` is known, recipient search MAY stop after the largest valid padded recipient count `s` satisfying `Padmé(PREFIX + s·RECIPIENT_ENTRY_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ msg_len`. First verify the header and sender (`σ_hdr`) as in §6.2, computing `H_R` over the in-memory bytes of tested candidates `0..=i` without re-reading them from the input.
+Require well-formed receiver pairs and acceptable sender identities as in §6.2. On seekable input, the message extends from the current stream position to EOF, with total length `msg_len` and all offsets below relative to the start of the message. Require `MIN_MESSAGE ≤ msg_len ≤ MAX_MESSAGE` and `msg_len = Padmé(msg_len)` before recipient search. Because `msg_len` is known, recipient search MAY stop after the largest valid padded recipient count `s` satisfying `Padmé(PREFIX + s·RECIPIENT_ENTRY_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ msg_len`. First verify the header and sender (`σ_hdr`) as in §6.2, computing `H_R` over the in-memory bytes of tested candidates `0..=i` without re-reading them from the input.
 
 Then seek to `msg_len − TRAILER_SIZE`, open `u64(L) ‖ H_pad ‖ wots_sig_end` from `trailer` under `trailer_key` with AD `cm`, and verify `(d_end, wots_sig_end)` over `u64(L) ‖ H_pad` at `(0xFF, 0, 0)` against `trailer_pk` (§5.3) without reading `padding`. Require `0 ≤ L ≤ MAX_LENGTH`, derive `n = max(1, ceil(L / C_SIZE))`, `B = L + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, and `P = Padmé(M)`, and require `msg_len = P`.
 
@@ -682,11 +674,11 @@ For example, with three leaf hashes `a`, `b`, and `c`, let `p = FileNode(a, b)`.
 
 ### 7.2 Sign(sk_S, file, encoding)
 
-Require a valid `sk_S` (§4.1) and an encoding choice (**flat** or **indexed**). Draw a fresh 32-byte `salt ← RBG(32)` (§8). Read the file once to EOF, counting `L` (`0 ≤ L ≤ 2^64 − 1`) and computing `root` (and `outboard` if indexed) as in §7.1. Obtain `vk_S = sk_S[64..128]`, compute `σ`, and emit `flat` or `indexed` (§7.1).
+Require a signing key `sk_S` with a well-formed associated verification key `vk_S` (§4.1) and an encoding choice (**flat** or **indexed**). Draw a fresh 32-byte `salt ← RBG(32)` (§8). Read the file once to EOF, counting `L` (`0 ≤ L ≤ 2^64 − 1`) and computing `root` (and `outboard` if indexed) as in §7.1. Using `vk_S`, compute `σ` and emit `flat` or `indexed` (§7.1).
 
 ### 7.3 Verify(acceptable signer identities, file, signature)
 
-Require a nonempty set of valid 64-byte acceptable signer identities `vk` (§4.1) and one signature. Both `file` and `signature` extend from their starting positions to EOF (callers verifying embedded data bound each input accordingly).
+Require a nonempty set of well-formed acceptable signer identities `vk` (§4.1) and one signature. Both `file` and `signature` extend from their starting positions to EOF (callers verifying embedded data bound each input accordingly).
 
 **Signer lookup and encoding.** Read the 1-byte encoding tag (`0` = **flat**, `1` = **indexed**; reject any other value), then the 64-byte `vk_S`, 32-byte `salt`, and 29,792-byte `σ`. Require `vk_S` to be in the acceptable signer set. A verifier MUST NOT fall back to flat verification on an indexed tag (`1`).
 
@@ -711,7 +703,7 @@ On complete success, the authenticated signer identity `vk_S`, file length `L`, 
 
 #### 7.3.1 Authenticated range reads
 
-Require valid acceptable signer identities as in §7.3, seekable inputs, and an indexed signature (encoding tag `1`). Each input extends from its starting position to EOF, with total lengths `file_len` and `sig_len` and all offsets below relative to the start of `file` and `signature`, respectively. Check that the leading tag is `1`, `vk_S` is in the acceptable signer set, verify the signature over `salt ‖ u64(L) ‖ root` as in §7.3 (including `root = EmptyFile` when `L = 0`), compute `n = ceil(L / S)`, and require `file_len = L` and `sig_len = 29961 + D·max(n − 1, 0)`. Validate the requested file byte range `[x, x + length)` (requiring `0 ≤ x ≤ L` and `0 ≤ length ≤ L − x`, rejecting offsets past `L` even when `length = 0`) strictly *after* these checks succeed; implementations MUST NOT short-circuit on out-of-range requests using an unauthenticated `L` or release metadata before authentication succeeds. As in §7.3, verifiers MAY distinguish invalid-length failures (such as out-of-bounds ranges or invalid starting positions) from signature or index verification failures, provided signature authentication runs first. An empty range (`length = 0`, including at `x = L`) succeeds after these checks without traversal.
+Require well-formed acceptable signer identities as in §7.3, seekable inputs, and an indexed signature (encoding tag `1`). Each input extends from its starting position to EOF, with total lengths `file_len` and `sig_len` and all offsets below relative to the start of `file` and `signature`, respectively. Check that the leading tag is `1`, `vk_S` is in the acceptable signer set, verify the signature over `salt ‖ u64(L) ‖ root` as in §7.3 (including `root = EmptyFile` when `L = 0`), compute `n = ceil(L / S)`, and require `file_len = L` and `sig_len = 29961 + D·max(n − 1, 0)`. Validate the requested file byte range `[x, x + length)` (requiring `0 ≤ x ≤ L` and `0 ≤ length ≤ L − x`, rejecting offsets past `L` even when `length = 0`) strictly *after* these checks succeed; implementations MUST NOT short-circuit on out-of-range requests using an unauthenticated `L` or release metadata before authentication succeeds. As in §7.3, verifiers MAY distinguish invalid-length failures (such as out-of-bounds ranges or invalid starting positions) from signature or index verification failures, provided signature authentication runs first. An empty range (`length = 0`, including at `x = L`) succeeds after these checks without traversal.
 
 For a nonempty range (`length > 0`), visit each leaf `i` from `floor(x / S)` through `floor((x + length − 1) / S)`. Start at the signed root (`m = n` leaves, outboard offset `a = 0`, signature byte offset `29,961 + a`). At an internal node with `m > 1` leaves at outboard offset `a`, verify the pair as in §7.3 and split the subtree into `k` and `m − k` leaves as in §7.1; the left subtree starts at `a + D` (with `k` leaves) and the right at `a + k·D` (with `m − k` leaves), since the left subtree contains `k − 1` internal nodes. Follow the child containing leaf `i`. A single leaf (`m = 1`) consumes no outboard bytes.
 
@@ -719,7 +711,7 @@ Read the entire leaf (`leaf_len = min(S, L − i·S)` bytes) at file offset `i·
 
 ## 8. Randomness
 
-All unpredictable values—`SLH-DSA` key generation, every `kem_seed`, detached signature `salt`, master secret `Z`, ephemeral hypertree `tree_seed`, recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entries (§5.2), trailing message padding (§5.3), and `SLH-DSA` hedged `addrnd`—MUST be drawn freshly from `RBG` (§3.1). All uniform draws over non-power-of-two ranges (recipient placement and Kemeleon encoding) MUST be unbiased (for example, via rejection sampling from `RBG` rather than naive modulo reduction). Each detached signing operation MUST draw its `salt` independently of `addrnd`. Adding or removing an index uses no randomness. Drawing Kemeleon encoding randomness from `RBG` (rather than a public or deterministic source) satisfies [Kemeleon, §6.2]; because `a[j]` and `m` are deterministically recoverable from the public wire bytes `ec_i`, Kemeleon encoding does not require constant-time arithmetic, and predictable or biased Kemeleon randomness (or exposing which slots invoke Kemeleon) affects only ciphertext pseudorandomness and recipient privacy (outsider recipient anonymity and privacy against co-recipients, by distinguishing real entries from uniform dummy entries), not confidentiality, sender anonymity, or authenticity. An `RBG` failure (including insufficient output) MUST fail the operation.
+All unpredictable protocol values—detached signature `salt`, master secret `Z`, ephemeral hypertree `tree_seed`, recipient placement, ML-KEM encapsulation, Kemeleon encoding, dummy entries (§5.2), trailing message padding (§5.3), and `SLH-DSA` hedged `addrnd`—MUST be drawn freshly from `RBG` (§3.1). All uniform draws over non-power-of-two ranges (recipient placement and Kemeleon encoding) MUST be unbiased (for example, via rejection sampling from `RBG` rather than naive modulo reduction). Each detached signing operation MUST draw its `salt` independently of `addrnd`. Adding or removing an index uses no randomness. Drawing Kemeleon encoding randomness from `RBG` (rather than a public or deterministic source) satisfies [Kemeleon, §6.2]; because `a[j]` and `m` are deterministically recoverable from the public wire bytes `ec_i`, Kemeleon encoding does not require constant-time arithmetic, and predictable or biased Kemeleon randomness (or exposing which slots invoke Kemeleon) affects only ciphertext pseudorandomness and recipient privacy (outsider recipient anonymity and privacy against co-recipients, by distinguishing real entries from uniform dummy entries), not confidentiality, sender anonymity, or authenticity. An `RBG` failure (including insufficient output) MUST fail the operation.
 
 A sender MUST NOT reuse `Z`, `tree_seed`, encapsulation state, or manifest/subtree/chunk encryption state, including after interrupted writes, retries, or VM snapshot rollbacks/clones. Reusing `Z` or any subkey breaks AES-GCM integrity and AES-CTR confidentiality (since every GCM seal uses `u96(0)` and every CTR stream starts at `u128(0)`), and reusing `tree_seed` with a different message or chunk breaks one-time WOTS+ unforgeability. Implementations MUST NOT reuse (and SHOULD zeroize) `tree_seed` and other single-use key material after completion or failure. Each CTR keystream position and each WOTS+ leaf is strictly single-use (§5.3).
 
@@ -744,7 +736,6 @@ This specification defines version 1 (v1) of the encrypted message and detached 
 - **[RFC8391]** A. Huelsing, D. Butin, S. Gazdag, J. Rijneveld, and A. Mohaisen. *XMSS: eXtended Merkle Signature Scheme*. RFC 8391, May 2018. https://www.rfc-editor.org/rfc/rfc8391
 - **[RFC9162]** B. Laurie, E. Messeri, and R. Stradling. *Certificate Transparency Version 2.0*. RFC 9162, December 2021, §2.1.1. https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.1
 - **[CNSA2]** NSA. *Announcing the Commercial National Security Algorithm Suite 2.0*. Cybersecurity Advisory PP-22-1338, Ver. 1.0, September 2022. https://media.defense.gov/2025/May/30/2003728741/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS.PDF
-- **[PQCFAQ]** NIST. *Post-Quantum Cryptography FAQs*, seed formats for FIPS 203 and FIPS 205. https://csrc.nist.gov/projects/post-quantum-cryptography/faqs
 
 ### Papers, reports, and related specifications
 
@@ -766,13 +757,13 @@ This specification defines version 1 (v1) of the encrypted message and detached 
 
 ## Appendix A. Test vectors
 
-Test vector suites should cover key generation (§4.1), both encodings of detached signatures (§7), stream subkeys (§5.3), WOTS+/hypertree proofs (§5.3), complete encrypted messages (§§5–6), and domain/context-separation rejections.
+Test vector suites should cover both encodings of detached signatures (§7), stream subkeys (§5.3), WOTS+/hypertree proofs (§5.3), complete encrypted messages (§§5–6), and domain/context-separation rejections.
 
-For detached signatures, record `sk`, `salt`, `SLH-DSA` `addrnd`, file length, leaf hashes, root, and both encodings. Include empty files, partial and full leaves, and trees with three and five leaves. Check that stripping and rebuilding the index reproduces the exact bytes. Test invalid indexes, wrong file lengths, ranges crossing a subtree boundary, and failure after a verified prefix.
+For detached signatures, record the signer key pair `(vk, sk)`, `salt`, `SLH-DSA` `addrnd`, file length, leaf hashes, root, and both encodings. Include empty files, partial and full leaves, and trees with three and five leaves. Check that stripping and rebuilding the index reproduces the exact bytes. Test invalid indexes, wrong file lengths, ranges crossing a subtree boundary, and failure after a verified prefix.
 
 To generate additional independent test vectors for encrypted messages, record enough information to reproduce each message:
 
-- Record the sender `sk_S`, recipient targets `(vk_R, ek_R)` and positions, `Z`, `tree_seed`, encapsulation inputs, Kemeleon encoding randomness, dummy entry contents, trailing padding bytes (or deterministic public generator), `SLH-DSA` `addrnd` for `σ_hdr`, `P`, `L`, and `s`.
+- Record the sender key pair `(vk_S, sk_S)`, recipient targets `(vk_R, ek_R)` and positions, `Z`, `tree_seed`, encapsulation inputs, Kemeleon encoding randomness, dummy entry contents, trailing padding bytes (or deterministic public generator), `SLH-DSA` `addrnd` for `σ_hdr`, `P`, `L`, and `s`.
 - Compare intermediate keys, `H_R`, `ht_root`, `trailer_pk`, subtree roots, boundary certificates, chunk offsets, chunk headers, ciphertext, padding, `H_pad`, trailer, manifest, and complete message.
 - Include empty files, an exact zero-padding boundary (`L = 753` at `s = 8`), partial and full chunk boundaries (`L = C_SIZE` and `L = C_SIZE + 1`), a 64-chunk layer-3 subtree boundary (`L = 64·C_SIZE + 1`), identity-misbinding rejections (`ek_R` paired with wrong `vk_R`), corrupted subtree certificates, chunk headers, padding, or trailers, and truncation before and after the last plaintext byte.
 
@@ -796,15 +787,15 @@ This appendix defines the common experiment setting (§B.1) and privacy comparis
 
 The definitions in Appendices C–H give the adversary the most permissive application access described in §2.2. The receiver restriction in §B.2 applies only to privacy comparisons.
 
-**Sender operations.** The adversary can request fresh encryptions and detached signatures offline on complete inputs of its choice under honestly generated keys. The padded recipient count `s` and total length `P` are determined by §5.1 from the recipient target count and plaintext length. It sees the finished message. Intermediate streaming writes before completion are outside the experiment.
+**Sender operations.** The adversary can request fresh encryptions and detached signatures offline on complete inputs of its choice under honest identity keys. The padded recipient count `s` and total length `P` are determined by §5.1 from the recipient target count and plaintext length. It sees the finished message. Intermediate streaming writes before completion are outside the experiment.
 
 **Receiver operations.** The adversary can request decryption, authentication, and range reads on complete messages of its choice. It chooses both key sets and sees each operation's released metadata, plaintext, and completion or rejection status.
 
-**Receiver pairs.** For each receiver pair, the adversary either pairs a well-formed identity `vk_R` with an honest confidentiality key (generated from a uniform `kem_seed` held by the experiment) or supplies any well-formed `dk_R` of its own (§4.1). Selecting an honest confidentiality key gives access to that decapsulation operation only. Recipient targets `(vk_R, ek_R)` for encryption and acceptable sender identities `vk_S` for verification may use any well-formed keys (§4.1).
+**Receiver pairs.** For each receiver pair, the adversary either pairs a well-formed identity `vk_R` with an honest confidentiality key held by the experiment (granting access to its decapsulation operation only) or supplies its own `ML-KEM-1024` decapsulation key `dk_R` and associated well-formed `ek_R` (§4.1). Recipient targets `(vk_R, ek_R)` for encryption and acceptable sender identities `vk_S` for verification may use any well-formed public keys (§4.1).
 
 **Request bound.** Let `Q` be a fixed positive integer bounding the total number of receiver requests over the entire interaction (with each request's local receiver-pair count counted in the total simulation query budgets of §C.2).
 
-**Disclosure.** The adversary receives all public keys and retains its own key material (§2.1). The disclosures below concern honest identity secret keys `sk` and KEM seeds `(d, z)` generated independently under §4.1. Because they are independent, disclosing an identity signing key never reveals any KEM seed or `dk`, and disclosing a KEM seed never reveals any identity signing key or other KEM seed.
+**Keys and disclosure.** As assumed in §2.1, the experiment models each honest identity key pair and each honest confidentiality key pair as an independent draw from standard FIPS 205 or FIPS 203 key generation. The adversary receives all public keys and retains its own key material. Because honest keys are independent, disclosing an identity signing key `sk` reveals nothing about any decapsulation key `dk`, and disclosing a decapsulation key `dk` reveals nothing about any identity signing key `sk` or any other confidentiality key.
 
 ### B.2 Privacy comparisons
 
@@ -873,10 +864,10 @@ These terms accumulate across messages and across both sides of a two-sided comp
 
 ### C.1 Outsider and insider confidentiality
 
-Fix an honest sender identity `vk_S` generated under §4.1. After seeing the public keys and making any initial requests (§B.1), the adversary chooses a nonempty set of distinct protected recipient targets `(vk_R, ek_R)`. This choice fixes the recipient targets for both alternatives and determines the disclosures.
+Fix an honest sender identity `vk_S` (§B.1). After seeing the public keys and making any initial requests (§B.1), the adversary chooses a nonempty set of distinct protected recipient targets `(vk_R, ek_R)`. This choice fixes the recipient targets for both alternatives and determines the disclosures.
 
-- **Outsider confidentiality.** The adversary receives no honest identity signing key or KEM seed.
-- **Insider confidentiality.** The adversary receives every honest identity signing key (including the sender's and targeted recipients') and every non-targeted KEM seed. Only the KEM seeds and decapsulation keys `dk_R` of the protected recipient targets remain secret.
+- **Outsider confidentiality.** The adversary receives no honest identity signing key or decapsulation key.
+- **Insider confidentiality.** The adversary receives every honest identity signing key (including the sender's and targeted recipients') and every non-targeted decapsulation key. Only the decapsulation keys `dk_R` of the protected recipient targets remain secret.
 
 After these disclosures, the adversary chooses two plaintexts whose unpadded message sizes `M_0, M_1` map to the same transmitted length `P = Padmé(M_0) = Padmé(M_1)` under the fixed recipient target set (§5.1). The alternatives may differ in content and plaintext length as long as both yield the same `P`. The sample is an encryption of one alternative (§B.2).
 
@@ -886,7 +877,7 @@ After these disclosures, the adversary chooses two plaintexts whose unpadded mes
 
 The insider knows every identity signing key, including the sender's. We cannot rely on signature unforgeability. Consider each candidate plaintext separately. The aim is to reach the same distribution for both, while preserving the adversary's view of receiver operations. All assumptions below concern the adversary in §2.2.
 
-Because identity keys and KEM keys are generated independently (§4.1), the argument uses three direct replacements: hide the recipient entries, hide the message keys and manifest, then hide the body (chunks, subtree certificates, chunk headers, padding, and trailer).
+Because honest identity keys and confidentiality keys are independent (§B.1), the argument uses three direct replacements: hide the recipient entries, hide the message keys and manifest, then hide the body (chunks, subtree certificates, chunk headers, padding, and trailer).
 
 **Accidental repetitions.** Throughout Appendices C–F, fresh draws are independent and may repeat. Each comparison specifies which computations share a replacement. Other honest encryptions proceed normally before and after the sample. Count the entire simulation, including local AES evaluations and public oracle queries, in each reduction's resource bounds.
 
@@ -945,9 +936,9 @@ This simulator is causal even when `vk_S*` is chosen adaptively after pre-sample
 Let `Win` be the adversary's output event (`b′ = 1`). Because `G_0` and `G_1` agree identically whenever `¬Bad` holds outside `Pred`, `Z`/commitment repetition, and SHA-512 collisions (combined probability `ε_coll`), `Pr[Win ∧ ¬Bad in G_1] − ε_coll ≤ Pr[Win in G_0] ≤ Pr[Win ∨ Bad in G_1] + ε_coll` (where `Win` and `Bad` are `0` on `Pred` abort). Carry the hybrid chain below from `G_1` to the `RF_{a*}` world (`G_2`) separately for the single event `Win ∨ Bad` (upper bound) and `Win ∧ ¬Bad` (lower bound); because both events share the same single-distinguisher hop loss `Δ`, combining them yields `|Pr[Win in G_0] − Pr[Win in G_2]| ≤ Δ + Pr[Bad in G_2] + ε_coll` with only `1×` hop cost per side:
 
 1. **Hide the recipient entries.**
-   - **1a. Hybrid ordering and SPR-CCA embedding.** Order the `N` eligible honest confidentiality keys `ek` by key generation and, for each `ek`, order any distinct targets `(vk_R, ek)` using that key canonically by `vk_R` (occurrences `1, …, m ≤ MAX_RECIPIENTS`). Because each honest `ek` is generated directly from its own uniform 64-byte `(d, z)` independently of all identity keys and every recipient entry uses independent ML-KEM encapsulation randomness (§5.2), step through `(ek, occurrence)` pairs: embed the target `ek` at generation and answer requests from the start with single-challenge SPR-CCA (§B.4) on `(c*, K*)` for the active occurrence (already-processed occurrences for `ek` use `S_compr()` with detached uniform `(rcm*, w*)` sealing `Z*`, later occurrences for `ek` encapsulate normally using public `ek`, and receiver candidates with `DecodeCtxt(ec′) = c*` route to `K*`, incurring real-branch ML-KEM failure `δ_PKE`). Once the adversary selects the recipient set, if the targeted `(ek, occurrence)` is absent (`¬E_k`), adjacent outer hybrids coincide identically (canceling `Pr[· ∧ ¬E_k]`), so all inner sub-hybrids abort outputting `0` on `¬E_k` before disclosing any non-targeted KEM seed. In the `S_compr` branch, the unseen `c*` is hit during pre-sample receiver queries or other encapsulations to `ek` across the sample and `q_enc` honest encryptions with probability at most `(Q + 1)·MAX_RECIPIENTS·(2/q)^256 + (4/q)^256`. Otherwise the target's KEM seed remains secret and the reduction discloses every identity signing key and non-targeted KEM seed.
+   - **1a. Hybrid ordering and SPR-CCA embedding.** Order the `N` eligible honest confidentiality keys `ek` by key generation and, for each `ek`, order any distinct targets `(vk_R, ek)` using that key canonically by `vk_R` (occurrences `1, …, m ≤ MAX_RECIPIENTS`). Because each honest `ek` is drawn from standard FIPS 203 `ML-KEM-1024` key generation independently of all other keys (§B.1) and every recipient entry uses independent ML-KEM encapsulation randomness (§5.2), step through `(ek, occurrence)` pairs: embed the target `ek` at generation and answer requests from the start with single-challenge SPR-CCA (§B.4) on `(c*, K*)` for the active occurrence (already-processed occurrences for `ek` use `S_compr()` with detached uniform `(rcm*, w*)` sealing `Z*`, later occurrences for `ek` encapsulate normally using public `ek`, and receiver candidates with `DecodeCtxt(ec′) = c*` route to `K*`, incurring real-branch ML-KEM failure `δ_PKE`). Once the adversary selects the recipient set, if the targeted `(ek, occurrence)` is absent (`¬E_k`), adjacent outer hybrids coincide identically (canceling `Pr[· ∧ ¬E_k]`), so all inner sub-hybrids abort outputting `0` on `¬E_k` before disclosing any non-targeted decapsulation key. In the `S_compr` branch, the unseen `c*` is hit during pre-sample receiver queries or other encapsulations to `ek` across the sample and `q_enc` honest encryptions with probability at most `(Q + 1)·MAX_RECIPIENTS·(2/q)^256 + (4/q)^256`. Otherwise the target's decapsulation key remains secret and the reduction discloses every identity signing key and non-targeted decapsulation key.
    - **1b. Forward/reverse HKDF and detaching `(rcm*, w*)`.** Keeping `c*`-routing active throughout, apply the recipient HKDF comparison forward (`HKDF(U, ·) → RF(·)`, where `G_1` guarantees `cm ≠ cm*` on every active receiver query in non-aborted runs, avoiding unwrap skipping), detach `(rcm*, w*)` as fresh independent uniform values while keeping `wrapped* = AES-256-GCM.Seal(w*, u96(0), cm* ‖ rcm*, Z*)`, resample `RF` at `cm*`, and apply the **reverse** recipient HKDF comparison (`RF(·) → HKDF(U′, ·)` for a fresh uniform `U′` independent of the sample).
-   - **1c. Restoring ordinary decapsulation via `RF_J`.** Restore ordinary decapsulation via two-step `RF_J` decoupling using [AHU19, Theorem 3] (excluding collisions between `z` and any other honest KEM seed `z′`, probability `(N − 1)·2^-256`): (i) replace `J(z ‖ ct′)` on invalid `ct′ ≠ c*` with an independent random function `RF_J(ct′)` (`2·q_J·2^-128`, leaving `z` unused), (ii) swap `U′` with `RF_J(c*)` (`0` loss), (iii) restore `RF_J(·) → J(z ‖ ·)` for all invalid `ct′ ≠ c*` and unconditionally for `c*` (`2·q_J·2^-128`), and (iv) replace `J(z ‖ c*)` with `ML-KEM.Decaps(dk, c*)` via statistical disjointness `(4/q)^256` (§B.4)—totaling `4·q_J·2^-128 + (4/q)^256 + (N − 1)·2^-256`.
+   - **1c. Restoring ordinary decapsulation via `RF_J`.** Restore ordinary decapsulation via two-step `RF_J` decoupling using [AHU19, Theorem 3] (excluding collisions between the target key's FIPS 203 implicit-rejection value `z` and any other honest decapsulation key's `z′`, probability `(N − 1)·2^-256`): (i) replace `J(z ‖ ct′)` on invalid `ct′ ≠ c*` with an independent random function `RF_J(ct′)` (`2·q_J·2^-128`, leaving `z` unused), (ii) swap `U′` with `RF_J(c*)` (`0` loss), (iii) restore `RF_J(·) → J(z ‖ ·)` for all invalid `ct′ ≠ c*` and unconditionally for `c*` (`2·q_J·2^-128`), and (iv) replace `J(z ‖ c*)` with `ML-KEM.Decaps(dk, c*)` via statistical disjointness `(4/q)^256` (§B.4)—totaling `4·q_J·2^-128 + (4/q)^256 + (N − 1)·2^-256`.
    - **1d. Post-loop wrap and Kemeleon replacement.** After all `(ek, occurrence)` hybrids (at most `N·MAX_RECIPIENTS`, or `N` when each `ek` appears at most once), replace all `r` selected recipient wraps under their now-independent uniform keys `w_1, …, w_r` by uniform 80-byte strings in one pass (costing at most `MAX_RECIPIENTS·Adv_AES + E[r]·30/2^129`, without scaling with `N`) and switch all `r` selected `EncodeCtxt(S_compr())` encodings to uniform 1,960-byte strings in one step (`≤ 5·E[r]·δ`, §B.6).
 2. **Hide the message keys and manifest.** With every copy of `Z` hidden, replace `(cm*, k*, a*)` by independent uniform values via the message HKDF comparison. Switch `AES_{a*}` once to a random function `RF_{a*}` (costing `Adv_AES + 1877·1876/2^129`, arriving at `G_2`): in `G_2`, the sealed manifest is uniform random bytes and the manifest GHASH integrity argument above bounds `Pr[Bad in G_2] ≤ 1876·Q/2^128`. Drop the private `Bad` test for step 3.
 3. **Hide the body, subtree certificates, chunk headers, and trailer.** Apply the joint key replacement under uniform `k*` for all `subtree_cert_key(ℓ, t_ℓ)`, `chunk_hdr_key(i) ‖ chunk_body_key(i)`, and `trailer_key`, then replace every chunk CTR stream and every GCM seal under its independent key by uniform random bytes (§B.6). Trailing padding is already `p` independent uniform bytes from `RBG`.
@@ -977,7 +968,7 @@ By uniform placement, removing one recipient entry leaves the remaining placemen
 
 ## Appendix E. Sender anonymity
 
-**Experiment.** Fix the plaintext. After seeing the public keys and making any initial requests (§B.1), the adversary chooses two honestly generated sender identities `vk_0` and `vk_1` and a nonempty set of protected recipient targets (which fixes `s` and `P` under §5.1). The adversary receives both senders' signing keys (`sk_0`, `sk_1`) and all non-targeted KEM seeds; only the protected recipient targets' KEM seeds remain secret. Either sender's identity may also appear among the protected recipient targets.
+**Experiment.** Fix the plaintext. After seeing the public keys and making any initial requests (§B.1), the adversary chooses two honest sender identities `vk_0` and `vk_1` and a nonempty set of protected recipient targets (which fixes `s` and `P` under §5.1). The adversary receives both senders' signing keys (`sk_0`, `sk_1`) and all non-targeted decapsulation keys; only the protected recipient targets' decapsulation keys remain secret. Either sender's identity may also appear among the protected recipient targets.
 
 **Argument sketch.** Apply §C.2 through **step 2 only** for each candidate sender:
 
@@ -1002,11 +993,11 @@ By uniform placement, removing one recipient entry leaves the remaining placemen
 **Experiment.** After seeing the public keys and making any initial requests (§B.1), the adversary selects one honest sender identity `vk_S`. There is no privacy exclusion on receiver requests. The adversary succeeds if a receiver completes decryption or authentication under `vk_S` and `vk_S` had not already produced that exact message for a recipient target set including the matched `(vk_R, ek_R)`.
 
 - **Outsider authenticity.** No honest secrets are disclosed.
-- **Insider authenticity.** The adversary receives every KEM seed and every other identity signing key; only `sk_S` remains secret.
+- **Insider authenticity.** The adversary receives every decapsulation key and every other identity signing key; only `sk_S` remains secret.
 
 #### Insider authenticity
 
-**Adaptive sender selection.** For each of the `N` eligible honest identities `S`, target `S` at key generation, answer all requests using the hedged `SLH-DSA-SHAKE-256s` signing oracle (§D.1), and disclose all KEM seeds and all other identity signing keys when `S` is selected. Stop immediately at any violation for `S`, summing `Σ_S ε_S ≤ N·ε` across eligible senders.
+**Adaptive sender selection.** For each of the `N` eligible honest identities `S`, target `S` at key generation, answer all requests using the hedged `SLH-DSA-SHAKE-256s` signing oracle (§D.1), and disclose all decapsulation keys and all other identity signing keys when `S` is selected. Stop immediately at any violation for `S`, summing `Σ_S ε_S ≤ N·ε` across eligible senders.
 
 For every encryption by `S`, record `cm`, `Z`, `tree_seed`, recipient targets, header `(cm ‖ manifest_meta, σ_hdr)`, every subtree certificate `(ℓ, t_ℓ, cert(ℓ, t_ℓ))`, every chunk `(i, d_i, chunk_hdr_i, ct_i)`, padding `(padding, H_pad)`, trailer `(d_end, trailer)`, and the complete message.
 
@@ -1039,7 +1030,7 @@ Outsider authenticity follows immediately by withholding the disclosed secrets.
 
 ### H.1 Security targets
 
-Consider an honest signer identity `vk_S` generated under §4.1 in the §B.1 setting, with all KEM seeds and all other identity signing keys disclosed while `sk_S` remains secret.
+Consider an honest signer identity `vk_S` in the §B.1 setting, with all decapsulation keys and all other identity signing keys disclosed while `sk_S` remains secret.
 
 - **Unforgeability.** A verifier (§7.3) should accept a file and detached signature (flat or indexed) under `vk_S` only if that signer previously produced the exact `(vk_S, salt, σ)` for that exact file. Exact replays and valid index additions or removals are allowed.
 - **Incremental authenticity.** Every authenticated release by an indexed verifier (§§7.3–7.3.1) must agree with a single file previously signed by `vk_S` (matching `vk_S`, `L`, `salt`, `σ`, `root`, and every released byte at its claimed offset).
