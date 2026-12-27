@@ -607,7 +607,7 @@ Follow §6.2 through completion, including subtree certificates, chunk WOTS+ pro
 
 #### 6.2.2 Authenticated range reads
 
-On seekable input, the message extends from the current stream position to EOF, with total length `msg_len` and all offsets below relative to the start of the message. Require `MIN_MESSAGE ≤ msg_len ≤ MAX_MESSAGE` and `msg_len = Padmé(msg_len)` before recipient search. First verify the header and sender (`σ_0`) as in §6.2.
+On seekable input, the message extends from the current stream position to EOF, with total length `msg_len` and all offsets below relative to the start of the message. Require `MIN_MESSAGE ≤ msg_len ≤ MAX_MESSAGE` and `msg_len = Padmé(msg_len)` before recipient search. Because `msg_len` is known, recipient search MAY stop after the largest valid padded recipient count `s` satisfying `Padmé(PREFIX + s·RECIPIENT_ENTRY_SIZE + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ msg_len`. First verify the header and sender (`σ_0`) as in §6.2.
 
 Then require `Padmé(h + 3·SUBTREE_CERT_SIZE + CHUNK_HEADER_SIZE + TRAILER_SIZE) ≤ msg_len ≤ MAX_MESSAGE`, seek to `msg_len − TRAILER_SIZE`, open `trailer` under `trailer_key` with AD `cm`, and verify `(d_end, wots_sig_end)` at `(0xFF, 0, 0)` against `trailer_pk` (§5.3). Require `0 ≤ L ≤ MAX_LENGTH`, derive `n = max(1, ceil(L / C_SIZE))`, `B = L + n·CHUNK_HEADER_SIZE + total_certs(n)·SUBTREE_CERT_SIZE`, `M = h + B + TRAILER_SIZE`, and `P = Padmé(M)`, and require `msg_len = P`.
 
