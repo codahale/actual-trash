@@ -93,8 +93,7 @@ impl ChunkTestFixture {
     ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
         let mut meta = chunk_meta(len_i, false);
         meta[4] = is_final_byte;
-        let salt = [0x33; CHUNK_SALT_SIZE];
-        let d_i = chunk_digest(&self.cm, i, &salt, &meta, ct_i);
+        let d_i = chunk_digest(&self.cm, i, &meta, ct_i);
         let addr = WotsAddr::chunk(i);
         let sig_i = wots_sign(&self.tree_seed, pub_seed_of(&self.cm), addr, &d_i);
         let path_i = if addr.tree == 0 {
@@ -107,7 +106,6 @@ impl ChunkTestFixture {
             &self.cm,
             i,
             &meta,
-            &salt,
             &sig_i,
             &path_i,
         )

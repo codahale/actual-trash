@@ -32,9 +32,7 @@ const CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunk";
 const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
 
 pub(crate) const CHUNK_META_SIZE: usize = 4 + 1;
-pub(crate) const CHUNK_SALT_SIZE: usize = 32;
-const CHUNK_SALT_OFFSET: usize = CHUNK_META_SIZE;
-const CHUNK_SIG_OFFSET: usize = CHUNK_SALT_OFFSET + CHUNK_SALT_SIZE;
+const CHUNK_SIG_OFFSET: usize = CHUNK_META_SIZE;
 const CHUNK_PATH_OFFSET: usize = CHUNK_SIG_OFFSET + WOTS_SIG_SIZE;
 const CHUNK_HEADER_PLAIN: usize = CHUNK_PATH_OFFSET + HT_AUTH_SIZE;
 const TRAILER_PLAIN: usize = 8 + WOTS_SIG_SIZE;
@@ -42,7 +40,7 @@ const PAD_BUF_SIZE: usize = 64 * 1024;
 const READ_STEP: usize = 64 * 1024;
 const MID_STEP: usize = 1024 * 1024;
 
-const _: () = assert!(CHUNK_HEADER_PLAIN == 2_373);
+const _: () = assert!(CHUNK_HEADER_PLAIN == 2_341);
 const _: () = assert!(CHUNK_HEADER_PLAIN + AesGcm::TAG_SIZE == CHUNK_HEADER_SIZE);
 const _: () = assert!(TRAILER_PLAIN == 2_152);
 const _: () = assert!(TRAILER_PLAIN + AesGcm::TAG_SIZE == TRAILER_SIZE);
@@ -82,7 +80,6 @@ pub(crate) fn chunk_meta(len: u32, is_final: bool) -> [u8; CHUNK_META_SIZE] {
 pub(crate) fn chunk_digest(
     cm: &[u8; 64],
     i: u64,
-    salt: &[u8; CHUNK_SALT_SIZE],
     meta: &[u8; CHUNK_META_SIZE],
     ct_i: &[u8],
 ) -> [u8; WOTS_N] {
@@ -90,7 +87,6 @@ pub(crate) fn chunk_digest(
     h.update(CHUNK_HASH_LABEL);
     h.update(cm);
     h.update(&i.to_be_bytes());
-    h.update(salt);
     h.update(meta);
     h.update(ct_i);
     truncate_sha512(h.finalize())
@@ -108,13 +104,11 @@ fn seal_chunk_header_with_key(
     cm: &[u8; 64],
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
-    salt: &[u8; CHUNK_SALT_SIZE],
     sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
     auth_path: &[u8; HT_AUTH_SIZE],
 ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
     let mut bytes = boxed::zeroed::<CHUNK_HEADER_SIZE>();
     bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
-    bytes[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET].copy_from_slice(salt);
     sign_wots(
         (&mut bytes[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET])
             .try_into()
@@ -131,7 +125,6 @@ pub(crate) fn seal_chunk_header(
     cm: &[u8; 64],
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
-    salt: &[u8; CHUNK_SALT_SIZE],
     wots_sig: &[u8; WOTS_SIG_SIZE],
     auth_path: &[u8; HT_AUTH_SIZE],
 ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
@@ -141,7 +134,6 @@ pub(crate) fn seal_chunk_header(
         cm,
         i,
         meta,
-        salt,
         |slot| slot.copy_from_slice(wots_sig),
         auth_path,
     )
@@ -167,16 +159,13 @@ impl ParsedChunkHeader {
         data: &mut [u8],
     ) -> bool {
         let meta_bytes: &[u8; CHUNK_META_SIZE] = self.plain[..CHUNK_META_SIZE].try_into().unwrap();
-        let salt: &[u8; CHUNK_SALT_SIZE] = self.plain[CHUNK_SALT_OFFSET..CHUNK_SIG_OFFSET]
-            .try_into()
-            .unwrap();
         let wots_sig: &[u8; WOTS_SIG_SIZE] = self.plain[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET]
             .try_into()
             .unwrap();
         let auth_path: &[u8; HT_AUTH_SIZE] = self.plain[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN]
             .try_into()
             .unwrap();
-        let d_i = chunk_digest(cm, index, salt, meta_bytes, data);
+        let d_i = chunk_digest(cm, index, meta_bytes, data);
         let ok = verify_subtree_proof(
             cm,
             WotsAddr::chunk(index),

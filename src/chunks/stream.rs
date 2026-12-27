@@ -7,8 +7,8 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::{
-    CHUNK_SALT_SIZE, ChunkBuf, ChunkMeta, ParsedChunkHeader, chunk_digest, open_chunk_header,
-    pipeline::Pipeline, read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
+    ChunkBuf, ChunkMeta, ParsedChunkHeader, chunk_digest, open_chunk_header, pipeline::Pipeline,
+    read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
     seal_chunk_header_with_key, seal_trailer_with, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
@@ -35,7 +35,6 @@ struct EncryptedChunk {
 struct ChunkTask {
     index: u64,
     is_final: bool,
-    salt: [u8; CHUNK_SALT_SIZE],
     tree_seed: Zeroizing<[u8; WOTS_N]>,
     certs: Vec<[u8; SUBTREE_CERT_SIZE]>,
     sub3: Arc<Subtree>,
@@ -50,7 +49,7 @@ fn encrypt_chunk(cm: &[u8; 64], dem: &Dem, mut chunk: ChunkTask) -> EncryptedChu
         is_final: chunk.is_final,
     }
     .encode();
-    let d_i = chunk_digest(cm, chunk.index, &chunk.salt, &meta, &chunk.data);
+    let d_i = chunk_digest(cm, chunk.index, &meta, &chunk.data);
     let addr = WotsAddr::chunk(chunk.index);
     let auth_path = chunk.sub3.auth_path(addr.leaf);
     let hdr = seal_chunk_header_with_key(
@@ -58,7 +57,6 @@ fn encrypt_chunk(cm: &[u8; 64], dem: &Dem, mut chunk: ChunkTask) -> EncryptedChu
         cm,
         chunk.index,
         &meta,
-        &chunk.salt,
         |sig_slot| {
             wots_sign_into(&chunk.tree_seed, pub_seed_of(cm), addr, &d_i, sig_slot);
         },
@@ -106,8 +104,6 @@ where
         if payload_len == MAX_PAYLOAD_LEN && lookahead.is_some() {
             return Err(Error::InvalidLength);
         }
-        let mut salt_i = [0u8; CHUNK_SALT_SIZE];
-        getrandom::fill(&mut salt_i).map_err(|_| Error::Randomness)?;
 
         let cur = index;
         index += 1;
@@ -122,7 +118,6 @@ where
                 ChunkTask {
                     index: cur,
                     is_final,
-                    salt: salt_i,
                     tree_seed: seed_copy,
                     certs,
                     sub3,

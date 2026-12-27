@@ -87,20 +87,12 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
         let is_final = i == chunk_n - 1;
         let meta_i = chunks::chunk_meta(ct_i.len() as u32, is_final);
         assert_eq!(meta_i, v.bytes(&format!("chunk_meta_{i}")));
-        let salt_i = v.bytes(&format!("chunk_salt_{i}"));
-        let d_i = chunks::chunk_digest(&keys.cm, i, &salt_i, &meta_i, &ct_i);
+        let d_i = chunks::chunk_digest(&keys.cm, i, &meta_i, &ct_i);
         assert_eq!(d_i, v.bytes(&format!("chunk_d_{i}")));
         let wots_sig_i = v.bytes(&format!("chunk_wots_sig_{i}"));
         let auth_path_i = v.bytes(&format!("chunk_auth_path_{i}"));
-        let hdr_i = chunks::seal_chunk_header(
-            &dem,
-            &keys.cm,
-            i,
-            &meta_i,
-            &salt_i,
-            &wots_sig_i,
-            &auth_path_i,
-        );
+        let hdr_i =
+            chunks::seal_chunk_header(&dem, &keys.cm, i, &meta_i, &wots_sig_i, &auth_path_i);
         assert_eq!(*hdr_i, v.bytes(&format!("chunk_hdr_{i}")));
         body.extend_from_slice(&*hdr_i);
         body.extend_from_slice(&ct_i);
@@ -753,10 +745,9 @@ fn subtree_rollover_and_cache_invalidation_in_seekable_reader() {
     assert_eq!(certs_64.len(), 1);
     assert_eq!(certs_4096.len(), 2);
 
-    let seal_chunk = |chunk_idx: u64, salt_byte: u8, is_final: bool, ct: &[u8], sub: &Subtree| {
-        let salt = [salt_byte; 32];
+    let seal_chunk = |chunk_idx: u64, is_final: bool, ct: &[u8], sub: &Subtree| {
         let meta = chunks::chunk_meta(ct.len() as u32, is_final);
-        let d = chunks::chunk_digest(&cm, chunk_idx, &salt, &meta, ct);
+        let d = chunks::chunk_digest(&cm, chunk_idx, &meta, ct);
         let sig = wots_sign(
             ht.tree_seed(),
             pub_seed_of(&cm),
@@ -764,18 +755,18 @@ fn subtree_rollover_and_cache_invalidation_in_seekable_reader() {
             &d,
         );
         let path = sub.auth_path((chunk_idx % 64) as u8);
-        chunks::seal_chunk_header(&dem, &cm, chunk_idx, &meta, &salt, &sig, &path)
+        chunks::seal_chunk_header(&dem, &cm, chunk_idx, &meta, &sig, &path)
     };
 
     // Non-final chunks 0 and 64 use zero ciphertext (served directly by OverlayStream).
     let zero_ct = vec![0u8; CHUNK_SIZE];
-    let hdr_0 = seal_chunk(0, 0x11, false, &zero_ct, &sub_3_0);
-    let hdr_64 = seal_chunk(64, 0x55, false, &zero_ct, &sub_3_1);
+    let hdr_0 = seal_chunk(0, false, &zero_ct, &sub_3_0);
+    let hdr_64 = seal_chunk(64, false, &zero_ct, &sub_3_1);
 
     let plain_4096 = b"layer-2 rollover!";
     let mut ct_4096 = plain_4096.to_vec();
     dem.apply_chunk(4096, &mut ct_4096);
-    let hdr_4096 = seal_chunk(4096, 0x99, true, &ct_4096, &sub_3_64);
+    let hdr_4096 = seal_chunk(4096, true, &ct_4096, &sub_3_64);
     let mut chunk_4096_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_4096.len());
     chunk_4096_bytes.extend_from_slice(&*hdr_4096);
     chunk_4096_bytes.extend_from_slice(&ct_4096);

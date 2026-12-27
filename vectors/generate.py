@@ -25,7 +25,7 @@ WOTS_LEN = 67
 WOTS_SIG_SIZE = WOTS_LEN * WOTS_N
 HT_AUTH_SIZE = HT_H * WOTS_N
 SUBTREE_CERT_SIZE = 32 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
-CHUNK_HEADER_SIZE = 5 + 32 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
+CHUNK_HEADER_SIZE = 5 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
 TRAILER_SIZE = 8 + WOTS_SIG_SIZE + 16
 SLH_SIG_SIZE = 29792
 FLAT_SIG_SIZE = 1 + 64 + 32 + SLH_SIG_SIZE
@@ -48,7 +48,7 @@ MODULUS = Q**256
 WIDTHS = (11, 11, 11, 11, 5)
 
 assert SUBTREE_CERT_SIZE == 2384
-assert CHUNK_HEADER_SIZE == 2389
+assert CHUNK_HEADER_SIZE == 2357
 assert TRAILER_SIZE == 2168
 assert FLAT_SIG_SIZE == 29889
 assert INDEX_HEADER_SIZE == 29961
@@ -664,9 +664,8 @@ def encrypt(name, body, vk_s, private_pem, slots):
         ct_i = ctr(body_key_i, body[i * C_SIZE:(i + 1) * C_SIZE])
         is_final_i = 1 if i == chunks - 1 else 0
         chunk_meta_i = u32(len(ct_i)) + u8(is_final_i)
-        salt_i = h(b"chunk salt" + u64(i) + case)[:32]
         chunk_d_i = h256(
-            LABEL + b"hash:chunk" + cm + u64(i) + salt_i + chunk_meta_i + ct_i
+            LABEL + b"hash:chunk" + cm + u64(i) + chunk_meta_i + ct_i
         )
         t_3 = i // HT_BRANCH
         leaf = i % HT_BRANCH
@@ -681,7 +680,7 @@ def encrypt(name, body, vk_s, private_pem, slots):
         chunk_hdr_i = seal(
             hdr_key_i,
             cm + u64(i),
-            chunk_meta_i + salt_i + wots_sig_i + auth_path_i,
+            chunk_meta_i + wots_sig_i + auth_path_i,
         )
         if len(chunk_hdr_i) != CHUNK_HEADER_SIZE:
             raise ValueError("incorrect chunk header length")
@@ -691,7 +690,6 @@ def encrypt(name, body, vk_s, private_pem, slots):
             f"chunk_record_offset_{i}": u64(rec_off),
             f"chunk_hdr_offset_{i}": u64(hdr_off),
             f"chunk_meta_{i}": chunk_meta_i,
-            f"chunk_salt_{i}": salt_i,
             f"chunk_d_{i}": chunk_d_i,
             f"chunk_wots_sig_{i}": wots_sig_i,
             f"chunk_auth_path_{i}": auth_path_i,
@@ -809,13 +807,13 @@ def generate(output):
 
     # Fixed assignments exercise dummy entries before, between, and after real entries,
     # mandatory Padmé recipient and message padding (including an exact fixed point with
-    # zero padding bytes at L = 785), multiple KEM keys for one identity, and chunk
+    # zero padding bytes at L = 817), multiple KEM keys for one identity, and chunk
     # boundaries sharing the same Padmé bucket.
     for n, entries in [
         (0, [a, None, None, None, None, None, None, None]),
         (1, [None, None, None, a, None, None, None, None]),
         (17, [None, None, None, None, None, None, None, a]),
-        (785, [a, None, None, None, None, None, None, None]),
+        (817, [a, None, None, None, None, None, None, None]),
         (C_SIZE - 1, [b, None, a, None, None, None, None, None]),
         (C_SIZE, [a, None, None, None, None, None, None, None]),
         (C_SIZE + 1, [a, None, None, None, None, None, None, None]),
@@ -858,7 +856,7 @@ def generate(output):
             reject["chunk_hdr_wrong_addr"] = seal(
                 fields["chunk_hdr_key_1"],
                 cm + u64(1),
-                fields["chunk_meta_1"] + fields["chunk_salt_1"] + bad_chunk_sig + fields["chunk_auth_path_1"],
+                fields["chunk_meta_1"] + bad_chunk_sig + fields["chunk_auth_path_1"],
             )
             # Valid-GCM trailer signed with hypertree leaf (3, 0, 0) instead of (0xFF, 0, 0).
             bad_trailer_sig = wots_sign(tree_seed, pub_seed, 3, 0, 0, fields["trailer_d"])

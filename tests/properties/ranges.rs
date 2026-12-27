@@ -178,7 +178,7 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 let len = (ENC_END - start).min(CHUNK);
                 reader.fill_buf().unwrap();
                 reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                // Every chunk has a 2,389-byte chunk header before the ciphertext
+                // Every chunk has a 2,357-byte chunk header before the ciphertext
                 // (the subtree certificates for tree 0 are already cached from fill_buf above).
                 arm(CHUNK_HEADER + n % len);
                 let mut byte = [0x55];

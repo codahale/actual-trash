@@ -10,7 +10,7 @@ pub const COMMITMENT: usize = 64;
 pub const PREFIX: usize = 30_066;
 pub const ENTRY: usize = 2_104;
 pub const SUBTREE_CERT: usize = 2_384;
-pub const CHUNK_HEADER: usize = 2_389;
+pub const CHUNK_HEADER: usize = 2_357;
 pub const TRAILER: usize = 2_168;
 
 pub const fn padme(x: usize) -> usize {
@@ -47,7 +47,7 @@ pub fn total_certs(chunks: usize) -> usize {
 }
 
 // Every chunk i >= 0 is preceded by any subtree boundary certificates for
-// leaf i and a 2,389-byte chunk header.
+// leaf i and a 2,357-byte chunk header.
 pub fn ciphertext_chunks(
     entries: usize,
     payload: usize,

@@ -16,7 +16,7 @@ pub const FIXTURES: [usize; 9] = [
     0,
     1,
     17,
-    785,
+    817,
     CHUNK - 1,
     CHUNK,
     CHUNK + 1,

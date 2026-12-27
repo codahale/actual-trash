@@ -297,8 +297,7 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
         let mut ct_0 = plain.clone();
         dem.apply_chunk(0, &mut ct_0);
         let meta = chunks::chunk_meta(ct_0.len() as u32, true);
-        let salt = [0x44; chunks::CHUNK_SALT_SIZE];
-        let d_0 = chunks::chunk_digest(&keys.cm, 0, &salt, &meta, &ct_0);
+        let d_0 = chunks::chunk_digest(&keys.cm, 0, &meta, &ct_0);
         let sig_0 = wots_sign(
             ht.tree_seed(),
             pub_seed_of(&keys.cm),
@@ -306,7 +305,7 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
             &d_0,
         );
         let path_0 = sub3.auth_path(0);
-        let hdr_0 = chunks::seal_chunk_header(&dem, &keys.cm, 0, &meta, &salt, &sig_0, &path_0);
+        let hdr_0 = chunks::seal_chunk_header(&dem, &keys.cm, 0, &meta, &sig_0, &path_0);
         let mut body = Vec::new();
         for cert in &certs {
             body.extend_from_slice(cert);
