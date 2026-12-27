@@ -52,7 +52,7 @@ holds the complete frame, including header, body, padding, and trailer.
   `(3, 262143)`, chunk header and body keys with the first 33 and last 128
   keystream bytes of 16 MiB chunks `0`, `1`, and `2^24 − 1`, padding keys with
   the first 33 and last 128 keystream bytes of 16 MiB padding segments `0`, `1`,
-  and `2^25 − 1`, and `trailer_key`.
+  and `2^18 − 1`, and `trailer_key`.
 - `hypertree.txt` records standalone ephemeral WOTS+ (`n = 32`, `w = 16`,
   `len = 67`) and 4-layer height-6 hypertree test vectors over `SHA-512_256t`,
   covering base-16 + checksum encoding, `PRF_sk`, `F`, `T_pk`, `H_node`,
@@ -71,28 +71,28 @@ KEM seed `01 × 64`, A2 shares A's identity with a second KEM seed `11 × 64`,
 and recipient B has identity seed `02 × 96` and KEM seed `02 × 64`. A dash
 denotes a dummy entry.
 
-| Case | Entries in wire order | Padding bytes |
+| Case | Entries in wire order (`s = 8`) | Padding bytes |
 |---|---|---:|
-| 0 | A | 0 |
-| 0-padded | A | 521 |
-| 1 | A | 0 |
-| 17 | A | 0 |
-| 16777215 | B, –, A | 16777231 |
-| 16777216 | A | 0 |
-| 16777217 | A | 0 |
-| 33554432 | –, A, B, – | 1 |
-| 33554433 | B, –, A2, A | 0 |
+| 0 | A, –, –, –, –, –, –, – | 135 |
+| 1 | –, –, –, A, –, –, –, – | 134 |
+| 17 | –, –, –, –, –, –, –, A | 118 |
+| 135 | A, –, –, –, –, –, –, – | 0 |
+| 16777215 | B, –, A, –, –, –, –, – | 477320 |
+| 16777216 | A, –, –, –, –, –, –, – | 477319 |
+| 16777217 | A, –, –, –, –, –, –, – | 465609 |
+| 33554432 | –, A, B, –, –, –, –, – | 989898 |
+| 33554433 | B, –, A2, A, –, –, –, – | 987508 |
 
 - `sender_slh_seed`, `vk_s`, `z`, and `rnd` are the 96-byte sender SLH-DSA
   seed, 64-byte sender identity, 64-byte master secret, and 32-byte header
-  signing randomness. `metadata_0` is 271 bytes:
-  `vk_S ‖ u16(s) ‖ u32(|ct_0|) ‖ u8(is_final) ‖ u64(p_if_final) ‖ H_R ‖ H_0 ‖ ht_root ‖ trailer_pk`.
-  The 30,079-byte sealed manifest occupies `header[64..30143]`.
+  signing randomness. `metadata_0` is 265 bytes:
+  `vk_S ‖ u32(s) ‖ u32(|ct_0|) ‖ u8(is_final) ‖ H_R ‖ H_0 ‖ ht_root ‖ trailer_pk`.
+  The 30,073-byte sealed manifest occupies `header[64..30137]`.
 - For each assigned entry `i`, `recipient_vk_i` is the 64-byte recipient
   identity, `recipient_kem_seed_i` the 64-byte ML-KEM seed, `pkh_kem_i` the
   64-byte `pkh_kem(ek_R)`, `m_i` the encapsulation input, `ct_i` the raw ML-KEM
   ciphertext, and `coins_i` the Kemeleon test seed. The 2,104-byte entry starts
-  at `30143 + 2104·i` in `header`. Its first 1,960 bytes must decode to `ct_i`.
+  at `30137 + 2104·i` in `header`. Its first 1,960 bytes must decode to `ct_i`.
   The header also contains every dummy entry verbatim.
 - For [Kemeleon](https://www.ietf.org/archive/id/draft-irtf-cfrg-kemeleon-02.html#section-4.1)
   (`t = 140`, 392 bytes per polynomial) the generator enumerates compression
@@ -112,17 +112,17 @@ denotes a dummy entry.
   (`L > 16 MiB`) also record `tree_seed`, `ht_root`, `trailer_pk`, sealed
   subtree certificates `cert_{l}_{t}` and roots `root_{l}_{t}`,
   `chunk_hdr_key_i`, `chunk_body_key_i`, `chunk_record_offset_i`,
-  `chunk_hdr_offset_i`, 13-byte `chunk_meta_i`, 32-byte `chunk_salt_i`,
+  `chunk_hdr_offset_i`, 5-byte `chunk_meta_i`, 32-byte `chunk_salt_i`,
   32-byte `chunk_d_i`, 2,144-byte `chunk_wots_sig_i`, 192-byte
-  `chunk_auth_path_i`, and 2,397-byte sealed `chunk_hdr_i` for `i ≥ 1`, along
+  `chunk_auth_path_i`, and 2,389-byte sealed `chunk_hdr_i` for `i ≥ 1`, along
   with `trailer_key`, 32-byte `trailer_d`, 2,144-byte `trailer_wots_sig`, and
-  the 2,176-byte sealed `trailer`.
+  the 2,168-byte sealed `trailer`.
 - `discovery.bin` holds three compact benchmark fixtures for empty messages
-  with 1,024 entries. Each record contains the 30,143-byte prefix followed by
-  A's 2,104-byte entry (96,741 bytes total). The zero-based entry indices are 0,
-  511, and 1,023. Before timing authentication, the benchmark regenerates each
-  dummy entry `i` as 2,104 bytes of `SHAKE256("filler" ‖ u64(i) ‖ "slot-<index>")`,
-  matching the generator.
+  with 1,024 entries. Each record contains the 30,137-byte prefix, A's
+  2,104-byte entry, and the 43,591-byte Padmé padding suffix (227,496 bytes
+  total). The zero-based entry indices are 0, 511, and 1,023. Before timing
+  authentication, the benchmark regenerates each dummy entry `i` as 2,104 bytes
+  of `SHAKE256("filler" ‖ u64(i) ‖ "slot-<index>")`, matching the generator.
 
 ## Rejection and partial results
 
@@ -131,7 +131,7 @@ denotes a dummy entry.
   - `flat_header_ctx` signs the empty file with `actual-trash-v1 sig:header`
     instead of `actual-trash-v1 sig:detached`. Detached verification must reject
     it.
-  - Replacing `header[64..30143]` of message `0` with `manifest_detached_ctx`
+  - Replacing `header[64..30137]` of message `0` with `manifest_detached_ctx`
     preserves the manifest GCM tag's validity but must fail sender verification
     before any release.
   - `misbound_frame` is a valid frame addressed to `(vk_B, ek_A)` (pairing A's
@@ -139,14 +139,14 @@ denotes a dummy entry.
     it even though its decapsulation key recovers the ML-KEM shared secret.
   - For message `16777217`: replacing `cert(3, 0)` with `cert_wrong_addr`,
     replacing `chunk_hdr_1` with `chunk_hdr_wrong_addr`, or replacing the final
-    2,176 bytes with `trailer_wrong_addr` preserves the GCM tag's validity but
+    2,168 bytes with `trailer_wrong_addr` preserves the GCM tag's validity but
     must fail WOTS+/hypertree verification (releasing at most chunk `0` for
     `cert`/`chunk_hdr` corruption, and failing completion and range reads for
     trailer corruption).
-- In case `33554432`, flip the single padding byte immediately preceding the
-  trailer or remove bytes from the trailer. Complete verification must fail
-  even if all plaintext has been released. Corrupting or truncating chunk `1`
-  allows the receiver to release at most chunk `0`.
+- In case `33554432`, flip a padding byte immediately preceding the trailer or
+  remove bytes from the trailer. Complete verification must fail even if all
+  plaintext has been released. Corrupting or truncating chunk `1` allows the
+  receiver to release at most chunk `0`.
 - In case `16777215`, a receiver holding both identities must select B even
   when A comes first in its key list.
 - In case `33554433`, receiver A holding both KEM seeds (`A` and `A2`) must

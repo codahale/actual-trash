@@ -12,8 +12,9 @@ use crate::{
     hypertree::{WOTS_N, WotsAddr, open_and_verify_subtree_cert, verify_subtree_proof},
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, LAYER_STRIDES, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, cert_offset,
-        chunk_count, chunk_hdr_offset, chunk_size, min_multi_chunk_frame_len,
+        CHUNK_HEADER_SIZE, LAYER_STRIDES, MIN_MESSAGE_LEN, SUBTREE_CERT_SIZE, TRAILER_SIZE,
+        body_len, cert_offset, chunk_count, chunk_hdr_offset, chunk_size,
+        min_multi_chunk_frame_len, padme,
     },
 };
 
@@ -24,7 +25,6 @@ pub(crate) struct SeekableState {
     base: u64,
     header_len: u64,
     pub(crate) payload_len: u64,
-    pub(super) padding_len: u64,
     h_0: [u8; 64],
     ht_root: [u8; WOTS_N],
     cached_roots: [Option<(u32, [u8; WOTS_N])>; 3],
@@ -37,32 +37,33 @@ impl SeekableState {
         frame_len: u64,
         input: &mut R,
     ) -> Result<Self, Error> {
-        if frame_len > MAX_MESSAGE_LEN {
+        if !(MIN_MESSAGE_LEN..=MAX_MESSAGE_LEN).contains(&frame_len)
+            || padme(frame_len) != frame_len
+        {
             return Err(Error::InvalidMessage);
         }
-        let (payload_len, pad) = if opened.is_final_0 {
+        let payload_len = if opened.is_final_0 {
             let l = u64::from(opened.len_0);
-            let p = opened.header_len + l + opened.p_0;
-            if frame_len != p {
+            if frame_len != padme(opened.header_len + l) {
                 return Err(Error::InvalidMessage);
             }
-            (l, opened.p_0)
+            l
         } else {
             if frame_len < min_multi_chunk_frame_len(opened.header_len) {
                 return Err(Error::InvalidMessage);
             }
             input.seek(SeekFrom::Start(base + frame_len - TRAILER_SIZE as u64))?;
-            let (p_trailer, l_trailer) =
+            let l_trailer =
                 read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, input)?;
             if l_trailer <= CHUNK_SIZE as u64 || l_trailer > MAX_PAYLOAD_LEN {
                 return Err(Error::InvalidMessage);
             }
             let b = body_len(l_trailer).map_err(|_| Error::InvalidMessage)?;
             let m = opened.header_len + b + TRAILER_SIZE as u64;
-            if p_trailer != frame_len || !(m..=MAX_MESSAGE_LEN).contains(&p_trailer) {
+            if frame_len != padme(m) {
                 return Err(Error::InvalidMessage);
             }
-            (l_trailer, p_trailer - m)
+            l_trailer
         };
         Ok(Self {
             cm: opened.cm,
@@ -70,7 +71,6 @@ impl SeekableState {
             base,
             header_len: opened.header_len,
             payload_len,
-            padding_len: pad,
             h_0: opened.h_0,
             ht_root: opened.ht_root,
             cached_roots: [None; 3],
@@ -146,11 +146,9 @@ impl SeekableState {
         let ChunkMeta {
             len: len_i,
             is_final: is_final_i,
-            pad: p_i,
         } = hdr.meta();
         let expect_final = i == n - 1;
-        let expect_pad = if expect_final { self.padding_len } else { 0 };
-        if len_i as usize != expected_len || is_final_i != expect_final || p_i != expect_pad {
+        if len_i as usize != expected_len || is_final_i != expect_final {
             return Err(Error::InvalidMessage);
         }
         read_exact_growing(input, expected_len, out)?;

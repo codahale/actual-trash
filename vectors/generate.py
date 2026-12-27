@@ -12,7 +12,9 @@ from tempfile import TemporaryDirectory
 
 SEGMENT = 1 << 20
 C_SIZE = 1 << 24
-PREFIX = 30143
+MIN_PADDED_RECIPIENTS = 8
+MAX_RECIPIENTS = 1 << 16
+PREFIX = 30137
 ENTRY_SIZE = 2104
 HT_D = 4
 HT_H = 6
@@ -23,8 +25,8 @@ WOTS_LEN = 67
 WOTS_SIG_SIZE = WOTS_LEN * WOTS_N
 HT_AUTH_SIZE = HT_H * WOTS_N
 SUBTREE_CERT_SIZE = 32 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
-CHUNK_HEADER_SIZE = 13 + 32 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
-TRAILER_SIZE = 16 + WOTS_SIG_SIZE + 16
+CHUNK_HEADER_SIZE = 5 + 32 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
+TRAILER_SIZE = 8 + WOTS_SIG_SIZE + 16
 SLH_SIG_SIZE = 29792
 FLAT_SIG_SIZE = 1 + 64 + 32 + SLH_SIG_SIZE
 INDEX_HEADER_SIZE = FLAT_SIG_SIZE + 8 + 64
@@ -46,10 +48,19 @@ MODULUS = Q**256
 WIDTHS = (11, 11, 11, 11, 5)
 
 assert SUBTREE_CERT_SIZE == 2384
-assert CHUNK_HEADER_SIZE == 2397
-assert TRAILER_SIZE == 2176
+assert CHUNK_HEADER_SIZE == 2389
+assert TRAILER_SIZE == 2168
 assert FLAT_SIG_SIZE == 29889
 assert INDEX_HEADER_SIZE == 29961
+
+
+def padme(x):
+    if x < 8:
+        return x
+    e = x.bit_length() - 1
+    b = e.bit_length()
+    q = 1 << (e - b)
+    return ((x + q - 1) // q) * q
 
 
 def ssl(*args, data=b""):
@@ -74,10 +85,6 @@ def pkh_kem(ek):
 
 def u8(n):
     return bytes([n])
-
-
-def u16(n):
-    return n.to_bytes(2, "big")
 
 
 def u32(n):
@@ -476,7 +483,7 @@ def stream_vectors():
         fields[f"chunk_{i}_body_key"] = body_key
         fields[f"chunk_{i}_first"] = ctr(body_key, bytes(33))
         fields[f"chunk_{i}_last"] = ctr(body_key, bytes(128), last_counter)
-    for b in (0, 1, 2**25 - 1):
+    for b in (0, 1, 2**18 - 1):
         key = padding_key(k, b)
         fields[f"padding_{b}_key"] = key
         fields[f"padding_{b}_first"] = ctr(key, bytes(33))
@@ -553,7 +560,10 @@ def hypertree_vectors():
     )
 
 
-def encrypt(name, body, vk_s, private_pem, slots, pad):
+def encrypt(name, body, vk_s, private_pem, slots):
+    s = len(slots)
+    if not (MIN_PADDED_RECIPIENTS <= s <= MAX_RECIPIENTS) or s != padme(s):
+        raise ValueError(f"invalid padded recipient count {s}")
     case = name.encode("ascii")
     z = h(b"z" + case)
     rnd = h(b"rnd" + case)[:32]
@@ -630,20 +640,18 @@ def encrypt(name, body, vk_s, private_pem, slots, pad):
         active = {}
 
     is_final_0 = 0 if multi else 1
-    p_if_final_0 = 0 if multi else pad
     recipient_digest = h(LABEL + b"hash:recipients" + region)
     metadata_0 = (
         vk_s
-        + u16(len(slots))
+        + u32(len(slots))
         + u32(len(ct_0))
         + u8(is_final_0)
-        + u64(p_if_final_0)
         + recipient_digest
         + h_0
         + ht_root
         + t_pk
     )
-    if len(metadata_0) != 271:
+    if len(metadata_0) != 265:
         raise ValueError("incorrect manifest metadata length")
     signature_0 = sign(private_pem, LABEL + b"sig:header", cm + metadata_0, rnd)
     manifest = seal(a, cm, metadata_0 + signature_0)
@@ -679,8 +687,7 @@ def encrypt(name, body, vk_s, private_pem, slots, pad):
             hdr_key_i, body_key_i = chunk_keys(k, i)
             ct_i = ctr(body_key_i, body[i * C_SIZE:(i + 1) * C_SIZE])
             is_final_i = 1 if i == chunks - 1 else 0
-            p_if_final_i = pad if is_final_i else 0
-            chunk_meta_i = u32(len(ct_i)) + u8(is_final_i) + u64(p_if_final_i)
+            chunk_meta_i = u32(len(ct_i)) + u8(is_final_i)
             salt_i = h(b"chunk salt" + u64(i) + case)[:32]
             chunk_d_i = h256(
                 LABEL + b"hash:chunks:next" + cm + u64(i) + salt_i + chunk_meta_i + ct_i
@@ -717,20 +724,23 @@ def encrypt(name, body, vk_s, private_pem, slots, pad):
             body_bytes.extend(chunk_hdr_i)
             body_bytes.extend(ct_i)
 
+    unpadded = len(header) + len(body_bytes) + (TRAILER_SIZE if multi else 0)
+    total = padme(unpadded)
+    pad = total - unpadded
+
     padding = b""
     for b, start in enumerate(range(0, pad, C_SIZE)):
         key = fields[f"padding_key_{b}"] = padding_key(k, b)
         padding += ctr(key, bytes(min(C_SIZE, pad - start)))
 
     trailer = b""
-    total = len(header) + len(body_bytes) + pad + (TRAILER_SIZE if multi else 0)
     if multi:
         tkey = trailer_key(k)
-        trailer_d = h256(LABEL + b"hash:trailer" + cm + u64(total) + u64(len(body)))
+        trailer_d = h256(LABEL + b"hash:trailer" + cm + u64(len(body)))
         trailer_sig = wots_sign(tree_seed, pub_seed, 0xFF, 0, 0, trailer_d)
         if wots_recover_pk(pub_seed, 0xFF, 0, 0, trailer_d, trailer_sig) != t_pk:
             raise ValueError("trailer WOTS+ self-check failed")
-        trailer = seal(tkey, cm, u64(total) + u64(len(body)) + trailer_sig)
+        trailer = seal(tkey, cm, u64(len(body)) + trailer_sig)
         if len(trailer) != TRAILER_SIZE:
             raise ValueError("incorrect trailer length")
         fields.update(
@@ -812,36 +822,38 @@ def generate(output):
     a2 = (a[0], bytes([0x11]) * 64, *kem_keypair(bytes([0x11]) * 64))
     b = make_recipient(2, 2)
 
-    # Keep only the prefix and real entry. The benchmark regenerates the dummy entries.
+    # Keep the prefix, real entry, and Padmé padding suffix. The benchmark regenerates dummy entries.
     discovery = bytearray()
     for i in (0, 511, 1023):
         entries = [None] * 1024
         entries[i] = a
-        _, _, frame, _ = encrypt(f"slot-{i}", b"", vk_s, private_s, entries, 0)
+        fields, _, frame, _ = encrypt(f"slot-{i}", b"", vk_s, private_s, entries)
+        pad_len = int.from_bytes(fields["padding_length"], "big")
         start = PREFIX + i * ENTRY_SIZE
-        discovery.extend(frame[:PREFIX] + frame[start:start + ENTRY_SIZE])
+        discovery.extend(frame[:PREFIX] + frame[start:start + ENTRY_SIZE] + frame[len(frame) - pad_len:])
     if output:
         (output / "discovery.bin").write_bytes(discovery)
     elif (Path(__file__).parent / "discovery.bin").read_bytes() != discovery:
         raise SystemExit("discovery.bin differs from the reference")
 
     # Fixed assignments exercise dummy entries before, between, and after real entries,
-    # Padmé padding, multi-segment padding, multiple KEM keys for one identity,
-    # and single-chunk vs. multi-chunk boundaries.
-    for n, entries, pad in [
-        (0, [a], 0),
-        (0, [a], 521),
-        (1, [a], 0),
-        (17, [a], 0),
-        (C_SIZE - 1, [b, None, a], C_SIZE + 15),
-        (C_SIZE, [a], 0),
-        (C_SIZE + 1, [a], 0),
-        (2 * C_SIZE, [None, a, b, None], 1),
-        (2 * C_SIZE + 1, [b, None, a2, a], 0),
+    # mandatory Padmé recipient and message padding (including an exact fixed point with
+    # zero padding bytes at L = 135), multiple KEM keys for one identity, and single-chunk
+    # vs. multi-chunk boundaries sharing the same Padmé bucket.
+    for n, entries in [
+        (0, [a, None, None, None, None, None, None, None]),
+        (1, [None, None, None, a, None, None, None, None]),
+        (17, [None, None, None, None, None, None, None, a]),
+        (135, [a, None, None, None, None, None, None, None]),
+        (C_SIZE - 1, [b, None, a, None, None, None, None, None]),
+        (C_SIZE, [a, None, None, None, None, None, None, None]),
+        (C_SIZE + 1, [a, None, None, None, None, None, None, None]),
+        (2 * C_SIZE, [None, a, b, None, None, None, None, None]),
+        (2 * C_SIZE + 1, [b, None, a2, a, None, None, None, None]),
     ]:
-        name = "0-padded" if n == 0 and pad else str(n)
+        name = str(n)
         fields, body_bytes, message, active = encrypt(
-            name, contents(n), vk_s, private_s, entries, pad
+            name, contents(n), vk_s, private_s, entries
         )
         save(f"encrypt-{name}.txt", fields)
         if name == "0":
@@ -854,7 +866,7 @@ def generate(output):
             # Identity misbinding: valid frame addressed to (vk_B, ek_A) must fail for (vk_A, dk_A).
             misbound_target = (b[0], a[1], a[2], a[3])
             _, _, misbound_frame, _ = encrypt(
-                "misbound", b"", vk_s, private_s, [misbound_target], 0
+                "misbound", b"", vk_s, private_s, [misbound_target] + [None] * 7
             )
             reject["misbound_frame"] = misbound_frame
         if name == str(C_SIZE + 1):
@@ -882,7 +894,7 @@ def generate(output):
             reject["trailer_wrong_addr"] = seal(
                 fields["trailer_key"],
                 cm,
-                fields["total_length"] + fields["length"] + bad_trailer_sig,
+                fields["length"] + bad_trailer_sig,
             )
         if output:
             (output / f"body-{name}.bin").write_bytes(body_bytes)

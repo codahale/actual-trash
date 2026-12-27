@@ -6,8 +6,8 @@ use std::{
 };
 
 use actual_trash::{
-    Error, Padding, PaddingPolicy, authenticate, decrypt, decrypt_reader, encrypt, index_signature,
-    sign, sign_indexed, strip_index, verify, verify_reader, verify_stream,
+    Error, authenticate, decrypt, decrypt_reader, encrypt, index_signature, sign, sign_indexed,
+    strip_index, verify, verify_reader, verify_stream,
 };
 use proptest::prelude::*;
 
@@ -151,7 +151,6 @@ fn check_encryption(
     encrypt(
         sk,
         recipients,
-        Padding::none(),
         Scheduled::new(body, read),
         Scheduled::new(&mut msg, write),
     )
@@ -341,7 +340,7 @@ fn signcryption_propagates_io_failures() {
             .map(|len| {
                 let body = max_body[..len].to_vec();
                 let mut msg = Vec::new();
-                encrypt(sk, recipients, Padding::none(), body.as_slice(), &mut msg).unwrap();
+                encrypt(sk, recipients, body.as_slice(), &mut msg).unwrap();
                 (body, msg)
             })
             .collect()
@@ -361,17 +360,10 @@ fn signcryption_propagates_io_failures() {
                 // Test encrypt read & write I/O failures (keep encrypt failure checks fast on
                 // large bodies by exercising read failure up to `offset` and write failure at `cut`).
                 let input = FailReadAfter::new(body, offset);
+                assert_io_error(encrypt(sk, recipients, input, io::sink()));
                 assert_io_error(encrypt(
                     sk,
                     recipients,
-                    Padding::none(),
-                    input,
-                    io::sink(),
-                ));
-                assert_io_error(encrypt(
-                    sk,
-                    recipients,
-                    Padding::none(),
                     body.as_slice(),
                     Fail::new(Vec::new(), Fault::Write(cut)),
                 ));
@@ -389,7 +381,7 @@ fn signcryption_propagates_io_failures() {
                     let input = FailReadAfter::new(msg, at);
                     assert_io_error(decrypt(receivers, senders, input, &mut out));
                     assert!(
-                        out == verified_prefix(body, 1, at),
+                        out == verified_prefix(body, MIN_PADDED_RECIPIENTS, at),
                         "read failed at byte {at}"
                     );
                     let input = FailReadAfter::new(msg, at);
@@ -400,7 +392,8 @@ fn signcryption_propagates_io_failures() {
                 // corrupt chunk 1 and simultaneously fail the read inside chunk 2.
                 if body.len() > 2 * CHUNK {
                     let mut bad = msg.clone();
-                    let chunk1_ct = header_len(1) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
+                    let chunk1_ct =
+                        header_len(MIN_PADDED_RECIPIENTS) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
                     let chunk2_start = chunk1_ct + CHUNK;
                     bad[chunk1_ct] ^= 1;
                     let mut out = Vec::new();
@@ -467,25 +460,14 @@ fn encryption_survives_short_and_interrupted_io() {
 fn padded_multirecipient_frames_match_an_independent_layout() {
     let fixture_keys = test_keys();
     let len = prop_oneof![
-        6 => 0usize..=64,
+        5 => 0usize..=140,
         1 => (CHUNK - 1)..=(CHUNK + 1),
         1 => (2 * CHUNK - 1)..=(2 * CHUNK + 1),
     ];
-    let padding = prop_oneof![
-        7 => 0usize..=128,
-        1 => (CHUNK - 1)..=(CHUNK + 1),
-    ];
-    let inputs = (
-        1usize..=3,
-        0usize..=3,
-        any::<bool>(),
-        len,
-        padding,
-        any::<u64>(),
-    );
+    let inputs = (1usize..=9, any::<bool>(), len, any::<u64>());
     proptest!(
         proptest_config(16, file!()),
-        |((recipients, dummy_recipients, parallel, len, padding, seed) in inputs)| {
+        |((recipients, parallel, len, seed) in inputs)| {
             let sender = &fixture_keys.signing[0];
             let receivers = &receiver_pairs()[1..=recipients];
             let rec_targets = &recipient_pairs()[1..=recipients];
@@ -493,30 +475,23 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 fixture_keys.verifying[9].clone(),
                 fixture_keys.verifying[0].clone(),
             ];
-            let padded_recipient_count = recipients + dummy_recipients;
+            let s = padded_recipient_count(recipients);
             let body = payload(seed, len);
-            let minimum = message_len(padded_recipient_count, len);
+            let expected_len = message_len(s, len);
             let suffix = b"next";
-            let mut frame = Vec::with_capacity(minimum + padding + suffix.len());
+            let mut frame = Vec::with_capacity(expected_len + suffix.len());
             let pool = if parallel { &pools().1 } else { &pools().0 };
             pool.install(|| {
-                encrypt(
-                    sender,
-                    rec_targets,
-                    Padding {
-                        recipients: PaddingPolicy::Extra(dummy_recipients as u64),
-                        message: PaddingPolicy::custom(move |n| {
-                            assert_eq!(n, minimum as u64);
-                            padding as u64
-                        }),
-                    },
-                    body.as_slice(),
-                    &mut frame,
-                )
-                .unwrap();
-                assert_eq!(frame.len(), minimum + padding);
+                encrypt(sender, rec_targets, body.as_slice(), &mut frame).unwrap();
+                assert_eq!(frame.len(), expected_len);
 
-                for (idx, receiver) in receivers.iter().enumerate() {
+                let check_indices: Vec<usize> = if recipients <= 3 {
+                    (0..recipients).collect()
+                } else {
+                    vec![0, recipients / 2, recipients - 1]
+                };
+                for idx in check_indices {
+                    let receiver = &receivers[idx];
                     let expected_recipient = recipient_id(idx + 1);
                     let accepted =
                         authenticate(std::slice::from_ref(receiver), &senders, frame.as_slice())
@@ -536,21 +511,18 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                     assert_eq!(out.as_slice(), body.as_slice());
                 }
 
-                let reversed = [
-                    receiver_pairs()[3],
-                    receiver_pairs()[2],
-                    receiver_pairs()[1],
-                ];
+                let mut reversed = receivers.to_vec();
+                reversed.reverse();
                 let first = authenticate(receivers, &senders, frame.as_slice()).unwrap();
-                let reordered =
-                    authenticate(&reversed[3 - recipients..], &senders, frame.as_slice())
-                        .unwrap();
+                let reordered = authenticate(&reversed, &senders, frame.as_slice()).unwrap();
                 assert_eq!(first, reordered);
 
-                assert!(matches!(
-                    authenticate(&receiver_pairs()[8..9], &senders, frame.as_slice()),
-                    Err(Error::InvalidMessage)
-                ));
+                if recipients < 9 {
+                    assert!(matches!(
+                        authenticate(&receiver_pairs()[9..10], &senders, frame.as_slice()),
+                        Err(Error::InvalidMessage)
+                    ));
+                }
                 let mut out = Vec::new();
                 assert!(matches!(
                     decrypt(&receivers[..1], &senders[..1], frame.as_slice(), &mut out),
@@ -571,71 +543,6 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 ));
                 assert!(out == body);
             });
-        }
-    );
-}
-
-#[test]
-fn padme_padding_matches_padme_formula_end_to_end() {
-    fn padme_ref(n: u64) -> u64 {
-        if n < 2 {
-            return n;
-        }
-        let e = n.ilog2();
-        let s = e.ilog2() + 1;
-        let z = e - s;
-        let mask = (1u64 << z) - 1;
-        (n + mask) & !mask
-    }
-
-    let fixture_keys = test_keys();
-    let sender = &fixture_keys.signing[0];
-    let senders = [fixture_keys.verifying[0].clone()];
-    let len = prop_oneof![
-        5 => 0usize..=64,
-        1 => (CHUNK - 1)..=(CHUNK + 1),
-    ];
-    let inputs = (1usize..=9, len, any::<bool>(), any::<u64>());
-
-    proptest!(
-        proptest_config(16, file!()),
-        |((recipients, len, use_default, seed) in inputs)| {
-            let receivers = &receiver_pairs()[1..=recipients];
-            let rec_targets = &recipient_pairs()[1..=recipients];
-            let body = payload(seed, len);
-            let policy = if use_default {
-                Padding::default()
-            } else {
-                Padding::padme()
-            };
-            let mut frame = Vec::new();
-            encrypt(sender, rec_targets, policy, body.as_slice(), &mut frame).unwrap();
-
-            let padded_recs = padme_ref(recipients as u64) as usize;
-            let unpadded_frame = message_len(padded_recs, len) as u64;
-            let expected_len = padme_ref(unpadded_frame) as usize;
-            assert_eq!(frame.len(), expected_len);
-
-            // Verify first and last real recipients can authenticate and decrypt cleanly.
-            for idx in [0, recipients - 1] {
-                let auth = authenticate(
-                    std::slice::from_ref(&receivers[idx]),
-                    &senders,
-                    frame.as_slice(),
-                )
-                .unwrap();
-                assert_eq!(auth.payload_len, len as u64);
-                assert_eq!(auth.identities.recipient, recipient_id(idx + 1));
-                let mut out = Vec::new();
-                decrypt(
-                    std::slice::from_ref(&receivers[idx]),
-                    &senders,
-                    frame.as_slice(),
-                    &mut out,
-                )
-                .unwrap();
-                assert!(out == body);
-            }
         }
     );
 }

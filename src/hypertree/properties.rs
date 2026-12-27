@@ -1,7 +1,7 @@
 use super::*;
 use crate::layout::{
-    L1_STRIDE, L2_STRIDE, L3_STRIDE, cert_offset, certs_at, certs_before, chunk_hdr_offset,
-    chunk_record_offset, total_certs,
+    L1_STRIDE, L2_STRIDE, L3_STRIDE, MIN_PADDED_RECIPIENTS, cert_offset, certs_at, certs_before,
+    chunk_hdr_offset, chunk_record_offset, header_len, total_certs,
 };
 use proptest::prelude::*;
 
@@ -151,7 +151,7 @@ fn hypertree_certificate_counts_and_offsets_hold_across_range() {
     proptest!(crate::proptest_config(64, file!()), |(j in j_gen)| {
         assert_eq!(certs_before(j) + certs_at(j), certs_before(j + 1));
         assert_eq!(certs_before(j + 1), total_certs(j + 2));
-        let h = 32_247u64;
+        let h = header_len(MIN_PADDED_RECIPIENTS).unwrap();
         let i = j + 1;
         let rec = chunk_record_offset(h, i);
         let hdr = chunk_hdr_offset(h, i);

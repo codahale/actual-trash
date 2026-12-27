@@ -13,7 +13,7 @@
 //! | Goal | API |
 //! |---|---|
 //! | Cryptographic key types (re-exported from `verified-garbage`) | [`SigningKey256s`], [`VerifyingKey256s`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
-//! | Sign and encrypt a file (streaming) | [`encrypt`], [`Padding`], [`PaddingPolicy`] |
+//! | Sign and encrypt a file (streaming) | [`encrypt`] |
 //! | Verify and decrypt a whole message | [`decrypt`], [`decrypt_with_options`], [`DecryptOptions`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`], [`authenticate_with_options`] |
 //! | Seek and read part of an encrypted message | [`decrypt_reader`], [`decrypt_reader_with_options`], [`DecryptReader`] |
@@ -28,7 +28,7 @@
 //!
 //! ```
 //! use actual_trash::{
-//!     DecapsulationKey1024, Padding, SigningKey256s, decrypt, encrypt,
+//!     DecapsulationKey1024, SigningKey256s, decrypt, encrypt,
 //! };
 //!
 //! let alice_sk = SigningKey256s::generate().unwrap();
@@ -40,7 +40,6 @@
 //! encrypt(
 //!     &alice_sk,
 //!     &recipients,
-//!     Padding::default(),
 //!     b"Hello, Bob.".as_slice(),
 //!     &mut message,
 //! )?;
@@ -103,10 +102,9 @@
 //! - **Key management is out of scope.** This crate does not manage key
 //!   storage, distribution, rotation, expiration, or revocation; callers supply
 //!   trusted `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` keys directly.
-//! - **Small recipient counts under Padmé.** [`Padding::default`] uses
-//!   [`PaddingPolicy::Padme`], which leaves counts below 8 unchanged and adds
-//!   no dummy recipients for 1–7 real recipients unless you specify
-//!   [`PaddingPolicy::Extra`] or [`PaddingPolicy::Custom`].
+//! - **Mandatory Padmé padding.** [`encrypt`] always pads recipient counts with
+//!   `max(8, Padmé(r))` (grouping 1–8 real recipients into 8 entries) and pads
+//!   transmitted message lengths to `Padmé(M)`. Receivers enforce both rules.
 //! - **Detached signature disclosure.** Detached signatures carry a 1-byte
 //!   encoding tag and the signer's 64-byte `SLH-DSA-SHAKE-256s` verifying key,
 //!   and indexed signatures also publish the exact file length and Merkle tree
@@ -138,7 +136,6 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use layout::{Padding, PaddingPolicy};
 pub use signature::{
     FLAT_SIGNATURE_SIZE, index_signature, sign, sign_indexed, strip_index, verify, verify_range,
     verify_reader, verify_stream,
@@ -153,16 +150,17 @@ pub use verified_garbage::{
     slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
 };
 
-/// Maximum number of recipient targets (`u16::MAX`), including any dummy
+/// Maximum number of recipient targets (`2^16 = 65,536`), including dummy
 /// entries added by [`encrypt`].
-pub const MAX_RECIPIENTS: usize = u16::MAX as usize;
+pub const MAX_RECIPIENTS: usize = 1 << 16;
 
 /// Largest file you can encrypt, in bytes (256 TiB).
 /// Detached signatures support files up to `u64::MAX` bytes.
 pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 
-/// Maximum encrypted message size in bytes, including all padding (512 TiB).
-pub const MAX_MESSAGE_LEN: u64 = 1 << 49;
+/// Maximum encrypted message size in bytes, including Padmé padding
+/// (`65 * 2^42 = 260 TiB`).
+pub const MAX_MESSAGE_LEN: u64 = 65 * (1 << 42);
 
 /// Size of an encrypted message chunk and padding segment in bytes (16 MiB).
 pub const CHUNK_SIZE: usize = 1 << 24;

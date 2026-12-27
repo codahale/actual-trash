@@ -1,5 +1,11 @@
 use super::*;
-use crate::{CHUNK_SIZE, boxed, chunks, hypertree::WOTS_N};
+use crate::{
+    CHUNK_SIZE, MAX_MESSAGE_LEN, boxed, chunks,
+    hypertree::WOTS_N,
+    layout::{
+        MIN_PADDED_RECIPIENTS, is_valid_padded_recipient_count, padded_recipient_count, padding_len,
+    },
+};
 use proptest::prelude::*;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -102,7 +108,6 @@ fn signed_field_fixture() -> &'static SignedFieldFixture {
 fn check_signed_fields(
     len_0: u32,
     is_final_byte: u8,
-    p_0: u64,
     count: usize,
     max_recipients: usize,
     good_h0: bool,
@@ -122,31 +127,24 @@ fn check_signed_fields(
     };
     let mut fields = ManifestMetadata {
         vk_s: f.sender.verifying_key().clone(),
-        padded_recipient_count: count,
+        padded_recipient_count: count as u32,
         h_r,
         chunk0: Chunk0Summary {
             len: len_0,
             is_final: false,
-            pad: p_0,
             h_0,
             ht_root: ht,
             trailer_pk: ht,
         },
     }
     .encode();
-    fields[70] = is_final_byte;
+    fields[72] = is_final_byte;
 
-    let valid_count = (1..=max_recipients).contains(&count);
-    let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
+    let valid_count = is_valid_padded_recipient_count(count) && count <= max_recipients;
     let valid = valid_count
         && match is_final_byte {
-            1 => {
-                len_0 as usize <= CHUNK_SIZE
-                    && zero_ht
-                    && p_0 <= MAX_MESSAGE_LEN - (h + u64::from(len_0))
-                    && (len_0 != 0 || good_h0)
-            }
-            0 => len_0 as usize == CHUNK_SIZE && p_0 == 0,
+            1 => len_0 as usize <= CHUNK_SIZE && zero_ht && (len_0 != 0 || good_h0),
+            0 => len_0 as usize == CHUNK_SIZE,
             _ => false,
         };
 
@@ -171,7 +169,6 @@ fn check_signed_fields(
         assert_eq!(opened.identities.recipient, f.expected_rec);
         assert_eq!(opened.len_0, len_0);
         assert_eq!(opened.is_final_0, is_final_byte == 1);
-        assert_eq!(opened.p_0, p_0);
         assert_eq!(opened.padded_recipient_count, count);
         assert!(opened.retained.is_empty());
         assert!(input.bytes.is_empty());
@@ -183,13 +180,18 @@ fn check_signed_fields(
         );
     }
 
+    let mut full = frame;
+    if valid && is_final_byte == 1 && len_0 == 0 {
+        let pad = padding_len(header_len(count).unwrap());
+        chunks::write_padding(&mut full, &Dem::new(&f.keys.stream), pad).unwrap();
+    }
     let mut out = Vec::new();
     let options = crate::DecryptOptions::new()
         .with_max_recipients(max_recipients)
         .unwrap();
     let dec =
-        crate::decrypt_with_options(&receivers, &f.senders, options, frame.as_slice(), &mut out);
-    if valid && is_final_byte == 1 && len_0 == 0 && p_0 == 0 {
+        crate::decrypt_with_options(&receivers, &f.senders, options, full.as_slice(), &mut out);
+    if valid && is_final_byte == 1 && len_0 == 0 {
         let matched = dec.unwrap();
         assert_eq!(matched.sender, f.senders[0]);
         assert_eq!(matched.recipient, f.expected_rec);
@@ -202,43 +204,22 @@ fn check_signed_fields(
 #[test]
 fn signed_fields_are_checked_before_reading_the_body() {
     let c = CHUNK_SIZE as u32;
-    let h1 = (PREFIX + RECIPIENT_ENTRY_SIZE) as u64;
-    check_signed_fields(0, 1, 0, 1, PROP_MAX_RECIPIENTS, false, true);
-    check_signed_fields(0, 1, 0, 1, PROP_MAX_RECIPIENTS, true, false);
-    check_signed_fields(0, 2, 0, 1, PROP_MAX_RECIPIENTS, true, true);
-    for delta in -1..=1i64 {
+    check_signed_fields(0, 1, 8, PROP_MAX_RECIPIENTS, false, true);
+    check_signed_fields(0, 1, 8, PROP_MAX_RECIPIENTS, true, false);
+    check_signed_fields(0, 2, 8, PROP_MAX_RECIPIENTS, true, true);
+    for delta in -1..=1i32 {
         check_signed_fields(
-            0,
+            c.saturating_add_signed(delta),
             1,
-            0u64.saturating_add_signed(delta),
-            1,
+            8,
             PROP_MAX_RECIPIENTS,
             true,
             true,
         );
         check_signed_fields(
-            c.saturating_add_signed(delta as i32),
-            1,
+            c.saturating_add_signed(delta),
             0,
-            1,
-            PROP_MAX_RECIPIENTS,
-            true,
-            true,
-        );
-        check_signed_fields(
-            c.saturating_add_signed(delta as i32),
-            0,
-            0,
-            1,
-            PROP_MAX_RECIPIENTS,
-            true,
-            false,
-        );
-        check_signed_fields(
-            c,
-            0,
-            0u64.saturating_add_signed(delta),
-            1,
+            8,
             PROP_MAX_RECIPIENTS,
             true,
             false,
@@ -246,8 +227,7 @@ fn signed_fields_are_checked_before_reading_the_body() {
         check_signed_fields(
             0,
             1,
-            (MAX_MESSAGE_LEN - h1).saturating_add_signed(delta),
-            1,
+            MIN_PADDED_RECIPIENTS.saturating_add_signed(delta as isize),
             PROP_MAX_RECIPIENTS,
             true,
             true,
@@ -255,27 +235,20 @@ fn signed_fields_are_checked_before_reading_the_body() {
         check_signed_fields(
             0,
             1,
-            0,
-            1usize.saturating_add_signed(delta as isize),
-            PROP_MAX_RECIPIENTS,
-            true,
-            true,
-        );
-        check_signed_fields(
-            0,
-            1,
-            0,
             PROP_MAX_RECIPIENTS.saturating_add_signed(delta as isize),
             PROP_MAX_RECIPIENTS,
             true,
             true,
         );
     }
-    check_signed_fields(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS, true, true);
-    check_signed_fields(0, 1, 0, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true, true);
+    for bad_count in [0, 1, 7, 9, 11, 15, 65_535, MAX_RECIPIENTS + 1] {
+        check_signed_fields(0, 1, bad_count, MAX_RECIPIENTS, true, true);
+    }
+    check_signed_fields(0, 1, MAX_RECIPIENTS, MAX_RECIPIENTS, true, true);
+    check_signed_fields(0, 1, MAX_RECIPIENTS, MAX_RECIPIENTS - 1, true, true);
 }
 
-fn field_inputs() -> impl Strategy<Value = (u32, u8, u64, usize, usize, bool, bool)> {
+fn field_inputs() -> impl Strategy<Value = (u32, u8, usize, usize, bool, bool)> {
     const C: u32 = CHUNK_SIZE as u32;
     let lens = prop_oneof![
         prop::sample::select(&[0u32, 1, C - 1, C, C + 1][..]),
@@ -283,52 +256,33 @@ fn field_inputs() -> impl Strategy<Value = (u32, u8, u64, usize, usize, bool, bo
         0..=(C + 4),
     ];
     let flags = prop::sample::select(&[0u8, 1, 2, 255][..]);
-    let limits = prop::sample::select(&[1usize, 2, 16, PROP_MAX_RECIPIENTS][..]);
+    let limits = prop::sample::select(&[8usize, 10, 16, PROP_MAX_RECIPIENTS][..]);
     let counts = prop_oneof![
         prop::sample::select(
             &[
-                1usize,
-                0,
-                2,
+                0usize,
+                1,
+                7,
+                8,
+                9,
+                10,
+                16,
                 PROP_MAX_RECIPIENTS - 1,
                 PROP_MAX_RECIPIENTS,
                 PROP_MAX_RECIPIENTS + 1,
             ][..],
         ),
-        1usize..=(PROP_MAX_RECIPIENTS + 1),
+        0usize..=(PROP_MAX_RECIPIENTS + 1),
     ];
-    (
-        lens,
-        flags,
-        counts,
-        limits,
-        0u8..=3,
-        -1i8..=1,
-        any::<bool>(),
-        any::<bool>(),
-    )
-        .prop_map(
-            |(len_0, flag, count, limit, pad_mode, delta, good_h0, zero_ht)| {
-                let h = (PREFIX + count * RECIPIENT_ENTRY_SIZE) as u64;
-                let max_pad = MAX_MESSAGE_LEN.saturating_sub(h + u64::from(len_0));
-                let p_0 = match pad_mode {
-                    0 => 0,
-                    1 => max_pad,
-                    2 => 521,
-                    _ => u64::MAX,
-                }
-                .saturating_add_signed(i64::from(delta));
-                (len_0, flag, p_0, count, limit, good_h0, zero_ht)
-            },
-        )
+    (lens, flags, counts, limits, any::<bool>(), any::<bool>())
 }
 
 #[test]
 fn signed_field_combinations() {
     proptest!(
         crate::proptest_config(64, file!()),
-        |((len_0, flag, p_0, count, limit, good_h0, zero_ht) in field_inputs())| {
-            check_signed_fields(len_0, flag, p_0, count, limit, good_h0, zero_ht);
+        |((len_0, flag, count, limit, good_h0, zero_ht) in field_inputs())| {
+            check_signed_fields(len_0, flag, count, limit, good_h0, zero_ht);
         }
     );
 }
@@ -427,13 +381,9 @@ fn check_discovery(
     scenario: DiscoveryScenario,
 ) {
     let f = discovery_fixture();
-    let count = if position < PROP_MAX_RECIPIENTS {
-        position + 1
-    } else {
-        position
-    };
+    let count = padded_recipient_count(position).unwrap();
     let max_recipients = if scenario == DiscoveryScenario::ExceedsMaxRecipients {
-        position.min(PROP_MAX_RECIPIENTS)
+        position.clamp(MIN_PADDED_RECIPIENTS, PROP_MAX_RECIPIENTS)
     } else {
         PROP_MAX_RECIPIENTS
     };
@@ -443,18 +393,18 @@ fn check_discovery(
         region[..RECIPIENT_ENTRY_SIZE].copy_from_slice(&f.decoy_entry);
     }
     let tail = &mut region[(position - 1) * RECIPIENT_ENTRY_SIZE..];
-    tail.copy_from_slice(&f.entries[..tail.len()]);
+    let copy_len = tail.len().min(f.entries.len());
+    tail[..copy_len].copy_from_slice(&f.entries[..copy_len]);
     let mut reg = region_hasher();
     reg.update(&region);
     let zero = [0u8; WOTS_N];
     let fields = ManifestMetadata {
         vk_s: f.sender.verifying_key().clone(),
-        padded_recipient_count: count,
+        padded_recipient_count: count as u32,
         h_r: reg.finalize(),
         chunk0: Chunk0Summary {
             len: f.body.len() as u32,
             is_final: true,
-            pad: 0,
             h_0: f.h_0,
             ht_root: zero,
             trailer_pk: zero,
@@ -471,7 +421,10 @@ fn check_discovery(
         &fields,
         will_verify,
     );
-    let mut frame = [&f.keys.cm[..], &sealed[..], &region[..], &f.body[..]].concat();
+    let pad = padding_len(header_len(count).unwrap() + f.body.len() as u64);
+    let mut suffix = f.body.clone();
+    chunks::write_padding(&mut suffix, &Dem::new(&f.keys.stream), pad).unwrap();
+    let mut frame = [&f.keys.cm[..], &sealed[..], &region[..], &suffix[..]].concat();
     let senders: Vec<&VerifyingKey256s> = match scenario {
         DiscoveryScenario::MultipleSenders => {
             vec![
@@ -522,8 +475,8 @@ fn check_discovery(
     let opened = result.unwrap();
     assert_eq!(opened.identities.recipient, f.first);
     assert_eq!(opened.identities.sender, *f.sender.verifying_key());
-    assert_eq!(opened.retained, f.body[..opened.retained.len()]);
-    assert_eq!(reader.inner().bytes, &f.body[opened.retained.len()..]);
+    assert_eq!(opened.retained, suffix[..opened.retained.len()]);
+    assert_eq!(reader.inner().bytes, &suffix[opened.retained.len()..]);
     let retained = opened.retained.clone();
     let mut stream = reader.with_retained(retained);
     let mut out = Vec::new();
@@ -601,7 +554,7 @@ fn discovery_wire_order_boundaries() {
         DiscoveryScenario::TruncatedRegion,
     );
     check_discovery(
-        10,
+        9,
         RECIPIENT_ENTRY_SIZE,
         true,
         true,

@@ -3,8 +3,8 @@
 use std::{io::Cursor as IoCursor, sync::LazyLock};
 
 use actual_trash::{
-    Error, Padding, authenticate, decrypt, decrypt_reader, encrypt, sign, strip_index, verify,
-    verify_range, verify_reader, verify_stream,
+    Error, authenticate, decrypt, decrypt_reader, encrypt, sign, strip_index, verify, verify_range,
+    verify_reader, verify_stream,
 };
 use actual_trash_fuzz::{
     Cursor,
@@ -30,7 +30,6 @@ fn templates() -> &'static UntrustedTemplates {
         encrypt(
             untrusted_sk,
             untrusted_rec,
-            Padding::none(),
             b"untrusted-seed".as_slice(),
             &mut frame,
         )

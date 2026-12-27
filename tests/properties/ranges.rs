@@ -106,18 +106,8 @@ fn reader_fixture() -> &'static ReaderFixture {
         let (sk, _, _, recipients) = keys();
         let body = payload(29, ENC_END);
         let mut frame = Vec::new();
-        // Include padding so SeekableState must validate p_i and skip trailing padding.
-        encrypt(
-            sk,
-            recipients,
-            Padding {
-                recipients: PaddingPolicy::Extra(1),
-                message: PaddingPolicy::Extra(131),
-            },
-            body.as_slice(),
-            &mut frame,
-        )
-        .unwrap();
+        // Mandatory Padmé adds trailing padding that SeekableState must skip.
+        encrypt(sk, recipients, body.as_slice(), &mut frame).unwrap();
         ReaderFixture { body, frame }
     });
     &FIXTURE
@@ -188,7 +178,7 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 let len = (ENC_END - start).min(CHUNK);
                 reader.fill_buf().unwrap();
                 reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                // Chunks i >= 1 have a 2,397-byte chunk header before the ciphertext.
+                // Chunks i >= 1 have a 2,389-byte chunk header before the ciphertext.
                 let prefix = if next_chunk == 0 { 0 } else { CHUNK_HEADER };
                 arm(prefix + n % len);
                 let mut byte = [0x55];
@@ -274,7 +264,7 @@ const RANGE_SIG_LENGTHS: [usize; 8] = [
     8 * SEGMENT + 1,
 ];
 
-const RANGE_ENC_SPECS: [(usize, usize); 3] = [(17, 65), (CHUNK + 17, 65), (2 * CHUNK + 17, 131)];
+const RANGE_ENC_SPECS: [usize; 3] = [17, CHUNK + 17, 2 * CHUNK + 17];
 
 struct RangeFixtures {
     sig_bytes: Vec<u8>,
@@ -289,20 +279,10 @@ fn range_fixtures() -> &'static RangeFixtures {
         let sig_bytes = payload(31, 8 * SEGMENT + 1);
         let sigs = RANGE_SIG_LENGTHS.map(|len| indexed(sk, &sig_bytes[..len]));
         let enc_bytes = payload(37, 2 * CHUNK + 17);
-        let enc_frames = RANGE_ENC_SPECS.map(|(len, pad)| {
+        let enc_frames = RANGE_ENC_SPECS.map(|len| {
             let mut frame = Vec::new();
-            encrypt(
-                sk,
-                recipients,
-                Padding {
-                    recipients: PaddingPolicy::Extra(1),
-                    message: PaddingPolicy::Extra(pad as u64),
-                },
-                &enc_bytes[..len],
-                &mut frame,
-            )
-            .unwrap();
-            let ranges: Vec<_> = ciphertext_chunks(2, len).collect();
+            encrypt(sk, recipients, &enc_bytes[..len], &mut frame).unwrap();
+            let ranges: Vec<_> = ciphertext_chunks(MIN_PADDED_RECIPIENTS, len).collect();
             (frame, ranges)
         });
         RangeFixtures {
@@ -441,7 +421,8 @@ fn check_encrypted_range(
 ) {
     let (_, receivers, senders, _) = keys();
     let f = range_fixtures();
-    let (size, pad) = RANGE_ENC_SPECS[case];
+    let size = RANGE_ENC_SPECS[case];
+    let pad = padding_len(MIN_PADDED_RECIPIENTS, size);
     let body = &f.enc_bytes[..size];
     let (frame, chunk_ranges) = &f.enc_frames[case];
     let base = if base_offset { 19 } else { 0 };
@@ -474,7 +455,7 @@ fn check_encrypted_range(
             }
             RangeDamage::Unrelated => {
                 // Corrupt padding (always present since pad > 0) or an unread chunk: must SUCCEED!
-                let pad_pos = body_end(2, size);
+                let pad_pos = body_end(MIN_PADDED_RECIPIENTS, size);
                 if start_chunk > 0 {
                     flip = Some(chunk_ranges[0].start);
                 } else if pad > 0 {
@@ -536,7 +517,7 @@ fn encrypted_and_signed_ranges_boundaries() {
         check_signed_range(case, 1, Some(u64::MAX), Clean, false, 0);
         check_signed_range(case, size + 1, Some(0), Clean, false, 0);
     }
-    for (case, &(len, _)) in RANGE_ENC_SPECS.iter().enumerate() {
+    for (case, &len) in RANGE_ENC_SPECS.iter().enumerate() {
         let size = len as u64;
         for damage in [Clean, TargetData, TargetMetadata, Unrelated] {
             check_encrypted_range(case, 0, None, damage, false);
@@ -578,7 +559,7 @@ fn signed_ranges_match_the_requested_slice() {
 fn encrypted_ranges_match_the_requested_slice() {
     let _ = range_fixtures();
     let inputs = (0..RANGE_ENC_SPECS.len()).prop_flat_map(|case| {
-        let size = RANGE_ENC_SPECS[case].0;
+        let size = RANGE_ENC_SPECS[case];
         let start = range_bound(size, CHUNK);
         let len = prop_oneof![Just(None), range_bound(size, CHUNK).prop_map(Some)];
         (

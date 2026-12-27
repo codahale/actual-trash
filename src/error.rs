@@ -15,11 +15,10 @@ pub enum Error {
     /// The encrypted message failed verification, the supplied keys didn't match,
     /// or a receiver or sender list was empty.
     InvalidMessage,
-    /// The recipient list is empty, contains duplicate recipient targets
-    /// `(vk_R, ek_R)`, real plus dummy recipients exceed
-    /// [`crate::MAX_RECIPIENTS`], or a recipient limit passed to
-    /// [`crate::DecryptOptions::with_max_recipients`] is outside
-    /// `1..=[crate::MAX_RECIPIENTS]`.
+    /// The recipient list is empty, exceeds [`crate::MAX_RECIPIENTS`], contains
+    /// duplicate recipient targets `(vk_R, ek_R)`, or a recipient limit passed
+    /// to [`crate::DecryptOptions::with_max_recipients`] is outside
+    /// `8..=[crate::MAX_RECIPIENTS]`.
     InvalidRecipients,
     /// The file size, encrypted message size, or byte range is out of bounds.
     /// (Out-of-bounds seeks on [`crate::DecryptReader`] return
@@ -42,8 +41,9 @@ impl fmt::Display for Error {
             Self::InvalidMessage => f.write_str("message rejected"),
             Self::InvalidRecipients => write!(
                 f,
-                "recipient count or limit must be between 1 and {}, with unique recipient targets",
-                crate::MAX_RECIPIENTS
+                "recipient count must be between 1 and {max} with unique recipient targets, and recipient limit must be between {min} and {max}",
+                min = crate::layout::MIN_PADDED_RECIPIENTS,
+                max = crate::MAX_RECIPIENTS
             ),
             Self::InvalidLength => {
                 f.write_str("file size, encrypted message size or byte range out of bounds")

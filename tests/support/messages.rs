@@ -6,8 +6,8 @@ use std::{
 };
 
 use actual_trash::{
-    DecryptOptions, Error, Padding, PaddingPolicy, authenticate, authenticate_with_options,
-    decrypt_reader_with_options, decrypt_with_options, encrypt,
+    DecryptOptions, Error, authenticate, authenticate_with_options, decrypt_reader_with_options,
+    decrypt_with_options, encrypt,
 };
 
 use super::{
@@ -15,17 +15,16 @@ use super::{
     layout::*,
 };
 
-pub const FIXTURES: [(usize, usize); 10] = [
-    (0, 0),
-    (0, CHUNK + 1),
-    (1, 0),
-    (17, 65),
-    (CHUNK - 1, 1),
-    (CHUNK, 0),
-    (CHUNK, 64),
-    (CHUNK + 1, 17),
-    (2 * CHUNK, 0),
-    (2 * CHUNK + 17, 65),
+pub const FIXTURES: [usize; 9] = [
+    0,
+    1,
+    17,
+    135,
+    CHUNK - 1,
+    CHUNK,
+    CHUNK + 1,
+    2 * CHUNK,
+    2 * CHUNK + 17,
 ];
 
 pub struct Damaged<'a> {
@@ -98,18 +97,20 @@ pub struct MessageFixture {
     pub boundaries: Vec<usize>,
 }
 
-pub fn message_fixtures() -> &'static [MessageFixture; 10] {
-    static BUILT: LazyLock<[MessageFixture; 10]> = LazyLock::new(|| {
+pub fn message_fixtures() -> &'static [MessageFixture; 9] {
+    static BUILT: LazyLock<[MessageFixture; 9]> = LazyLock::new(|| {
         let fixture_keys = test_keys();
         let keys = &receiver_pairs()[1..2];
         let recipients = &recipient_pairs()[1..2];
         let sender = &fixture_keys.signing[2];
         let senders = &fixture_keys.verifying[2..3];
         let bytes = payload(17, 2 * CHUNK + 17);
-        FIXTURES.map(|(len, padding)| {
+        let s = MIN_PADDED_RECIPIENTS;
+        FIXTURES.map(|len| {
             let body = bytes[..len].to_vec();
-            let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(2)];
-            for (i, chunk) in ciphertext_chunks(2, len).enumerate() {
+            let padding = padding_len(s, len);
+            let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(s)];
+            for (i, chunk) in ciphertext_chunks(s, len).enumerate() {
                 if i > 0 {
                     let certs = certs_at(i) * SUBTREE_CERT;
                     if certs > 0 {
@@ -119,7 +120,7 @@ pub fn message_fixtures() -> &'static [MessageFixture; 10] {
                 }
                 boundaries.extend([chunk.start, chunk.end]);
             }
-            let body_finish = body_end(2, len);
+            let body_finish = body_end(s, len);
             let pad_end = body_finish + padding;
             boundaries.extend((body_finish..pad_end).step_by(CHUNK));
             boundaries.push(pad_end);
@@ -128,17 +129,7 @@ pub fn message_fixtures() -> &'static [MessageFixture; 10] {
             boundaries.dedup();
 
             let mut frame = Vec::new();
-            encrypt(
-                sender,
-                recipients,
-                Padding {
-                    recipients: PaddingPolicy::Extra(1),
-                    message: PaddingPolicy::Extra(padding as u64),
-                },
-                body.as_slice(),
-                &mut frame,
-            )
-            .unwrap();
+            encrypt(sender, recipients, body.as_slice(), &mut frame).unwrap();
             assert_eq!(frame.len(), end);
             assert_eq!(
                 authenticate(keys, senders, frame.as_slice())
@@ -177,9 +168,10 @@ pub fn check_damaged_message(
     let first = edits.iter().copied().fold(received, usize::min);
     let pool = if parallel { &pools().1 } else { &pools().0 };
 
-    // Fixtures have 2 padded recipients; cap discovery to 16 so corrupt headers
+    // Fixtures have 8 padded recipients; cap discovery to 16 so corrupt headers
     // still exercise batching past the recipient region without scanning 32 MiB
     // of ciphertext/padding as tens of thousands of dummy recipient entries.
+    let s = MIN_PADDED_RECIPIENTS;
     let options = DecryptOptions::new().with_max_recipients(16).unwrap();
 
     pool.install(|| {
@@ -202,7 +194,7 @@ pub fn check_damaged_message(
         } else {
             assert!(matches!(auth, Err(Error::InvalidMessage)));
             assert!(matches!(result, Err(Error::InvalidMessage)));
-            let expected = verified_prefix(body, 2, first);
+            let expected = verified_prefix(body, s, first);
             assert!(
                 out == expected,
                 "case {case}, edits {edits:?}, mask {mask}, received {received}"
@@ -215,7 +207,7 @@ pub fn check_damaged_message(
 
         // Check DecryptReader: opening validates header, trailer (multi-chunk), and exact frame_len,
         // while ignoring padding and unread chunks.
-        let hdr_end = header_len(2);
+        let hdr_end = header_len(s);
         let t_len = trailer_len(body.len());
         let open_damaged = received != end
             || edits
@@ -240,7 +232,7 @@ pub fn check_damaged_message(
             let certs_start = hdr_end + CHUNK;
             let certs_end = certs_start + 3 * SUBTREE_CERT;
             let certs_damaged = edits.iter().any(|&at| at >= certs_start && at < certs_end);
-            for (i, ct_range) in ciphertext_chunks(2, body.len()).enumerate() {
+            for (i, ct_range) in ciphertext_chunks(s, body.len()).enumerate() {
                 let wire_start = if i == 0 {
                     ct_range.start
                 } else {

@@ -14,7 +14,7 @@ use super::{
     seal_chunk_header_with_key, seal_trailer_with, trailer_digest, verify_padding, write_padding,
 };
 use crate::{
-    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, PaddingPolicy, boxed,
+    CHUNK_SIZE, Error, MAX_PAYLOAD_LEN, boxed,
     dem::Dem,
     header::{Chunk0Summary, MANIFEST_SIZE, Opened, Region},
     hypertree::{
@@ -23,8 +23,7 @@ use crate::{
     },
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, LAYER_STRIDES, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len,
-        checked_padding_len, total_certs,
+        CHUNK_HEADER_SIZE, LAYER_STRIDES, SUBTREE_CERT_SIZE, TRAILER_SIZE, body_len, padding_len,
     },
     signcryption::FrameReader,
 };
@@ -56,7 +55,6 @@ struct EncryptedChunk {
 struct SubseqChunk {
     index: u64,
     is_final: bool,
-    pad: u64,
     salt: [u8; CHUNK_SALT_SIZE],
     tree_seed: Zeroizing<[u8; WOTS_N]>,
     certs: Vec<[u8; SUBTREE_CERT_SIZE]>,
@@ -68,7 +66,6 @@ impl EncryptParams<'_> {
     fn encrypt_chunk_0(
         &self,
         is_final: bool,
-        pad: u64,
         ht_root: [u8; WOTS_N],
         trailer_pk: [u8; WOTS_N],
         data: &mut [u8],
@@ -78,7 +75,6 @@ impl EncryptParams<'_> {
         (self.seal_manifest)(Chunk0Summary {
             len: data.len() as u32,
             is_final,
-            pad,
             h_0,
             ht_root,
             trailer_pk,
@@ -91,7 +87,6 @@ impl EncryptParams<'_> {
         let meta = ChunkMeta {
             len: chunk.data.len() as u32,
             is_final: chunk.is_final,
-            pad: chunk.pad,
         }
         .encode();
         let d_i = chunk_digest(self.cm, chunk.index, &chunk.salt, &meta, &chunk.data);
@@ -143,7 +138,6 @@ impl EncryptParams<'_> {
 
 fn drive_encrypt_multi<'a, 'scope, F>(
     params: &'scope EncryptParams<'_>,
-    message_padding: &PaddingPolicy,
     mut body: impl Read,
     mut carry: u8,
     mut chunk_0: ChunkBuf,
@@ -154,7 +148,7 @@ where
 {
     let (mut ht, ht_root, trailer_pk) = HypertreeSigner::generate(params.cm)?;
     pipe.submit(0, move || {
-        let manifest = params.encrypt_chunk_0(false, 0, ht_root, trailer_pk, &mut chunk_0)?;
+        let manifest = params.encrypt_chunk_0(false, ht_root, trailer_pk, &mut chunk_0)?;
         Ok(EncryptedChunk {
             header: EncryptedHeader::Manifest(manifest),
             data: chunk_0,
@@ -181,41 +175,29 @@ where
         let (certs, sub3) = ht.prepare_chunk(cur - 1, params.dem, params.cm);
         let seed_copy = Zeroizing::new(*ht.tree_seed());
 
+        let is_final = lookahead.is_none();
+        pipe.submit(cur, move || {
+            params.encrypt_subsequent(SubseqChunk {
+                index: cur,
+                is_final,
+                salt: salt_i,
+                tree_seed: seed_copy,
+                certs,
+                sub3,
+                data: buf,
+            })
+        })?;
+
         if let Some(next) = lookahead {
             carry = next;
-            pipe.submit(cur, move || {
-                params.encrypt_subsequent(SubseqChunk {
-                    index: cur,
-                    is_final: false,
-                    pad: 0,
-                    salt: salt_i,
-                    tree_seed: seed_copy,
-                    certs,
-                    sub3,
-                    data: buf,
-                })
-            })?;
         } else {
-            let minimum = params.header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
-            let (pad, total) = checked_padding_len(minimum, message_padding)?;
-            pipe.submit(cur, move || {
-                params.encrypt_subsequent(SubseqChunk {
-                    index: cur,
-                    is_final: true,
-                    pad,
-                    salt: salt_i,
-                    tree_seed: seed_copy,
-                    certs,
-                    sub3,
-                    data: buf,
-                })
-            })?;
+            let unpadded = params.header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
+            let pad = padding_len(unpadded);
             let trailer = pipe.spawn_aux(move || {
-                let d_end = trailer_digest(params.cm, total, payload_len);
+                let d_end = trailer_digest(params.cm, payload_len);
                 Ok(seal_trailer_with(
                     params.dem,
                     params.cm,
-                    total,
                     payload_len,
                     |sig_slot| ht.sign_trailer_into(&d_end, sig_slot),
                 ))
@@ -232,16 +214,15 @@ where
 /// in a single pass (§6.1).
 pub(crate) fn encrypt_body(
     params: &EncryptParams<'_>,
-    message_padding: &PaddingPolicy,
     mut body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
     let mut chunk_0 = ChunkBuf::sensitive(Vec::new());
     let Some(carry) = read_chunk_with_lookahead(&mut body, None, &mut chunk_0)? else {
-        let minimum = params.header_len + chunk_0.len() as u64;
-        let (pad, _) = checked_padding_len(minimum, message_padding)?;
+        let unpadded = params.header_len + chunk_0.len() as u64;
+        let pad = padding_len(unpadded);
         let zero = [0u8; WOTS_N];
-        let manifest = params.encrypt_chunk_0(true, pad, zero, zero, &mut chunk_0)?;
+        let manifest = params.encrypt_chunk_0(true, zero, zero, &mut chunk_0)?;
         params.write_chunk(&mut output, &EncryptedHeader::Manifest(manifest), &chunk_0)?;
         chunk_0.clear();
         write_padding(&mut output, params.dem, pad)?;
@@ -256,11 +237,11 @@ pub(crate) fn encrypt_body(
     };
     let (pad, trailer) = if workers == 1 {
         let mut pipe = Pipeline::sync(true, 1, &mut on_ready);
-        drive_encrypt_multi(params, message_padding, body, carry, chunk_0, &mut pipe)?
+        drive_encrypt_multi(params, body, carry, chunk_0, &mut pipe)?
     } else {
         rayon::in_place_scope(|scope| {
             let mut pipe = Pipeline::parallel(scope, workers, true, 1, &mut on_ready);
-            drive_encrypt_multi(params, message_padding, body, carry, chunk_0, &mut pipe)
+            drive_encrypt_multi(params, body, carry, chunk_0, &mut pipe)
         })?
     };
 
@@ -319,9 +300,8 @@ pub(super) fn read_subsequent_chunk<R: Read>(
     cur_roots: &mut [[u8; WOTS_N]; 4],
     i: u64,
     l_seen: u64,
-    n_seen: u64,
     data: &mut ChunkBuf,
-) -> Result<(u32, bool, u64, VerifyKind), Error> {
+) -> Result<(u32, bool, VerifyKind), Error> {
     let j = i - 1;
     let mut cert_buf = boxed::zeroed::<SUBTREE_CERT_SIZE>();
     for (layer, stride) in LAYER_STRIDES {
@@ -346,40 +326,28 @@ pub(super) fn read_subsequent_chunk<R: Read>(
     let ChunkMeta {
         len: len_i,
         is_final: is_final_i,
-        pad: p_i,
     } = hdr.meta();
     if !is_final_i {
         if len_i as usize != CHUNK_SIZE
-            || p_i != 0
             || l_seen
                 .checked_add(u64::from(len_i))
                 .is_none_or(|next| next >= MAX_PAYLOAD_LEN)
         {
             return Err(Error::InvalidMessage);
         }
-    } else {
-        if len_i == 0 || len_i as usize > CHUNK_SIZE {
-            return Err(Error::InvalidMessage);
-        }
-        let next_l = l_seen
+    } else if len_i == 0
+        || len_i as usize > CHUNK_SIZE
+        || l_seen
             .checked_add(u64::from(len_i))
-            .filter(|&v| v <= MAX_PAYLOAD_LEN)
-            .ok_or(Error::InvalidMessage)?;
-        let m = opened.header_len
-            + next_l
-            + n_seen * CHUNK_HEADER_SIZE as u64
-            + total_certs(n_seen + 1) * SUBTREE_CERT_SIZE as u64
-            + TRAILER_SIZE as u64;
-        if m > MAX_MESSAGE_LEN || p_i > MAX_MESSAGE_LEN - m {
-            return Err(Error::InvalidMessage);
-        }
+            .is_none_or(|next| next > MAX_PAYLOAD_LEN)
+    {
+        return Err(Error::InvalidMessage);
     }
 
     read_exact_growing(stream, len_i as usize, data)?;
     Ok((
         len_i,
         is_final_i,
-        p_i,
         VerifyKind::Subsequent {
             hdr,
             expected_root: cur_roots[3],
@@ -392,7 +360,7 @@ fn drive_verify_multi<'a, 'scope, R: Read, F>(
     stream: &mut FrameReader<R>,
     decrypt: bool,
     pipe: &mut Pipeline<'a, 'scope, VerifiedChunk, F>,
-) -> Result<(u64, u64, u64), Error>
+) -> Result<u64, Error>
 where
     F: FnMut(VerifiedChunk) -> Result<ChunkBuf, Error>,
 {
@@ -407,22 +375,20 @@ where
     let mut cur_roots = [[0u8; WOTS_N]; 4];
     cur_roots[0] = opened.ht_root;
 
-    let (mut l_seen, mut n_seen, mut i) = (u64::from(opened.len_0), 1u64, 1u64);
-    let (mut final_pad, mut deferred_err) = (None, None);
+    let (mut l_seen, mut i) = (u64::from(opened.len_0), 1u64);
+    let mut deferred_err = None;
     loop {
         let mut buf = pipe.acquire_buf()?;
-        match read_subsequent_chunk(opened, stream, &mut cur_roots, i, l_seen, n_seen, &mut buf) {
-            Ok((len_i, is_final_i, p_i, kind)) => {
+        match read_subsequent_chunk(opened, stream, &mut cur_roots, i, l_seen, &mut buf) {
+            Ok((len_i, is_final_i, kind)) => {
                 let index = i;
                 l_seen += u64::from(len_i);
-                n_seen += 1;
                 i += 1;
                 pipe.submit(index, move || {
                     let valid = verify_chunk(opened, decrypt, index, &kind, &mut buf);
                     Ok(VerifiedChunk { data: buf, valid })
                 })?;
                 if is_final_i {
-                    final_pad = Some(p_i);
                     break;
                 }
             }
@@ -438,7 +404,7 @@ where
     if let Some(err) = deferred_err {
         return Err(err);
     }
-    Ok((l_seen, n_seen, final_pad.unwrap()))
+    Ok(l_seen)
 }
 
 /// Verify chunks, subtree certificates, padding, trailer (when multi-chunk), and exact frame EOF (§6.2).
@@ -462,7 +428,8 @@ pub(crate) fn verify_body<R: Read>(
             opened.dem.apply_chunk(0, &mut buf);
             out.write_all(&buf)?;
         }
-        verify_padding(stream, &opened.dem, opened.p_0)?;
+        let pad = padding_len(opened.header_len + u64::from(opened.len_0));
+        verify_padding(stream, &opened.dem, pad)?;
         if stream.has_trailing_byte()? {
             return Err(Error::InvalidMessage);
         }
@@ -479,7 +446,7 @@ pub(crate) fn verify_body<R: Read>(
         }
         Ok(chunk.data)
     };
-    let (l_seen, n_seen, p_last) = if workers == 1 {
+    let l_seen = if workers == 1 {
         let mut pipe = Pipeline::sync(decrypt, 0, &mut on_ready);
         drive_verify_multi(opened, stream, decrypt, &mut pipe)?
     } else {
@@ -489,15 +456,13 @@ pub(crate) fn verify_body<R: Read>(
         })?
     };
 
-    let b = l_seen
-        + (n_seen - 1) * CHUNK_HEADER_SIZE as u64
-        + total_certs(n_seen) * SUBTREE_CERT_SIZE as u64;
-    let p_expected = opened.header_len + b + TRAILER_SIZE as u64 + p_last;
-    verify_padding(stream, &opened.dem, p_last)?;
+    let b = body_len(l_seen).map_err(|_| Error::InvalidMessage)?;
+    let unpadded = opened.header_len + b + TRAILER_SIZE as u64;
+    let pad = padding_len(unpadded);
+    verify_padding(stream, &opened.dem, pad)?;
 
-    let (p_trailer, l_trailer) =
-        read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, stream)?;
-    if l_trailer != l_seen || p_trailer != p_expected || stream.has_trailing_byte()? {
+    let l_trailer = read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, stream)?;
+    if l_trailer != l_seen || stream.has_trailing_byte()? {
         return Err(Error::InvalidMessage);
     }
     Ok(l_seen)

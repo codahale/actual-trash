@@ -31,20 +31,20 @@ const FIRST_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:first";
 const NEXT_CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunks:next";
 const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
 
-pub(crate) const CHUNK_META_SIZE: usize = 4 + 1 + 8;
+pub(crate) const CHUNK_META_SIZE: usize = 4 + 1;
 pub(crate) const CHUNK_SALT_SIZE: usize = 32;
 const CHUNK_SALT_OFFSET: usize = CHUNK_META_SIZE;
 const CHUNK_SIG_OFFSET: usize = CHUNK_SALT_OFFSET + CHUNK_SALT_SIZE;
 const CHUNK_PATH_OFFSET: usize = CHUNK_SIG_OFFSET + WOTS_SIG_SIZE;
 const CHUNK_HEADER_PLAIN: usize = CHUNK_PATH_OFFSET + HT_AUTH_SIZE;
-const TRAILER_PLAIN: usize = 8 + 8 + WOTS_SIG_SIZE;
+const TRAILER_PLAIN: usize = 8 + WOTS_SIG_SIZE;
 const PAD_BUF_SIZE: usize = 64 * 1024;
 const READ_STEP: usize = 64 * 1024;
 const MID_STEP: usize = 1024 * 1024;
 
-const _: () = assert!(CHUNK_HEADER_PLAIN == 2_381);
+const _: () = assert!(CHUNK_HEADER_PLAIN == 2_373);
 const _: () = assert!(CHUNK_HEADER_PLAIN + AesGcm::TAG_SIZE == CHUNK_HEADER_SIZE);
-const _: () = assert!(TRAILER_PLAIN == 2_160);
+const _: () = assert!(TRAILER_PLAIN == 2_152);
 const _: () = assert!(TRAILER_PLAIN + AesGcm::TAG_SIZE == TRAILER_SIZE);
 const _: () = assert!(CHUNK_SIZE.is_multiple_of(PAD_BUF_SIZE));
 const _: () = assert!(PAD_BUF_SIZE.is_multiple_of(16));
@@ -64,7 +64,6 @@ pub(crate) fn empty_chunk_hash() -> [u8; 64] {
 pub(super) struct ChunkMeta {
     pub(super) len: u32,
     pub(super) is_final: bool,
-    pub(super) pad: u64,
 }
 
 impl ChunkMeta {
@@ -72,7 +71,6 @@ impl ChunkMeta {
         let mut bytes = [0; CHUNK_META_SIZE];
         bytes[..4].copy_from_slice(&self.len.to_be_bytes());
         bytes[4] = u8::from(self.is_final);
-        bytes[5..13].copy_from_slice(&self.pad.to_be_bytes());
         bytes
     }
 
@@ -83,19 +81,13 @@ impl ChunkMeta {
             1 => true,
             _ => return Err(Error::InvalidMessage),
         };
-        let pad = u64::from_be_bytes(bytes[5..13].try_into().unwrap());
-        Ok(Self { len, is_final, pad })
+        Ok(Self { len, is_final })
     }
 }
 
 #[cfg(test)]
-pub(crate) fn chunk_meta(len: u32, is_final: bool, p_if_final: u64) -> [u8; CHUNK_META_SIZE] {
-    ChunkMeta {
-        len,
-        is_final,
-        pad: p_if_final,
-    }
-    .encode()
+pub(crate) fn chunk_meta(len: u32, is_final: bool) -> [u8; CHUNK_META_SIZE] {
+    ChunkMeta { len, is_final }.encode()
 }
 
 pub(crate) fn chunk_digest(
@@ -222,11 +214,10 @@ fn open_chunk_header(
     })
 }
 
-pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8; WOTS_N] {
+pub(crate) fn trailer_digest(cm: &[u8; 64], payload_len: u64) -> [u8; WOTS_N] {
     let mut h = Sha512::default();
     h.update(TRAILER_HASH_LABEL);
     h.update(cm);
-    h.update(&total.to_be_bytes());
     h.update(&payload_len.to_be_bytes());
     truncate_sha512(h.finalize())
 }
@@ -234,15 +225,13 @@ pub(crate) fn trailer_digest(cm: &[u8; 64], total: u64, payload_len: u64) -> [u8
 fn seal_trailer_with(
     dem: &Dem,
     cm: &[u8; 64],
-    total: u64,
     payload_len: u64,
     sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
 ) -> Box<[u8; TRAILER_SIZE]> {
     let key = dem.trailer_key();
     let mut bytes = boxed::zeroed::<TRAILER_SIZE>();
-    bytes[..8].copy_from_slice(&total.to_be_bytes());
-    bytes[8..16].copy_from_slice(&payload_len.to_be_bytes());
-    sign_wots((&mut bytes[16..TRAILER_PLAIN]).try_into().unwrap());
+    bytes[..8].copy_from_slice(&payload_len.to_be_bytes());
+    sign_wots((&mut bytes[8..TRAILER_PLAIN]).try_into().unwrap());
     seal_gcm(&key, cm, &mut *bytes);
     bytes
 }
@@ -251,13 +240,10 @@ fn seal_trailer_with(
 pub(crate) fn seal_trailer(
     dem: &Dem,
     cm: &[u8; 64],
-    total: u64,
     payload_len: u64,
     wots_sig: &[u8; WOTS_SIG_SIZE],
 ) -> Box<[u8; TRAILER_SIZE]> {
-    seal_trailer_with(dem, cm, total, payload_len, |slot| {
-        slot.copy_from_slice(wots_sig)
-    })
+    seal_trailer_with(dem, cm, payload_len, |slot| slot.copy_from_slice(wots_sig))
 }
 
 fn read_and_verify_trailer(
@@ -265,19 +251,18 @@ fn read_and_verify_trailer(
     cm: &[u8; 64],
     trailer_pk: &[u8; WOTS_N],
     input: &mut impl Read,
-) -> Result<(u64, u64), Error> {
+) -> Result<u64, Error> {
     let mut trailer_bytes = boxed::zeroed::<TRAILER_SIZE>();
     read_exact(input, &mut *trailer_bytes)?;
     let key = dem.trailer_key();
     let plain = open_gcm(&key, cm, &mut *trailer_bytes)?;
-    let p_trailer = u64::from_be_bytes(plain[..8].try_into().unwrap());
-    let l_trailer = u64::from_be_bytes(plain[8..16].try_into().unwrap());
-    let sig_end: &[u8; WOTS_SIG_SIZE] = plain[16..].try_into().unwrap();
-    let d_end = trailer_digest(cm, p_trailer, l_trailer);
+    let l_trailer = u64::from_be_bytes(plain[..8].try_into().unwrap());
+    let sig_end: &[u8; WOTS_SIG_SIZE] = plain[8..].try_into().unwrap();
+    let d_end = trailer_digest(cm, l_trailer);
     if !verify_standalone(cm, WotsAddr::trailer(), &d_end, sig_end, trailer_pk) {
         return Err(Error::InvalidMessage);
     }
-    Ok((p_trailer, l_trailer))
+    Ok(l_trailer)
 }
 
 /// Chunk buffer that bulk-zeroizes its heap allocation on drop only when holding

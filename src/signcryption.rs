@@ -6,11 +6,11 @@ use std::{
 };
 
 use crate::{
-    CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, MAX_MESSAGE_LEN, Padding,
-    SigningKey256s, VerifyingKey256s,
+    CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, MAX_MESSAGE_LEN, SigningKey256s,
+    VerifyingKey256s,
     chunks::{self, ChunkBuf, SeekableState},
     header,
-    layout::{PREFIX, RECIPIENT_ENTRY_SIZE},
+    layout::{MIN_MESSAGE_LEN, MIN_PADDED_RECIPIENTS, padme},
 };
 
 /// The authenticated sender verifying key and matched recipient target of a message (§6.2).
@@ -34,32 +34,27 @@ pub struct Identities {
 /// encapsulation key `ek_R` may appear under distinct identities; duplicate
 /// `(vk_R, ek_R)` targets are rejected.
 ///
-/// `padding` configures [`Padding::recipients`] (dummy entries appended to the
-/// header) and [`Padding::message`] (trailing padding bytes appended after the
-/// encrypted body). [`Padding::default`] and [`Padding::padme`] use
-/// [`crate::PaddingPolicy::Padme`] for both; [`Padding::none`] omits all
-/// padding.
+/// Recipient counts are always padded with `max(8, Padmé(r))` (grouping 1–8
+/// real recipients into 8 entries) and transmitted message lengths are always
+/// padded to `Padmé(M)` (§5.1).
 ///
 /// This function reads `body` once, writes the ciphertext once without
 /// seeking, and flushes `output` on success, so both input and output can be
 /// pipes. Discard any partial output on error.
 ///
 /// # Errors
-/// Returns [`Error::InvalidRecipients`] if the list is empty, a `(vk_R, ek_R)`
-/// target appears twice, or real plus dummy entries exceed
-/// [`crate::MAX_RECIPIENTS`].
+/// Returns [`Error::InvalidRecipients`] if the list is empty, exceeds
+/// [`crate::MAX_RECIPIENTS`], or contains a duplicate `(vk_R, ek_R)` target.
 ///
-/// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`],
-/// or the unpadded message plus trailing padding exceeds [`crate::MAX_MESSAGE_LEN`].
+/// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`].
 /// Other failures return [`Error::Io`], [`Error::Randomness`], or [`Error::Cryptography`].
 pub fn encrypt(
     sender: &SigningKey256s,
     recipients: &[(&VerifyingKey256s, &EncapsulationKey1024)],
-    padding: Padding,
     body: impl Read,
     output: impl Write,
 ) -> Result<(), Error> {
-    header::encrypt_stream(sender, recipients, &padding, body, output)
+    header::encrypt_stream(sender, recipients, body, output)
 }
 
 /// Options controlling encrypted message decryption and verification (§6.2).
@@ -106,17 +101,17 @@ impl DecryptOptions {
     }
 
     /// Limit recipient discovery and the signed padded recipient count `s` to
-    /// at most `max_recipients` entries (`1..=MAX_RECIPIENTS`).
+    /// at most `max_recipients` entries (`8..=MAX_RECIPIENTS`).
     ///
     /// Messages whose signed padded recipient count exceeds `max_recipients`
     /// fail with [`Error::InvalidMessage`] even if a matching entry appears
     /// within the first `max_recipients` slots.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidRecipients`] if `max_recipients` is zero or
-    /// exceeds [`crate::MAX_RECIPIENTS`].
+    /// Returns [`Error::InvalidRecipients`] if `max_recipients` is below `8`
+    /// or exceeds [`crate::MAX_RECIPIENTS`].
     pub fn with_max_recipients(mut self, max_recipients: usize) -> Result<Self, Error> {
-        if !(1..=crate::MAX_RECIPIENTS).contains(&max_recipients) {
+        if !(MIN_PADDED_RECIPIENTS..=crate::MAX_RECIPIENTS).contains(&max_recipients) {
             return Err(Error::InvalidRecipients);
         }
         self.max_recipients = max_recipients;
@@ -390,7 +385,7 @@ pub fn decrypt_reader_with_options<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
     let base = input.stream_position()?;
     let end = input.seek(SeekFrom::End(0))?;
     let frame_len = end.checked_sub(base).ok_or(Error::InvalidMessage)?;
-    if frame_len < (PREFIX + RECIPIENT_ENTRY_SIZE) as u64 || frame_len > MAX_MESSAGE_LEN {
+    if !(MIN_MESSAGE_LEN..=MAX_MESSAGE_LEN).contains(&frame_len) || padme(frame_len) != frame_len {
         return Err(Error::InvalidMessage);
     }
     input.seek(SeekFrom::Start(base))?;
@@ -508,7 +503,6 @@ mod tests {
         encrypt(
             &sk,
             &[(vk, dk.encapsulation_key())],
-            Padding::none(),
             io::repeat(7).take(CHUNK_SIZE as u64 + 1),
             &mut frame,
         )
@@ -516,7 +510,9 @@ mod tests {
         let (_, mut reader) = decrypt_reader(&[(vk, &dk)], &[vk], Cursor::new(frame)).unwrap();
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
-        let ct1_pos = reader.input.get_ref().len() - crate::layout::TRAILER_SIZE - 1;
+        let h = crate::layout::header_len(MIN_PADDED_RECIPIENTS).unwrap();
+        let ct1_pos = (crate::layout::chunk_hdr_offset(h, 1)
+            + crate::layout::CHUNK_HEADER_SIZE as u64) as usize;
         reader.input.get_mut()[ct1_pos] ^= 1;
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
         reader.rewind().unwrap();

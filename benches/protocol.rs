@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    CHUNK_SIZE, DecapsulationKey1024, Error, Padding, SigningKey256s, authenticate, decrypt,
-    decrypt_reader, encrypt, sign, sign_indexed, strip_index, verify,
+    CHUNK_SIZE, DecapsulationKey1024, Error, SigningKey256s, authenticate, decrypt, decrypt_reader,
+    encrypt, sign, sign_indexed, strip_index, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::hashes::sha3::Shake256;
@@ -105,19 +105,23 @@ fn recipient_work(op: &str, count: usize) {
 // Reconstruct the independent empty frames from vectors/generate.py. The
 // measured operation includes the full header read and signature check on hits.
 fn discovery(op: &str) {
-    use layout::{ENTRY as RECIPIENT_ENTRY_SIZE, PREFIX};
+    use layout::{ENTRY as RECIPIENT_ENTRY_SIZE, PREFIX, padding_len};
     let (case, index) = match op {
         "first" | "miss" => (0, 0),
         "middle" => (1, 511),
         "last" => (2, 1023),
         _ => unreachable!(),
     };
+    let pad_len = padding_len(DISCOVERY_ENTRIES, 0);
+    let record_len = PREFIX + RECIPIENT_ENTRY_SIZE + pad_len;
     let fixture = include_bytes!("../vectors/discovery.bin")
-        .chunks_exact(PREFIX + RECIPIENT_ENTRY_SIZE)
+        .chunks_exact(record_len)
         .nth(case)
         .unwrap();
-    let mut frame = fixture[..PREFIX].to_vec();
-    frame.resize(PREFIX + DISCOVERY_ENTRIES * RECIPIENT_ENTRY_SIZE, 0);
+    let header_len = PREFIX + DISCOVERY_ENTRIES * RECIPIENT_ENTRY_SIZE;
+    let mut frame = Vec::with_capacity(header_len + pad_len);
+    frame.extend_from_slice(&fixture[..PREFIX]);
+    frame.resize(header_len, 0);
     // Match the fixture label used by vectors/generate.py.
     let name = format!("slot-{index}");
     for (i, recipient_entry) in frame[PREFIX..]
@@ -127,7 +131,7 @@ fn discovery(op: &str) {
         .enumerate()
     {
         if i == index {
-            recipient_entry.copy_from_slice(&fixture[PREFIX..]);
+            recipient_entry.copy_from_slice(&fixture[PREFIX..PREFIX + RECIPIENT_ENTRY_SIZE]);
         } else {
             let mut shake = Shake256::new();
             shake.update(b"filler");
@@ -136,6 +140,7 @@ fn discovery(op: &str) {
             shake.finalize(recipient_entry);
         }
     }
+    frame.extend_from_slice(&fixture[PREFIX + RECIPIENT_ENTRY_SIZE..]);
     let sender = SigningKey256s::from_seed(&std::array::from_fn(|i| i as u8));
     let senders = [sender.verifying_key().clone()];
     let miss = op == "miss";
@@ -195,7 +200,7 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
                 })
                 .collect();
             let targets: Vec<_> = eks.iter().map(|ek| (sk.verifying_key(), ek)).collect();
-            measure(|| encrypt(&sk, &targets, Padding::none(), body(n), io::sink()).unwrap());
+            measure(|| encrypt(&sk, &targets, body(n), io::sink()).unwrap());
         }
         "decrypt" => {
             let mut msg = File::open(dir.join("message")).unwrap();
@@ -350,7 +355,7 @@ fn main() {
             sign_indexed(&sk, body(n), tempfile::tempfile().unwrap(), sig).unwrap();
         }
         let msg = File::create(dir.join("message")).unwrap();
-        encrypt(&sk, &recipients, Padding::none(), body(n), msg).unwrap();
+        encrypt(&sk, &recipients, body(n), msg).unwrap();
         for threads in [1, 4] {
             if signatures {
                 for op in ["sign", "sign-indexed", "verify", "verify-indexed"] {

@@ -1,9 +1,9 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    DecapsulationKey1024, Error, Padding, PaddingPolicy, SigningKey256s, VerifyingKey256s,
-    authenticate, decrypt, decrypt_reader, encrypt, index_signature, sign, sign_indexed,
-    strip_index, verify, verify_reader, verify_stream,
+    DecapsulationKey1024, Error, SigningKey256s, VerifyingKey256s, authenticate, decrypt,
+    decrypt_reader, encrypt, index_signature, sign, sign_indexed, strip_index, verify,
+    verify_reader, verify_stream,
 };
 
 mod support;
@@ -13,8 +13,8 @@ use support::{
     fixtures::{keys, payload, pools},
     keys::seeded_key,
     layout::{
-        CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, PREFIX, SEGMENT, SUBTREE_CERT, TRAILER,
-        body_end, header_len, message_len,
+        CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, MIN_PADDED_RECIPIENTS, PREFIX, SEGMENT,
+        SUBTREE_CERT, TRAILER, body_end, header_len, message_len, padded_recipient_count,
     },
     messages::{check_damaged_message, message_fixtures},
     scheduled::Scheduled,
@@ -41,7 +41,7 @@ fn generated_key_round_trip() {
     verify(&[&vk], file, sig.as_slice()).unwrap();
 
     let mut msg = Vec::new();
-    encrypt(&sk, &[(&vk, &ek)], Padding::none(), file, &mut msg).unwrap();
+    encrypt(&sk, &[(&vk, &ek)], file, &mut msg).unwrap();
     let mut plain = Vec::new();
     let matched = decrypt(&[(&vk, &dk)], &[&vk], msg.as_slice(), &mut plain).unwrap();
     assert_eq!(matched.sender, vk);
@@ -76,12 +76,11 @@ fn multiple_recipients_and_chunks() {
     encrypt(
         &sender,
         &recipients,
-        Padding::none(),
         Scheduled::new(&body[..], &[307]),
         &mut msg,
     )
     .unwrap();
-    assert_eq!(msg.len(), message_len(2, body.len()));
+    assert_eq!(msg.len(), message_len(MIN_PADDED_RECIPIENTS, body.len()));
     for (i, receiver) in receiver_refs.iter().enumerate() {
         let mut output = Vec::new();
         let matched = decrypt(
@@ -119,15 +118,11 @@ fn every_recipient_can_decrypt() {
     let body = b"shared message";
     for n in [15, 16, 17, 33] {
         let mut msg = Vec::new();
-        encrypt(
-            &sender,
-            &recipients[..n],
-            Padding::none(),
-            &body[..],
-            &mut msg,
-        )
-        .unwrap();
-        assert_eq!(msg.len(), message_len(n, body.len()));
+        encrypt(&sender, &recipients[..n], &body[..], &mut msg).unwrap();
+        assert_eq!(
+            msg.len(),
+            message_len(padded_recipient_count(n), body.len())
+        );
         for (i, receiver) in receiver_refs[..n].iter().enumerate() {
             let mut out = Vec::new();
             let matched = decrypt(
@@ -158,7 +153,7 @@ fn reject_invalid_recipient_lists_before_output() {
     ] {
         let mut output = Vec::new();
         assert!(matches!(
-            encrypt(&sk, &list, Padding::none(), io::empty(), &mut output),
+            encrypt(&sk, &list, io::empty(), &mut output),
             Err(Error::InvalidRecipients)
         ));
         assert!(output.is_empty());
@@ -192,7 +187,6 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
     encrypt(
         &sender,
         std::slice::from_ref(&recipient),
-        Padding::none(),
         &b"data"[..],
         &mut msg,
     )
@@ -221,7 +215,6 @@ fn into_inner_preserves_the_ciphertext_position() {
     encrypt(
         &sk,
         &recipients,
-        Padding::none(),
         io::repeat(0).take(CHUNK as u64 + 1),
         &mut msg,
     )
@@ -235,7 +228,7 @@ fn into_inner_preserves_the_ciphertext_position() {
     reader.seek(SeekFrom::End(0)).unwrap();
     assert_eq!(
         reader.into_inner().position(),
-        (header_len(1) + CHUNK) as u64
+        (header_len(MIN_PADDED_RECIPIENTS) + CHUNK) as u64
     );
 }
 
@@ -249,7 +242,7 @@ fn buffered_plaintext_reads_share_the_seek_position() {
     let start = body.len() as u64;
     body.extend_from_slice(b"first\nlast");
     let mut msg = Vec::new();
-    encrypt(&sk, &recipients, Padding::none(), body.as_slice(), &mut msg).unwrap();
+    encrypt(&sk, &recipients, body.as_slice(), &mut msg).unwrap();
     let (_, mut reader) = decrypt_reader(&keys, &senders, Cursor::new(msg)).unwrap();
     reader.seek(SeekFrom::Start(start)).unwrap();
     assert_eq!(reader.fill_buf().unwrap(), b"fir");
@@ -274,7 +267,7 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
     let senders = [sk.verifying_key().clone()];
     let body: Vec<_> = (0..=250u8).cycle().take(2 * CHUNK + 23).collect();
     let mut msg = b"prefix".to_vec();
-    encrypt(&sk, &recipients, Padding::none(), body.as_slice(), &mut msg).unwrap();
+    encrypt(&sk, &recipients, body.as_slice(), &mut msg).unwrap();
     let mut input = Counted(Cursor::new(msg), 0);
     input.0.set_position(6);
     let (matched, mut reader) = decrypt_reader(&keys, &senders, &mut input).unwrap();
@@ -301,14 +294,19 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
     assert!(reader.seek(SeekFrom::Current(1)).is_err());
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
-    // Header + trailer on open, plus 3 subtree certs, chunk 1, and chunk 2 (chunk 0 was never read).
-    assert_eq!(
-        input.1,
-        header_len(1) + TRAILER + 3 * SUBTREE_CERT + CHUNK_HEADER + CHUNK + CHUNK_HEADER + 23
-    );
+    // Header + trailer on open (plus up to 1 lookahead entry when the match is past slot 0),
+    // plus 3 subtree certs, chunk 1, and chunk 2 (chunk 0 was never read).
+    let base_reads = header_len(MIN_PADDED_RECIPIENTS)
+        + TRAILER
+        + 3 * SUBTREE_CERT
+        + CHUNK_HEADER
+        + CHUNK
+        + CHUNK_HEADER
+        + 23;
+    assert!(input.1 == base_reads || input.1 == base_reads + ENTRY);
 
     let mut msg = Vec::new();
-    encrypt(&sk, &recipients, Padding::none(), io::empty(), &mut msg).unwrap();
+    encrypt(&sk, &recipients, io::empty(), &mut msg).unwrap();
     let (_, mut empty) = decrypt_reader(&keys, &senders, Cursor::new(msg)).unwrap();
     assert_eq!(empty.payload_len(), 0);
     assert_eq!(empty.read(&mut buf).unwrap(), 0);
@@ -326,14 +324,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
         (sender.verifying_key(), sender_dk.encapsulation_key()),
     ];
     let mut msg = Vec::new();
-    encrypt(
-        &sender,
-        &recipients,
-        Padding::none(),
-        b"payload".as_slice(),
-        &mut msg,
-    )
-    .unwrap();
+    encrypt(&sender, &recipients, b"payload".as_slice(), &mut msg).unwrap();
     let reject = |keys: &[(&VerifyingKey256s, &DecapsulationKey1024)],
                   acceptable: &[VerifyingKey256s],
                   data: &[u8]| {
@@ -356,7 +347,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     reject(&receivers, &[], &msg);
     reject(&receivers, &[r_sk.verifying_key().clone()], &msg);
     reject(&[(other_sk.verifying_key(), &other_dk)], &senders, &msg);
-    let body = header_len(2);
+    let body = header_len(MIN_PADDED_RECIPIENTS);
     for n in [
         0,
         1,
@@ -365,7 +356,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
         PREFIX - 1,
         body - 1,
         body,
-        msg.len() - 1,
+        body + 6,
     ] {
         reject(&receivers, &senders, &msg[..n]);
     }
@@ -384,7 +375,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
         reject(&receivers, &senders, &msg);
         msg[i] ^= 1;
     }
-    for i in [body, msg.len() - 1] {
+    for i in [body, body + 6] {
         msg[i] ^= 1;
         assert!(matches!(
             authenticate(&receivers, &senders, msg.as_slice()),
@@ -415,16 +406,9 @@ fn verified_prefix_and_independent_range_reads() {
     let senders = [sk.verifying_key().clone()];
     let first = vec![7; CHUNK];
     let mut msg = Vec::new();
-    encrypt(
-        &sk,
-        &recipients,
-        Padding::none(),
-        first.as_slice().chain(&[8][..]),
-        &mut msg,
-    )
-    .unwrap();
-    // Corrupt chunk 1's ciphertext byte immediately before the trailer.
-    let chunk1_byte = msg.len() - TRAILER - 1;
+    encrypt(&sk, &recipients, first.as_slice().chain(&[8][..]), &mut msg).unwrap();
+    // Corrupt chunk 1's ciphertext byte.
+    let chunk1_byte = header_len(MIN_PADDED_RECIPIENTS) + CHUNK + 3 * SUBTREE_CERT + CHUNK_HEADER;
     msg[chunk1_byte] ^= 1;
     let mut output = Vec::new();
     assert!(matches!(
@@ -448,44 +432,38 @@ fn verified_prefix_and_independent_range_reads() {
 }
 
 #[test]
-fn arbitrary_padding_and_exact_frame_boundaries() {
+fn padme_padding_and_exact_frame_boundaries() {
     let (sk, dk) = generate_key();
     let keys = [(sk.verifying_key(), &dk)];
     let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
     let senders = [sk.verifying_key().clone()];
-    for plain in [b"".as_slice(), b"data"] {
+    for plain in [b"".as_slice(), b"data", &[0x5a; 135]] {
         let mut msg = Vec::new();
-        let padding = CHUNK as u64 + 3;
-        let minimum = message_len(4, plain.len()) as u64;
-        encrypt(
-            &sk,
-            &recipients,
-            Padding {
-                recipients: PaddingPolicy::Extra(3),
-                message: PaddingPolicy::custom(move |n| {
-                    assert_eq!(n, minimum);
-                    padding
-                }),
-            },
-            plain,
-            &mut msg,
-        )
-        .unwrap();
-        assert_eq!(msg.len() as u64, minimum + padding);
+        encrypt(&sk, &recipients, plain, &mut msg).unwrap();
+        assert_eq!(msg.len(), 47_104);
+        assert_eq!(msg.len(), message_len(MIN_PADDED_RECIPIENTS, plain.len()));
         let mut output = Vec::new();
         decrypt(&keys, &senders, msg.as_slice(), &mut output).unwrap();
         assert_eq!(output, plain);
         let end = msg.len() - 1;
-        msg[end] ^= 1;
-        assert!(matches!(
-            authenticate(&keys, &senders, msg.as_slice()),
-            Err(Error::InvalidMessage)
-        ));
-        let (_, mut reader) = decrypt_reader(&keys, &senders, Cursor::new(&msg)).unwrap();
-        assert_eq!(reader.fill_buf().unwrap(), plain);
-        msg[end] ^= 1;
+        if plain.len() < 135 {
+            // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
+            msg[end] ^= 1;
+            assert!(matches!(
+                authenticate(&keys, &senders, msg.as_slice()),
+                Err(Error::InvalidMessage)
+            ));
+            let (_, mut reader) = decrypt_reader(&keys, &senders, Cursor::new(&msg)).unwrap();
+            let mut range_out = Vec::new();
+            reader.read_to_end(&mut range_out).unwrap();
+            assert_eq!(range_out, plain);
+            msg[end] ^= 1;
+        }
         msg.push(0);
-        for frame in [msg.as_slice(), &msg[..end]] {
+        for (frame, expect_out) in [
+            (msg.as_slice(), plain),
+            (&msg[..end], if plain.len() < 135 { plain } else { &[] }),
+        ] {
             assert!(matches!(
                 authenticate(&keys, &senders, frame),
                 Err(Error::InvalidMessage)
@@ -499,43 +477,29 @@ fn arbitrary_padding_and_exact_frame_boundaries() {
                 decrypt(&keys, &senders, frame, &mut out),
                 Err(Error::InvalidMessage)
             ));
-            assert_eq!(out, plain);
+            assert_eq!(out, expect_out);
         }
     }
-    // Default Padmé padding pads an empty 1-recipient message from 32,247 to 32,768 bytes.
-    let mut padme_msg = Vec::new();
+
+    // Single-chunk (16 MiB) and multi-chunk (16 MiB + 1) land in the same Padmé bucket.
+    let mut single = Vec::new();
+    let mut multi = Vec::new();
     encrypt(
         &sk,
         &recipients,
-        Padding::default(),
-        io::empty(),
-        &mut padme_msg,
+        io::repeat(1).take(CHUNK as u64),
+        &mut single,
     )
     .unwrap();
-    assert_eq!(padme_msg.len(), 32_768);
-    assert_eq!(
-        authenticate(&keys, &senders, padme_msg.as_slice())
-            .unwrap()
-            .payload_len,
-        0
-    );
-
-    let max_pad = actual_trash::MAX_MESSAGE_LEN - header_len(1) as u64;
-    for extra in [max_pad + 1, actual_trash::MAX_MESSAGE_LEN, u64::MAX] {
-        assert!(matches!(
-            encrypt(
-                &sk,
-                &recipients,
-                Padding {
-                    recipients: PaddingPolicy::None,
-                    message: PaddingPolicy::Extra(extra),
-                },
-                io::empty(),
-                io::sink(),
-            ),
-            Err(Error::InvalidLength)
-        ));
-    }
+    encrypt(
+        &sk,
+        &recipients,
+        io::repeat(1).take(CHUNK as u64 + 1),
+        &mut multi,
+    )
+    .unwrap();
+    assert_eq!(single.len(), 17_301_504);
+    assert_eq!(multi.len(), 17_301_504);
 }
 
 #[test]
@@ -551,15 +515,14 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
     let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
     let senders = [sk.verifying_key().clone()];
     let mut bytes = Vec::new();
-    encrypt(
-        &sk,
-        &recipients,
-        Padding::none(),
-        b"hello".as_slice(),
-        &mut bytes,
-    )
-    .unwrap();
-    for n in [0, 65, PREFIX + 1, header_len(1) + 1, bytes.len() - 1] {
+    encrypt(&sk, &recipients, b"hello".as_slice(), &mut bytes).unwrap();
+    for n in [
+        0,
+        65,
+        PREFIX + 1,
+        header_len(MIN_PADDED_RECIPIENTS) + 1,
+        bytes.len() - 1,
+    ] {
         let prefix = &bytes[..n];
         assert!(matches!(
             authenticate(&keys, &senders, prefix.chain(Fault)),
@@ -573,43 +536,45 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
 }
 
 #[test]
-fn maximum_recipient_count_and_empty_body() {
-    assert_eq!(actual_trash::MAX_RECIPIENTS, u16::MAX as usize);
+fn maximum_recipient_count_and_decrypt_options() {
+    assert_eq!(actual_trash::MAX_RECIPIENTS, 1 << 16);
     assert_eq!(actual_trash::MAX_PAYLOAD_LEN, 1 << 48);
+    assert_eq!(actual_trash::MAX_MESSAGE_LEN, 65 * (1 << 42));
 
-    // DecryptOptions validates 1..=MAX_RECIPIENTS.
+    // DecryptOptions validates 8..=MAX_RECIPIENTS.
     assert_eq!(
         actual_trash::DecryptOptions::default().max_recipients(),
         actual_trash::MAX_RECIPIENTS
     );
-    assert!(matches!(
-        actual_trash::DecryptOptions::new().with_max_recipients(0),
-        Err(Error::InvalidRecipients)
-    ));
-    assert!(matches!(
-        actual_trash::DecryptOptions::new().with_max_recipients(actual_trash::MAX_RECIPIENTS + 1),
-        Err(Error::InvalidRecipients)
-    ));
+    for bad in [0, 1, 7, actual_trash::MAX_RECIPIENTS + 1] {
+        assert!(matches!(
+            actual_trash::DecryptOptions::new().with_max_recipients(bad),
+            Err(Error::InvalidRecipients)
+        ));
+    }
+    assert_eq!(
+        actual_trash::DecryptOptions::new()
+            .with_max_recipients(MIN_PADDED_RECIPIENTS)
+            .unwrap()
+            .max_recipients(),
+        MIN_PADDED_RECIPIENTS
+    );
 
-    // Encrypting past 1024 recipients succeeds and round-trips;
-    // tightening max_recipients below s rejects opaquely across all receiver APIs.
-    let (sk, dk) = generate_key();
-    let receiver = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
+    // 9 real recipients pad to s = 10; tightening max_recipients below 10 rejects opaquely
+    // across all receiver APIs without draining the stream.
+    let (sk, _) = generate_key();
+    let dks: Vec<_> = (0u8..9)
+        .map(|i| DecapsulationKey1024::from_seed(&[200 + i; 64]).unwrap())
+        .collect();
+    let recipients: Vec<_> = dks
+        .iter()
+        .map(|dk| (sk.verifying_key(), dk.encapsulation_key()))
+        .collect();
+    let receiver = [(sk.verifying_key(), &dks[0])];
     let senders = [sk.verifying_key().clone()];
     let mut msg = Vec::new();
-    encrypt(
-        &sk,
-        &recipients,
-        Padding {
-            recipients: actual_trash::PaddingPolicy::Extra(1024),
-            message: actual_trash::PaddingPolicy::None,
-        },
-        b"beyond 1024".as_slice(),
-        &mut msg,
-    )
-    .unwrap();
-    assert_eq!(msg.len(), PREFIX + 1025 * ENTRY + 11);
+    encrypt(&sk, &recipients, b"nine recips".as_slice(), &mut msg).unwrap();
+    assert_eq!(msg.len(), message_len(10, 11));
 
     let mut output = Vec::new();
     let matched = decrypt(&receiver, &senders, msg.as_slice(), &mut output).unwrap();
@@ -618,10 +583,10 @@ fn maximum_recipient_count_and_empty_body() {
         matched.recipient,
         (recipients[0].0.clone(), recipients[0].1.clone())
     );
-    assert_eq!(output, b"beyond 1024");
+    assert_eq!(output, b"nine recips");
 
     let exact = actual_trash::DecryptOptions::new()
-        .with_max_recipients(1025)
+        .with_max_recipients(10)
         .unwrap();
     let auth = actual_trash::authenticate_with_options(&receiver, &senders, exact, msg.as_slice())
         .unwrap();
@@ -635,64 +600,40 @@ fn maximum_recipient_count_and_empty_body() {
     .unwrap();
     let mut range_out = Vec::new();
     reader.read_to_end(&mut range_out).unwrap();
-    assert_eq!(range_out, b"beyond 1024");
+    assert_eq!(range_out, b"nine recips");
 
-    let too_tight = actual_trash::DecryptOptions::new()
-        .with_max_recipients(1024)
-        .unwrap();
-    let mut remaining = msg.as_slice();
-    assert!(matches!(
-        actual_trash::authenticate_with_options(&receiver, &senders, too_tight, &mut remaining),
-        Err(Error::InvalidMessage)
-    ));
-    // Rejection returns immediately without draining the remainder of the stream.
-    assert!(!remaining.is_empty());
-    let mut rejected_out = Vec::new();
-    assert!(matches!(
-        actual_trash::decrypt_with_options(
-            &receiver,
-            &senders,
-            too_tight,
-            msg.as_slice(),
-            &mut rejected_out
-        ),
-        Err(Error::InvalidMessage)
-    ));
-    assert!(rejected_out.is_empty());
-    assert!(matches!(
-        actual_trash::decrypt_reader_with_options(
-            &receiver,
-            &senders,
-            too_tight,
-            io::Cursor::new(msg.as_slice())
-        ),
-        Err(Error::InvalidMessage)
-    ));
-
-    // Encrypting at the full u16::MAX padded recipient ceiling produces the exact
-    // 137,915,783-byte empty header and is rejected when max_recipients < s.
-    let mut max_msg = Vec::new();
-    encrypt(
-        &sk,
-        &recipients,
-        Padding {
-            recipients: actual_trash::PaddingPolicy::Extra(actual_trash::MAX_RECIPIENTS as u64 - 1),
-            message: actual_trash::PaddingPolicy::None,
-        },
-        io::empty(),
-        &mut max_msg,
-    )
-    .unwrap();
-    assert_eq!(max_msg.len(), PREFIX + actual_trash::MAX_RECIPIENTS * ENTRY);
-    let limit_one = actual_trash::DecryptOptions::new()
-        .with_max_recipients(1)
-        .unwrap();
-    let mut input = max_msg.as_slice();
-    assert!(matches!(
-        actual_trash::authenticate_with_options(&receiver, &senders, limit_one, &mut input),
-        Err(Error::InvalidMessage)
-    ));
-    assert!(!input.is_empty());
+    for limit in [8, 9] {
+        let too_tight = actual_trash::DecryptOptions::new()
+            .with_max_recipients(limit)
+            .unwrap();
+        let mut remaining = msg.as_slice();
+        assert!(matches!(
+            actual_trash::authenticate_with_options(&receiver, &senders, too_tight, &mut remaining),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(!remaining.is_empty());
+        let mut rejected_out = Vec::new();
+        assert!(matches!(
+            actual_trash::decrypt_with_options(
+                &receiver,
+                &senders,
+                too_tight,
+                msg.as_slice(),
+                &mut rejected_out
+            ),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(rejected_out.is_empty());
+        assert!(matches!(
+            actual_trash::decrypt_reader_with_options(
+                &receiver,
+                &senders,
+                too_tight,
+                io::Cursor::new(msg.as_slice())
+            ),
+            Err(Error::InvalidMessage)
+        ));
+    }
 }
 
 #[test]
@@ -711,7 +652,7 @@ fn nested_rayon_calls_do_not_deadlock() {
     pool.install(|| {
         (0..4).into_par_iter().for_each(|_| {
             let mut msg = Vec::new();
-            encrypt(&sk, &recipients, Padding::none(), body.as_slice(), &mut msg).unwrap();
+            encrypt(&sk, &recipients, body.as_slice(), &mut msg).unwrap();
             let mut out = Vec::new();
             decrypt(&receiver, &senders, msg.as_slice(), &mut out).unwrap();
             assert_eq!(out, body);
@@ -738,7 +679,6 @@ fn check_encryption_scheduled(
     encrypt(
         sk,
         recipients,
-        Padding::none(),
         Scheduled::new(body, read),
         Scheduled::new(&mut msg, write),
     )
@@ -782,7 +722,7 @@ fn reader_recovers_after_a_partial_chunk_read() {
     let (sk, receivers, senders, recipients) = keys();
     let body = payload(42, CHUNK + 17);
     let mut msg = Vec::new();
-    encrypt(sk, recipients, Padding::none(), &body[..], &mut msg).unwrap();
+    encrypt(sk, recipients, &body[..], &mut msg).unwrap();
 
     for rewind in [false, true] {
         let (input, arm) = FailReadAfter::controlled(&msg);
@@ -813,9 +753,9 @@ fn output_operations_propagate_flush_failures() {
     let signature = sign(sk, body).unwrap();
     let fail = || Fail::new(Vec::new(), Fault::Flush);
     assert_io_error(verify_reader(senders, body, signature.as_slice(), fail()));
-    assert_io_error(encrypt(sk, recipients, Padding::none(), body, fail()));
+    assert_io_error(encrypt(sk, recipients, body, fail()));
     let mut msg = Vec::new();
-    encrypt(sk, recipients, Padding::none(), body, &mut msg).unwrap();
+    encrypt(sk, recipients, body, &mut msg).unwrap();
     assert_io_error(decrypt(receivers, senders, msg.as_slice(), fail()));
 }
 
@@ -828,7 +768,7 @@ fn multichunk_messages_and_signatures_work_across_worker_counts() {
     for (writer, reader) in [(one, four), (four, one)] {
         let mut msg = Vec::new();
         let sig = writer.install(|| {
-            encrypt(sk, recipients, Padding::none(), &enc_body[..], &mut msg).unwrap();
+            encrypt(sk, recipients, &enc_body[..], &mut msg).unwrap();
             sign(sk, sig_body).unwrap()
         });
         reader.install(|| {
@@ -866,19 +806,12 @@ fn encryption_preserves_lookahead_bytes_and_read_errors() {
             for n in [boundary, boundary + 1] {
                 let bytes = &body[..n];
                 let input = FailReadAfter::new(bytes, n);
-                assert_io_error(encrypt(sk, recipients, Padding::none(), input, io::sink()));
+                assert_io_error(encrypt(sk, recipients, input, io::sink()));
 
                 // Interrupt the lookahead byte or the following read, then resume.
                 let steps = [CHUNK, 0, 1, 0, CHUNK - 1];
                 let mut frame = Vec::new();
-                encrypt(
-                    sk,
-                    recipients,
-                    Padding::none(),
-                    Scheduled::new(bytes, &steps),
-                    &mut frame,
-                )
-                .unwrap();
+                encrypt(sk, recipients, Scheduled::new(bytes, &steps), &mut frame).unwrap();
                 let mut out = Vec::new();
                 decrypt(receivers, senders, frame.as_slice(), &mut out).unwrap();
                 assert!(out == bytes);
@@ -964,7 +897,7 @@ fn damaged_messages_boundaries() {
         }
         check_damaged_message(case, &[], 1, end + 1, false, true);
     }
-    let case = 9; // Two full chunks, a partial chunk, padding, and trailer.
+    let case = message_fixtures().len() - 1; // Two full chunks, a partial chunk, padding, and trailer.
     let end = message_fixtures()[case].frame.len();
     for parallel in [false, true] {
         check_damaged_message(case, &[], 1, end, parallel, true);
@@ -972,12 +905,19 @@ fn damaged_messages_boundaries() {
         check_damaged_message(case, &[COMMITMENT, PREFIX], 1, end, parallel, true);
         check_damaged_message(
             case,
-            &[end - 1, header_len(2) + CHUNK],
+            &[end - 1, header_len(MIN_PADDED_RECIPIENTS) + CHUNK],
             1,
             end,
             parallel,
             true,
         );
-        check_damaged_message(case, &[body_end(2, 2 * CHUNK)], 1, end - 1, parallel, true);
+        check_damaged_message(
+            case,
+            &[body_end(MIN_PADDED_RECIPIENTS, 2 * CHUNK)],
+            1,
+            end - 1,
+            parallel,
+            true,
+        );
     }
 }

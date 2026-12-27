@@ -16,12 +16,14 @@ use verified_garbage::{
 use zeroize::Zeroizing;
 
 use crate::{
-    CHUNK_SIZE, Error, Identities, MAX_MESSAGE_LEN, MAX_RECIPIENTS, Padding, boxed, chunks,
+    CHUNK_SIZE, Error, Identities, MAX_RECIPIENTS, boxed, chunks,
     dem::Dem,
     hypertree::WOTS_N,
     io_util::{read_at_least, read_exact},
     keys::{SLH_SIGNATURE_SIZE, hkdf_expand, sign_bytes, verify_bytes},
-    layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
+    layout::{
+        MIN_PADDED_RECIPIENTS, PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count,
+    },
     signcryption::FrameReader,
 };
 
@@ -33,12 +35,12 @@ const MESSAGE_LABEL: &[u8] = b"actual-trash-v1 kdf:message";
 const REGION_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:recipients";
 const HEADER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:header";
 const NONCE: &[u8; 12] = &[0; 12];
-pub(crate) const METADATA_SIZE: usize = 64 + 2 + 4 + 1 + 8 + 64 + 64 + 32 + 32;
+pub(crate) const METADATA_SIZE: usize = 64 + 4 + 4 + 1 + 64 + 64 + 32 + 32;
 pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + SLH_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
 const BATCH: usize = 128;
 
-const _: () = assert!(METADATA_SIZE == 271);
-const _: () = assert!(MANIFEST_SIZE == 30_079);
+const _: () = assert!(METADATA_SIZE == 265);
+const _: () = assert!(MANIFEST_SIZE == 30_073);
 const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
 
 struct MessageKeys {
@@ -113,11 +115,10 @@ fn header_sign_message(
     msg
 }
 
-/// Summary of chunk 0 and hypertree roots sealed into the message manifest (§5.2).
+/// Summary of chunk 0 and hypertree roots sealed into the message manifest (§5.4).
 pub(crate) struct Chunk0Summary {
     pub(crate) len: u32,
     pub(crate) is_final: bool,
-    pub(crate) pad: u64,
     pub(crate) h_0: [u8; 64],
     pub(crate) ht_root: [u8; WOTS_N],
     pub(crate) trailer_pk: [u8; WOTS_N],
@@ -125,7 +126,7 @@ pub(crate) struct Chunk0Summary {
 
 struct ManifestMetadata {
     vk_s: VerifyingKey256s,
-    padded_recipient_count: usize,
+    padded_recipient_count: u32,
     h_r: [u8; 64],
     chunk0: Chunk0Summary,
 }
@@ -134,36 +135,32 @@ impl ManifestMetadata {
     fn encode(&self) -> [u8; METADATA_SIZE] {
         let mut bytes = [0; METADATA_SIZE];
         bytes[..64].copy_from_slice(self.vk_s.as_bytes());
-        bytes[64..66].copy_from_slice(&(self.padded_recipient_count as u16).to_be_bytes());
-        bytes[66..70].copy_from_slice(&self.chunk0.len.to_be_bytes());
-        bytes[70] = u8::from(self.chunk0.is_final);
-        bytes[71..79].copy_from_slice(&self.chunk0.pad.to_be_bytes());
-        bytes[79..143].copy_from_slice(&self.h_r);
-        bytes[143..207].copy_from_slice(&self.chunk0.h_0);
-        bytes[207..239].copy_from_slice(&self.chunk0.ht_root);
-        bytes[239..271].copy_from_slice(&self.chunk0.trailer_pk);
+        bytes[64..68].copy_from_slice(&self.padded_recipient_count.to_be_bytes());
+        bytes[68..72].copy_from_slice(&self.chunk0.len.to_be_bytes());
+        bytes[72] = u8::from(self.chunk0.is_final);
+        bytes[73..137].copy_from_slice(&self.h_r);
+        bytes[137..201].copy_from_slice(&self.chunk0.h_0);
+        bytes[201..233].copy_from_slice(&self.chunk0.ht_root);
+        bytes[233..265].copy_from_slice(&self.chunk0.trailer_pk);
         bytes
     }
 
     fn decode(bytes: &[u8; METADATA_SIZE]) -> Result<Self, Error> {
-        let is_final = match bytes[70] {
+        let is_final = match bytes[72] {
             0 => false,
             1 => true,
             _ => return Err(Error::InvalidMessage),
         };
         Ok(Self {
             vk_s: VerifyingKey256s::from_bytes(bytes[..64].try_into().unwrap()),
-            padded_recipient_count: usize::from(u16::from_be_bytes(
-                bytes[64..66].try_into().unwrap(),
-            )),
-            h_r: bytes[79..143].try_into().unwrap(),
+            padded_recipient_count: u32::from_be_bytes(bytes[64..68].try_into().unwrap()),
+            h_r: bytes[73..137].try_into().unwrap(),
             chunk0: Chunk0Summary {
-                len: u32::from_be_bytes(bytes[66..70].try_into().unwrap()),
+                len: u32::from_be_bytes(bytes[68..72].try_into().unwrap()),
                 is_final,
-                pad: u64::from_be_bytes(bytes[71..79].try_into().unwrap()),
-                h_0: bytes[143..207].try_into().unwrap(),
-                ht_root: bytes[207..239].try_into().unwrap(),
-                trailer_pk: bytes[239..271].try_into().unwrap(),
+                h_0: bytes[137..201].try_into().unwrap(),
+                ht_root: bytes[201..233].try_into().unwrap(),
+                trailer_pk: bytes[233..265].try_into().unwrap(),
             },
         })
     }
@@ -185,11 +182,10 @@ fn seal_manifest(
 pub(crate) fn encrypt_stream(
     sender: &SigningKey256s,
     recipients: &[(&VerifyingKey256s, &EncapsulationKey1024)],
-    padding: &Padding,
     body: impl Read,
     output: impl Write,
 ) -> Result<(), Error> {
-    let padded_recipient_count = padded_recipient_count(recipients.len(), &padding.recipients)?;
+    let padded_recipient_count = padded_recipient_count(recipients.len())?;
     let h = header_len(padded_recipient_count)?;
     let assignment = recipients::assign(recipients, padded_recipient_count)?;
     let mut z = Zeroizing::new([0; 64]);
@@ -201,7 +197,7 @@ pub(crate) fn encrypt_stream(
     let seal_manifest = |chunk0: Chunk0Summary| -> Result<Box<[u8; MANIFEST_SIZE]>, Error> {
         let metadata_0 = ManifestMetadata {
             vk_s: sender.verifying_key().clone(),
-            padded_recipient_count,
+            padded_recipient_count: padded_recipient_count as u32,
             h_r: region_digest,
             chunk0,
         }
@@ -219,7 +215,6 @@ pub(crate) fn encrypt_stream(
             region: &region,
             seal_manifest: &seal_manifest,
         },
-        &padding.message,
         body,
         output,
     )
@@ -236,7 +231,6 @@ pub(crate) struct Opened {
     pub(crate) header_len: u64,
     pub(crate) len_0: u32,
     pub(crate) is_final_0: bool,
-    pub(crate) p_0: u64,
     pub(crate) h_0: [u8; 64],
     pub(crate) ht_root: [u8; WOTS_N],
     pub(crate) trailer_pk: [u8; WOTS_N],
@@ -249,7 +243,9 @@ pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
     senders: &[S],
     max_recipients: usize,
 ) -> Result<Opened, Error> {
-    if receivers.is_empty() || senders.is_empty() || !(1..=MAX_RECIPIENTS).contains(&max_recipients)
+    if receivers.is_empty()
+        || senders.is_empty()
+        || !(MIN_PADDED_RECIPIENTS..=MAX_RECIPIENTS).contains(&max_recipients)
     {
         return Err(Error::InvalidMessage);
     }
@@ -312,7 +308,7 @@ pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
     let metadata_0 = &matched.metadata_0;
     let meta = ManifestMetadata::decode(metadata_0)?;
     debug_assert_eq!(meta.vk_s, matched.identities.sender);
-    let s = meta.padded_recipient_count;
+    let s = usize::try_from(meta.padded_recipient_count).map_err(|_| Error::InvalidMessage)?;
     let c0 = meta.chunk0;
 
     if s > max_recipients || index >= s {
@@ -324,14 +320,10 @@ pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
         {
             return Err(Error::InvalidMessage);
         }
-        let m = h + u64::from(c0.len);
-        if m > MAX_MESSAGE_LEN || c0.pad > MAX_MESSAGE_LEN - m {
-            return Err(Error::InvalidMessage);
-        }
         if c0.len == 0 && c0.h_0 != chunks::empty_chunk_hash() {
             return Err(Error::InvalidMessage);
         }
-    } else if c0.len as usize != CHUNK_SIZE || c0.pad != 0 {
+    } else if c0.len as usize != CHUNK_SIZE {
         return Err(Error::InvalidMessage);
     }
 
@@ -385,7 +377,6 @@ pub(crate) fn read<R: Read, S: Borrow<VerifyingKey256s>>(
         header_len: h,
         len_0: c0.len,
         is_final_0: c0.is_final,
-        p_0: c0.pad,
         h_0: c0.h_0,
         ht_root: c0.ht_root,
         trailer_pk: c0.trailer_pk,

@@ -111,7 +111,7 @@ mod tests {
             assert_eq!(last, DEM.bytes::<128>(&format!("chunk_{i}_last")));
         }
 
-        for b in [0u64, 1, (1 << 25) - 1] {
+        for b in [0u64, 1, (1 << 18) - 1] {
             let key = dem.padding_key(b);
             assert_eq!(*key, DEM.bytes(&format!("padding_{b}_key")));
             let mut first = [0u8; 33];

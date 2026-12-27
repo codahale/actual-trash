@@ -5,12 +5,32 @@ pub const CHUNK: usize = 1 << 24;
 pub const SEGMENT: usize = 1 << 20;
 pub const NODE: usize = 128;
 
+pub const MIN_PADDED_RECIPIENTS: usize = 8;
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 30_143;
+pub const PREFIX: usize = 30_137;
 pub const ENTRY: usize = 2_104;
 pub const SUBTREE_CERT: usize = 2_384;
-pub const CHUNK_HEADER: usize = 2_397;
-pub const TRAILER: usize = 2_176;
+pub const CHUNK_HEADER: usize = 2_389;
+pub const TRAILER: usize = 2_168;
+
+pub const fn padme(x: usize) -> usize {
+    if x < 8 {
+        return x;
+    }
+    let e = x.ilog2();
+    let b = e.ilog2() + 1;
+    let mask = (1usize << (e - b)) - 1;
+    (x + mask) & !mask
+}
+
+pub const fn padded_recipient_count(real: usize) -> usize {
+    let p = padme(real);
+    if p < MIN_PADDED_RECIPIENTS {
+        MIN_PADDED_RECIPIENTS
+    } else {
+        p
+    }
+}
 
 pub const fn header_len(entries: usize) -> usize {
     PREFIX + entries * ENTRY
@@ -39,7 +59,7 @@ pub fn certs_before(chunk_index: usize) -> usize {
 }
 
 // Chunk 0 immediately follows the header; chunks i >= 1 are preceded by any
-// subtree boundary certificates for leaf j = i - 1 and a 2,397-byte chunk header.
+// subtree boundary certificates for leaf j = i - 1 and a 2,389-byte chunk header.
 pub fn ciphertext_chunks(
     entries: usize,
     payload: usize,
@@ -69,8 +89,16 @@ pub fn body_end(entries: usize, payload: usize) -> usize {
         .map_or(header_len(entries), |chunk| chunk.end)
 }
 
-pub fn message_len(entries: usize, payload: usize) -> usize {
+pub fn unpadded_message_len(entries: usize, payload: usize) -> usize {
     body_end(entries, payload) + trailer_len(payload)
+}
+
+pub fn message_len(entries: usize, payload: usize) -> usize {
+    padme(unpadded_message_len(entries, payload))
+}
+
+pub fn padding_len(entries: usize, payload: usize) -> usize {
+    message_len(entries, payload) - unpadded_message_len(entries, payload)
 }
 
 // A failure immediately after a chunk still permits that entire chunk to be written.
