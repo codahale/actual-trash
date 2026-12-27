@@ -50,9 +50,7 @@ including header, body, padding, and trailer.
 - `dem.txt` records the 32-byte stream key `k`, subtree certificate keys for
   `(1, 0)`, `(1, 63)`, `(2, 0)`, `(2, 4095)`, `(3, 0)`, `(3, 1)`, and
   `(3, 262143)`, chunk header and body keys with the first 33 and last 128
-  keystream bytes of 16 MiB chunks `0`, `1`, and `2^24 − 1`, padding keys with
-  the first 33 and last 128 keystream bytes of 16 MiB padding segments `0`, `1`,
-  and `2^18 − 1`, and `trailer_key`.
+  keystream bytes of 16 MiB chunks `0`, `1`, and `2^24 − 1`, and `trailer_key`.
 - `hypertree.txt` records standalone ephemeral WOTS+ (`n = 32`, `w = 16`,
   `len = 67`) and 4-layer height-6 hypertree test vectors over `SHA-512_256t`,
   covering base-16 + checksum encoding, `PRF_sk`, `F`, `T_pk`, `H_node`,
@@ -73,15 +71,15 @@ denotes a dummy entry.
 
 | Case | Entries in wire order (`s = 8`) | Padding bytes |
 |---|---|---:|
-| 0 | A, –, –, –, –, –, –, – | 817 |
-| 1 | –, –, –, A, –, –, –, – | 816 |
-| 17 | –, –, –, –, –, –, –, A | 800 |
-| 817 | A, –, –, –, –, –, –, – | 0 |
-| 16777215 | B, –, A, –, –, –, –, – | 465714 |
-| 16777216 | A, –, –, –, –, –, –, – | 465713 |
-| 16777217 | A, –, –, –, –, –, –, – | 463355 |
-| 33554432 | –, A, B, –, –, –, –, – | 987644 |
-| 33554433 | B, –, A2, A, –, –, –, – | 985286 |
+| 0 | A, –, –, –, –, –, –, – | 753 |
+| 1 | –, –, –, A, –, –, –, – | 752 |
+| 17 | –, –, –, –, –, –, –, A | 736 |
+| 753 | A, –, –, –, –, –, –, – | 0 |
+| 16777215 | B, –, A, –, –, –, –, – | 465650 |
+| 16777216 | A, –, –, –, –, –, –, – | 465649 |
+| 16777217 | A, –, –, –, –, –, –, – | 463291 |
+| 33554432 | –, A, B, –, –, –, –, – | 987580 |
+| 33554433 | B, –, A2, A, –, –, –, – | 985222 |
 
 - `sender_slh_seed`, `vk_s`, `z`, and `rnd` are the 96-byte sender SLH-DSA
   seed, 64-byte sender identity, 64-byte master secret, and 32-byte header
@@ -113,8 +111,10 @@ denotes a dummy entry.
   `chunk_body_key_i`, `chunk_record_offset_i`, `chunk_hdr_offset_i`, 5-byte
   `chunk_meta_i`, 32-byte `chunk_d_i`, 2,144-byte `chunk_wots_sig_i`, 192-byte
   `chunk_auth_path_i`, and 2,357-byte sealed `chunk_hdr_i`, along with
-  `trailer_key`, 32-byte `trailer_d`, 2,144-byte `trailer_wots_sig`, and
-  the 2,168-byte sealed `trailer`.
+  64-byte `padding_digest` (`H_pad`), `trailer_key`, 32-byte `trailer_d`,
+  2,144-byte `trailer_wots_sig`, and the 2,232-byte sealed `trailer`.
+  Public test-vector padding is generated deterministically as
+  `SHAKE256("padding" ‖ "<case>")` of length `padding_length`.
 - `discovery.bin` holds three compact benchmark fixtures for empty messages
   with 1,024 entries. Each record contains the 30,066-byte prefix, A's
   2,104-byte entry, and the 43,662-byte post-header suffix (body, Padmé
@@ -139,7 +139,7 @@ denotes a dummy entry.
   - For message `16777217`: replacing `cert(3, 0)` with `cert_wrong_addr`
     rejects before releasing any plaintext, replacing `chunk_hdr_1` with
     `chunk_hdr_wrong_addr` releases at most chunk `0`, and replacing the final
-    2,168 bytes with `trailer_wrong_addr` fails completion and range reads.
+    2,232 bytes with `trailer_wrong_addr` fails completion and range reads.
 - In case `33554432`, flip a padding byte immediately preceding the trailer or
   remove bytes from the trailer. Complete verification must fail even if all
   plaintext has been released. Corrupting or truncating chunk `1` allows the

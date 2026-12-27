@@ -438,7 +438,7 @@ fn padme_padding_and_exact_frame_boundaries() {
     let keys = [(sk.verifying_key(), &dk)];
     let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
     let senders = [sk.verifying_key().clone()];
-    for plain in [b"".as_slice(), b"data", &[0x5a; 817]] {
+    for plain in [b"".as_slice(), b"data", &[0x5a; 753]] {
         let mut msg = Vec::new();
         encrypt(&sk, &recipients, plain, &mut msg).unwrap();
         assert_eq!(msg.len(), 59_392);
@@ -446,7 +446,7 @@ fn padme_padding_and_exact_frame_boundaries() {
         let mut output = Vec::new();
         decrypt(&keys, &senders, msg.as_slice(), &mut output).unwrap();
         assert_eq!(output, plain);
-        if plain.len() < 817 {
+        if plain.len() < 753 {
             // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
             let pad_pos = body_end(MIN_PADDED_RECIPIENTS, plain.len());
             msg[pad_pos] ^= 1;

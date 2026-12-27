@@ -4,12 +4,13 @@ use std::{
     sync::Arc,
 };
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::{
-    ChunkBuf, ChunkMeta, ParsedChunkHeader, chunk_digest, open_chunk_header, pipeline::Pipeline,
-    read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
-    seal_chunk_header_with_key, seal_trailer_with, trailer_digest, verify_padding, write_padding,
+    ChunkBuf, ChunkMeta, ParsedChunkHeader, chunk_digest, hash_padding, open_chunk_header,
+    pipeline::Pipeline, read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
+    seal_chunk_header_with_key, seal_trailer_with, trailer_digest, write_padding,
 };
 use crate::{
     CHUNK_SIZE, Error, MAX_PAYLOAD_LEN, boxed,
@@ -83,18 +84,17 @@ fn write_chunk(output: &mut impl Write, chunk: &EncryptedChunk) -> Result<(), Er
 fn drive_encrypt<'a, 'scope, F>(
     cm: &'scope [u8; 64],
     dem: &'scope Dem,
-    header_len: u64,
-    mut ht: HypertreeSigner,
+    ht: &mut HypertreeSigner,
     mut body: impl Read,
     pipe: &mut Pipeline<'a, 'scope, EncryptedChunk, F>,
-) -> Result<(u64, Box<[u8; TRAILER_SIZE]>), Error>
+) -> Result<u64, Error>
 where
     F: FnMut(EncryptedChunk) -> Result<ChunkBuf, Error>,
 {
     let mut carry = None;
     let mut payload_len = 0u64;
     let mut index = 0u64;
-    let (pad, trailer_task) = loop {
+    loop {
         let mut buf = pipe.acquire_buf()?;
         let lookahead = read_chunk_with_lookahead(&mut body, carry, &mut buf)?;
         payload_len = payload_len
@@ -129,20 +129,12 @@ where
         if let Some(next) = lookahead {
             carry = Some(next);
         } else {
-            let unpadded = header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
-            let pad = padding_len(unpadded);
-            let trailer = pipe.spawn_aux(move || {
-                let d_end = trailer_digest(cm, payload_len);
-                Ok(seal_trailer_with(dem, cm, payload_len, |sig_slot| {
-                    ht.sign_trailer_into(&d_end, sig_slot);
-                }))
-            });
-            break (pad, trailer);
+            break;
         }
-    };
+    }
 
     pipe.finish()?;
-    Ok((pad, trailer_task.join()?))
+    Ok(payload_len)
 }
 
 /// Encrypt all chunks, subtree certificates, padding, and trailer in a single pass (§6.1).
@@ -150,7 +142,7 @@ pub(crate) fn encrypt_body(
     cm: &[u8; 64],
     dem: &Dem,
     header_len: u64,
-    ht: HypertreeSigner,
+    mut ht: HypertreeSigner,
     body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
@@ -158,11 +150,17 @@ pub(crate) fn encrypt_body(
         write_chunk(&mut output, &chunk)?;
         Ok(chunk.data)
     };
-    let (pad, trailer) = Pipeline::run(true, on_ready, |pipe| {
-        drive_encrypt(cm, dem, header_len, ht, body, pipe)
+    let payload_len = Pipeline::run(true, on_ready, |pipe| {
+        drive_encrypt(cm, dem, &mut ht, body, pipe)
     })?;
 
-    write_padding(&mut output, dem, pad)?;
+    let unpadded = header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
+    let pad = padding_len(unpadded);
+    let h_pad = write_padding(&mut output, cm, pad)?;
+    let d_end = trailer_digest(cm, payload_len, &h_pad);
+    let trailer = seal_trailer_with(dem, cm, payload_len, &h_pad, |sig_slot| {
+        ht.sign_trailer_into(&d_end, sig_slot);
+    });
     output.write_all(&*trailer)?;
     output.flush()?;
     Ok(())
@@ -317,10 +315,14 @@ pub(crate) fn verify_body<R: Read>(
     let b = body_len(l_seen).map_err(|_| Error::InvalidMessage)?;
     let unpadded = opened.header_len + b + TRAILER_SIZE as u64;
     let pad = padding_len(unpadded);
-    verify_padding(stream, &opened.dem, pad)?;
+    let h_pad_computed = hash_padding(stream, &opened.cm, pad)?;
 
-    let l_trailer = read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, stream)?;
-    if l_trailer != l_seen || stream.has_trailing_byte()? {
+    let (l_trailer, h_pad_trailer) =
+        read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, stream)?;
+    if l_trailer != l_seen
+        || !bool::from(h_pad_computed.ct_eq(&h_pad_trailer))
+        || stream.has_trailing_byte()?
+    {
         return Err(Error::InvalidMessage);
     }
     Ok(l_seen)

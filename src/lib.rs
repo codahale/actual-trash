@@ -160,7 +160,7 @@ pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 /// (`65 * 2^42 = 260 TiB`).
 pub const MAX_MESSAGE_LEN: u64 = 65 * (1 << 42);
 
-/// Size of an encrypted message chunk and padding segment in bytes (16 MiB).
+/// Size of an encrypted message chunk in bytes (16 MiB).
 pub const CHUNK_SIZE: usize = 1 << 24;
 
 /// Size of a detached signature Merkle tree leaf in bytes (1 MiB).

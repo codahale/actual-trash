@@ -18,7 +18,7 @@ pub const ENCRYPTION: [Vector; 9] = [
     Vector(include_str!("../vectors/encrypt-0.txt")),
     Vector(include_str!("../vectors/encrypt-1.txt")),
     Vector(include_str!("../vectors/encrypt-17.txt")),
-    Vector(include_str!("../vectors/encrypt-817.txt")),
+    Vector(include_str!("../vectors/encrypt-753.txt")),
     Vector(include_str!("../vectors/encrypt-16777215.txt")),
     Vector(include_str!("../vectors/encrypt-16777216.txt")),
     Vector(include_str!("../vectors/encrypt-16777217.txt")),

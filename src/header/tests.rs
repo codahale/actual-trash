@@ -2,6 +2,8 @@ use std::io::{self, Cursor, Read};
 
 mod properties;
 
+use verified_garbage::hashes::sha3::Shake256;
+
 use super::*;
 use crate::{
     CHUNK_SIZE, chunks,
@@ -99,19 +101,28 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     }
     assert_eq!(Sha512::digest(&body), v.bytes("body_sha512"));
 
-    let mut pad_bytes = Vec::new();
-    chunks::write_padding(&mut pad_bytes, &dem, padding).unwrap();
+    let mut pad_bytes = vec![0u8; padding as usize];
+    if !pad_bytes.is_empty() {
+        let mut shake = Shake256::new();
+        shake.update(b"padding");
+        shake.update(length.to_string().as_bytes());
+        shake.finalize(&mut pad_bytes);
+    }
     assert_eq!(Sha512::digest(&pad_bytes), v.bytes("padding_sha512"));
+    let mut pad_h = chunks::padding_hasher(&keys.cm);
+    pad_h.update(&pad_bytes);
+    let h_pad = pad_h.finalize();
+    assert_eq!(h_pad, v.bytes("padding_digest"));
 
     let mut frame = Vec::with_capacity(v.message_len() as usize);
     frame.extend_from_slice(&header);
     frame.extend_from_slice(&body);
     frame.extend_from_slice(&pad_bytes);
 
-    let d_end = chunks::trailer_digest(&keys.cm, length);
+    let d_end = chunks::trailer_digest(&keys.cm, length, &h_pad);
     assert_eq!(d_end, v.bytes("trailer_d"));
     let sig_end = v.bytes("trailer_wots_sig");
-    let trailer = chunks::seal_trailer(&dem, &keys.cm, length, &sig_end);
+    let trailer = chunks::seal_trailer(&dem, &keys.cm, length, &h_pad, &sig_end);
     assert_eq!(*trailer, v.bytes("trailer"));
     frame.extend_from_slice(&*trailer);
 
@@ -459,7 +470,7 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let (_, ref_frame0) = reconstruct_reference_frame(v);
     let empty_body = &ref_frame0[v.u64("body_offset") as usize
         ..v.u64("body_offset") as usize + v.u64("body_length") as usize];
-    let empty_trailer = &ref_frame0[ref_frame0.len() - TRAILER_SIZE..];
+    let tree_seed = v.bytes::<WOTS_N>("tree_seed");
     let ht_root = v.bytes::<WOTS_N>("ht_root");
     let trailer_pk = v.bytes::<WOTS_N>("trailer_pk");
     let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
@@ -487,8 +498,16 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     .unwrap();
     frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, &fields, &sig));
     frame.extend_from_slice(empty_body);
-    chunks::write_padding(&mut frame, &dem, pad).unwrap();
-    frame.extend_from_slice(empty_trailer);
+    let h_pad = chunks::write_padding(&mut frame, &keys.cm, pad).unwrap();
+    let d_end = chunks::trailer_digest(&keys.cm, 0, &h_pad);
+    let sig_end = crate::hypertree::wots_sign(
+        &tree_seed,
+        crate::hypertree::pub_seed_of(&keys.cm),
+        crate::hypertree::WotsAddr::trailer(),
+        &d_end,
+    );
+    let trailer = chunks::seal_trailer(&dem, &keys.cm, 0, &h_pad, &sig_end);
+    frame.extend_from_slice(&*trailer);
 
     let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
     assert_eq!(opened.identities.recipient, expected_rec);
@@ -771,8 +790,9 @@ fn subtree_rollover_and_cache_invalidation_in_seekable_reader() {
     chunk_4096_bytes.extend_from_slice(&*hdr_4096);
     chunk_4096_bytes.extend_from_slice(&ct_4096);
 
-    let d_end = chunks::trailer_digest(&cm, payload_len);
-    let trailer = chunks::seal_trailer(&dem, &cm, payload_len, &ht.sign_trailer(&d_end));
+    let h_pad = [0u8; 64];
+    let d_end = chunks::trailer_digest(&cm, payload_len, &h_pad);
+    let trailer = chunks::seal_trailer(&dem, &cm, payload_len, &h_pad, &ht.sign_trailer(&d_end));
 
     let overlays: Vec<(u64, Vec<u8>)> = vec![
         (cert_offset(header_len_val, 1, 0), certs_0[0].to_vec()),

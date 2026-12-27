@@ -1,4 +1,4 @@
-//! 16 MiB chunks authenticated by ephemeral WOTS+ hypertrees, deterministic padding,
+//! 16 MiB chunks authenticated by ephemeral WOTS+ hypertrees, RBG padding,
 //! and trailer (§§5.3–5.4, 6).
 mod pipeline;
 mod seek;
@@ -9,7 +9,6 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use subtle::ConstantTimeEq;
 use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -29,23 +28,22 @@ pub(crate) use seek::SeekableState;
 pub(crate) use stream::{encrypt_body, verify_body};
 
 const CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunk";
+const PADDING_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:padding";
 const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
 
 pub(crate) const CHUNK_META_SIZE: usize = 4 + 1;
 const CHUNK_SIG_OFFSET: usize = CHUNK_META_SIZE;
 const CHUNK_PATH_OFFSET: usize = CHUNK_SIG_OFFSET + WOTS_SIG_SIZE;
 const CHUNK_HEADER_PLAIN: usize = CHUNK_PATH_OFFSET + HT_AUTH_SIZE;
-const TRAILER_PLAIN: usize = 8 + WOTS_SIG_SIZE;
+const TRAILER_PLAIN: usize = 8 + 64 + WOTS_SIG_SIZE;
 const PAD_BUF_SIZE: usize = 64 * 1024;
 const READ_STEP: usize = 64 * 1024;
 const MID_STEP: usize = 1024 * 1024;
 
 const _: () = assert!(CHUNK_HEADER_PLAIN == 2_341);
 const _: () = assert!(CHUNK_HEADER_PLAIN + AesGcm::TAG_SIZE == CHUNK_HEADER_SIZE);
-const _: () = assert!(TRAILER_PLAIN == 2_152);
+const _: () = assert!(TRAILER_PLAIN == 2_216);
 const _: () = assert!(TRAILER_PLAIN + AesGcm::TAG_SIZE == TRAILER_SIZE);
-const _: () = assert!(CHUNK_SIZE.is_multiple_of(PAD_BUF_SIZE));
-const _: () = assert!(PAD_BUF_SIZE.is_multiple_of(16));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChunkMeta {
@@ -199,11 +197,12 @@ fn open_chunk_header(
     })
 }
 
-pub(crate) fn trailer_digest(cm: &[u8; 64], payload_len: u64) -> [u8; WOTS_N] {
+pub(crate) fn trailer_digest(cm: &[u8; 64], payload_len: u64, h_pad: &[u8; 64]) -> [u8; WOTS_N] {
     let mut h = Sha512::default();
     h.update(TRAILER_HASH_LABEL);
     h.update(cm);
     h.update(&payload_len.to_be_bytes());
+    h.update(h_pad);
     truncate_sha512(h.finalize())
 }
 
@@ -211,12 +210,14 @@ fn seal_trailer_with(
     dem: &Dem,
     cm: &[u8; 64],
     payload_len: u64,
+    h_pad: &[u8; 64],
     sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
 ) -> Box<[u8; TRAILER_SIZE]> {
     let key = dem.trailer_key();
     let mut bytes = boxed::zeroed::<TRAILER_SIZE>();
     bytes[..8].copy_from_slice(&payload_len.to_be_bytes());
-    sign_wots((&mut bytes[8..TRAILER_PLAIN]).try_into().unwrap());
+    bytes[8..72].copy_from_slice(h_pad);
+    sign_wots((&mut bytes[72..TRAILER_PLAIN]).try_into().unwrap());
     seal_gcm(&key, cm, &mut *bytes);
     bytes
 }
@@ -226,9 +227,12 @@ pub(crate) fn seal_trailer(
     dem: &Dem,
     cm: &[u8; 64],
     payload_len: u64,
+    h_pad: &[u8; 64],
     wots_sig: &[u8; WOTS_SIG_SIZE],
 ) -> Box<[u8; TRAILER_SIZE]> {
-    seal_trailer_with(dem, cm, payload_len, |slot| slot.copy_from_slice(wots_sig))
+    seal_trailer_with(dem, cm, payload_len, h_pad, |slot| {
+        slot.copy_from_slice(wots_sig);
+    })
 }
 
 fn read_and_verify_trailer(
@@ -236,18 +240,19 @@ fn read_and_verify_trailer(
     cm: &[u8; 64],
     trailer_pk: &[u8; WOTS_N],
     input: &mut impl Read,
-) -> Result<u64, Error> {
+) -> Result<(u64, [u8; 64]), Error> {
     let mut trailer_bytes = boxed::zeroed::<TRAILER_SIZE>();
     read_exact(input, &mut *trailer_bytes)?;
     let key = dem.trailer_key();
     let plain = open_gcm(&key, cm, &mut *trailer_bytes)?;
     let l_trailer = u64::from_be_bytes(plain[..8].try_into().unwrap());
-    let sig_end: &[u8; WOTS_SIG_SIZE] = plain[8..].try_into().unwrap();
-    let d_end = trailer_digest(cm, l_trailer);
+    let h_pad: [u8; 64] = plain[8..72].try_into().unwrap();
+    let sig_end: &[u8; WOTS_SIG_SIZE] = plain[72..].try_into().unwrap();
+    let d_end = trailer_digest(cm, l_trailer, &h_pad);
     if !verify_standalone(cm, WotsAddr::trailer(), &d_end, sig_end, trailer_pk) {
         return Err(Error::InvalidMessage);
     }
-    Ok(l_trailer)
+    Ok((l_trailer, h_pad))
 }
 
 /// Chunk buffer that bulk-zeroizes its heap allocation on drop only when holding
@@ -373,70 +378,54 @@ fn read_exact_growing(input: &mut impl Read, len: usize, buf: &mut ChunkBuf) -> 
     Ok(())
 }
 
-fn for_each_padding_block(
-    dem: &Dem,
+pub(crate) fn padding_hasher(cm: &[u8; 64]) -> Sha512 {
+    let mut h = Sha512::default();
+    h.update(PADDING_HASH_LABEL);
+    h.update(cm);
+    h
+}
+
+pub(crate) fn write_padding(
+    output: &mut impl Write,
+    cm: &[u8; 64],
     padding: u64,
-    mut before: impl FnMut(&mut [u8]) -> Result<(), Error>,
-    mut after: impl FnMut(&[u8]) -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<[u8; 64], Error> {
+    let mut h = padding_hasher(cm);
     if padding == 0 {
-        return Ok(());
+        return Ok(h.finalize());
     }
     let mut buf = vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize];
     let mut remaining = padding;
-    let mut seg = 0u64;
     while remaining > 0 {
-        let mut ctr = dem.padding_stream(seg);
-        let mut seg_rem = remaining.min(CHUNK_SIZE as u64) as usize;
-        remaining -= seg_rem as u64;
-        while seg_rem > PAD_BUF_SIZE {
-            before(&mut buf)?;
-            ctr.apply_keystream(&mut buf).unwrap();
-            after(&buf)?;
-            seg_rem -= PAD_BUF_SIZE;
-        }
-        let slice = &mut buf[..seg_rem];
-        before(slice)?;
-        ctr.apply_keystream_final(slice);
-        after(slice)?;
-        seg += 1;
+        let n = remaining.min(buf.len() as u64) as usize;
+        let slice = &mut buf[..n];
+        getrandom::fill(slice).map_err(|_| Error::Randomness)?;
+        h.update(slice);
+        output.write_all(slice)?;
+        remaining -= n as u64;
     }
-    Ok(())
+    Ok(h.finalize())
 }
 
-pub(crate) fn write_padding(output: &mut impl Write, dem: &Dem, padding: u64) -> Result<(), Error> {
-    for_each_padding_block(
-        dem,
-        padding,
-        |slice| {
-            slice.fill(0);
-            Ok(())
-        },
-        |slice| Ok(output.write_all(slice)?),
-    )
-}
-
-fn is_all_zero_ct(bytes: &[u8]) -> bool {
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    let mut acc = chunks
-        .iter()
-        .fold(0u64, |acc, chunk| acc | u64::from_ne_bytes(*chunk));
-    acc |= u64::from(tail.iter().fold(0u8, |acc, &b| acc | b));
-    bool::from(acc.ct_eq(&0))
-}
-
-pub(crate) fn verify_padding(input: &mut impl Read, dem: &Dem, padding: u64) -> Result<(), Error> {
-    for_each_padding_block(
-        dem,
-        padding,
-        |slice| read_exact(input, slice),
-        |slice| {
-            if !is_all_zero_ct(slice) {
-                return Err(Error::InvalidMessage);
-            }
-            Ok(())
-        },
-    )
+pub(crate) fn hash_padding(
+    input: &mut impl Read,
+    cm: &[u8; 64],
+    padding: u64,
+) -> Result<[u8; 64], Error> {
+    let mut h = padding_hasher(cm);
+    if padding == 0 {
+        return Ok(h.finalize());
+    }
+    let mut buf = vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize];
+    let mut remaining = padding;
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        let slice = &mut buf[..n];
+        read_exact(input, slice)?;
+        h.update(slice);
+        remaining -= n as u64;
+    }
+    Ok(h.finalize())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Subkey derivation and AES-256-CTR transforms for subtree certs, chunks, padding, and trailer (§5.3).
+//! Subkey derivation and AES-256-CTR transforms for subtree certs, chunks, and trailer (§5.3).
 use verified_garbage::{cipher::aes::AesCtr, hashes::sha512::Sha512, kdf::hkdf::Hkdf};
 use zeroize::Zeroizing;
 
@@ -8,7 +8,6 @@ pub(crate) struct Dem(Hkdf<Sha512>);
 
 const SUBTREE_LABEL: &[u8] = b"actual-trash-v1 kdf:subtree";
 const CHUNK_LABEL: &[u8] = b"actual-trash-v1 kdf:chunk";
-const PADDING_LABEL: &[u8] = b"actual-trash-v1 kdf:padding";
 const TRAILER_LABEL: &[u8] = b"actual-trash-v1 kdf:trailer";
 
 impl Dem {
@@ -35,13 +34,6 @@ impl Dem {
         )
     }
 
-    pub(crate) fn padding_key(&self, b: u64) -> Zeroizing<[u8; 32]> {
-        let mut info = [0; PADDING_LABEL.len() + 8];
-        info[..PADDING_LABEL.len()].copy_from_slice(PADDING_LABEL);
-        info[PADDING_LABEL.len()..].copy_from_slice(&b.to_be_bytes());
-        hkdf_expand(&self.0, &info)
-    }
-
     pub(crate) fn trailer_key(&self) -> Zeroizing<[u8; 32]> {
         hkdf_expand(&self.0, TRAILER_LABEL)
     }
@@ -63,11 +55,6 @@ impl Dem {
         AesCtr::new(body_key, &[0; 16])
             .unwrap()
             .apply_keystream_final(bytes);
-    }
-
-    pub(crate) fn padding_stream(&self, b: u64) -> AesCtr {
-        let key = self.padding_key(b);
-        AesCtr::new(&*key, &[0; 16]).unwrap()
     }
 }
 
@@ -110,20 +97,6 @@ mod tests {
                 .unwrap()
                 .apply_keystream_final(&mut last);
             assert_eq!(last, DEM.bytes::<128>(&format!("chunk_{i}_last")));
-        }
-
-        for b in [0u64, 1, (1 << 18) - 1] {
-            let key = dem.padding_key(b);
-            assert_eq!(*key, DEM.bytes(&format!("padding_{b}_key")));
-            let mut first = [0u8; 33];
-            dem.padding_stream(b).apply_keystream_final(&mut first);
-            assert_eq!(first, DEM.bytes::<33>(&format!("padding_{b}_first")));
-
-            let mut last = [0u8; 128];
-            AesCtr::new(&*key, &last_counter.to_be_bytes())
-                .unwrap()
-                .apply_keystream_final(&mut last);
-            assert_eq!(last, DEM.bytes::<128>(&format!("padding_{b}_last")));
         }
 
         assert_eq!(*dem.trailer_key(), DEM.bytes("trailer_key"));

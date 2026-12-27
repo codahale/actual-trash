@@ -74,10 +74,10 @@ struct SignedFieldFixture {
     senders: [VerifyingKey256s; 1],
     expected_rec: (VerifyingKey256s, EncapsulationKey1024),
     entry: [u8; RECIPIENT_ENTRY_SIZE],
+    tree_seed: [u8; WOTS_N],
     ht_root: [u8; WOTS_N],
     trailer_pk: [u8; WOTS_N],
     empty_body: Vec<u8>,
-    empty_trailer: [u8; TRAILER_SIZE],
     signed_manifests: ManifestCache<[u8; METADATA_SIZE]>,
 }
 
@@ -93,9 +93,6 @@ fn signed_field_fixture() -> &'static SignedFieldFixture {
         let body_off = v.u64("body_offset") as usize;
         let body_len = v.u64("body_length") as usize;
         let empty_body = ref_frame[body_off..body_off + body_len].to_vec();
-        let empty_trailer = ref_frame[ref_frame.len() - TRAILER_SIZE..]
-            .try_into()
-            .unwrap();
         SignedFieldFixture {
             senders: [sender.verifying_key().clone()],
             sender,
@@ -104,10 +101,10 @@ fn signed_field_fixture() -> &'static SignedFieldFixture {
             receiver_dk,
             expected_rec,
             entry,
+            tree_seed: v.bytes("tree_seed"),
             ht_root: v.bytes("ht_root"),
             trailer_pk: v.bytes("trailer_pk"),
             empty_body,
-            empty_trailer,
             signed_manifests: ManifestCache::new(),
         }
     });
@@ -170,8 +167,17 @@ fn check_signed_fields(count: u16) {
         let pad = padding_len(
             header_len(count_usize).unwrap() + f.empty_body.len() as u64 + TRAILER_SIZE as u64,
         );
-        chunks::write_padding(&mut full, &Dem::new(&f.keys.stream), pad).unwrap();
-        full.extend_from_slice(&f.empty_trailer);
+        let h_pad = chunks::write_padding(&mut full, &f.keys.cm, pad).unwrap();
+        let d_end = chunks::trailer_digest(&f.keys.cm, 0, &h_pad);
+        let sig_end = wots_sign(
+            &f.tree_seed,
+            pub_seed_of(&f.keys.cm),
+            WotsAddr::trailer(),
+            &d_end,
+        );
+        let trailer =
+            chunks::seal_trailer(&Dem::new(&f.keys.stream), &f.keys.cm, 0, &h_pad, &sig_end);
+        full.extend_from_slice(&*trailer);
     }
     let mut out = Vec::new();
     let dec = crate::decrypt(&receivers, &f.senders, full.as_slice(), &mut out);
@@ -271,9 +277,9 @@ struct DiscoveryFixture {
     entries: [u8; 2 * RECIPIENT_ENTRY_SIZE],
     plain: Vec<u8>,
     body: Vec<u8>,
+    tree_seed: [u8; WOTS_N],
     ht_root: [u8; WOTS_N],
     trailer_pk: [u8; WOTS_N],
-    trailer: [u8; TRAILER_SIZE],
     signed_manifests: ManifestCache<(usize, bool)>,
 }
 
@@ -291,8 +297,9 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
             v.bytes_at::<{ 2 * RECIPIENT_ENTRY_SIZE }>("header", PREFIX + RECIPIENT_ENTRY_SIZE);
         let plain = crate::vectors::contents(8 * RECIPIENT_ENTRY_SIZE);
         let dem = Dem::new(&keys.stream);
+        let tree_seed = [0x33; WOTS_N];
         let (mut ht, ht_root, trailer_pk) =
-            HypertreeSigner::from_seed(Zeroizing::new([0x33; 32]), &keys.cm);
+            HypertreeSigner::from_seed(Zeroizing::new(tree_seed), &keys.cm);
         let (certs, sub3) = ht.prepare_chunk(0, &dem, &keys.cm);
         let mut ct_0 = plain.clone();
         dem.apply_chunk(0, &mut ct_0);
@@ -312,9 +319,6 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
         }
         body.extend_from_slice(&*hdr_0);
         body.extend_from_slice(&ct_0);
-        let d_end = chunks::trailer_digest(&keys.cm, plain.len() as u64);
-        let trailer =
-            *chunks::seal_trailer(&dem, &keys.cm, plain.len() as u64, &ht.sign_trailer(&d_end));
 
         let mut wrong_z = v.bytes::<64>("z");
         wrong_z[0] ^= 0x80;
@@ -331,9 +335,9 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
             entries,
             plain,
             body,
+            tree_seed,
             ht_root,
             trailer_pk,
-            trailer,
             signed_manifests: ManifestCache::new(),
         }
     });
@@ -391,8 +395,22 @@ fn check_discovery(
     );
     let pad = padding_len(header_len(count).unwrap() + f.body.len() as u64 + TRAILER_SIZE as u64);
     let mut suffix = f.body.clone();
-    chunks::write_padding(&mut suffix, &Dem::new(&f.keys.stream), pad).unwrap();
-    suffix.extend_from_slice(&f.trailer);
+    let h_pad = chunks::write_padding(&mut suffix, &f.keys.cm, pad).unwrap();
+    let d_end = chunks::trailer_digest(&f.keys.cm, f.plain.len() as u64, &h_pad);
+    let sig_end = wots_sign(
+        &f.tree_seed,
+        pub_seed_of(&f.keys.cm),
+        WotsAddr::trailer(),
+        &d_end,
+    );
+    let trailer = chunks::seal_trailer(
+        &Dem::new(&f.keys.stream),
+        &f.keys.cm,
+        f.plain.len() as u64,
+        &h_pad,
+        &sig_end,
+    );
+    suffix.extend_from_slice(&*trailer);
     let mut frame = [&f.keys.cm[..], &sealed[..], &region[..], &suffix[..]].concat();
     let senders: Vec<&VerifyingKey256s> = match scenario {
         DiscoveryScenario::MultipleSenders => {

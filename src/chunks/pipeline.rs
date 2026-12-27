@@ -29,20 +29,6 @@ fn recv_item<T>(rx: &mpsc::Receiver<T>) -> T {
     }
 }
 
-pub(super) enum AuxTask<U> {
-    Ready(Result<U, Error>),
-    Pending(mpsc::Receiver<Result<U, Error>>),
-}
-
-impl<U> AuxTask<U> {
-    pub(super) fn join(self) -> Result<U, Error> {
-        match self {
-            Self::Ready(res) => res,
-            Self::Pending(rx) => recv_item(&rx),
-        }
-    }
-}
-
 struct Parallel<'a, 'scope, T> {
     scope: &'a rayon::Scope<'scope>,
     tx: mpsc::Sender<Result<(u64, T), Error>>,
@@ -188,22 +174,6 @@ where
             }
         }
         Ok(())
-    }
-
-    pub(super) fn spawn_aux<U: Send + 'scope>(
-        &self,
-        work: impl FnOnce() -> Result<U, Error> + Send + 'scope,
-    ) -> AuxTask<U> {
-        match &self.par {
-            None => AuxTask::Ready(work()),
-            Some(p) => {
-                let (tx, rx) = mpsc::channel();
-                p.scope.spawn(move |_| {
-                    let _ = tx.send(work());
-                });
-                AuxTask::Pending(rx)
-            }
-        }
     }
 
     pub(super) fn finish(&mut self) -> Result<(), Error> {

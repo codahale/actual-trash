@@ -11,7 +11,7 @@ pub const PREFIX: usize = 30_066;
 pub const ENTRY: usize = 2_104;
 pub const SUBTREE_CERT: usize = 2_384;
 pub const CHUNK_HEADER: usize = 2_357;
-pub const TRAILER: usize = 2_168;
+pub const TRAILER: usize = 2_232;
 
 pub const fn padme(x: usize) -> usize {
     if x < 8 {

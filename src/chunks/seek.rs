@@ -38,7 +38,7 @@ impl SeekableState {
             return Err(Error::InvalidMessage);
         }
         input.seek(SeekFrom::Start(base + frame_len - TRAILER_SIZE as u64))?;
-        let l_trailer =
+        let (l_trailer, _) =
             read_and_verify_trailer(&opened.dem, &opened.cm, &opened.trailer_pk, input)?;
         let b = body_len(l_trailer).map_err(|_| Error::InvalidMessage)?;
         let m = opened.header_len + b + TRAILER_SIZE as u64;

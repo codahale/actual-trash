@@ -26,7 +26,7 @@ WOTS_SIG_SIZE = WOTS_LEN * WOTS_N
 HT_AUTH_SIZE = HT_H * WOTS_N
 SUBTREE_CERT_SIZE = 32 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
 CHUNK_HEADER_SIZE = 5 + WOTS_SIG_SIZE + HT_AUTH_SIZE + 16
-TRAILER_SIZE = 8 + WOTS_SIG_SIZE + 16
+TRAILER_SIZE = 8 + 64 + WOTS_SIG_SIZE + 16
 SLH_SIG_SIZE = 29792
 FLAT_SIG_SIZE = 1 + 64 + 32 + SLH_SIG_SIZE
 INDEX_HEADER_SIZE = FLAT_SIG_SIZE + 8 + 64
@@ -49,7 +49,7 @@ WIDTHS = (11, 11, 11, 11, 5)
 
 assert SUBTREE_CERT_SIZE == 2384
 assert CHUNK_HEADER_SIZE == 2357
-assert TRAILER_SIZE == 2168
+assert TRAILER_SIZE == 2232
 assert FLAT_SIG_SIZE == 29889
 assert INDEX_HEADER_SIZE == 29961
 
@@ -309,10 +309,6 @@ def chunk_keys(k, index):
     return derived[:32], derived[32:]
 
 
-def padding_key(k, index):
-    return hkdf(k, LABEL + b"kdf:padding" + u64(index), 32)
-
-
 def trailer_key(k):
     return hkdf(k, LABEL + b"kdf:trailer", 32)
 
@@ -483,11 +479,6 @@ def stream_vectors():
         fields[f"chunk_{i}_body_key"] = body_key
         fields[f"chunk_{i}_first"] = ctr(body_key, bytes(33))
         fields[f"chunk_{i}_last"] = ctr(body_key, bytes(128), last_counter)
-    for b in (0, 1, 2**18 - 1):
-        key = padding_key(k, b)
-        fields[f"padding_{b}_key"] = key
-        fields[f"padding_{b}_first"] = ctr(key, bytes(33))
-        fields[f"padding_{b}_last"] = ctr(key, bytes(128), last_counter)
     fields["trailer_key"] = trailer_key(k)
     return fields
 
@@ -702,20 +693,19 @@ def encrypt(name, body, vk_s, private_pem, slots):
     total = padme(unpadded)
     pad = total - unpadded
 
-    padding = b""
-    for b, start in enumerate(range(0, pad, C_SIZE)):
-        key = fields[f"padding_key_{b}"] = padding_key(k, b)
-        padding += ctr(key, bytes(min(C_SIZE, pad - start)))
+    padding = shake_256(b"padding" + case).digest(pad)
+    padding_digest = h(LABEL + b"hash:padding" + cm + padding)
 
     tkey = trailer_key(k)
-    trailer_d = h256(LABEL + b"hash:trailer" + cm + u64(len(body)))
+    trailer_d = h256(LABEL + b"hash:trailer" + cm + u64(len(body)) + padding_digest)
     trailer_sig = wots_sign(tree_seed, pub_seed, 0xFF, 0, 0, trailer_d)
     if wots_recover_pk(pub_seed, 0xFF, 0, 0, trailer_d, trailer_sig) != t_pk:
         raise ValueError("trailer WOTS+ self-check failed")
-    trailer = seal(tkey, cm, u64(len(body)) + trailer_sig)
+    trailer = seal(tkey, cm, u64(len(body)) + padding_digest + trailer_sig)
     if len(trailer) != TRAILER_SIZE:
         raise ValueError("incorrect trailer length")
     fields.update(
+        padding_digest=padding_digest,
         trailer_key=tkey,
         trailer_d=trailer_d,
         trailer_wots_sig=trailer_sig,
@@ -807,13 +797,13 @@ def generate(output):
 
     # Fixed assignments exercise dummy entries before, between, and after real entries,
     # mandatory Padmé recipient and message padding (including an exact fixed point with
-    # zero padding bytes at L = 817), multiple KEM keys for one identity, and chunk
+    # zero padding bytes at L = 753), multiple KEM keys for one identity, and chunk
     # boundaries sharing the same Padmé bucket.
     for n, entries in [
         (0, [a, None, None, None, None, None, None, None]),
         (1, [None, None, None, a, None, None, None, None]),
         (17, [None, None, None, None, None, None, None, a]),
-        (817, [a, None, None, None, None, None, None, None]),
+        (753, [a, None, None, None, None, None, None, None]),
         (C_SIZE - 1, [b, None, a, None, None, None, None, None]),
         (C_SIZE, [a, None, None, None, None, None, None, None]),
         (C_SIZE + 1, [a, None, None, None, None, None, None, None]),
@@ -863,7 +853,7 @@ def generate(output):
             reject["trailer_wrong_addr"] = seal(
                 fields["trailer_key"],
                 cm,
-                fields["length"] + bad_trailer_sig,
+                fields["length"] + fields["padding_digest"] + bad_trailer_sig,
             )
         if output:
             (output / f"body-{name}.bin").write_bytes(body_bytes)

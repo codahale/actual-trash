@@ -16,7 +16,7 @@ pub const FIXTURES: [usize; 9] = [
     0,
     1,
     17,
-    817,
+    753,
     CHUNK - 1,
     CHUNK,
     CHUNK + 1,
@@ -121,7 +121,6 @@ pub fn message_fixtures() -> &'static [MessageFixture; 9] {
             let body_finish = body_end(s, len);
             let pad_end = body_finish + padding;
             boundaries.push(body_finish);
-            boundaries.extend((body_finish..pad_end).step_by(CHUNK));
             boundaries.push(pad_end);
             let end = pad_end + TRAILER;
             boundaries.push(end);

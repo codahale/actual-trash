@@ -112,14 +112,21 @@ impl ChunkTestFixture {
     }
 
     fn signed_trailer(&self, payload_len: u64) -> Box<[u8; TRAILER_SIZE]> {
-        let d_end = trailer_digest(&self.cm, payload_len);
+        let h_pad = [0u8; 64];
+        let d_end = trailer_digest(&self.cm, payload_len, &h_pad);
         let sig_end = wots_sign(
             &self.tree_seed,
             pub_seed_of(&self.cm),
             WotsAddr::trailer(),
             &d_end,
         );
-        seal_trailer(&Dem::new(&self.stream_key), &self.cm, payload_len, &sig_end)
+        seal_trailer(
+            &Dem::new(&self.stream_key),
+            &self.cm,
+            payload_len,
+            &h_pad,
+            &sig_end,
+        )
     }
 }
 
@@ -430,17 +437,28 @@ fn seekable_chunk_mismatch_validation() {
 }
 
 #[test]
-fn multi_segment_padding_round_trip_and_mismatch() {
-    let dem = Dem::new(&[0x5a; 32]);
+fn large_padding_round_trip_and_mismatch() {
+    let cm = [0x5a; 64];
+    let mut empty = Vec::new();
+    let h_empty = write_padding(&mut empty, &cm, 0).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        hash_padding(&mut empty.as_slice(), &cm, 0).unwrap(),
+        h_empty
+    );
+
     let pad_len = CHUNK_SIZE as u64 + 37;
     let mut padded = Vec::with_capacity(pad_len as usize);
-    write_padding(&mut padded, &dem, pad_len).unwrap();
+    let h_pad = write_padding(&mut padded, &cm, pad_len).unwrap();
     assert_eq!(padded.len() as u64, pad_len);
-    verify_padding(&mut padded.as_slice(), &dem, pad_len).unwrap();
+    assert_eq!(
+        hash_padding(&mut padded.as_slice(), &cm, pad_len).unwrap(),
+        h_pad
+    );
 
     padded[CHUNK_SIZE + 12] ^= 1;
-    assert!(matches!(
-        verify_padding(&mut padded.as_slice(), &dem, pad_len),
-        Err(Error::InvalidMessage)
-    ));
+    assert_ne!(
+        hash_padding(&mut padded.as_slice(), &cm, pad_len).unwrap(),
+        h_pad
+    );
 }
