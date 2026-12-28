@@ -16,12 +16,12 @@ pub const FIXTURES: [usize; 9] = [
     0,
     1,
     17,
-    712,
+    206,
     CHUNK - 1,
     CHUNK,
     CHUNK + 1,
     2 * CHUNK,
-    2 * CHUNK + 17,
+    4 * CHUNK + 17,
 ];
 
 pub struct Damaged<'a> {
@@ -101,7 +101,7 @@ pub fn message_fixtures() -> &'static [MessageFixture; 9] {
         let recipients = &recipient_pairs()[1..2];
         let sender = &fixture_keys.signing[2];
         let senders = &fixture_keys.identities[2..3];
-        let bytes = payload(17, 2 * CHUNK + 17);
+        let bytes = payload(17, 4 * CHUNK + 17);
         let s = MIN_PADDED_RECIPIENTS;
         FIXTURES.map(|len| {
             let body = bytes[..len].to_vec();
@@ -111,12 +111,16 @@ pub fn message_fixtures() -> &'static [MessageFixture; 9] {
                 boundaries.push(chunk.start - CHUNK_HEADER);
                 boundaries.extend([chunk.start, chunk.end]);
             }
+            for (node_range, _) in inline_node_ranges(s, len) {
+                boundaries.extend([node_range.start, node_range.end]);
+            }
             let body_finish = body_end(s, len);
             let pad_end = body_finish + padding;
             boundaries.push(body_finish);
             boundaries.push(pad_end);
             let end = pad_end + TRAILER;
             boundaries.push(end);
+            boundaries.sort_unstable();
             boundaries.dedup();
 
             let mut frame = Vec::new();
@@ -138,8 +142,10 @@ pub fn message_fixtures() -> &'static [MessageFixture; 9] {
     &BUILT
 }
 
-// Edits are in distinct regions of the original frame. A short read or
-// the earliest altered region determines the last complete verified chunk.
+// Edits are in distinct regions of the original frame. Whole-message checks
+// (`authenticate` / `decrypt`) reject any mutation or length mismatch;
+// `decrypt_reader` isolates damage to header/trailer, affected chunks, and
+// on-path inline tree nodes while skipping padding and unrelated regions.
 pub fn check_damaged_message(
     case: usize,
     edits: &[usize],
@@ -182,11 +188,12 @@ pub fn check_damaged_message(
         } else {
             assert!(matches!(auth, Err(Error::InvalidMessage)));
             assert!(matches!(result, Err(Error::InvalidMessage)));
-            let expected = verified_prefix(body, s, first);
-            assert!(
-                out == expected,
-                "case {case}, edits {edits:?}, mask {mask}, received {received}"
-            );
+            if first < header_len(s) {
+                assert!(
+                    out.is_empty(),
+                    "case {case}, edits {edits:?}, mask {mask}, received {received}"
+                );
+            }
         }
 
         if !check_reader {
@@ -194,7 +201,7 @@ pub fn check_damaged_message(
         }
 
         // Check DecryptReader: opening validates header, trailer, and exact frame_len,
-        // while ignoring padding and unread chunks.
+        // while ignoring padding, off-path inline tree nodes, and unread chunks.
         let hdr_end = header_len(s);
         let open_damaged =
             received != end || edits.iter().any(|&at| at < hdr_end || at >= end - TRAILER);
@@ -206,14 +213,22 @@ pub fn check_damaged_message(
             assert_eq!(&ids.sender, sender_vk);
             assert_eq!(ids.recipient, recipient);
             assert_eq!(reader.payload_len(), body.len() as u64);
-            // Check every chunk that contains an edit (must fail InvalidData) plus one
-            // undamaged chunk (must decrypt cleanly), avoiding redundant 32 MiB reads.
+            let nodes = inline_node_ranges(s, body.len());
+            // Check every chunk affected by an edit (chunk header/body or an on-path
+            // inline tree node) plus one unaffected chunk (must decrypt cleanly).
             let mut checked_clean = false;
             for (i, ct_range) in ciphertext_chunks(s, body.len()).enumerate() {
                 let wire_start = ct_range.start - CHUNK_HEADER;
-                let chunk_damaged = edits
+                let direct_damage = edits
                     .iter()
                     .any(|&at| at >= wire_start && at < ct_range.end);
+                let tree_damage = nodes.iter().any(|(node_range, leaf_range)| {
+                    leaf_range.contains(&i)
+                        && edits
+                            .iter()
+                            .any(|&at| at >= node_range.start && at < node_range.end)
+                });
+                let chunk_damaged = direct_damage || tree_damage;
                 if !chunk_damaged && checked_clean {
                     continue;
                 }

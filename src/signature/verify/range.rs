@@ -6,37 +6,35 @@ use std::{
 
 use super::{Index, Opened, Verification, next_byte};
 use crate::{
-    Error, Identity, LEAF_SIZE,
-    digest::{self, Hash},
-    signature::index::{NODE_SIZE, left_count, read_field},
+    CHUNK_SIZE, Error, Identity,
+    digest::{self, Hash, NODE_SIZE, TreeDomain, node_count},
+    signature::index::read_field,
 };
 
-const S: u64 = LEAF_SIZE as u64;
+const S: u64 = CHUNK_SIZE as u64;
 
 impl<S, R: Read + Seek> Index<'_, S, R> {
-    fn path(&mut self, outboard: u64, mut i: u64, actual: Hash) -> Result<(), Error> {
-        let (mut leaves, mut expected) = self.pending[0];
-        let mut pos = outboard;
-        if leaves > 1 {
-            self.input.seek(SeekFrom::Start(pos))?;
-        }
-        while leaves > 1 {
-            let [left, right] = self.children(expected)?;
-            let k = left_count(leaves);
-            if i < k {
-                expected = left;
-                leaves = k;
-                pos += NODE_SIZE;
-            } else {
-                expected = right;
-                leaves -= k;
-                i -= k;
-                if leaves > 1 {
-                    pos += k * NODE_SIZE;
-                    self.input.seek(SeekFrom::Start(pos))?;
+    fn path(&mut self, outboard: u64, i: u64, actual: Hash) -> Result<(), Error> {
+        let (total_leaves, root) = self.pending[0];
+        let mut cursor: Option<u64> = None;
+        let expected = digest::verify_path(
+            TreeDomain::DETACHED,
+            &self.salt,
+            total_leaves,
+            root,
+            i,
+            Error::InvalidSignature,
+            |_, _, preorder| {
+                let target = outboard + preorder * NODE_SIZE;
+                if cursor != Some(target) {
+                    self.input.seek(SeekFrom::Start(target))?;
                 }
-            }
-        }
+                let mut pair = [[0; 64]; 2];
+                read_field(&mut self.input, pair.as_flattened_mut())?;
+                cursor = Some(target + NODE_SIZE);
+                Ok(pair)
+            },
+        )?;
         if expected != actual {
             return Err(Error::InvalidSignature);
         }
@@ -57,7 +55,7 @@ fn copy_range<S, R: Read>(
         let at = i * S;
         let bytes = &mut buffer[..(size - at).min(S) as usize];
         read_field(file, bytes)?;
-        let hash = digest::leaf(&index.salt, i, bytes);
+        let hash = TreeDomain::DETACHED.leaf(&index.salt, i, bytes);
         check(index, i, hash)?;
         let from = range.start.saturating_sub(at) as usize;
         let to = (range.end - at).min(S) as usize;
@@ -99,7 +97,7 @@ pub fn verify_range<S: Borrow<Identity>>(
         .ok_or(Error::InvalidLength)?;
     let outboard = index.input.stream_position()?;
     let end = index.input.seek(SeekFrom::End(0))?;
-    let pairs = size.div_ceil(S).saturating_sub(1);
+    let pairs = node_count(size);
     if index.length != size || end.checked_sub(outboard) != Some(pairs * NODE_SIZE) {
         return Err(Error::InvalidSignature);
     }

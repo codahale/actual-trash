@@ -1,16 +1,16 @@
 #![allow(dead_code)]
 
 // Model the wire format from MESSAGES.md independently of the library.
-pub const CHUNK: usize = 1 << 24;
-pub const SEGMENT: usize = 1 << 20;
+pub const CHUNK: usize = 1 << 20;
 pub const NODE: usize = 128;
 
 pub const MIN_PADDED_RECIPIENTS: usize = 8;
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 9_957;
+pub const PREFIX: usize = 2_738;
 pub const ENTRY: usize = 2_104;
-pub const CHUNK_HEADER: usize = 4_648;
-pub const TRAILER: usize = 4_715;
+pub const CHUNK_HEADER: usize = 21;
+pub const TRAILER: usize = 4_779;
+pub const MIN_MESSAGE: usize = 24_576;
 
 pub const fn padme(x: usize) -> usize {
     if x < 8 {
@@ -35,7 +35,8 @@ pub const fn header_len(entries: usize) -> usize {
     PREFIX + entries * ENTRY
 }
 
-// Every chunk i >= 0 is preceded by a 4,648-byte chunk header.
+// Every chunk i >= 0 is preceded by a 21-byte chunk header and (i - popcount(i))
+// inline postorder Merkle tree nodes.
 pub fn ciphertext_chunks(
     entries: usize,
     payload: usize,
@@ -45,15 +46,57 @@ pub fn ciphertext_chunks(
         .step_by(CHUNK)
         .enumerate()
         .map(move |(i, start)| {
-            let first = header + i * (CHUNK_HEADER + CHUNK) + CHUNK_HEADER;
+            let prior_nodes = i - i.count_ones() as usize;
+            let first = header + i * (CHUNK_HEADER + CHUNK) + prior_nodes * NODE + CHUNK_HEADER;
             let end = first + CHUNK.min(payload - start);
             first..end
         })
 }
 
+// Return `(byte_range, leaf_range)` for every inline postorder Merkle tree node.
+pub fn inline_node_ranges(
+    entries: usize,
+    payload: usize,
+) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let leaves = payload.div_ceil(CHUNK);
+    if leaves <= 1 {
+        return Vec::new();
+    }
+    let mut pos = header_len(entries);
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::with_capacity(leaves - 1);
+    for i in 0..leaves {
+        let clen = CHUNK.min(payload - i * CHUNK);
+        pos += CHUNK_HEADER + clen;
+        stack.push((i, 1));
+        let mut tz = (i + 1).trailing_zeros();
+        while tz > 0 {
+            let (r_start, r_cnt) = stack.pop().unwrap();
+            let (l_start, l_cnt) = stack.pop().unwrap();
+            debug_assert_eq!(l_start + l_cnt, r_start);
+            let merged = (l_start, l_cnt + r_cnt);
+            out.push((pos..pos + NODE, merged.0..merged.0 + merged.1));
+            pos += NODE;
+            stack.push(merged);
+            tz -= 1;
+        }
+    }
+    while stack.len() > 1 {
+        let (r_start, r_cnt) = stack.pop().unwrap();
+        let (l_start, l_cnt) = stack.pop().unwrap();
+        debug_assert_eq!(l_start + l_cnt, r_start);
+        let merged = (l_start, l_cnt + r_cnt);
+        out.push((pos..pos + NODE, merged.0..merged.0 + merged.1));
+        pos += NODE;
+        stack.push(merged);
+    }
+    out
+}
+
 pub fn body_end(entries: usize, payload: usize) -> usize {
-    let n = payload.div_ceil(CHUNK).max(1);
-    header_len(entries) + payload + n * CHUNK_HEADER
+    let n_chunks = payload.div_ceil(CHUNK).max(1);
+    let n_nodes = payload.div_ceil(CHUNK).saturating_sub(1);
+    header_len(entries) + payload + n_chunks * CHUNK_HEADER + n_nodes * NODE
 }
 
 pub fn unpadded_message_len(entries: usize, payload: usize) -> usize {
@@ -68,15 +111,6 @@ pub fn padding_len(entries: usize, payload: usize) -> usize {
     message_len(entries, payload) - unpadded_message_len(entries, payload)
 }
 
-// A failure immediately after a chunk still permits that entire chunk to be written.
-pub fn verified_prefix(body: &[u8], entries: usize, at: usize) -> &[u8] {
-    let bytes: usize = ciphertext_chunks(entries, body.len())
-        .take_while(|chunk| chunk.end <= at)
-        .map(|chunk| chunk.len())
-        .sum();
-    &body[..bytes]
-}
-
 pub const TAG: usize = 1;
 pub const VK: usize = 2_592;
 pub const SALT: usize = 32;
@@ -85,7 +119,7 @@ pub const INDEX_ROOT: usize = FLAT + 8;
 pub const OUTBOARD: usize = INDEX_ROOT + 64;
 
 pub fn indexed_len(file_len: usize) -> usize {
-    OUTBOARD + file_len.div_ceil(SEGMENT).saturating_sub(1) * NODE
+    OUTBOARD + file_len.div_ceil(CHUNK).saturating_sub(1) * NODE
 }
 
 // Compute the leaf range [start..end) covered by preorder node `node` in a tree with `leaves` leaves.

@@ -1,13 +1,18 @@
-//! Message lengths, mandatory Padmé padding, and chunk offsets (§§5.1, 5.3).
-use crate::{CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, kemeleon};
+//! Message lengths, mandatory Padmé padding, and inline postorder chunk/node offsets (§§5.1, 5.3).
+use crate::{
+    CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, MAX_RECIPIENTS,
+    digest::{NODE_SIZE, leaf_count, node_count},
+    kemeleon,
+};
 
 pub(crate) const MIN_PADDED_RECIPIENTS: usize = 8;
-pub(crate) const PREFIX: usize = 9_957;
+pub(crate) const PREFIX: usize = 2_738;
 pub(crate) const RECIPIENT_ENTRY_SIZE: usize = kemeleon::ENCODED_SIZE + 64 + 64 + 16;
-pub(crate) const CHUNK_HEADER_SIZE: usize = 4_648;
-pub(crate) const TRAILER_SIZE: usize = 4_715;
-pub(crate) const MIN_MESSAGE_LEN: u64 = 36_864;
-const C: u64 = CHUNK_SIZE as u64;
+pub(crate) const CHUNK_HEADER_SIZE: usize = 21;
+pub(crate) const TREE_SEGMENT_NODES: u64 = 1 << 13;
+pub(crate) const TRAILER_SIZE: usize = 4_779;
+pub(crate) const MIN_MESSAGE_LEN: u64 = 24_576;
+const S: u64 = CHUNK_SIZE as u64;
 
 const _: () = assert!(RECIPIENT_ENTRY_SIZE == 2_104);
 const _: () = assert!(
@@ -16,8 +21,9 @@ const _: () = assert!(
 );
 const _: () = {
     let max_header = (PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE) as u64;
-    let max_chunks = MAX_PAYLOAD_LEN / C;
-    let max_body = MAX_PAYLOAD_LEN + max_chunks * CHUNK_HEADER_SIZE as u64;
+    let max_chunks = MAX_PAYLOAD_LEN / S;
+    let max_nodes = max_chunks - 1;
+    let max_body = MAX_PAYLOAD_LEN + max_chunks * CHUNK_HEADER_SIZE as u64 + max_nodes * NODE_SIZE;
     let max_unpadded = max_header + max_body + TRAILER_SIZE as u64;
     assert!(padme(max_unpadded) == MAX_MESSAGE_LEN);
     assert!(padme(MAX_RECIPIENTS as u64) == MAX_RECIPIENTS as u64);
@@ -65,29 +71,55 @@ pub(crate) fn header_len(padded_recipient_count: usize) -> Result<u64, Error> {
     Ok((PREFIX + padded_recipient_count * RECIPIENT_ENTRY_SIZE) as u64)
 }
 
-pub(crate) fn chunk_count(plaintext_len: u64) -> u64 {
-    plaintext_len.div_ceil(C).max(1)
+pub(crate) const fn chunk_count(plaintext_len: u64) -> u64 {
+    let leaves = leaf_count(plaintext_len);
+    if leaves == 0 { 1 } else { leaves }
 }
 
 pub(crate) fn chunk_size(plaintext_len: u64, i: u64) -> Result<usize, Error> {
     if i >= chunk_count(plaintext_len) {
         return Err(Error::InvalidLength);
     }
-    Ok((plaintext_len - i * C).min(C) as usize)
+    Ok((plaintext_len - i * S).min(S) as usize)
 }
 
 /// Frame byte offset where `chunk_hdr_i` begins (§5.3).
+/// Exactly `i - popcount(i)` inline postorder tree nodes precede chunk `i`.
 pub(crate) const fn chunk_offset(header: u64, i: u64) -> u64 {
-    header + i * (CHUNK_HEADER_SIZE as u64 + C)
+    let prior_nodes = i - i.count_ones() as u64;
+    header + i * (CHUNK_HEADER_SIZE as u64 + S) + prior_nodes * NODE_SIZE
 }
 
 pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
     if plaintext_len > MAX_PAYLOAD_LEN {
         return Err(Error::InvalidLength);
     }
-    let n = chunk_count(plaintext_len);
-    let headers = n * CHUNK_HEADER_SIZE as u64;
-    Ok(plaintext_len + headers)
+    let n_chunks = chunk_count(plaintext_len);
+    let n_nodes = node_count(plaintext_len);
+    Ok(plaintext_len + n_chunks * CHUNK_HEADER_SIZE as u64 + n_nodes * NODE_SIZE)
+}
+
+/// Closed-form `(byte_offset, node_index)` of the inline postorder internal
+/// tree node covering leaves `[base, base + leaves)` (`leaves > 1`, §5.3).
+pub(crate) fn node_location(header: u64, plaintext_len: u64, base: u64, leaves: u64) -> (u64, u64) {
+    debug_assert!(leaves > 1);
+    debug_assert!(plaintext_len > 0 && plaintext_len <= MAX_PAYLOAD_LEN);
+    if leaves.is_power_of_two() {
+        let r = u64::from(leaves.trailing_zeros());
+        let last = base + leaves - 1;
+        let last_len = chunk_size(plaintext_len, last).unwrap() as u64;
+        let node_index = (last - u64::from(last.count_ones())) + (r - 1);
+        let byte_offset =
+            chunk_offset(header, last) + CHUNK_HEADER_SIZE as u64 + last_len + (r - 1) * NODE_SIZE;
+        (byte_offset, node_index)
+    } else {
+        let n_nodes = node_count(plaintext_len);
+        let body_end = header + body_len(plaintext_len).unwrap();
+        let steps_from_end = u64::from(base.count_ones()) + 1;
+        let node_index = n_nodes - steps_from_end;
+        let byte_offset = body_end - steps_from_end * NODE_SIZE;
+        (byte_offset, node_index)
+    }
 }
 
 pub(crate) const fn min_frame_len(header: u64) -> u64 {
@@ -129,7 +161,8 @@ pub(crate) const fn max_padded_recipients_for_frame(frame_len: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vectors::ENCRYPTION;
+    use crate::{digest::left_count, vectors::ENCRYPTION};
+    use std::collections::HashMap;
 
     fn unpadded_message_len(
         padded_recipient_count: usize,
@@ -152,8 +185,71 @@ mod tests {
             assert_eq!(padme(unpadded), v.message_len());
             let chunks = chunk_count(length);
             assert_eq!(chunks, v.u64("chunks"));
+            assert_eq!(node_count(length), v.u64("nodes"));
             for i in 0..chunks {
                 assert_eq!(chunk_offset(header, i), v.u64(&format!("chunk_offset_{i}")));
+            }
+            // Verify every internal node offset matches `node_location`.
+            let leaves = leaf_count(length);
+            if leaves > 1 {
+                let mut stack = vec![(0u64, leaves)];
+                while let Some((base, m)) = stack.pop() {
+                    if m <= 1 {
+                        continue;
+                    }
+                    let (off, idx) = node_location(header, length, base, m);
+                    assert_eq!(off, v.u64(&format!("node_offset_{idx}")));
+                    let k = left_count(m);
+                    stack.push((base, k));
+                    stack.push((base + k, m - k));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_postorder_offsets_match_stack_simulation() {
+        let h = header_len(MIN_PADDED_RECIPIENTS).unwrap();
+        for n in 1u64..=129 {
+            for last_len in [1u64, 37, S] {
+                let payload_len = (n - 1) * S + last_len;
+                let mut pos = h;
+                let mut node_idx = 0u64;
+                let mut stack: Vec<(u64, u64)> = Vec::new();
+                let mut expected: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+                for i in 0..n {
+                    assert_eq!(pos, chunk_offset(h, i), "n={n}, i={i}");
+                    let clen = if i == n - 1 { last_len } else { S };
+                    pos += CHUNK_HEADER_SIZE as u64 + clen;
+                    let mut cur = (i, 1u64);
+                    for _ in 0..(i + 1).trailing_zeros() {
+                        let left = stack.pop().unwrap();
+                        let merged = (left.0, left.1 + cur.1);
+                        expected.insert(merged, (pos, node_idx));
+                        pos += NODE_SIZE;
+                        node_idx += 1;
+                        cur = merged;
+                    }
+                    stack.push(cur);
+                }
+                while stack.len() > 1 {
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
+                    let merged = (left.0, left.1 + right.1);
+                    expected.insert(merged, (pos, node_idx));
+                    pos += NODE_SIZE;
+                    node_idx += 1;
+                    stack.push(merged);
+                }
+                assert_eq!(pos, h + body_len(payload_len).unwrap());
+                assert_eq!(node_idx, node_count(payload_len));
+                for (&(base, m), &(off, idx)) in &expected {
+                    assert_eq!(
+                        node_location(h, payload_len, base, m),
+                        (off, idx),
+                        "n={n}, last_len={last_len}, base={base}, m={m}"
+                    );
+                }
             }
         }
     }
@@ -161,51 +257,55 @@ mod tests {
     #[test]
     fn appendix_a_table_and_limits() {
         let rows = [
-            (8, 0, 26_789, 1, 4_648, 4_715, 36_152, 36_864, 712),
-            (8, 712, 26_789, 1, 5_360, 4_715, 36_864, 36_864, 0),
+            (8, 0, 19_570, 1, 0, 21, 4_779, 24_370, 24_576, 206),
+            (8, 206, 19_570, 1, 0, 227, 4_779, 24_576, 24_576, 0),
             (
-                8, 16_777_216, 26_789, 1, 16_781_864, 4_715, 16_813_368, 17_301_504, 488_136,
+                8, 1_048_576, 19_570, 1, 0, 1_048_597, 4_779, 1_072_946, 1_081_344, 8_398,
             ),
             (
-                8, 16_777_217, 26_789, 2, 16_786_513, 4_715, 16_818_017, 17_301_504, 483_487,
+                8, 1_048_577, 19_570, 2, 1, 1_048_747, 4_779, 1_073_096, 1_081_344, 8_248,
             ),
             (
                 10,
                 1_073_741_824,
-                30_997,
-                64,
-                1_074_039_296,
-                4_715,
-                1_074_075_008,
+                23_778,
+                1_024,
+                1_023,
+                1_073_894_272,
+                4_779,
+                1_073_922_829,
                 1_107_296_256,
-                33_221_248,
+                33_373_427,
             ),
             (
                 10,
                 1_073_741_825,
-                30_997,
-                65,
-                1_074_043_945,
-                4_715,
-                1_074_079_657,
+                23_778,
+                1_025,
+                1_024,
+                1_073_894_422,
+                4_779,
+                1_073_922_979,
                 1_107_296_256,
-                33_216_599,
+                33_373_277,
             ),
             (
                 4_096,
                 MAX_PAYLOAD_LEN,
-                8_627_941,
-                16_777_216,
-                281_552_957_210_624,
-                4_715,
-                281_552_965_843_280,
+                8_620_722,
+                268_435_456,
+                268_435_455,
+                281_514_973_593_472,
+                4_779,
+                281_514_982_218_973,
                 MAX_MESSAGE_LEN,
-                4_320_057_378_480,
+                4_358_041_002_787,
             ),
         ];
-        for (s, l, h, n, b, t, m, p, pad) in rows {
+        for (s, l, h, c, nodes, b, t, m, p, pad) in rows {
             assert_eq!(header_len(s).unwrap(), h);
-            assert_eq!(chunk_count(l), n);
+            assert_eq!(chunk_count(l), c);
+            assert_eq!(node_count(l), nodes);
             assert_eq!(body_len(l).unwrap(), b);
             assert_eq!(TRAILER_SIZE as u64, t);
             assert_eq!(unpadded_message_len(s, l).unwrap(), m);

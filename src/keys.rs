@@ -6,7 +6,7 @@ use verified_garbage::{
     error::MlDsaError,
     hashes::sha512::Sha512,
     kdf::hkdf::Hkdf,
-    mldsa87::{PreparedSigningKey87, PreparedVerifyingKey87, SigningKey87, VerifyingKey87},
+    mldsa87::{SigningKey87, VerifyingKey87},
     mlkem1024::EncapsulationKey1024,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -115,13 +115,6 @@ fn map_mldsa_err(err: MlDsaError) -> Error {
     }
 }
 
-pub(crate) fn generate_ephemeral_key() -> Result<Box<PreparedSigningKey87>, Error> {
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *seed).map_err(|_| Error::Randomness)?;
-    let sk = SigningKey87::from_seed(&seed).map_err(map_mldsa_err)?;
-    Ok(Box::new(sk.prepare()))
-}
-
 pub(crate) fn sign_bytes(
     signer: &SigningKey87,
     message: &[u8],
@@ -134,30 +127,8 @@ pub(crate) fn sign_bytes(
         .map_err(map_mldsa_err)
 }
 
-pub(crate) fn sign_prepared(
-    signer: &PreparedSigningKey87,
-    message: &[u8],
-    context: &[u8],
-) -> Result<Box<[u8; MLDSA_SIGNATURE_SIZE]>, Error> {
-    debug_assert!(context.len() <= u8::MAX as usize);
-    signer
-        .sign(message, context)
-        .map(Box::new)
-        .map_err(map_mldsa_err)
-}
-
 pub(crate) fn verify_bytes(
     vk: &VerifyingKey87,
-    message: &[u8],
-    context: &[u8],
-    sig: &[u8; MLDSA_SIGNATURE_SIZE],
-) -> Result<(), Error> {
-    vk.verify(message, context, sig)
-        .map_err(|_| Error::InvalidSignature)
-}
-
-pub(crate) fn verify_prepared(
-    vk: &PreparedVerifyingKey87,
     message: &[u8],
     context: &[u8],
     sig: &[u8; MLDSA_SIGNATURE_SIZE],

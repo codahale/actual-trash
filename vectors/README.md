@@ -27,8 +27,8 @@ cargo xtask vectors --output /tmp/actual-trash-vectors
 
 `--output` creates a new directory containing the text fixtures, `discovery.bin`,
 and two binary files per message. `body-<case>.bin` holds the `B`-byte encrypted
-body (`rec_0…rec_{n-1}`). `message-<case>.bin` holds the complete frame,
-including header, body, padding, and trailer.
+body (chunks interleaved with inline postorder tree nodes). `message-<case>.bin`
+holds the complete frame, including header, body, padding, and trailer.
 
 ## Keys and detached signatures
 
@@ -49,44 +49,46 @@ including header, body, padding, and trailer.
 ## Subkeys
 
 - `dem.txt` records the 32-byte stream key `k`, chunk header and body keys with
-  the first 33 and last 128 keystream bytes of 16 MiB chunks `0`, `1`, and
-  `2^24 − 1`, and `trailer_key`.
+  the first 33 and last 128 keystream bytes of 1 MiB chunks `0`, `1`, and
+  `2^28 − 1`, segmented tree-node keys (`kdf:tree`) with the first and last
+  128-byte nodes of segments `0`, `1`, and `2^15 − 1`, and `trailer_key`.
 
 ## Encrypted messages
 
 Each `encrypt-<case>.txt` records the complete header, intermediate values,
-ephemeral `ML-DSA-87` key pair, per-chunk headers and signatures, trailer, and
-SHA-512 checksums of the body, padding, and complete message.
+per-chunk headers and leaf digests, inline postorder tree-node offsets and
+ciphertexts, `body_root`, `msg_transcript`, EOF signature `trailer_sig`,
+sealed `trailer`, and SHA-512 checksums of the body, padding, and complete
+message.
 The case name gives the plaintext length in decimal. The sender uses the
 `keys.txt` identity (`00 01 … 1f`). Recipient A has identity seed `01 × 32` and
 KEM seed `01 × 64`, A2 shares A's identity with a second KEM seed `11 × 64`,
 and recipient B has identity seed `02 × 32` and KEM seed `02 × 64`. A dash
 denotes a dummy entry.
 
-| Case | Entries in wire order (`s = 8`) | Padding bytes |
-|---|---|---:|
-| 0 | A, –, –, –, –, –, –, – | 712 |
-| 1 | –, –, –, A, –, –, –, – | 711 |
-| 17 | –, –, –, –, –, –, –, A | 695 |
-| 712 | A, –, –, –, –, –, –, – | 0 |
-| 16777215 | B, –, A, –, –, –, –, – | 488137 |
-| 16777216 | A, –, –, –, –, –, –, – | 488136 |
-| 16777217 | A, –, –, –, –, –, –, – | 483487 |
-| 33554432 | –, A, B, –, –, –, –, – | 1007776 |
-| 33554433 | B, –, A2, A, –, –, –, – | 1003127 |
+| Case | Entries in wire order (`s = 8`) | Chunks | Tree nodes | Padding bytes |
+|---|---|---:|---:|---:|
+| 0 | A, –, –, –, –, –, –, – | 1 | 0 | 206 |
+| 1 | –, –, –, A, –, –, –, – | 1 | 0 | 205 |
+| 17 | –, –, –, –, –, –, –, A | 1 | 0 | 189 |
+| 206 | A, –, –, –, –, –, –, – | 1 | 0 | 0 |
+| 1048575 | B, –, A, –, –, –, –, – | 1 | 0 | 8399 |
+| 1048576 | A, –, –, –, –, –, –, – | 1 | 0 | 8398 |
+| 1048577 | A, –, –, –, –, –, –, – | 2 | 1 | 8248 |
+| 2097152 | –, A, B, –, –, –, –, – | 2 | 1 | 41017 |
+| 2097153 | B, –, A2, A, –, –, –, – | 3 | 2 | 40867 |
+| 4194305 | A, –, –, –, –, –, –, – | 5 | 4 | 106105 |
 
 - `sender_mldsa_seed`, `vk_s`, `id_s`, `z`, and `rnd` are the 32-byte sender
   `ML-DSA-87` seed, 2,592-byte sender verification key, 64-byte sender identity
-  `pkh_mldsa(vk_s)`, 64-byte master secret, and 32-byte header signing
-  randomness. `manifest_meta` is 5,250 bytes:
-  `vk_S ‖ u16(s) ‖ H_R ‖ ephem_vk`, while `header_sig` signs the compact
-  258-byte `header_msg = cm ‖ id_S ‖ u16(s) ‖ H_R ‖ pkh_mldsa(ephem_vk)`.
-  The 9,893-byte sealed manifest occupies `header[64..9957]`.
+  `pkh_mldsa(vk_s)`, 64-byte master secret, and 32-byte EOF signing
+  randomness. `manifest_meta` is 2,658 bytes: `vk_S ‖ u16(s) ‖ H_R`. The
+  2,674-byte sealed manifest occupies `header[64..2738]`.
 - For each assigned entry `i`, `recipient_id_i` is the 64-byte recipient
   identity `pkh_mldsa(vk_R)`, `recipient_kem_seed_i` the 64-byte ML-KEM seed,
   `pkh_kem_i` the 64-byte `pkh_kem(ek_R)`, `m_i` the encapsulation input,
   `ct_i` the raw ML-KEM ciphertext, and `coins_i` the Kemeleon test seed. The
-  2,104-byte entry starts at `9957 + 2104·i` in `header`. Its first 1,960 bytes
+  2,104-byte entry starts at `2738 + 2104·i` in `header`. Its first 1,960 bytes
   must decode to `ct_i`. The header also contains every dummy entry verbatim.
 - For [Kemeleon](https://www.ietf.org/archive/id/draft-irtf-cfrg-kemeleon-02.html#section-4.1)
   (`t = 140`, 392 bytes per polynomial) the generator enumerates compression
@@ -101,47 +103,43 @@ denotes a dummy entry.
   Each of the five vectors contributes 256 one-byte preimage indices in
   coefficient order followed by the 18-byte little-endian multiplier `m`
   (1,370 bytes total).
-- Chunk offsets are relative to the complete frame. Every case records
-  `ephem_seed`, `ephem_vk`, `chunk_hdr_key_i`, `chunk_body_key_i`,
-  `chunk_offset_i`, 5-byte `chunk_meta_i`, 64-byte `chunk_d_i`, 32-byte
-  `chunk_rnd_i`, 4,627-byte `chunk_sig_i`, and 4,648-byte sealed `chunk_hdr_i`,
-  along with 64-byte `padding_digest` (`H_pad`), `trailer_key`, 32-byte
-  `trailer_rnd`, 4,627-byte `trailer_sig`, and the 4,715-byte sealed `trailer`.
-  Public test-vector padding is generated deterministically as
-  `SHAKE256("padding" ‖ "<case>")` of length `padding_length`.
+- Chunk and tree-node offsets are relative to the complete frame. Every case
+  records `chunk_hdr_key_i`, `chunk_body_key_i`, `chunk_offset_i`, 5-byte
+  `chunk_meta_i`, 21-byte sealed `chunk_hdr_i`, 64-byte `chunk_d_i` (when
+  `L > 0`), `node_offset_j` and 128-byte `node_ct_j` for each inline postorder
+  tree node, 64-byte `body_root`, 64-byte `padding_digest` (`H_pad`), 330-byte
+  `msg_transcript`, `trailer_key`, 4,627-byte `trailer_sig` (`sig:message`),
+  and the 4,779-byte sealed `trailer`. Public test-vector padding is generated
+  deterministically as `SHAKE256("padding" ‖ "<case>")` of length
+  `padding_length`.
 - `discovery.bin` holds three compact benchmark fixtures for empty messages
-  with 1,024 entries. Each record contains the 9,957-byte prefix, A's
-  2,104-byte entry, and the 63,771-byte post-header suffix (body, Padmé
-  padding, and trailer; 227,496 bytes total). The zero-based entry indices are
-  0, 511, and 1,023. Before timing authentication, the benchmark regenerates
-  each dummy entry `i` as 2,104 bytes of
-  `SHAKE256("filler" ‖ u64(i) ‖ "slot-<index>")`, matching the generator.
+  with 1,024 entries. Each record contains the 2,738-byte prefix, A's
+  2,104-byte entry, and the post-header suffix (body, Padmé padding, and
+  trailer). The zero-based entry indices are 0, 511, and 1,023. Before timing
+  authentication, the benchmark regenerates each dummy entry `i` as 2,104 bytes
+  of `SHAKE256("filler" ‖ u64(i) ‖ "slot-<index>")`, matching the generator.
 
 ## Rejection and partial results
 
-- `reject.txt` exercises domain-separation, identity-misbinding, and ephemeral
-  chunk/trailer signature rejections:
-  - `flat_header_ctx` signs the empty file with `actual-trash-v1 sig:header`
+- `reject.txt` exercises domain-separation, empty-root, and identity-misbinding
+  rejections:
+  - `flat_message_ctx` signs the empty file with `actual-trash-v1 sig:message`
     instead of `actual-trash-v1 sig:detached`. Detached verification must reject
     it.
-  - Replacing `header[64..9957]` of message `0` with `manifest_detached_ctx`
-    preserves the manifest GCM tag's validity but must fail sender verification
-    before any release.
+  - Replacing the final 4,779 bytes of message `0` with `trailer_detached_ctx`
+    preserves the trailer GCM tag's validity but signs `msg_transcript` under
+    `sig:detached` instead of `sig:message`; all receivers must reject it.
+  - Replacing the final 4,779 bytes of message `0` with
+    `trailer_wrong_empty_root` carries a valid `sig:message` signature for
+    `L = 0` with `body_root ≠ BodyEmpty`; both sequential and seekable
+    receivers must reject it.
   - `misbound_frame` is a valid frame addressed to `(id_B, ek_A)` (pairing A's
     encapsulation key with B's identity). Receiver A `(id_A, dk_A)` must reject
     it even though its decapsulation key recovers the ML-KEM shared secret.
-  - For message `16777217`: replacing `chunk_hdr_1` with `chunk_hdr_wrong_idx`
-    or `chunk_hdr_trailer_ctx` releases at most chunk `0`, and replacing the
-    final 4,715 bytes with `trailer_chunk_ctx` or `trailer_sender_key` fails
-    completion and range reads.
-- In case `33554432`, flip a padding byte immediately preceding the trailer or
-  remove bytes from the trailer. Complete verification must fail even if all
-  plaintext has been released. Corrupting or truncating chunk `1` allows the
-  receiver to release at most chunk `0`.
-- In case `16777215`, a receiver holding both identities selects B in wire order
+- In case `1048575`, a receiver holding both identities selects B in wire order
   even when A comes first in its key list (per [§6.2](../MESSAGES.md#62-decryptreceiver-pairs-acceptable-sender-identities-msg),
   any compliant receiver may select either matching entry and must recover the
   same sender and plaintext).
-- In case `33554433`, receiver A holding both KEM seeds (`A` and `A2`) selects
+- In case `2097153`, receiver A holding both KEM seeds (`A` and `A2`) selects
   `A2` at entry index 2 before `A` at entry index 3 in wire order (any
   compliant receiver may select either matching entry).

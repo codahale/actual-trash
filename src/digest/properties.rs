@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 
 use super::batch;
-use crate::{Error, LEAF_SIZE};
+use crate::{CHUNK_SIZE, Error};
 use proptest::prelude::*;
 
 struct FaultyScheduled {
@@ -49,7 +49,7 @@ fn check_batches(
     interrupt_every: usize,
     fail_at: Option<usize>,
 ) {
-    let capacity = workers * LEAF_SIZE;
+    let capacity = workers * CHUNK_SIZE;
     let mut capacity_queried = false;
     let mut received = 0usize;
     let mut batch_sizes = Vec::new();
@@ -86,16 +86,16 @@ fn check_batches(
     if let Some(at) = fail_at.filter(|&at| at <= len) {
         assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
         assert!(received <= at);
-        if workers == 1 && at == LEAF_SIZE && len >= LEAF_SIZE {
-            // With one worker, probing byte LEAF_SIZE + 1 delivers the complete
+        if workers == 1 && at == CHUNK_SIZE && len >= CHUNK_SIZE {
+            // With one worker, probing byte CHUNK_SIZE + 1 delivers the complete
             // first leaf before reporting the probe error.
-            assert_eq!(received, LEAF_SIZE);
+            assert_eq!(received, CHUNK_SIZE);
         }
     } else {
         let total = result.unwrap();
         assert_eq!(total, len as u64);
         assert_eq!(received, len);
-        if len <= LEAF_SIZE {
+        if len <= CHUNK_SIZE {
             assert!(!capacity_queried);
         } else {
             assert!(capacity_queried);
@@ -112,20 +112,20 @@ const LENGTHS: [usize; 12] = [
     0,
     1,
     17,
-    LEAF_SIZE - 1,
-    LEAF_SIZE,
-    LEAF_SIZE + 1,
-    2 * LEAF_SIZE - 1,
-    2 * LEAF_SIZE,
-    2 * LEAF_SIZE + 1,
-    4 * LEAF_SIZE - 1,
-    4 * LEAF_SIZE,
-    4 * LEAF_SIZE + 1,
+    CHUNK_SIZE - 1,
+    CHUNK_SIZE,
+    CHUNK_SIZE + 1,
+    2 * CHUNK_SIZE - 1,
+    2 * CHUNK_SIZE,
+    2 * CHUNK_SIZE + 1,
+    4 * CHUNK_SIZE - 1,
+    4 * CHUNK_SIZE,
+    4 * CHUNK_SIZE + 1,
 ];
 
 fn batch_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, Option<usize>)> {
     let workers = prop::sample::select(&[1usize, 2, 4, 8][..]);
-    let step = prop::sample::select(&[7001usize, 65536, LEAF_SIZE / 2, LEAF_SIZE + 17][..]);
+    let step = prop::sample::select(&[7001usize, 65536, CHUNK_SIZE / 2, CHUNK_SIZE + 17][..]);
     let interrupt = prop::sample::select(&[0usize, 3, 7][..]);
     (
         prop::sample::select(&LENGTHS[..]),
@@ -138,8 +138,8 @@ fn batch_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, Option<u
             let fail_at = match fault_mode {
                 0 | 1 => None,
                 2 => Some(0),
-                3 => Some(LEAF_SIZE.min(len)),
-                4 => Some((2 * LEAF_SIZE).min(len)),
+                3 => Some(CHUNK_SIZE.min(len)),
+                4 => Some((2 * CHUNK_SIZE).min(len)),
                 _ => Some(len),
             };
             (len, w, step, interrupt, fail_at)
@@ -151,11 +151,11 @@ fn digest_batch_boundaries() {
     for &len in &LENGTHS {
         for workers in [1, 2, 4] {
             check_batches(len, workers, 65536, 5, None);
-            check_batches(len, workers, 65536, 0, Some(LEAF_SIZE.min(len)));
+            check_batches(len, workers, 65536, 0, Some(CHUNK_SIZE.min(len)));
         }
     }
-    check_batches(LEAF_SIZE + 1, 1, 65536, 3, Some(LEAF_SIZE));
-    check_batches(2 * LEAF_SIZE + 1, 4, 65536, 3, Some(2 * LEAF_SIZE));
+    check_batches(CHUNK_SIZE + 1, 1, 65536, 3, Some(CHUNK_SIZE));
+    check_batches(2 * CHUNK_SIZE + 1, 4, 65536, 3, Some(2 * CHUNK_SIZE));
 }
 
 #[test]

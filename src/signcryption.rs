@@ -193,18 +193,20 @@ pub fn authenticate<S: Borrow<Identity>>(
     verify_message(receivers, senders, input, None)
 }
 
-/// Verify and decrypt one complete message in a single pass (§6.2).
+/// Verify and decrypt one complete message in a single pass, writing decrypted
+/// bytes to `staging` (§6.2).
 ///
 /// Supply your receiver `(id_R, dk_R)` pairs in `receivers` and acceptable
 /// sender identities (`Identity` or `&Identity`) in `senders`. On success this
-/// flushes `output` and returns the authenticated sender verifying key and
+/// flushes `staging` and returns the authenticated sender verifying key and
 /// matched recipient target.
 ///
-/// Each 16 MiB chunk is verified before the function writes it to `output`.
-/// Verification can still fail after the last byte of the original file has
-/// been written, for example if the padding or trailer is corrupt or extra
-/// bytes follow the message. If readers must see only complete files, write to
-/// a temporary file and rename it on success.
+/// Because the sender's `ML-DSA-87` signature `σ_end` sits in the EOF trailer,
+/// decrypted bytes are written to `staging` before sender authenticity can be
+/// confirmed at EOF. Keep `staging` private until this function succeeds and
+/// discard it on error (just like [`crate::verify_reader`] on flat detached
+/// signatures). On seekable inputs, use [`decrypt_reader`] for upfront `σ_end`
+/// authentication and incremental verified chunk reads without staging.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
@@ -214,10 +216,10 @@ pub fn decrypt<S: Borrow<Identity>>(
     receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
-    mut output: impl Write,
+    mut staging: impl Write,
 ) -> Result<Identities, Error> {
-    let message = verify_message(receivers, senders, input, Some(&mut output))?;
-    output.flush()?;
+    let message = verify_message(receivers, senders, input, Some(&mut staging))?;
+    staging.flush()?;
     Ok(message.identities)
 }
 
@@ -227,10 +229,11 @@ pub fn decrypt<S: Borrow<Identity>>(
 /// offset from zero through [`Self::payload_len`], inclusive. Seeking
 /// outside that range returns [`io::ErrorKind::InvalidInput`].
 ///
-/// The reader caches one decrypted chunk of up to 16 MiB and the prepared
-/// ephemeral `ML-DSA-87` verifying key. Each time it loads a chunk, it
-/// verifies its `ML-DSA-87` chunk signature before decrypting it, reporting
-/// authentication failures as [`io::ErrorKind::InvalidData`].
+/// The reader caches one decrypted chunk of up to 1 MiB and the 64-byte
+/// authenticated body Merkle root. Each time it loads a chunk, it verifies the
+/// `O(log n)` inline tree path and chunk leaf hash against the signed body root
+/// before decrypting it, reporting authentication failures as
+/// [`io::ErrorKind::InvalidData`].
 pub struct DecryptReader<R> {
     input: R,
     state: SeekableState,
@@ -239,17 +242,17 @@ pub struct DecryptReader<R> {
     buffer: ChunkBuf,
 }
 
-/// Open an encrypted message so you can read part of the original file in `O(1)` seeks (§6.2.2).
+/// Open an encrypted message so you can read part of the original file in `O(log n)` tree lookups (§6.2.2).
 ///
 /// Use the same keys as for [`decrypt`]. The message must occupy the rest of
-/// `input` from its current position. This function checks the sender's header
-/// signature, ephemeral trailer signature, and encrypted message size, then
-/// returns the matched identities and a reader at the start of the original
-/// file.
+/// `input` from its current position. This function checks the header, sender's
+/// EOF `ML-DSA-87` signature `σ_end`, body root (for empty payloads), and
+/// encrypted message size, then returns the matched identities and a reader at
+/// the start of the original file.
 ///
-/// The reader verifies only the chunks you read. It skips padding even if you
-/// read to the end. Use [`authenticate`] or [`decrypt`] to verify the entire
-/// message.
+/// The reader verifies only the chunks and tree paths you read. It skips
+/// padding even if you read to the end. Use [`authenticate`] or [`decrypt`] to
+/// verify the entire message.
 ///
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
@@ -398,6 +401,15 @@ mod tests {
         reader.rewind().unwrap();
         assert_eq!(reader.fill_buf().unwrap().len(), CHUNK_SIZE);
         reader.seek(SeekFrom::End(-1)).unwrap();
+        assert_eq!(
+            reader.fill_buf().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Restore chunk 1 and tamper with the inline root tree node instead.
+        reader.input.get_mut()[ct1_pos] ^= 1;
+        let (node_off, _) = crate::layout::node_location(h, CHUNK_SIZE as u64 + 1, 0, 2);
+        reader.input.get_mut()[node_off as usize] ^= 1;
+        reader.rewind().unwrap();
         assert_eq!(
             reader.fill_buf().unwrap_err().kind(),
             io::ErrorKind::InvalidData

@@ -3,18 +3,12 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::{FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, split};
 use crate::{
-    Error, LEAF_SIZE, boxed,
-    digest::{self, Hash},
+    Error, boxed,
+    digest::{self, Hash, NODE_SIZE, leaf_count, left_count},
 };
 
-pub(super) const NODE_SIZE: u64 = 128;
 const EMIT_BATCH_MIN_LEAVES: u64 = 16;
 const EMIT_BATCH_MAX_LEAVES: u64 = 512;
-
-pub(super) fn left_count(leaves: u64) -> u64 {
-    debug_assert!(leaves > 1);
-    1 << (leaves - 1).ilog2()
-}
 
 fn emit_buffered(nodes: &[u8], output: &mut impl Write, leaves: u64) -> io::Result<()> {
     if leaves <= 1 {
@@ -63,12 +57,7 @@ pub(super) fn write(
     output.write_all(&flat[1..])?;
     output.write_all(&length.to_be_bytes())?;
     output.write_all(root)?;
-    emit(
-        &mut scratch,
-        &mut output,
-        0,
-        length.div_ceil(LEAF_SIZE as u64),
-    )?;
+    emit(&mut scratch, &mut output, 0, leaf_count(length))?;
     output.flush()?;
     Ok(())
 }
@@ -93,7 +82,7 @@ pub fn index_signature(
         return Err(Error::InvalidSignature);
     }
     scratch.rewind()?;
-    let (length, root) = digest::build(split(flat).2, file, &mut scratch)?;
+    let (length, root) = digest::build_detached(split(flat).2, file, &mut scratch)?;
     write(flat, length, &root, scratch, output)
 }
 

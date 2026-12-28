@@ -149,7 +149,7 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
             }
             Read => {
                 // Allow reads larger than 4 KiB (up to 64 KiB) to test larger buffers and
-                // boundary transitions without allocating 16 MiB per op.
+                // boundary transitions without allocating 1 MiB per op.
                 let size = n.min(65536);
                 let mut bytes = vec![0; size];
                 let mut expected = vec![0; size];
@@ -178,8 +178,12 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 let len = (ENC_END - start).min(CHUNK);
                 reader.fill_buf().unwrap();
                 reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                // Every chunk has a 4,648-byte chunk header before the ciphertext.
-                arm(CHUNK_HEADER + n % len);
+                // Reading `next_chunk` traverses its inline tree path (depth 2 for
+                // chunks 0 and 1, depth 1 for chunk 2) before reading the 21-byte
+                // chunk header and ciphertext. Fault anywhere in that read sequence.
+                let depth = if next_chunk < 2 { 2 } else { 1 };
+                let total_reads = depth * NODE + CHUNK_HEADER + len;
+                arm(n % total_reads);
                 let mut byte = [0x55];
                 assert_eq!(
                     reader.read(&mut byte).unwrap_err().kind(),
@@ -255,34 +259,41 @@ fn reader_operations_match_plaintext_cursor() {
 const RANGE_SIG_LENGTHS: [usize; 8] = [
     0,
     17,
-    SEGMENT + 1,
-    2 * SEGMENT + 17,
-    4 * SEGMENT + 5,
-    5 * SEGMENT + 3,
-    7 * SEGMENT + 11,
-    8 * SEGMENT + 1,
+    CHUNK + 1,
+    2 * CHUNK + 17,
+    4 * CHUNK + 5,
+    5 * CHUNK + 3,
+    7 * CHUNK + 11,
+    8 * CHUNK + 1,
 ];
 
-const RANGE_ENC_SPECS: [usize; 3] = [17, CHUNK + 17, 2 * CHUNK + 17];
+const RANGE_ENC_SPECS: [usize; 4] = [17, CHUNK + 17, 2 * CHUNK + 17, 4 * CHUNK + 17];
+
+type EncFrameFixture = (
+    Vec<u8>,
+    Vec<std::ops::Range<usize>>,
+    Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+);
 
 struct RangeFixtures {
     sig_bytes: Vec<u8>,
     sigs: [Vec<u8>; 8],
     enc_bytes: Vec<u8>,
-    enc_frames: [(Vec<u8>, Vec<std::ops::Range<usize>>); 3],
+    enc_frames: [EncFrameFixture; 4],
 }
 
 fn range_fixtures() -> &'static RangeFixtures {
     static FIXTURES: LazyLock<RangeFixtures> = LazyLock::new(|| {
         let (sk, _, _, recipients) = keys();
-        let sig_bytes = payload(31, 8 * SEGMENT + 1);
+        let sig_bytes = payload(31, 8 * CHUNK + 1);
         let sigs = RANGE_SIG_LENGTHS.map(|len| indexed(sk, &sig_bytes[..len]));
-        let enc_bytes = payload(37, 2 * CHUNK + 17);
+        let enc_bytes = payload(37, 4 * CHUNK + 17);
         let enc_frames = RANGE_ENC_SPECS.map(|len| {
             let mut frame = Vec::new();
             encrypt(sk, recipients, &enc_bytes[..len], &mut frame).unwrap();
             let ranges: Vec<_> = ciphertext_chunks(MIN_PADDED_RECIPIENTS, len).collect();
-            (frame, ranges)
+            let nodes = inline_node_ranges(MIN_PADDED_RECIPIENTS, len);
+            (frame, ranges, nodes)
         });
         RangeFixtures {
             sig_bytes,
@@ -337,16 +348,16 @@ fn check_signed_range(
     let mut stop = end.min(size as u64) as usize;
 
     if nonempty {
-        let start_leaf = start as usize / SEGMENT;
-        let end_leaf = (stop - 1) / SEGMENT;
-        let leaves = size.div_ceil(SEGMENT);
+        let start_leaf = start as usize / CHUNK;
+        let end_leaf = (stop - 1) / CHUNK;
+        let leaves = size.div_ceil(CHUNK);
         match damage {
             RangeDamage::Clean => {}
             RangeDamage::TargetData => {
                 // Corrupt the last byte of the last requested leaf (even outside the requested slice).
-                let leaf_end = ((end_leaf + 1) * SEGMENT).min(size);
+                let leaf_end = ((end_leaf + 1) * CHUNK).min(size);
                 file_flip = Some(leaf_end - 1);
-                stop = (end_leaf * SEGMENT).max(start as usize);
+                stop = (end_leaf * CHUNK).max(start as usize);
                 expected_fail = true;
             }
             RangeDamage::TargetMetadata => {
@@ -364,7 +375,7 @@ fn check_signed_range(
                     // Every leaf in `r` traverses `node`, so corrupting a byte in `node` fails
                     // on the first requested leaf in `r`.
                     let first_affected = r.start.max(start_leaf);
-                    stop = (first_affected * SEGMENT).max(start as usize);
+                    stop = (first_affected * CHUNK).max(start as usize);
                     sig_flip = Some(OUTBOARD + node * NODE + usize::from(node_choice) % NODE);
                     expected_fail = true;
                 }
@@ -419,13 +430,14 @@ fn check_encrypted_range(
     length: Option<u64>,
     damage: RangeDamage,
     base_offset: bool,
+    node_choice: u8,
 ) {
     let (_, receivers, senders, _) = keys();
     let f = range_fixtures();
     let size = RANGE_ENC_SPECS[case];
     let pad = padding_len(MIN_PADDED_RECIPIENTS, size);
     let body = &f.enc_bytes[..size];
-    let (frame, chunk_ranges) = &f.enc_frames[case];
+    let (frame, chunk_ranges, nodes) = &f.enc_frames[case];
     let base = if base_offset { 19 } else { 0 };
 
     let end = length.map_or(size as u64, |n| start.saturating_add(n));
@@ -447,15 +459,34 @@ fn check_encrypted_range(
                 expected_fail = true;
             }
             RangeDamage::TargetMetadata => {
-                // Corrupt chunk header of `end_chunk`.
-                flip = Some(chunk_ranges[end_chunk].start - CHUNK_HEADER);
-                stop = (end_chunk * CHUNK).max(start as usize);
+                // Corrupt either an on-path inline tree node or `end_chunk`'s chunk header.
+                let on_path: Vec<_> = nodes
+                    .iter()
+                    .filter(|(_, r)| r.start <= end_chunk && r.end > start_chunk)
+                    .collect();
+                if !on_path.is_empty() && !node_choice.is_multiple_of(2) {
+                    let (node_range, leaf_range) =
+                        on_path[usize::from(node_choice / 2) % on_path.len()];
+                    let first_affected = leaf_range.start.max(start_chunk);
+                    stop = (first_affected * CHUNK).max(start as usize);
+                    flip = Some(node_range.start + usize::from(node_choice) % NODE);
+                } else {
+                    flip = Some(chunk_ranges[end_chunk].start - CHUNK_HEADER);
+                    stop = (end_chunk * CHUNK).max(start as usize);
+                }
                 expected_fail = true;
             }
             RangeDamage::Unrelated => {
-                // Corrupt padding (always present since pad > 0) or an unread chunk: must SUCCEED!
+                // Corrupt an off-path inline tree node, an unread chunk, or padding: must SUCCEED!
+                let off_path: Vec<_> = nodes
+                    .iter()
+                    .filter(|(_, r)| r.end <= start_chunk || r.start > end_chunk)
+                    .collect();
                 let pad_pos = body_end(MIN_PADDED_RECIPIENTS, size);
-                if start_chunk > 0 {
+                if !off_path.is_empty() {
+                    let (node_range, _) = off_path[usize::from(node_choice) % off_path.len()];
+                    flip = Some(node_range.start);
+                } else if start_chunk > 0 {
                     flip = Some(chunk_ranges[0].start);
                 } else if pad > 0 {
                     flip = Some(pad_pos);
@@ -509,8 +540,8 @@ fn encrypted_and_signed_ranges_boundaries() {
         for damage in [Clean, TargetData, TargetMetadata, Unrelated] {
             check_signed_range(case, 0, None, damage, false, 0);
             check_signed_range(case, size, Some(0), damage, true, 0);
-            if size >= SEGMENT as u64 {
-                check_signed_range(case, SEGMENT as u64 - 1, Some(2), damage, true, 1);
+            if size >= CHUNK as u64 {
+                check_signed_range(case, CHUNK as u64 - 1, Some(2), damage, true, 1);
             }
         }
         check_signed_range(case, 1, Some(u64::MAX), Clean, false, 0);
@@ -519,14 +550,14 @@ fn encrypted_and_signed_ranges_boundaries() {
     for (case, &len) in RANGE_ENC_SPECS.iter().enumerate() {
         let size = len as u64;
         for damage in [Clean, TargetData, TargetMetadata, Unrelated] {
-            check_encrypted_range(case, 0, None, damage, false);
-            check_encrypted_range(case, size, Some(0), damage, true);
+            check_encrypted_range(case, 0, None, damage, false, 0);
+            check_encrypted_range(case, size, Some(0), damage, true, 0);
             if size >= CHUNK as u64 {
-                check_encrypted_range(case, CHUNK as u64 - 1, Some(2), damage, true);
+                check_encrypted_range(case, CHUNK as u64 - 1, Some(2), damage, true, 1);
             }
         }
-        check_encrypted_range(case, 1, Some(u64::MAX), Clean, false);
-        check_encrypted_range(case, size + 1, Some(0), Clean, false);
+        check_encrypted_range(case, 1, Some(u64::MAX), Clean, false, 0);
+        check_encrypted_range(case, size + 1, Some(0), Clean, false, 0);
     }
 }
 
@@ -535,8 +566,8 @@ fn signed_ranges_match_the_requested_slice() {
     let _ = range_fixtures();
     let inputs = (0..RANGE_SIG_LENGTHS.len()).prop_flat_map(|case| {
         let size = RANGE_SIG_LENGTHS[case];
-        let start = range_bound(size, SEGMENT);
-        let len = prop_oneof![Just(None), range_bound(size, SEGMENT).prop_map(Some)];
+        let start = range_bound(size, CHUNK);
+        let len = prop_oneof![Just(None), range_bound(size, CHUNK).prop_map(Some)];
         (
             Just(case),
             start,
@@ -567,12 +598,13 @@ fn encrypted_ranges_match_the_requested_slice() {
             len,
             range_damage_strategy(),
             any::<bool>(),
+            any::<u8>(),
         )
     });
     proptest!(
         proptest_config(64, file!()),
-        |((case, start, len, damage, base_offset) in inputs)| {
-            check_encrypted_range(case, start, len, damage, base_offset);
+        |((case, start, len, damage, base_offset, node_choice) in inputs)| {
+            check_encrypted_range(case, start, len, damage, base_offset, node_choice);
         }
     );
 }

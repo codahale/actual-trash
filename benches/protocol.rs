@@ -343,12 +343,13 @@ fn main() {
             report(op, 0, threads, dir, DISCOVERY_ENTRIES);
         }
     }
-    // Compare exact chunk and leaf boundaries with partial final chunks.
+    // Compare exact chunk boundaries with partial final chunks.
     let mut sizes = vec![1024, MIB, LARGE];
     for boundary in [CHUNK, 2 * CHUNK] {
         sizes.extend([boundary - 1, boundary, boundary + 1]);
     }
     sizes.sort_unstable();
+    sizes.dedup();
     for n in sizes {
         let signatures = [1024, MIB, LARGE].contains(&n);
         if signatures {

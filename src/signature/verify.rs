@@ -4,17 +4,16 @@ pub use range::{verify_range, verify_stream};
 
 use std::{
     borrow::Borrow,
-    io::{self, Read, Write},
+    io::{Read, Write},
 };
 
 use super::{
     DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, Verification, find_signer,
-    index::{left_count, read_field},
-    split, transcript,
+    index::read_field, split, transcript,
 };
 use crate::{
-    Error, Identity, LEAF_SIZE, VerifyingKey87, boxed,
-    digest::{self, Hash, Salt, Tree, batch},
+    Error, Identity, VerifyingKey87, boxed,
+    digest::{self, Hash, Salt, Tree, TreeDomain, batch, leaf_count, left_count},
     io_util::next_byte,
     keys::verify_bytes,
 };
@@ -66,8 +65,8 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
                 )?;
                 let mut pending = Vec::new();
                 if length != 0 {
-                    pending.push((length.div_ceil(LEAF_SIZE as u64), root));
-                } else if root != digest::empty(salt) {
+                    pending.push((leaf_count(length), root));
+                } else if root != TreeDomain::DETACHED.empty(salt) {
                     return Err(Error::InvalidSignature);
                 }
                 Ok(Self::Indexed(Index {
@@ -88,7 +87,7 @@ impl<S, R: Read> Index<'_, S, R> {
     fn children(&mut self, expected: Hash) -> Result<[Hash; 2], Error> {
         let mut pair = [[0; 64]; 2];
         read_field(&mut self.input, pair.as_flattened_mut())?;
-        if digest::node(&self.salt, &pair) != expected {
+        if TreeDomain::DETACHED.node(&self.salt, &pair) != expected {
             return Err(Error::InvalidSignature);
         }
         Ok(pair)
@@ -127,7 +126,7 @@ impl<S, R: Read> Index<'_, S, R> {
 /// For flat signatures, bytes are written to `staging` before the signature can
 /// be checked at EOF; for indexed signatures, a later leaf or trailing byte can
 /// still fail verification. Keep `staging` private until this function succeeds
-/// (it flushes `staging` on success) and discard it on error. Pass [`io::sink`]
+/// (it flushes `staging` on success) and discard it on error. Pass [`std::io::sink`]
 /// to check without saving a copy. An indexed signature (`tag == 1`) never
 /// falls back to flat verification.
 ///
@@ -164,17 +163,17 @@ pub fn verify_reader<S: Borrow<Identity>>(
     match opened {
         Opened::Flat { key, flat } => {
             let (_, vk_bytes, salt, sig) = split(&flat);
-            let mut tree = Tree::default();
+            let mut tree = Tree::new(TreeDomain::DETACHED, salt);
             let mut hashes = Vec::new();
             let mut first = 0u64;
             let length = batch::batches(digest::batch_size, file, |bytes| {
-                digest::leaves(salt, first, bytes, &mut hashes);
-                tree.update(salt, &hashes, &mut io::sink())?;
+                digest::detached_leaves(salt, first, bytes, &mut hashes);
+                tree.update(&hashes, |_| Ok(()))?;
                 first += hashes.len() as u64;
                 staging.write_all(bytes)?;
                 Ok(())
             })?;
-            let root = tree.root(salt, &mut io::sink())?;
+            let root = tree.root(|_| Ok(()))?;
             let verifying_key = VerifyingKey87::from_bytes(vk_bytes);
             verify_bytes(
                 &verifying_key,
@@ -194,7 +193,7 @@ pub fn verify_reader<S: Borrow<Identity>>(
             let mut first = 0u64;
             let bound = index.length.saturating_add(1);
             let length = batch::batches(digest::batch_size, (&mut file).take(bound), |bytes| {
-                digest::leaves(&index.salt, first, bytes, &mut hashes);
+                digest::detached_leaves(&index.salt, first, bytes, &mut hashes);
                 for &hash in &hashes {
                     index.check_leaf(hash)?;
                 }
@@ -218,6 +217,8 @@ pub fn verify_reader<S: Borrow<Identity>>(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
     use crate::{SigningKey87, sign};
 

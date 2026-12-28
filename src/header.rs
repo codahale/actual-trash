@@ -1,15 +1,16 @@
-//! Message header, manifest, and ordered recipient search (§§5.2, 5.4, 6).
+//! Message header, compact manifest, and ordered recipient search (§§5.2, 5.4, 6).
 use std::{
     borrow::Borrow,
     io::{Read, Write},
 };
 
 use rayon::prelude::*;
+use subtle::ConstantTimeEq;
 use verified_garbage::{
     aead::aes_gcm::AesGcm,
     hashes::sha512::Sha512,
     kdf::hkdf::Hkdf,
-    mldsa87::{PreparedVerifyingKey87, SigningKey87, VerifyingKey87},
+    mldsa87::{SigningKey87, VerifyingKey87},
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
 };
 use zeroize::Zeroizing;
@@ -18,10 +19,7 @@ use crate::{
     Error, Identities, Identity, MAX_RECIPIENTS, boxed, chunks,
     dem::Dem,
     io_util::{read_at_least, read_exact},
-    keys::{
-        MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, generate_ephemeral_key, hkdf_expand,
-        hkdf_extract, pkh_mldsa, pkh_mldsa_bytes, sign_bytes, verify_bytes,
-    },
+    keys::{MLDSA_PUBLIC_KEY_SIZE, hkdf_expand, hkdf_extract},
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
 };
 
@@ -31,17 +29,14 @@ use recipients::Region;
 const COMMITMENT_LABEL: &[u8] = b"actual-trash-v1 kdf:commitment";
 const MESSAGE_LABEL: &[u8] = b"actual-trash-v1 kdf:message";
 const REGION_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:recipients";
-const HEADER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:header";
 const NONCE: &[u8; 12] = &[0; 12];
-pub(crate) const METADATA_SIZE: usize = MLDSA_PUBLIC_KEY_SIZE + 2 + 64 + MLDSA_PUBLIC_KEY_SIZE;
-pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + MLDSA_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
-pub(crate) const HEADER_SIGN_MSG_SIZE: usize = 64 + 64 + 2 + 64 + 64;
+pub(crate) const METADATA_SIZE: usize = MLDSA_PUBLIC_KEY_SIZE + 2 + 64;
+pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + AesGcm::TAG_SIZE;
 const BATCH: usize = 128;
 
-const _: () = assert!(METADATA_SIZE == 5_250);
-const _: () = assert!(MANIFEST_SIZE == 9_893);
+const _: () = assert!(METADATA_SIZE == 2_658);
+const _: () = assert!(MANIFEST_SIZE == 2_674);
 const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
-const _: () = assert!(HEADER_SIGN_MSG_SIZE == 258);
 const _: () = assert!(MAX_RECIPIENTS <= u16::MAX as usize);
 
 struct MessageKeys {
@@ -106,27 +101,10 @@ pub(super) fn region_hasher() -> Sha512 {
     h
 }
 
-pub(crate) fn header_sign_message(
-    cm: &[u8; 64],
-    id_s: &[u8; 64],
-    s: u16,
-    h_r: &[u8; 64],
-    ephem_id: &[u8; 64],
-) -> [u8; HEADER_SIGN_MSG_SIZE] {
-    let mut msg = [0u8; HEADER_SIGN_MSG_SIZE];
-    msg[..64].copy_from_slice(cm);
-    msg[64..128].copy_from_slice(id_s);
-    msg[128..130].copy_from_slice(&s.to_be_bytes());
-    msg[130..194].copy_from_slice(h_r);
-    msg[194..258].copy_from_slice(ephem_id);
-    msg
-}
-
 struct ManifestMetaFields<'a> {
     vk_s_bytes: &'a [u8; MLDSA_PUBLIC_KEY_SIZE],
     padded_recipient_count: u16,
     h_r: &'a [u8; 64],
-    ephem_vk_bytes: &'a [u8; MLDSA_PUBLIC_KEY_SIZE],
 }
 
 fn parse_manifest_meta(bytes: &[u8; METADATA_SIZE]) -> ManifestMetaFields<'_> {
@@ -134,14 +112,11 @@ fn parse_manifest_meta(bytes: &[u8; METADATA_SIZE]) -> ManifestMetaFields<'_> {
     let s_off = MLDSA_PUBLIC_KEY_SIZE;
     let padded_recipient_count = u16::from_be_bytes(bytes[s_off..s_off + 2].try_into().unwrap());
     let h_r_off = s_off + 2;
-    let h_r = bytes[h_r_off..h_r_off + 64].try_into().unwrap();
-    let ephem_off = h_r_off + 64;
-    let ephem_vk_bytes = bytes[ephem_off..].try_into().unwrap();
+    let h_r = bytes[h_r_off..].try_into().unwrap();
     ManifestMetaFields {
         vk_s_bytes,
         padded_recipient_count,
         h_r,
-        ephem_vk_bytes,
     }
 }
 
@@ -150,8 +125,6 @@ fn seal_manifest(
     vk_s: &VerifyingKey87,
     padded_recipient_count: u16,
     h_r: &[u8; 64],
-    ephem_vk: &VerifyingKey87,
-    header_sig: &[u8; MLDSA_SIGNATURE_SIZE],
 ) -> Box<[u8; MANIFEST_SIZE]> {
     let mut bytes = boxed::zeroed::<MANIFEST_SIZE>();
     let mut off = 0;
@@ -161,10 +134,7 @@ fn seal_manifest(
     off += 2;
     bytes[off..off + 64].copy_from_slice(h_r);
     off += 64;
-    bytes[off..off + MLDSA_PUBLIC_KEY_SIZE].copy_from_slice(ephem_vk.as_bytes());
-    off += MLDSA_PUBLIC_KEY_SIZE;
     debug_assert_eq!(off, METADATA_SIZE);
-    bytes[off..off + MLDSA_SIGNATURE_SIZE].copy_from_slice(header_sig);
     seal_gcm(&keys.manifest, &keys.cm, &mut *bytes);
     bytes
 }
@@ -187,44 +157,37 @@ pub(crate) fn encrypt_stream(
     let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
-    let ephem = generate_ephemeral_key()?;
-    let ephem_vk = ephem.signing_key().verifying_key();
-    let ephem_id = pkh_mldsa(ephem_vk);
     let s_u16 = padded_recipient_count as u16;
-    let sig_msg = header_sign_message(
-        &keys.cm,
-        sender_id.as_bytes(),
-        s_u16,
-        &region_digest,
-        &ephem_id,
-    );
-    let header_sig = sign_bytes(sender, &sig_msg, HEADER_SIG_CTX)?;
-    let manifest = seal_manifest(
-        &keys,
-        sender_vk,
-        s_u16,
-        &region_digest,
-        ephem_vk,
-        &header_sig,
-    );
+    let manifest = seal_manifest(&keys, sender_vk, s_u16, &region_digest);
 
     output.write_all(&keys.cm)?;
     output.write_all(&*manifest)?;
     region.write_to(&mut output)?;
 
-    chunks::encrypt_body(&keys.cm, &dem, h, &ephem, body, output)
+    chunks::encrypt_body(
+        sender,
+        &chunks::BodyContext {
+            cm: &keys.cm,
+            dem: &dem,
+            padded_recipient_count: s_u16,
+            region_digest: &region_digest,
+            header_len: h,
+        },
+        body,
+        output,
+    )
 }
 
-/// Verified header state returned only after `σ_hdr` and `H_R` pass (§6.2).
+/// Header state returned after recipient search and `H_R` check (§6.2).
+/// Sender authenticity is established only when `σ_end` verifies at EOF.
 /// Pass `opened.retained` to `FrameReader::with_retained` for sequential reads.
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
     pub(crate) cm: [u8; 64],
+    pub(crate) padded_recipient_count: u16,
+    pub(crate) region_digest: [u8; 64],
     pub(crate) dem: Dem,
-    #[cfg(test)]
-    pub(crate) padded_recipient_count: usize,
     pub(crate) header_len: u64,
-    pub(crate) ephem_vk: Box<PreparedVerifyingKey87>,
     pub(crate) retained: Vec<u8>,
 }
 
@@ -303,7 +266,8 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
     };
 
     let meta = parse_manifest_meta(matched.manifest_meta());
-    let s = usize::from(meta.padded_recipient_count);
+    let padded_recipient_count = meta.padded_recipient_count;
+    let s = usize::from(padded_recipient_count);
 
     if !senders
         .iter()
@@ -314,20 +278,8 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
         return Err(Error::InvalidMessage);
     }
     let h = header_len(s).map_err(|_| Error::InvalidMessage)?;
-
-    // Verify σ_hdr before reading the remaining bytes of R so a forged signature
-    // rejects immediately without reading up to h (§6.2).
     let sender_vk = VerifyingKey87::from_bytes(meta.vk_s_bytes);
-    let ephem_id = pkh_mldsa_bytes(meta.ephem_vk_bytes);
-    let sig_msg = header_sign_message(
-        &cm,
-        matched.sender_id.as_bytes(),
-        meta.padded_recipient_count,
-        meta.h_r,
-        &ephem_id,
-    );
-    verify_bytes(&sender_vk, &sig_msg, HEADER_SIG_CTX, matched.header_sig())
-        .map_err(|_| Error::InvalidMessage)?;
+    let claimed_region_digest = *meta.h_r;
 
     // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
     let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;
@@ -355,11 +307,9 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
         missing -= n;
     }
 
-    if &region.finalize() != meta.h_r {
+    if !bool::from(region.finalize().ct_eq(&claimed_region_digest)) {
         return Err(Error::InvalidMessage);
     }
-
-    let ephem_vk = Box::new(VerifyingKey87::from_bytes(meta.ephem_vk_bytes).prepare());
 
     Ok(Opened {
         identities: Identities {
@@ -367,11 +317,10 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
             recipient: matched.recipient,
         },
         cm,
+        padded_recipient_count,
+        region_digest: claimed_region_digest,
         dem: matched.dem,
-        #[cfg(test)]
-        padded_recipient_count: s,
         header_len: h,
-        ephem_vk,
         retained,
     })
 }

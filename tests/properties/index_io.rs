@@ -4,8 +4,8 @@ use actual_trash::{
 };
 use io::ErrorKind::{Other, UnexpectedEof};
 
-const INDEXED_FILE_LEN: usize = SEGMENT + 7;
-const INDEXED_FILE_EDGES: [usize; 6] = [0, 1, SEGMENT - 1, SEGMENT, SEGMENT + 1, INDEXED_FILE_LEN];
+const INDEXED_FILE_LEN: usize = CHUNK + 7;
+const INDEXED_FILE_EDGES: [usize; 6] = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, INDEXED_FILE_LEN];
 const INDEXED_SIG_EDGES: [usize; 7] = [
     0,
     TAG + VK,
@@ -38,7 +38,7 @@ fn check_indexed_io(at: usize, field: usize) {
     let released = if at == file.len() {
         at
     } else {
-        at / SEGMENT * SEGMENT
+        at / CHUNK * CHUNK
     };
     assert!(out == file[..released]);
     let reader = FailReadAfter::new(sig, field);
@@ -78,9 +78,9 @@ fn indexed_io_failure_boundaries() {
         (1, TAG),
         (1, TAG + VK),
         (1, TAG + VK + SALT),
-        (SEGMENT - 1, FLAT),
-        (SEGMENT, INDEX_ROOT),
-        (SEGMENT + 1, OUTBOARD),
+        (CHUNK - 1, FLAT),
+        (CHUNK, INDEX_ROOT),
+        (CHUNK + 1, OUTBOARD),
         (file.len() - 1, sig.len() - 1),
         (file.len(), sig.len()),
     ] {
@@ -98,7 +98,7 @@ fn indexed_io_failures_preserve_the_error_and_written_prefix() {
 #[test]
 fn indexed_scratch_seeks_and_flushes_propagate_errors() {
     let (sk, _, senders, _) = keys();
-    let body = payload(7, SEGMENT + 1);
+    let body = payload(7, CHUNK + 1);
     let file = body.as_slice();
     let sig = indexed(sk, file);
     let scratch = || Cursor::new(Vec::new());
@@ -133,7 +133,7 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
             senders,
             Fail::new(Cursor::new(file), Fault::Seek(skip)),
             Cursor::new(&sig),
-            SEGMENT as u64,
+            CHUNK as u64,
             None,
             io::sink(),
         ));
@@ -141,23 +141,23 @@ fn indexed_scratch_seeks_and_flushes_propagate_errors() {
             senders,
             Cursor::new(file),
             Fail::new(Cursor::new(&sig), Fault::Seek(skip)),
-            SEGMENT as u64,
+            CHUNK as u64,
             None,
             io::sink(),
         ));
     }
 }
 
-const STAGING_FILE_LEN: usize = 3 * SEGMENT + 7;
+const STAGING_FILE_LEN: usize = 3 * CHUNK + 7;
 const STAGING_FILE_EDGES: [usize; 10] = [
     0,
     1,
-    SEGMENT - 1,
-    SEGMENT,
-    SEGMENT + 1,
-    2 * SEGMENT,
-    3 * SEGMENT - 1,
-    3 * SEGMENT,
+    CHUNK - 1,
+    CHUNK,
+    CHUNK + 1,
+    2 * CHUNK,
+    3 * CHUNK - 1,
+    3 * CHUNK,
     STAGING_FILE_LEN - 1,
     STAGING_FILE_LEN,
 ];
@@ -203,7 +203,7 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
         assert_io_kind(verify_reader(senders, input(), sig, &mut out), kind);
         if !parallel {
             // With one worker a complete leaf is staged before the next read.
-            assert!(out == file[..at / SEGMENT * SEGMENT]);
+            assert!(out == file[..at / CHUNK * CHUNK]);
         } else {
             // With multiple workers, only a valid prefix of complete leaves up to `at` may be staged.
             assert!(file.starts_with(&out));
@@ -228,7 +228,7 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
             let staged = if field == sig.len() {
                 file.len()
             } else if field >= OUTBOARD + 2 * NODE {
-                2 * SEGMENT
+                2 * CHUNK
             } else {
                 0
             };
@@ -268,15 +268,15 @@ fn conversion_and_staging_boundaries() {
         (1, TAG),
         (1, TAG + VK),
         (1, TAG + VK + SALT),
-        (SEGMENT - 1, FLAT - 1),
-        (SEGMENT, FLAT),
-        (SEGMENT + 1, INDEX_ROOT),
-        (2 * SEGMENT - 1, OUTBOARD - 1),
-        (2 * SEGMENT, OUTBOARD),
-        (2 * SEGMENT + 1, OUTBOARD + NODE),
-        (3 * SEGMENT - 1, OUTBOARD + 2 * NODE - 1),
-        (3 * SEGMENT, OUTBOARD + 2 * NODE),
-        (3 * SEGMENT + 1, OUTBOARD + 2 * NODE + 1),
+        (CHUNK - 1, FLAT - 1),
+        (CHUNK, FLAT),
+        (CHUNK + 1, INDEX_ROOT),
+        (2 * CHUNK - 1, OUTBOARD - 1),
+        (2 * CHUNK, OUTBOARD),
+        (2 * CHUNK + 1, OUTBOARD + NODE),
+        (3 * CHUNK - 1, OUTBOARD + 2 * NODE - 1),
+        (3 * CHUNK, OUTBOARD + 2 * NODE),
+        (3 * CHUNK + 1, OUTBOARD + 2 * NODE + 1),
         (file.len() - 1, sig.len() - 1),
         (file.len(), sig.len()),
     ] {
@@ -284,7 +284,7 @@ fn conversion_and_staging_boundaries() {
             check_conversion_and_staging(at, field, kind, false);
         }
     }
-    check_conversion_and_staging(SEGMENT + 1, OUTBOARD + 2 * NODE, Other, true);
+    check_conversion_and_staging(CHUNK + 1, OUTBOARD + 2 * NODE, Other, true);
     check_conversion_and_staging(file.len(), sig.len(), UnexpectedEof, true);
 }
 
@@ -301,7 +301,7 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
 #[test]
 fn conversion_scratch_and_final_flush_failures_preserve_output() {
     let (sk, _, senders, _) = keys();
-    let body = payload(59, 2 * SEGMENT + 7);
+    let body = payload(59, 2 * CHUNK + 7);
     let file = body.as_slice();
     let sig = indexed(sk, file);
     let flat = strip_index(sig.as_slice()).unwrap();

@@ -7,9 +7,12 @@ use verified_garbage::hashes::sha3::Shake256;
 use super::*;
 use crate::{
     CHUNK_SIZE, chunks,
+    dem::TreeCipher,
+    digest::{self, Hash, NODE_SIZE, TreeDomain},
+    keys::sign_bytes,
     layout::{
         CHUNK_HEADER_SIZE, MIN_PADDED_RECIPIENTS, TRAILER_SIZE, body_len, chunk_count,
-        chunk_offset, padding_len, padme,
+        chunk_offset, node_location, padding_len, padme,
     },
     signcryption::FrameReader,
     vectors::{ENCRYPTION, REJECT, Vector},
@@ -43,32 +46,49 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     let file = v.file();
     let length = file.len() as u64;
     let chunk_n = chunk_count(length);
-    let ephem_vk = VerifyingKey87::from_bytes(&v.bytes("ephem_vk"));
-
+    let s_u16 = v.padded_recipient_count() as u16;
     let padding = v.u64("padding_length");
-    let ephem_id = pkh_mldsa(&ephem_vk);
-    let header_msg = header_sign_message(
-        &keys.cm,
-        sender_id.as_bytes(),
-        v.padded_recipient_count() as u16,
-        &region_digest,
-        &ephem_id,
-    );
-    assert_eq!(header_msg, v.bytes("header_msg"));
+
     assert_eq!(
-        *seal_manifest(
-            &keys,
-            sender.verifying_key(),
-            v.padded_recipient_count() as u16,
-            &region_digest,
-            &ephem_vk,
-            &v.bytes("header_sig"),
-        ),
+        *seal_manifest(&keys, sender.verifying_key(), s_u16, &region_digest),
         v.bytes_at::<MANIFEST_SIZE>("header", 64)
     );
 
+    let header_len_val = header.len() as u64;
+    assert_eq!(header_len_val, v.u64("body_offset"));
     let mut body = Vec::new();
+    let mut tree = digest::Tree::new(TreeDomain::BODY, &keys.cm);
+    let mut tree_cipher = TreeCipher::default();
+    let mut node_idx = 0u64;
+
+    let mut emit_node = |body: &mut Vec<u8>, pair: &[Hash; 2]| {
+        assert_eq!(
+            header_len_val + body.len() as u64,
+            v.u64(&format!("node_offset_{node_idx}"))
+        );
+        let mut ct_pair = *pair;
+        tree_cipher.apply_node(&dem, node_idx, &mut ct_pair);
+        assert_eq!(
+            ct_pair.as_flattened(),
+            &v.bytes::<{ NODE_SIZE as usize }>(&format!("node_ct_{node_idx}"))
+        );
+        body.extend_from_slice(ct_pair.as_flattened());
+        node_idx += 1;
+    };
+
     for i in 0..chunk_n {
+        let (hdr_key, body_key) = dem.chunk_keys(i);
+        assert_eq!(*hdr_key, v.bytes(&format!("chunk_hdr_key_{i}")));
+        assert_eq!(*body_key, v.bytes(&format!("chunk_body_key_{i}")));
+        assert_eq!(
+            header_len_val + body.len() as u64,
+            v.u64(&format!("chunk_offset_{i}"))
+        );
+        assert_eq!(
+            chunk_offset(header_len_val, i),
+            v.u64(&format!("chunk_offset_{i}"))
+        );
+
         let start = (i as usize) * CHUNK_SIZE;
         let end = (start + CHUNK_SIZE).min(file.len());
         let mut ct_i = file[start..end].to_vec();
@@ -76,14 +96,30 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
         let is_final = i == chunk_n - 1;
         let meta_i = chunks::chunk_meta(ct_i.len() as u32, is_final);
         assert_eq!(meta_i, v.bytes(&format!("chunk_meta_{i}")));
-        let d_i = chunks::chunk_digest(&keys.cm, i, &meta_i, &ct_i);
-        assert_eq!(d_i, v.bytes(&format!("chunk_d_{i}")));
-        let sig_i = v.bytes(&format!("chunk_sig_{i}"));
-        let hdr_i = chunks::seal_chunk_header(&dem, &keys.cm, i, &meta_i, &sig_i);
-        assert_eq!(*hdr_i, v.bytes(&format!("chunk_hdr_{i}")));
-        body.extend_from_slice(&*hdr_i);
+        let hdr_i = chunks::seal_chunk_header(&dem, &keys.cm, i, &meta_i);
+        assert_eq!(hdr_i, v.bytes(&format!("chunk_hdr_{i}")));
+        body.extend_from_slice(&hdr_i);
         body.extend_from_slice(&ct_i);
+
+        if length > 0 {
+            let d_i = TreeDomain::BODY.leaf(&keys.cm, i, &ct_i);
+            assert_eq!(d_i, v.bytes(&format!("chunk_d_{i}")));
+            tree.push(d_i, |pair| {
+                emit_node(&mut body, pair);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
+    let body_root = tree
+        .root(|pair| {
+            emit_node(&mut body, pair);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(node_idx, v.u64("nodes"));
+    assert_eq!(body_root, v.bytes("body_root"));
+    assert_eq!(body.len() as u64, v.u64("body_length"));
     assert_eq!(Sha512::digest(&body), v.bytes("body_sha512"));
 
     let mut pad_bytes = vec![0u8; padding as usize];
@@ -99,13 +135,25 @@ fn reconstruct_reference_frame(v: &Vector) -> (Vec<u8>, Vec<u8>) {
     let h_pad = pad_h.finalize();
     assert_eq!(h_pad, v.bytes("padding_digest"));
 
+    let msg_transcript = chunks::message_sign_message(
+        &keys.cm,
+        sender_id.as_bytes(),
+        s_u16,
+        &region_digest,
+        length,
+        &body_root,
+        &h_pad,
+    );
+    assert_eq!(msg_transcript, v.bytes("msg_transcript"));
+    assert_eq!(*dem.trailer_key(), v.bytes("trailer_key"));
+
     let mut frame = Vec::with_capacity(v.message_len() as usize);
     frame.extend_from_slice(&header);
     frame.extend_from_slice(&body);
     frame.extend_from_slice(&pad_bytes);
 
     let sig_end = v.bytes("trailer_sig");
-    let trailer = chunks::seal_trailer(&dem, &keys.cm, length, &h_pad, &sig_end);
+    let trailer = chunks::seal_trailer(&dem, &keys.cm, length, &body_root, &h_pad, &sig_end);
     assert_eq!(*trailer, v.bytes("trailer"));
     frame.extend_from_slice(&*trailer);
 
@@ -166,7 +214,9 @@ fn reference_messages() {
 }
 
 #[test]
-fn reject_context_exchange_and_ephemeral_signature_vectors() {
+fn reject_context_exchange_and_inline_tree_vectors() {
+    use std::io::{BufRead, Seek, SeekFrom};
+
     let v0 = &ENCRYPTION[0];
     let sender = SigningKey87::from_seed(&v0.bytes("sender_mldsa_seed")).unwrap();
     let sender_id = Identity::from(sender.verifying_key());
@@ -175,18 +225,25 @@ fn reject_context_exchange_and_ephemeral_signature_vectors() {
     let receivers = [(rec_id, &rec_dk)];
     let (_, frame0) = reconstruct_reference_frame(v0);
 
-    let mut bad = frame0.clone();
-    bad[64..PREFIX].copy_from_slice(&REJECT.bytes::<MANIFEST_SIZE>("manifest_detached_ctx"));
-    assert!(matches!(
-        crate::authenticate(&receivers, &senders, bad.as_slice()),
-        Err(Error::InvalidMessage)
-    ));
-    let mut out = Vec::new();
-    assert!(matches!(
-        crate::decrypt(&receivers, &senders, bad.as_slice(), &mut out),
-        Err(Error::InvalidMessage)
-    ));
-    assert!(out.is_empty());
+    // Trailer signed under sig:detached or with a non-BodyEmpty root for L = 0 must reject.
+    for field in ["trailer_detached_ctx", "trailer_wrong_empty_root"] {
+        let mut bad = frame0.clone();
+        let trailer_off = bad.len() - TRAILER_SIZE;
+        bad[trailer_off..].copy_from_slice(&REJECT.bytes::<TRAILER_SIZE>(field));
+        assert!(matches!(
+            crate::authenticate(&receivers, &senders, bad.as_slice()),
+            Err(Error::InvalidMessage)
+        ));
+        assert!(matches!(
+            crate::decrypt_reader(&receivers, &senders, Cursor::new(bad.as_slice())),
+            Err(Error::InvalidMessage)
+        ));
+        let mut out = Vec::new();
+        assert!(matches!(
+            crate::decrypt(&receivers, &senders, bad.as_slice(), &mut out),
+            Err(Error::InvalidMessage)
+        ));
+    }
 
     // Identity misbinding: valid frame addressed to (id_B, ek_A) must fail for (id_A, dk_A).
     let misbound = REJECT.bytes_vec("misbound_frame");
@@ -195,45 +252,74 @@ fn reject_context_exchange_and_ephemeral_signature_vectors() {
         Err(Error::InvalidMessage)
     ));
 
-    // Message 16777217: chunk_hdr_1 with wrong index or wrong context, and trailer with wrong context or key.
+    // Message 1048577 (2 chunks, 1 power-of-two inline node): corrupting node 0 rejects.
     let v1 = &ENCRYPTION[6];
-    let (file1, frame1) = reconstruct_reference_frame(v1);
-    let body_off = v1.u64("body_offset");
-    let chunk1_hdr_off = chunk_offset(body_off, 1) as usize;
-    for field in ["chunk_hdr_wrong_idx", "chunk_hdr_trailer_ctx"] {
-        let mut bad_chunk = frame1.clone();
-        bad_chunk[chunk1_hdr_off..chunk1_hdr_off + CHUNK_HEADER_SIZE]
-            .copy_from_slice(&REJECT.bytes::<CHUNK_HEADER_SIZE>(field));
-        assert!(matches!(
-            crate::authenticate(&receivers, &senders, bad_chunk.as_slice()),
-            Err(Error::InvalidMessage)
-        ));
-        out.clear();
-        assert!(matches!(
-            crate::decrypt(&receivers, &senders, bad_chunk.as_slice(), &mut out),
-            Err(Error::InvalidMessage)
-        ));
-        assert_eq!(out, file1[..CHUNK_SIZE]);
-    }
+    let (_, frame1) = reconstruct_reference_frame(v1);
+    let node0_off = v1.u64("node_offset_0") as usize;
+    let mut bad_node = frame1.clone();
+    bad_node[node0_off] ^= 1;
+    assert!(matches!(
+        crate::authenticate(&receivers, &senders, bad_node.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    let mut out = Vec::new();
+    assert!(matches!(
+        crate::decrypt(&receivers, &senders, bad_node.as_slice(), &mut out),
+        Err(Error::InvalidMessage)
+    ));
+    let (_, mut reader) =
+        crate::decrypt_reader(&receivers, &senders, Cursor::new(bad_node.as_slice())).unwrap();
+    assert_eq!(
+        reader.fill_buf().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 
-    for field in ["trailer_chunk_ctx", "trailer_sender_key"] {
-        let mut bad_trailer = frame1.clone();
-        let trailer_off = bad_trailer.len() - TRAILER_SIZE;
-        bad_trailer[trailer_off..].copy_from_slice(&REJECT.bytes::<TRAILER_SIZE>(field));
-        assert!(matches!(
-            crate::authenticate(&receivers, &senders, bad_trailer.as_slice()),
-            Err(Error::InvalidMessage)
-        ));
-        assert!(matches!(
-            crate::decrypt_reader(&receivers, &senders, Cursor::new(bad_trailer.as_slice())),
-            Err(Error::InvalidMessage)
-        ));
-        out.clear();
-        assert!(matches!(
-            crate::decrypt(&receivers, &senders, bad_trailer.as_slice(), &mut out),
-            Err(Error::InvalidMessage)
-        ));
-        assert_eq!(out, file1);
+    // Message 2097153 (3 chunks, node 0 covers [0..2), right-spine node 1 is root [0..3)):
+    // corrupting node 0 rejects chunks 0 and 1 while chunk 2 still decrypts cleanly;
+    // corrupting right-spine node 1 rejects every chunk.
+    let v2 = &ENCRYPTION[8];
+    let (file2, frame2) = reconstruct_reference_frame(v2);
+    let (r2_id, r2_dk) = v2.recipient_secret(0);
+    let rec2 = [(r2_id, &r2_dk)];
+    let n0_off = v2.u64("node_offset_0") as usize;
+    let n1_off = v2.u64("node_offset_1") as usize;
+
+    let mut bad_n0 = frame2.clone();
+    bad_n0[n0_off] ^= 1;
+    assert!(matches!(
+        crate::authenticate(&rec2, &senders, bad_n0.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    let (_, mut reader) =
+        crate::decrypt_reader(&rec2, &senders, Cursor::new(bad_n0.as_slice())).unwrap();
+    for chunk in [0u64, 1] {
+        reader
+            .seek(SeekFrom::Start(chunk * CHUNK_SIZE as u64))
+            .unwrap();
+        assert_eq!(
+            reader.fill_buf().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    reader.seek(SeekFrom::Start(2 * CHUNK_SIZE as u64)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), &file2[2 * CHUNK_SIZE..]);
+
+    let mut bad_n1 = frame2.clone();
+    bad_n1[n1_off] ^= 1;
+    assert!(matches!(
+        crate::authenticate(&rec2, &senders, bad_n1.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    let (_, mut reader) =
+        crate::decrypt_reader(&rec2, &senders, Cursor::new(bad_n1.as_slice())).unwrap();
+    for chunk in [0u64, 1, 2] {
+        reader
+            .seek(SeekFrom::Start(chunk * CHUNK_SIZE as u64))
+            .unwrap();
+        assert_eq!(
+            reader.fill_buf().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
 
@@ -273,7 +359,7 @@ fn random_assignment_and_streaming_round_trip() {
         .unwrap();
         assert_eq!(opened.identities.recipient, (exp_id, exp_ek.clone()));
         assert_eq!(opened.identities.sender, *sender.verifying_key());
-        assert_eq!(opened.padded_recipient_count, MIN_PADDED_RECIPIENTS);
+        assert_eq!(opened.padded_recipient_count, MIN_PADDED_RECIPIENTS as u16);
         let mut stream =
             FrameReader::new(reader, crate::MAX_MESSAGE_LEN).with_retained(opened.retained.clone());
         let mut plain = Vec::new();
@@ -374,7 +460,7 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
 
 #[test]
 fn wire_order_precedes_identity_order() {
-    // ENCRYPTION[4] = 16777215 with 8 entries [B, -, A, -, -, -, -, -].
+    // ENCRYPTION[4] = 1048575 with 8 entries [B, -, A, -, -, -, -, -].
     let v = &ENCRYPTION[4];
     let sender = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed")).unwrap();
     let sender_id = Identity::from(sender.verifying_key());
@@ -445,9 +531,7 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     let (_, ref_frame0) = reconstruct_reference_frame(v);
     let empty_body = &ref_frame0[v.u64("body_offset") as usize
         ..v.u64("body_offset") as usize + v.u64("body_length") as usize];
-    let ephem = SigningKey87::from_seed(&v.bytes("ephem_seed")).unwrap();
-    let ephem_vk = ephem.verifying_key();
-    let ephem_id = pkh_mldsa(ephem_vk);
+    let empty_root = TreeDomain::BODY.empty(&keys.cm);
     let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
 
     let header_size = PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
@@ -459,21 +543,20 @@ fn discovery_matches_the_last_entry_and_stops_at_the_limit() {
     reg.update(&frame[PREFIX..]);
     let h_r = reg.finalize();
     let s_u16 = MAX_RECIPIENTS as u16;
-    let sig_msg = header_sign_message(&keys.cm, sender_id.as_bytes(), s_u16, &h_r, &ephem_id);
-    let sig = sign_bytes(&sender, &sig_msg, HEADER_SIG_CTX).unwrap();
-    frame[64..PREFIX].copy_from_slice(&*seal_manifest(
-        &keys,
-        sender.verifying_key(),
-        s_u16,
-        &h_r,
-        ephem_vk,
-        &sig,
-    ));
+    frame[64..PREFIX].copy_from_slice(&*seal_manifest(&keys, sender.verifying_key(), s_u16, &h_r));
     frame.extend_from_slice(empty_body);
     let h_pad = chunks::write_padding(&mut frame, &keys.cm, pad).unwrap();
-    let trailer_msg = chunks::trailer_sign_message(&keys.cm, 0, &h_pad);
-    let sig_end = sign_bytes(&ephem, &trailer_msg, chunks::TRAILER_SIG_CTX).unwrap();
-    let trailer = chunks::seal_trailer(&dem, &keys.cm, 0, &h_pad, &sig_end);
+    let trailer_msg = chunks::message_sign_message(
+        &keys.cm,
+        sender_id.as_bytes(),
+        s_u16,
+        &h_r,
+        0,
+        &empty_root,
+        &h_pad,
+    );
+    let sig_end = sign_bytes(&sender, &trailer_msg, chunks::MESSAGE_SIG_CTX).unwrap();
+    let trailer = chunks::seal_trailer(&dem, &keys.cm, 0, &empty_root, &h_pad, &sig_end);
     frame.extend_from_slice(&*trailer);
 
     let opened = crate::authenticate(&receivers, &senders, frame.as_slice()).unwrap();
@@ -517,11 +600,9 @@ fn rejected_openings_fail_immediately() {
         frame[pos] ^= 1;
     }
 
-    // Sign malformed manifest_meta layouts so that only metadata checks reject.
+    // Seal malformed manifest_meta layouts so that only metadata checks reject.
     let keys = MessageKeys::derive(&v.bytes::<64>("z"), &sender_id);
     let region = v.bytes("recipient_digest");
-    let ephem_vk = VerifyingKey87::from_bytes(&v.bytes("ephem_vk"));
-    let ephem_id = pkh_mldsa(&ephem_vk);
     for s in [
         0u16,
         1,
@@ -530,15 +611,11 @@ fn rejected_openings_fail_immediately() {
         MAX_RECIPIENTS as u16 - 1,
         MAX_RECIPIENTS as u16 + 1,
     ] {
-        let sig_msg = header_sign_message(&keys.cm, sender_id.as_bytes(), s, &region, &ephem_id);
-        let sig = sign_bytes(&sender, &sig_msg, HEADER_SIG_CTX).unwrap();
         frame[64..PREFIX].copy_from_slice(&*seal_manifest(
             &keys,
             sender.verifying_key(),
             s,
             &region,
-            &ephem_vk,
-            &sig,
         ));
         reject(&frame);
     }
@@ -554,24 +631,18 @@ fn signed_padded_recipient_count_must_include_the_selected_recipient() {
     let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
     let s = MIN_PADDED_RECIPIENTS;
     let h = PREFIX + s * RECIPIENT_ENTRY_SIZE;
-    // Place the matching entry at index `s` (just outside the signed `s`-entry region).
+    // Place the matching entry at index `s` (just outside the manifest's `s`-entry region).
     let mut frame = vec![0; h + RECIPIENT_ENTRY_SIZE];
     frame[..64].copy_from_slice(&keys.cm);
     frame[h..h + RECIPIENT_ENTRY_SIZE].copy_from_slice(&entry);
     let mut reg = region_hasher();
     reg.update(&frame[PREFIX..h]);
     let h_r = reg.finalize();
-    let ephem_vk = VerifyingKey87::from_bytes(&v.bytes("ephem_vk"));
-    let ephem_id = pkh_mldsa(&ephem_vk);
-    let sig_msg = header_sign_message(&keys.cm, sender_id.as_bytes(), s as u16, &h_r, &ephem_id);
-    let sig = sign_bytes(&sender, &sig_msg, HEADER_SIG_CTX).unwrap();
     frame[64..PREFIX].copy_from_slice(&*seal_manifest(
         &keys,
         sender.verifying_key(),
         s as u16,
         &h_r,
-        &ephem_vk,
-        &sig,
     ));
 
     assert!(matches!(
@@ -582,55 +653,75 @@ fn signed_padded_recipient_count_must_include_the_selected_recipient() {
 
 #[test]
 fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
-    let v = &ENCRYPTION[2]; // 17-byte message
+    let v = &ENCRYPTION[2]; // 17-byte message, real recipient at slot 7
     let sender = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed")).unwrap();
     let sender_id = Identity::from(sender.verifying_key());
     let idx = v.recipient_indices().next().unwrap();
     let (rec_id, rec_dk) = v.recipient_secret(idx);
     let receiver = [(rec_id, &rec_dk)];
     let keys = MessageKeys::derive(&v.bytes::<64>("z"), &sender_id);
-    let (_, mut frame) = reconstruct_reference_frame(v);
-    let region = v.bytes::<64>("recipient_digest");
-    let mut altered_ephem_bytes = v.bytes::<MLDSA_PUBLIC_KEY_SIZE>("ephem_vk");
-    altered_ephem_bytes[0] ^= 1;
-    let altered_ephem_vk = VerifyingKey87::from_bytes(&altered_ephem_bytes);
-    let original_signature = v.bytes("header_sig");
+    let dem = Dem::new(&keys.stream);
+    let (file, mut frame) = reconstruct_reference_frame(v);
     let senders = [sender_id];
 
+    // A recipient knows `k_manifest`, so they can mutate a dummy recipient slot
+    // and re-seal `manifest_meta` with the new `H_R`. Without the sender's `σ_end`
+    // signature over `H_R`, authentication and decryption must reject at EOF.
+    frame[PREFIX] ^= 1;
+    let header_end = PREFIX + MIN_PADDED_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
+    let mut reg = region_hasher();
+    reg.update(&frame[PREFIX..header_end]);
+    let new_h_r = reg.finalize();
     frame[64..PREFIX].copy_from_slice(&*seal_manifest(
         &keys,
         sender.verifying_key(),
         MIN_PADDED_RECIPIENTS as u16,
-        &region,
-        &altered_ephem_vk,
-        &original_signature,
+        &new_h_r,
+    ));
+
+    // Header opening alone cannot tell yet (no header signature), but EOF σ_end rejects.
+    let opened = read(&mut frame.as_slice(), &receiver, &senders).unwrap();
+    assert_eq!(opened.region_digest, new_h_r);
+    assert!(matches!(
+        crate::authenticate(&receiver, &senders, frame.as_slice()),
+        Err(Error::InvalidMessage)
+    ));
+    assert!(matches!(
+        crate::decrypt_reader(&receiver, &senders, Cursor::new(frame.as_slice())),
+        Err(Error::InvalidMessage)
     ));
     let mut output = Vec::new();
     assert!(matches!(
         crate::decrypt(&receiver, &senders, frame.as_slice(), &mut output),
         Err(Error::InvalidMessage)
     ));
-    assert!(output.is_empty());
 
-    let ephem_id = pkh_mldsa(&altered_ephem_vk);
-    let sig_msg = header_sign_message(
+    // Re-signing `σ_end` with the real sender key over `new_h_r` makes the frame valid.
+    let body_root = v.bytes("body_root");
+    let h_pad = v.bytes("padding_digest");
+    let msg = chunks::message_sign_message(
         &keys.cm,
         sender_id.as_bytes(),
         MIN_PADDED_RECIPIENTS as u16,
-        &region,
-        &ephem_id,
+        &new_h_r,
+        file.len() as u64,
+        &body_root,
+        &h_pad,
     );
-    let sig = sign_bytes(&sender, &sig_msg, HEADER_SIG_CTX).unwrap();
-    frame[64..PREFIX].copy_from_slice(&*seal_manifest(
-        &keys,
-        sender.verifying_key(),
-        MIN_PADDED_RECIPIENTS as u16,
-        &region,
-        &altered_ephem_vk,
-        &sig,
-    ));
-    let opened = read(&mut frame.as_slice(), &receiver, &senders).unwrap();
-    assert_eq!(opened.ephem_vk.verifying_key(), &altered_ephem_vk);
+    let sig_end = sign_bytes(&sender, &msg, chunks::MESSAGE_SIG_CTX).unwrap();
+    let trailer = chunks::seal_trailer(
+        &dem,
+        &keys.cm,
+        file.len() as u64,
+        &body_root,
+        &h_pad,
+        &sig_end,
+    );
+    let trailer_off = frame.len() - TRAILER_SIZE;
+    frame[trailer_off..].copy_from_slice(&*trailer);
+    output.clear();
+    crate::decrypt(&receiver, &senders, frame.as_slice(), &mut output).unwrap();
+    assert_eq!(output, file);
 }
 
 #[test]
@@ -708,50 +799,123 @@ fn recipient_binding_allows_shared_ek_and_rejects_misbinding_and_duplicate_targe
 
 #[test]
 fn large_offset_seekable_reads_and_corruption_rejection() {
-    // Exercise O(1) linear-offset seekable reads across distant chunk indices
-    // (0, 64, 4096) on a virtual sparse stream without allocating 64 GiB.
+    // Exercise O(log n) inline-tree seekable reads across distant chunk indices
+    // (0, 64, 4096) on a virtual sparse stream without allocating 4 GiB.
     let v = &ENCRYPTION[6];
+    let sender = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed")).unwrap();
+    let sender_id = Identity::from_verifying_key(sender.verifying_key());
     let cm = v.bytes("cm");
     let stream_key = v.bytes("k");
+    let region_digest = v.bytes("recipient_digest");
     let dem = Dem::new(&stream_key);
     let header_len_val = header_len(MIN_PADDED_RECIPIENTS).unwrap();
     let payload_len = 4096 * CHUNK_SIZE as u64 + 17;
     let total_frame = padme(header_len_val + body_len(payload_len).unwrap() + TRAILER_SIZE as u64);
 
-    let ephem = SigningKey87::from_seed(&[0x77; 32]).unwrap().prepare();
-
     let seal_chunk = |chunk_idx: u64, is_final: bool, ct: &[u8]| {
         let meta = chunks::chunk_meta(ct.len() as u32, is_final);
-        let d = chunks::chunk_digest(&cm, chunk_idx, &meta, ct);
-        let msg = chunks::chunk_sign_message(&cm, chunk_idx, &meta, &d);
-        let sig = crate::keys::sign_prepared(&ephem, &msg, chunks::CHUNK_SIG_CTX).unwrap();
-        chunks::seal_chunk_header(&dem, &cm, chunk_idx, &meta, &sig)
+        chunks::seal_chunk_header(&dem, &cm, chunk_idx, &meta)
     };
 
     let zero_ct = vec![0u8; CHUNK_SIZE];
     let hdr_0 = seal_chunk(0, false, &zero_ct);
     let hdr_64 = seal_chunk(64, false, &zero_ct);
+    let leaf_0 = TreeDomain::BODY.leaf(&cm, 0, &zero_ct);
+    let leaf_64 = TreeDomain::BODY.leaf(&cm, 64, &zero_ct);
 
     let plain_4096 = b"chunk 4096 seeks!";
     let mut ct_4096 = plain_4096.to_vec();
     dem.apply_chunk(4096, &mut ct_4096);
     let hdr_4096 = seal_chunk(4096, true, &ct_4096);
+    let leaf_4096 = TreeDomain::BODY.leaf(&cm, 4096, &ct_4096);
     let mut chunk_4096_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_4096.len());
-    chunk_4096_bytes.extend_from_slice(&*hdr_4096);
+    chunk_4096_bytes.extend_from_slice(&hdr_4096);
     chunk_4096_bytes.extend_from_slice(&ct_4096);
 
-    let h_pad = [0u8; 64];
-    let trailer_msg = chunks::trailer_sign_message(&cm, payload_len, &h_pad);
-    let trailer_sig =
-        crate::keys::sign_prepared(&ephem, &trailer_msg, chunks::TRAILER_SIG_CTX).unwrap();
-    let trailer = chunks::seal_trailer(&dem, &cm, payload_len, &h_pad, &trailer_sig);
-
-    let overlays: Vec<(u64, Vec<u8>)> = vec![
+    // Build only the inline Merkle tree nodes along paths to leaves 0, 64, and 4096.
+    let mut overlays: Vec<(u64, Vec<u8>)> = vec![
         (chunk_offset(header_len_val, 0), hdr_0.to_vec()),
         (chunk_offset(header_len_val, 64), hdr_64.to_vec()),
         (chunk_offset(header_len_val, 4096), chunk_4096_bytes),
-        (total_frame - TRAILER_SIZE as u64, trailer.to_vec()),
     ];
+    let targets = [0u64, 64, 4096];
+    let mut tree_cipher = TreeCipher::default();
+    #[allow(clippy::too_many_arguments)]
+    fn build_sparse_subtree(
+        cm: &[u8; 64],
+        dem: &Dem,
+        cipher: &mut TreeCipher,
+        header_len: u64,
+        payload_len: u64,
+        base: u64,
+        leaves: u64,
+        targets: &[u64],
+        known: &[(u64, Hash)],
+        overlays: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Hash {
+        if !targets.iter().any(|&t| t >= base && t < base + leaves) {
+            return [0xee; 64];
+        }
+        if leaves == 1 {
+            return known.iter().find(|&&(i, _)| i == base).unwrap().1;
+        }
+        let left_n = digest::left_count(leaves);
+        let left = build_sparse_subtree(
+            cm,
+            dem,
+            cipher,
+            header_len,
+            payload_len,
+            base,
+            left_n,
+            targets,
+            known,
+            overlays,
+        );
+        let right = build_sparse_subtree(
+            cm,
+            dem,
+            cipher,
+            header_len,
+            payload_len,
+            base + left_n,
+            leaves - left_n,
+            targets,
+            known,
+            overlays,
+        );
+        let (off, idx) = node_location(header_len, payload_len, base, leaves);
+        let mut pair = [left, right];
+        cipher.apply_node(dem, idx, &mut pair);
+        overlays.push((off, pair.as_flattened().to_vec()));
+        TreeDomain::BODY.node(cm, &[left, right])
+    }
+    let body_root = build_sparse_subtree(
+        &cm,
+        &dem,
+        &mut tree_cipher,
+        header_len_val,
+        payload_len,
+        0,
+        4097,
+        &targets,
+        &[(0, leaf_0), (64, leaf_64), (4096, leaf_4096)],
+        &mut overlays,
+    );
+
+    let h_pad = [0u8; 64];
+    let trailer_msg = chunks::message_sign_message(
+        &cm,
+        sender_id.as_bytes(),
+        MIN_PADDED_RECIPIENTS as u16,
+        &region_digest,
+        payload_len,
+        &body_root,
+        &h_pad,
+    );
+    let trailer_sig = sign_bytes(&sender, &trailer_msg, chunks::MESSAGE_SIG_CTX).unwrap();
+    let trailer = chunks::seal_trailer(&dem, &cm, payload_len, &body_root, &h_pad, &trailer_sig);
+    overlays.push((total_frame - TRAILER_SIZE as u64, trailer.to_vec()));
 
     struct OverlayStream {
         len: u64,
@@ -794,22 +958,18 @@ fn large_offset_seekable_reads_and_corruption_rejection() {
         }
     }
 
-    let sender_vk = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed"))
-        .unwrap()
-        .verifying_key()
-        .clone();
     let (rec_id, rec_dk) = v.recipient_secret(0);
     let rec = (rec_id, rec_dk.encapsulation_key().clone());
     let opened = Opened {
         identities: Identities {
-            sender: sender_vk,
+            sender: sender.verifying_key().clone(),
             recipient: rec,
         },
         cm,
         dem,
-        padded_recipient_count: MIN_PADDED_RECIPIENTS,
+        padded_recipient_count: MIN_PADDED_RECIPIENTS as u16,
+        region_digest,
         header_len: header_len_val,
-        ephem_vk: Box::new(ephem.signing_key().verifying_key().clone().prepare()),
         retained: Vec::new(),
     };
 
@@ -841,4 +1001,22 @@ fn large_offset_seekable_reads_and_corruption_rejection() {
         state.read_chunk(&mut stream, 64, &mut out),
         Err(Error::InvalidMessage)
     ));
+    stream.overlays[1].1[0] ^= 1;
+    state.read_chunk(&mut stream, 64, &mut out).unwrap();
+
+    // Corrupt the immediate parent node above chunk 64 (leaves 64..66) and verify chunk 64
+    // rejects while chunk 0 and chunk 4096 still succeed!
+    let (n64_off, _) = node_location(header_len_val, payload_len, 64, 2);
+    let n64_idx = stream
+        .overlays
+        .iter()
+        .position(|(off, _)| *off == n64_off)
+        .unwrap();
+    stream.overlays[n64_idx].1[0] ^= 1;
+    assert!(matches!(
+        state.read_chunk(&mut stream, 64, &mut out),
+        Err(Error::InvalidMessage)
+    ));
+    state.read_chunk(&mut stream, 0, &mut out).unwrap();
+    state.read_chunk(&mut stream, 4096, &mut out).unwrap();
 }

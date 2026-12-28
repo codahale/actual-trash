@@ -14,10 +14,7 @@ use crate::{
     Error, Identity, boxed,
     dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
-    keys::{
-        MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, hkdf_expand, hkdf_extract, pkh_kem,
-        pkh_mldsa_bytes,
-    },
+    keys::{MLDSA_PUBLIC_KEY_SIZE, hkdf_expand, hkdf_extract, pkh_kem, pkh_mldsa_bytes},
     layout::RECIPIENT_ENTRY_SIZE,
 };
 
@@ -34,12 +31,6 @@ pub(super) struct Matched {
 impl Matched {
     pub(super) fn manifest_meta(&self) -> &[u8; METADATA_SIZE] {
         self.manifest_plain[..METADATA_SIZE].try_into().unwrap()
-    }
-
-    pub(super) fn header_sig(&self) -> &[u8; MLDSA_SIGNATURE_SIZE] {
-        self.manifest_plain[METADATA_SIZE..METADATA_SIZE + MLDSA_SIGNATURE_SIZE]
-            .try_into()
-            .unwrap()
     }
 }
 

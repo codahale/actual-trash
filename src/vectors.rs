@@ -15,16 +15,17 @@ pub const SIGNATURES: [Vector; 7] = [
     Vector(include_str!("../vectors/sign-4194305.txt")),
 ];
 
-pub const ENCRYPTION: [Vector; 9] = [
+pub const ENCRYPTION: [Vector; 10] = [
     Vector(include_str!("../vectors/encrypt-0.txt")),
     Vector(include_str!("../vectors/encrypt-1.txt")),
     Vector(include_str!("../vectors/encrypt-17.txt")),
-    Vector(include_str!("../vectors/encrypt-712.txt")),
-    Vector(include_str!("../vectors/encrypt-16777215.txt")),
-    Vector(include_str!("../vectors/encrypt-16777216.txt")),
-    Vector(include_str!("../vectors/encrypt-16777217.txt")),
-    Vector(include_str!("../vectors/encrypt-33554432.txt")),
-    Vector(include_str!("../vectors/encrypt-33554433.txt")),
+    Vector(include_str!("../vectors/encrypt-206.txt")),
+    Vector(include_str!("../vectors/encrypt-1048575.txt")),
+    Vector(include_str!("../vectors/encrypt-1048576.txt")),
+    Vector(include_str!("../vectors/encrypt-1048577.txt")),
+    Vector(include_str!("../vectors/encrypt-2097152.txt")),
+    Vector(include_str!("../vectors/encrypt-2097153.txt")),
+    Vector(include_str!("../vectors/encrypt-4194305.txt")),
 ];
 
 pub struct Vector(&'static str);
@@ -141,47 +142,25 @@ fn message_primitive_vectors() {
             crate::Identity::from(sender.verifying_key()).as_bytes(),
             &v.bytes::<64>("id_s")
         );
-        let ephem = crate::SigningKey87::from_seed(&v.bytes("ephem_seed")).unwrap();
-        assert_eq!(
-            ephem.verifying_key().as_bytes(),
-            &v.bytes::<2592>("ephem_vk")
+        let msg_transcript = crate::chunks::message_sign_message(
+            &v.bytes("cm"),
+            &v.bytes("id_s"),
+            v.padded_recipient_count() as u16,
+            &v.bytes("recipient_digest"),
+            v.u64("length"),
+            &v.bytes("body_root"),
+            &v.bytes("padding_digest"),
         );
-
-        let header_msg = v.bytes::<258>("header_msg");
-        let signature = v.sign(&sender, b"actual-trash-v1 sig:header", &header_msg);
-        assert_eq!(*signature, v.bytes("header_sig"));
+        assert_eq!(msg_transcript, v.bytes("msg_transcript"));
+        let trailer_sig = v.sign(&sender, crate::chunks::MESSAGE_SIG_CTX, &msg_transcript);
+        assert_eq!(*trailer_sig, v.bytes("trailer_sig"));
         sender
             .verifying_key()
-            .verify(&header_msg, b"actual-trash-v1 sig:header", &signature)
-            .unwrap();
-
-        let chunks = v.u64("chunks");
-        let cm = v.bytes::<64>("cm");
-        for i in 0..chunks {
-            let meta = v.bytes::<5>(&format!("chunk_meta_{i}"));
-            let d = v.bytes::<64>(&format!("chunk_d_{i}"));
-            let msg = crate::chunks::chunk_sign_message(&cm, i, &meta, &d);
-            let rnd = v.bytes::<32>(&format!("chunk_rnd_{i}"));
-            let chunk_sig = mldsa_sign_with_rnd(&ephem, crate::chunks::CHUNK_SIG_CTX, &msg, &rnd);
-            assert_eq!(*chunk_sig, v.bytes(&format!("chunk_sig_{i}")));
-            ephem
-                .verifying_key()
-                .verify(&msg, crate::chunks::CHUNK_SIG_CTX, &chunk_sig)
-                .unwrap();
-        }
-
-        let trailer_msg =
-            crate::chunks::trailer_sign_message(&cm, v.u64("length"), &v.bytes("padding_digest"));
-        let trailer_sig = mldsa_sign_with_rnd(
-            &ephem,
-            crate::chunks::TRAILER_SIG_CTX,
-            &trailer_msg,
-            &v.bytes("trailer_rnd"),
-        );
-        assert_eq!(*trailer_sig, v.bytes("trailer_sig"));
-        ephem
-            .verifying_key()
-            .verify(&trailer_msg, crate::chunks::TRAILER_SIG_CTX, &trailer_sig)
+            .verify(
+                &msg_transcript,
+                crate::chunks::MESSAGE_SIG_CTX,
+                &trailer_sig,
+            )
             .unwrap();
 
         for i in v.recipient_indices() {

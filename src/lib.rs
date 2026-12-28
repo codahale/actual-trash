@@ -4,12 +4,11 @@
 //! identities (identified compactly by 64-byte `pkh_mldsa` [`Identity`] hashes,
 //! with full sender verifying keys embedded in messages and detached signatures
 //! for offline discovery), `ML-KEM-1024` confidentiality keys (with Kemeleon
-//! ciphertext encoding), fresh per-message ephemeral `ML-DSA-87` keys for chunk
-//! and trailer authentication, `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, and
-//! `HKDF-SHA-512`. Neither the protocol nor this implementation has been
-//! independently reviewed or audited. Use disposable keys and test data. See
-//! `MESSAGES.md` in the repository root for the wire formats, threat model, and
-//! security arguments.
+//! ciphertext encoding), a shared salted 1 MiB RFC 9162 compact Merkle tree,
+//! `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, and `HKDF-SHA-512`. Neither the
+//! protocol nor this implementation has been independently reviewed or audited.
+//! Use disposable keys and test data. See `MESSAGES.md` in the repository root
+//! for the wire formats, threat model, and security arguments.
 //!
 //! # Operations at a glance
 //!
@@ -120,12 +119,12 @@
 //! # Performance and memory
 //!
 //! [`encrypt`], [`decrypt`], and [`authenticate`] run a bounded Rayon pipeline
-//! with up to four workers and at most five 16 MiB chunk buffers (80 MiB total),
-//! growing incrementally from 64 KiB on smaller inputs. [`DecryptReader`] caches
-//! one verified chunk of up to 16 MiB plus the prepared ephemeral `ML-DSA-87`
-//! verifying key (~68 KiB). Whole-file detached signing and verification buffer
-//! up to 8 MiB of 1 MiB leaves across Rayon workers; [`verify_stream`] and
-//! [`verify_range`] buffer one 1 MiB leaf at a time.
+//! with up to four workers and at most five 1 MiB chunk buffers (5 MiB total),
+//! growing incrementally from 64 KiB on smaller inputs, plus `< 2 KiB` of
+//! Merkle stack state. [`DecryptReader`] caches one verified chunk of up to
+//! 1 MiB plus the 64-byte authenticated body root. Whole-file detached signing
+//! and verification buffer up to 8 MiB of 1 MiB leaves across Rayon workers;
+//! [`verify_stream`] and [`verify_range`] buffer one 1 MiB leaf at a time.
 #![forbid(unsafe_code)]
 
 mod boxed;
@@ -167,11 +166,9 @@ pub const MAX_PAYLOAD_LEN: u64 = 1 << 48;
 /// (`65 * 2^42 = 260 TiB`).
 pub const MAX_MESSAGE_LEN: u64 = 65 * (1 << 42);
 
-/// Size of an encrypted message chunk in bytes (16 MiB).
-pub const CHUNK_SIZE: usize = 1 << 24;
-
-/// Size of a detached signature Merkle tree leaf in bytes (1 MiB).
-const LEAF_SIZE: usize = 1 << 20;
+/// Size of a chunk in encrypted messages and a Merkle tree leaf in detached
+/// signatures, in bytes (1 MiB).
+pub const CHUNK_SIZE: usize = 1 << 20;
 
 #[cfg(test)]
 #[path = "../tests/support/proptest.rs"]

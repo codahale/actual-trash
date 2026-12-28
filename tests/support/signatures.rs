@@ -11,24 +11,24 @@ use super::{
 
 pub const SIG_LENGTHS: [usize; 19] = [
     0,
-    SEGMENT - 1,
-    SEGMENT,
-    SEGMENT + 1,
-    2 * SEGMENT - 1,
-    2 * SEGMENT,
-    2 * SEGMENT + 1,
-    3 * SEGMENT - 1,
-    3 * SEGMENT,
-    3 * SEGMENT + 1,
-    7 * SEGMENT - 1,
-    7 * SEGMENT,
-    7 * SEGMENT + 1,
-    8 * SEGMENT - 1,
-    8 * SEGMENT,
-    8 * SEGMENT + 1,
-    9 * SEGMENT - 1,
-    9 * SEGMENT,
-    9 * SEGMENT + 1,
+    CHUNK - 1,
+    CHUNK,
+    CHUNK + 1,
+    2 * CHUNK - 1,
+    2 * CHUNK,
+    2 * CHUNK + 1,
+    3 * CHUNK - 1,
+    3 * CHUNK,
+    3 * CHUNK + 1,
+    7 * CHUNK - 1,
+    7 * CHUNK,
+    7 * CHUNK + 1,
+    8 * CHUNK - 1,
+    8 * CHUNK,
+    8 * CHUNK + 1,
+    9 * CHUNK - 1,
+    9 * CHUNK,
+    9 * CHUNK + 1,
 ];
 
 pub struct SigFixtures {
@@ -39,7 +39,7 @@ pub struct SigFixtures {
 pub fn sig_fixtures() -> &'static SigFixtures {
     static FIXTURES: LazyLock<SigFixtures> = LazyLock::new(|| {
         let keys = test_keys();
-        let bytes = payload(23, 9 * SEGMENT + 1);
+        let bytes = payload(23, 9 * CHUNK + 1);
         let sigs = SIG_LENGTHS.map(|len| {
             let sig = indexed(&keys.signing[1], &bytes[..len]);
             assert_eq!(sig.len(), indexed_len(len));
@@ -67,7 +67,7 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     let sender_vk = &keys.verifying[1];
     let fixtures = sig_fixtures();
     let len = SIG_LENGTHS[case];
-    let leaves = len.div_ceil(SEGMENT);
+    let leaves = len.div_ceil(CHUNK);
     let size = indexed_len(len);
     let base_file = &fixtures.bytes[..len];
     let base_sig = &fixtures.sigs[case];
@@ -140,7 +140,7 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
                 let p = if at >= size {
                     len
                 } else if at >= OUTBOARD {
-                    node_leaf_range(leaves, (at - OUTBOARD) / NODE).start * SEGMENT
+                    node_leaf_range(leaves, (at - OUTBOARD) / NODE).start * CHUNK
                 } else {
                     0
                 };
@@ -154,13 +154,13 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
                     // range rejects immediately on file.len() != index.length.
                     (0, 0)
                 } else {
-                    let bad_leaf = (at % len) / SEGMENT;
-                    let p = bad_leaf * SEGMENT;
+                    let bad_leaf = (at % len) / CHUNK;
+                    let p = bad_leaf * CHUNK;
                     (p, p)
                 }
             }
             SigMutation::FileTruncate => {
-                let p = (at / SEGMENT) * SEGMENT;
+                let p = (at / CHUNK) * CHUNK;
                 // Seekable range checks exact file length before reading leaves.
                 (p, 0)
             }

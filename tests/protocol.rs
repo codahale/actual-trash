@@ -13,8 +13,8 @@ use support::{
     fixtures::{keys, payload, pools},
     keys::seeded_key,
     layout::{
-        CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, MIN_PADDED_RECIPIENTS, PREFIX, SEGMENT,
-        TRAILER, body_end, header_len, message_len, padded_recipient_count,
+        CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, MIN_MESSAGE, MIN_PADDED_RECIPIENTS, NODE,
+        PREFIX, TRAILER, body_end, header_len, message_len, padded_recipient_count,
     },
     messages::{check_damaged_message, message_fixtures},
     scheduled::Scheduled,
@@ -310,9 +310,15 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
     // Header + trailer on open (plus up to 1 lookahead entry when the match is past slot 0),
-    // plus chunk 1 and chunk 2 (chunk 0 was never read).
-    let base_reads =
-        header_len(MIN_PADDED_RECIPIENTS) + TRAILER + CHUNK_HEADER + CHUNK + CHUNK_HEADER + 23;
+    // plus chunk 1 (2 inline tree nodes + chunk header + ciphertext) and chunk 2 (1 inline tree
+    // node + chunk header + ciphertext). Chunk 0 was never read.
+    let base_reads = header_len(MIN_PADDED_RECIPIENTS)
+        + TRAILER
+        + 3 * NODE
+        + CHUNK_HEADER
+        + CHUNK
+        + CHUNK_HEADER
+        + 23;
     assert!(input.1 == base_reads || input.1 == base_reads + ENTRY);
 
     let mut msg = Vec::new();
@@ -332,9 +338,9 @@ fn decrypt_reader_caps_recipient_search_to_largest_fitting_count() {
     let senders = [id];
     let mut msg = Vec::new();
     encrypt(&sk, &recipients, io::empty(), &mut msg).unwrap();
-    assert_eq!(msg.len(), 36_864);
+    assert_eq!(msg.len(), MIN_MESSAGE);
 
-    // For a 36,864-byte frame, at most s = 8 recipients fit; recipient search
+    // For a 24,576-byte frame, at most s = 8 recipients fit; recipient search
     // must stop at 8 entries instead of reading into the body.
     let mut input = Counted(Cursor::new(msg), 0);
     assert!(matches!(
@@ -420,7 +426,9 @@ fn authentication_failures_are_opaque_and_release_nothing() {
             decrypt(&receivers, &senders, msg.as_slice(), &mut output),
             Err(Error::InvalidMessage)
         ));
-        assert!(output.is_empty());
+        if i == body {
+            assert!(output.is_empty());
+        }
         let (_, mut reader) = decrypt_reader(&receivers, &senders, Cursor::new(&msg)).unwrap();
         assert_eq!(
             reader.fill_buf().unwrap_err().kind(),
@@ -433,7 +441,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
 }
 
 #[test]
-fn verified_prefix_and_independent_range_reads() {
+fn damaged_chunk_rejects_whole_message_and_isolates_range_reads() {
     let (sk, dk) = generate_key();
     let id = Identity::from(sk.verifying_key());
     let keys = [(id, &dk)];
@@ -450,7 +458,6 @@ fn verified_prefix_and_independent_range_reads() {
         decrypt(&keys, &senders, msg.as_slice(), &mut output),
         Err(Error::InvalidMessage)
     ));
-    assert_eq!(output, first);
     assert!(matches!(
         authenticate(&keys, &senders, msg.as_slice()),
         Err(Error::InvalidMessage)
@@ -473,15 +480,15 @@ fn padme_padding_and_exact_frame_boundaries() {
     let keys = [(id, &dk)];
     let recipients = [(id, dk.encapsulation_key())];
     let senders = [id];
-    for plain in [b"".as_slice(), b"data", &[0x5a; 712]] {
+    for plain in [b"".as_slice(), b"data", &[0x5a; 206]] {
         let mut msg = Vec::new();
         encrypt(&sk, &recipients, plain, &mut msg).unwrap();
-        assert_eq!(msg.len(), 36_864);
+        assert_eq!(msg.len(), MIN_MESSAGE);
         assert_eq!(msg.len(), message_len(MIN_PADDED_RECIPIENTS, plain.len()));
         let mut output = Vec::new();
         decrypt(&keys, &senders, msg.as_slice(), &mut output).unwrap();
         assert_eq!(output, plain);
-        if plain.len() < 712 {
+        if plain.len() < 206 {
             // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
             let pad_pos = body_end(MIN_PADDED_RECIPIENTS, plain.len());
             msg[pad_pos] ^= 1;
@@ -511,11 +518,10 @@ fn padme_padding_and_exact_frame_boundaries() {
                 decrypt(&keys, &senders, frame, &mut out),
                 Err(Error::InvalidMessage)
             ));
-            assert_eq!(out, plain);
         }
     }
 
-    // 1-chunk (16 MiB) and 2-chunk (16 MiB + 1) messages land in the same Padmé bucket.
+    // 1-chunk (1 MiB) and 2-chunk (1 MiB + 1) messages land in the same Padmé bucket.
     let mut single = Vec::new();
     let mut multi = Vec::new();
     encrypt(
@@ -532,8 +538,8 @@ fn padme_padding_and_exact_frame_boundaries() {
         &mut multi,
     )
     .unwrap();
-    assert_eq!(single.len(), 17_301_504);
-    assert_eq!(multi.len(), 17_301_504);
+    assert_eq!(single.len(), 1_081_344);
+    assert_eq!(multi.len(), 1_081_344);
 }
 
 #[test]
@@ -702,7 +708,8 @@ fn reader_recovers_after_a_partial_chunk_read() {
         let (_, mut reader) = decrypt_reader(receivers, senders, input).unwrap();
         assert!(reader.fill_buf().unwrap() == &body[..CHUNK]);
         reader.consume(CHUNK);
-        arm(CHUNK_HEADER + 7);
+        // Chunk 1 reads 1 inline tree node (128 B) before chunk_hdr_1 (21 B) and ct_1.
+        arm(NODE + CHUNK_HEADER + 7);
         assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(reader.stream_position().unwrap(), CHUNK as u64);
 
@@ -735,16 +742,16 @@ fn output_operations_propagate_flush_failures() {
 fn multichunk_messages_and_signatures_work_across_worker_counts() {
     let (one, four) = pools();
     let (sk, receivers, senders, recipients) = keys();
-    let enc_body = payload(42, 2 * CHUNK + 17);
-    let sig_body = &enc_body[..9 * SEGMENT + 17];
+    let sig_body = payload(42, 9 * CHUNK + 17);
+    let enc_body = &sig_body[..4 * CHUNK + 17];
     for (writer, reader) in [(one, four), (four, one)] {
         let mut msg = Vec::new();
         let sig = writer.install(|| {
-            encrypt(sk, recipients, &enc_body[..], &mut msg).unwrap();
-            sign(sk, sig_body).unwrap()
+            encrypt(sk, recipients, enc_body, &mut msg).unwrap();
+            sign(sk, sig_body.as_slice()).unwrap()
         });
         reader.install(|| {
-            verify(senders, sig_body, sig.as_slice()).unwrap();
+            verify(senders, sig_body.as_slice(), sig.as_slice()).unwrap();
             let mut out = Vec::new();
             decrypt(receivers, senders, msg.as_slice(), &mut out).unwrap();
             assert!(out == enc_body);
@@ -796,7 +803,7 @@ fn encryption_preserves_lookahead_bytes_and_read_errors() {
 fn block_and_chunk_boundaries() {
     let (sk, _, senders, _) = keys();
     let steps = &[0, 307];
-    for len in [0, 1, 15, 16, 17, SEGMENT - 1, SEGMENT, SEGMENT + 1] {
+    for len in [0, 1, 15, 16, 17, CHUNK - 1, CHUNK, CHUNK + 1] {
         let body = payload(2, len);
         let mut idx_sig = Vec::new();
         sign_indexed(
@@ -809,7 +816,7 @@ fn block_and_chunk_boundaries() {
         let flat = strip_index(Scheduled::new(idx_sig.as_slice(), steps)).unwrap();
         verify(senders, Scheduled::new(&body[..], steps), flat.as_slice()).unwrap();
         verify(senders, &body[..], flat.as_slice()).unwrap();
-        if len == 0 || len == SEGMENT || len == SEGMENT + 1 {
+        if len == 0 || len == CHUNK || len == CHUNK + 1 {
             let sig = sign(sk, Scheduled::new(&body[..], steps)).unwrap();
             verify(senders, Scheduled::new(&body[..], steps), sig.as_slice()).unwrap();
             verify(senders, &body[..], sig.as_slice()).unwrap();
@@ -867,7 +874,7 @@ fn damaged_messages_boundaries() {
             };
             boundary(region[0]);
             // On smaller fixtures (< 1 chunk), also test the last byte of every region;
-            // on 16-32 MiB fixtures, test the final byte of the last region (trailer/EOF) here
+            // on multi-chunk fixtures, test the final byte of the last region (trailer/EOF) here
             // and let the cargo-fuzz target explore interior region offsets.
             if region[1] - region[0] > 1 && (small || region[1] == end) {
                 boundary(region[1] - 1);

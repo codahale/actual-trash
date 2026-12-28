@@ -10,7 +10,7 @@ use support::{
     fail_read_after::FailReadAfter,
     fault::{Fail, Fault},
     fixtures::{indexed, keys},
-    layout::{FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, SEGMENT as S, TAG, VK, indexed_len},
+    layout::{CHUNK as S, FLAT, INDEX_ROOT, NODE, OUTBOARD, SALT, TAG, VK, indexed_len},
     scheduled::Scheduled,
     signatures::{SIG_LENGTHS, SigMutation, check_sig_mutation},
 };
@@ -376,7 +376,7 @@ fn damaged_signatures_boundaries() {
     for case in 0..SIG_LENGTHS.len() {
         check_sig_mutation(case, SigMutation::Intact, 0);
     }
-    let case = 15; // 8 * SEGMENT + 1
+    let case = 15; // 8 * CHUNK + 1
     let len = SIG_LENGTHS[case];
     let size = indexed_len(len);
     for at in [

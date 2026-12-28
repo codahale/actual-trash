@@ -2,48 +2,45 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use super::{stream::read_chunk, *};
 use crate::{
-    EncapsulationKey1024, Identity, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, SigningKey87, VerifyingKey87,
+    EncapsulationKey1024, Identity, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, SigningKey87,
+    dem::TreeCipher,
+    digest::TreeDomain,
     header::Opened,
-    keys::sign_prepared,
-    layout::{MIN_PADDED_RECIPIENTS, body_len, chunk_offset, header_len, min_frame_len, padme},
+    keys::sign_bytes,
+    layout::{
+        MIN_PADDED_RECIPIENTS, body_len, chunk_offset, header_len, min_frame_len, node_location,
+        padme,
+    },
     vectors::ENCRYPTION,
 };
 use proptest::prelude::*;
-use verified_garbage::mldsa87::PreparedSigningKey87;
 
 struct ChunkTestFixture {
-    sender_vk: VerifyingKey87,
+    sender: SigningKey87,
     recipient: (Identity, EncapsulationKey1024),
     cm: [u8; 64],
     stream_key: [u8; 32],
+    region_digest: [u8; 64],
     header_len: u64,
-    ephem: Box<PreparedSigningKey87>,
 }
 
 fn chunk_fixture() -> &'static ChunkTestFixture {
     static FIXTURE: std::sync::LazyLock<ChunkTestFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[6];
-        let sender_vk = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed"))
-            .unwrap()
-            .verifying_key()
-            .clone();
+        let sender = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed")).unwrap();
         let (rec_id, rec_dk) = v.recipient_secret(0);
         let recipient = (rec_id, rec_dk.encapsulation_key().clone());
         let cm = v.bytes("cm");
         let stream_key = v.bytes("k");
+        let region_digest = v.bytes("recipient_digest");
         let header_len = header_len(MIN_PADDED_RECIPIENTS).unwrap();
-        let ephem = Box::new(
-            SigningKey87::from_seed(&v.bytes("ephem_seed"))
-                .unwrap()
-                .prepare(),
-        );
         ChunkTestFixture {
-            sender_vk,
+            sender,
             recipient,
             cm,
             stream_key,
+            region_digest,
             header_len,
-            ephem,
         }
     });
     &FIXTURE
@@ -53,41 +50,42 @@ impl ChunkTestFixture {
     fn opened(&self) -> Opened {
         Opened {
             identities: crate::Identities {
-                sender: self.sender_vk.clone(),
+                sender: self.sender.verifying_key().clone(),
                 recipient: self.recipient.clone(),
             },
             cm: self.cm,
             dem: Dem::new(&self.stream_key),
-            padded_recipient_count: MIN_PADDED_RECIPIENTS,
+            padded_recipient_count: MIN_PADDED_RECIPIENTS as u16,
+            region_digest: self.region_digest,
             header_len: self.header_len,
-            ephem_vk: Box::new(self.ephem.signing_key().verifying_key().clone().prepare()),
             retained: Vec::new(),
         }
     }
 
-    fn signed_chunk_hdr(
-        &self,
-        i: u64,
-        len_i: u32,
-        is_final_byte: u8,
-        ct_i: &[u8],
-    ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
+    fn sealed_chunk_hdr(&self, i: u64, len_i: u32, is_final_byte: u8) -> [u8; CHUNK_HEADER_SIZE] {
         let mut meta = chunk_meta(len_i, false);
         meta[4] = is_final_byte;
-        let d_i = chunk_digest(&self.cm, i, &meta, ct_i);
-        let msg = chunk_sign_message(&self.cm, i, &meta, &d_i);
-        let sig_i = sign_prepared(&self.ephem, &msg, CHUNK_SIG_CTX).unwrap();
-        seal_chunk_header(&Dem::new(&self.stream_key), &self.cm, i, &meta, &sig_i)
+        seal_chunk_header(&Dem::new(&self.stream_key), &self.cm, i, &meta)
     }
 
-    fn signed_trailer(&self, payload_len: u64) -> Box<[u8; TRAILER_SIZE]> {
+    fn signed_trailer(&self, payload_len: u64, body_root: &Hash) -> Box<[u8; TRAILER_SIZE]> {
         let h_pad = [0u8; 64];
-        let msg = trailer_sign_message(&self.cm, payload_len, &h_pad);
-        let sig_end = sign_prepared(&self.ephem, &msg, TRAILER_SIG_CTX).unwrap();
+        let sender_id = Identity::from_verifying_key(self.sender.verifying_key());
+        let msg = message_sign_message(
+            &self.cm,
+            sender_id.as_bytes(),
+            MIN_PADDED_RECIPIENTS as u16,
+            &self.region_digest,
+            payload_len,
+            body_root,
+            &h_pad,
+        );
+        let sig_end = sign_bytes(&self.sender, &msg, MESSAGE_SIG_CTX).unwrap();
         seal_trailer(
             &Dem::new(&self.stream_key),
             &self.cm,
             payload_len,
+            body_root,
             &h_pad,
             &sig_end,
         )
@@ -164,18 +162,18 @@ fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
         0
     };
     let ct = vec![0x3cu8; ct_len];
-    let hdr = f.signed_chunk_hdr(i, len_i, is_final_byte, &ct);
+    let hdr = f.sealed_chunk_hdr(i, len_i, is_final_byte);
     let mut wire = Vec::with_capacity(CHUNK_HEADER_SIZE + ct.len());
-    wire.extend_from_slice(&*hdr);
+    wire.extend_from_slice(&hdr);
     wire.extend_from_slice(&ct);
 
     let mut cursor = Cursor::new(wire.as_slice());
     let mut data = ChunkBuf::new(Vec::new(), false);
     let res = read_chunk(&opened, &mut cursor, i, l_seen, &mut data);
     if valid && ct_len == len_i as usize {
-        let (got_len, got_final, parsed) = res.unwrap();
+        let (got_len, got_final, _body_key) = res.unwrap();
         assert_eq!((got_len, got_final), (len_i, true));
-        assert!(parsed.verify_and_decrypt(&opened.cm, i, &opened.ephem_vk, false, &mut data));
+        assert_eq!(&*data, &ct);
     } else {
         assert!(matches!(res, Err(Error::InvalidMessage)));
         if !valid {
@@ -184,12 +182,21 @@ fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
     }
 }
 
-fn check_seekable_trailer(frame_len: u64, l_trailer: u64) {
+fn check_seekable_trailer(frame_len: u64, l_trailer: u64, wrong_empty_root: bool) {
     let f = chunk_fixture();
     let opened = f.opened();
     let min_frame = min_frame_len(opened.header_len);
     let trailer_off = frame_len.saturating_sub(TRAILER_SIZE as u64);
-    let trailer = f.signed_trailer(l_trailer);
+    let body_root = if l_trailer == 0 {
+        if wrong_empty_root {
+            [0xaa; 64]
+        } else {
+            TreeDomain::BODY.empty(&f.cm)
+        }
+    } else {
+        [0xbb; 64]
+    };
+    let trailer = f.signed_trailer(l_trailer, &body_root);
     let mut input = SparseFrame {
         frame_len,
         pos: 0,
@@ -199,6 +206,7 @@ fn check_seekable_trailer(frame_len: u64, l_trailer: u64) {
     let valid = (min_frame..=MAX_MESSAGE_LEN).contains(&frame_len)
         && padme(frame_len) == frame_len
         && l_trailer <= MAX_PAYLOAD_LEN
+        && !(l_trailer == 0 && wrong_empty_root)
         && body_len(l_trailer).is_ok_and(|b| {
             let m = opened.header_len + b + TRAILER_SIZE as u64;
             padme(m) == frame_len
@@ -221,20 +229,29 @@ fn check_seekable_chunk_mismatch(len_i: u32, is_final_byte: u8) {
     let b = body_len(payload_len).unwrap();
     let m = opened.header_len + b + TRAILER_SIZE as u64;
     let frame_len = padme(m);
-    let trailer = f.signed_trailer(payload_len);
 
+    let dem = Dem::new(&f.stream_key);
     let mut ct_1 = vec![0x5au8; actual_len_1 as usize];
-    Dem::new(&f.stream_key).apply_chunk(1, &mut ct_1);
-    let hdr_1 = f.signed_chunk_hdr(1, len_i, is_final_byte, &ct_1);
+    dem.apply_chunk(1, &mut ct_1);
+    let hdr_1 = f.sealed_chunk_hdr(1, len_i, is_final_byte);
     let mut chunk_bytes = Vec::with_capacity(CHUNK_HEADER_SIZE + ct_1.len());
-    chunk_bytes.extend_from_slice(&*hdr_1);
+    chunk_bytes.extend_from_slice(&hdr_1);
     chunk_bytes.extend_from_slice(&ct_1);
+
+    let leaf_0 = [0x11; 64];
+    let leaf_1 = TreeDomain::BODY.leaf(&f.cm, 1, &ct_1);
+    let body_root = TreeDomain::BODY.node(&f.cm, &[leaf_0, leaf_1]);
+    let (node_off, node_idx) = node_location(opened.header_len, payload_len, 0, 2);
+    let mut pair = [leaf_0, leaf_1];
+    TreeCipher::default().apply_node(&dem, node_idx, &mut pair);
+    let trailer = f.signed_trailer(payload_len, &body_root);
 
     let mut input = SparseFrame {
         frame_len,
         pos: 0,
         overlays: vec![
             (chunk_offset(opened.header_len, 1), chunk_bytes),
+            (node_off, pair.as_flattened().to_vec()),
             (frame_len - TRAILER_SIZE as u64, trailer.to_vec()),
         ],
     };
@@ -255,7 +272,7 @@ fn flag_strategy() -> impl Strategy<Value = u8> {
 }
 
 #[test]
-fn signed_chunk_and_trailer_boundaries() {
+fn chunk_header_and_trailer_boundaries() {
     let f = chunk_fixture();
     let c = CHUNK_SIZE as u32;
     let h = f.header_len;
@@ -283,17 +300,19 @@ fn signed_chunk_and_trailer_boundaries() {
 
     for delta in -1..=1i64 {
         let fl = min_frame.saturating_add_signed(delta);
-        check_seekable_trailer(fl, 0);
+        check_seekable_trailer(fl, 0, false);
     }
-    check_seekable_trailer(min_frame, 17);
+    check_seekable_trailer(min_frame, 0, true);
+    check_seekable_trailer(min_frame, 17, false);
     check_seekable_trailer(
         padme(h + body_len(CHUNK_SIZE as u64).unwrap() + TRAILER_SIZE as u64),
         CHUNK_SIZE as u64,
+        false,
     );
-    check_seekable_trailer(max_frame, MAX_PAYLOAD_LEN);
-    check_seekable_trailer(max_frame + 1, MAX_PAYLOAD_LEN);
-    check_seekable_trailer(MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN + 1);
-    check_seekable_trailer(MAX_MESSAGE_LEN + 1, MAX_PAYLOAD_LEN);
+    check_seekable_trailer(max_frame, MAX_PAYLOAD_LEN, false);
+    check_seekable_trailer(max_frame + 1, MAX_PAYLOAD_LEN, false);
+    check_seekable_trailer(MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN + 1, false);
+    check_seekable_trailer(MAX_MESSAGE_LEN + 1, MAX_PAYLOAD_LEN, false);
 
     check_seekable_chunk_mismatch(17, 1);
     check_seekable_chunk_mismatch(16, 1);
@@ -371,8 +390,8 @@ fn seekable_trailer_validation() {
 
     proptest!(
         crate::proptest_config(64, file!()),
-        |((frame_len, l_trailer) in inputs)| {
-            check_seekable_trailer(frame_len, l_trailer);
+        |((frame_len, l_trailer) in inputs, wrong_empty in any::<bool>())| {
+            check_seekable_trailer(frame_len, l_trailer, wrong_empty);
         }
     );
 }
