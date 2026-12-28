@@ -314,26 +314,33 @@ pub(crate) fn padding_hasher(cm: &[u8; 64]) -> Sha512 {
     h
 }
 
+fn process_padding(
+    cm: &[u8; 64],
+    mut remaining: u64,
+    mut fill: impl FnMut(&mut [u8]) -> Result<(), Error>,
+) -> Result<[u8; 64], Error> {
+    let mut h = padding_hasher(cm);
+    let mut buf = vec![0; remaining.min(PAD_BUF_SIZE as u64) as usize];
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        let slice = &mut buf[..n];
+        fill(slice)?;
+        h.update(slice);
+        remaining -= n as u64;
+    }
+    Ok(h.finalize())
+}
+
 pub(crate) fn write_padding(
     output: &mut impl Write,
     cm: &[u8; 64],
     padding: u64,
 ) -> Result<[u8; 64], Error> {
-    let mut h = padding_hasher(cm);
-    if padding == 0 {
-        return Ok(h.finalize());
-    }
-    let mut buf = vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize];
-    let mut remaining = padding;
-    while remaining > 0 {
-        let n = remaining.min(buf.len() as u64) as usize;
-        let slice = &mut buf[..n];
+    process_padding(cm, padding, |slice| {
         getrandom::fill(slice).map_err(|_| Error::Randomness)?;
-        h.update(slice);
         output.write_all(slice)?;
-        remaining -= n as u64;
-    }
-    Ok(h.finalize())
+        Ok(())
+    })
 }
 
 pub(crate) fn hash_padding(
@@ -341,20 +348,7 @@ pub(crate) fn hash_padding(
     cm: &[u8; 64],
     padding: u64,
 ) -> Result<[u8; 64], Error> {
-    let mut h = padding_hasher(cm);
-    if padding == 0 {
-        return Ok(h.finalize());
-    }
-    let mut buf = vec![0u8; padding.min(PAD_BUF_SIZE as u64) as usize];
-    let mut remaining = padding;
-    while remaining > 0 {
-        let n = remaining.min(buf.len() as u64) as usize;
-        let slice = &mut buf[..n];
-        read_exact(input, slice)?;
-        h.update(slice);
-        remaining -= n as u64;
-    }
-    Ok(h.finalize())
+    process_padding(cm, padding, |slice| read_exact(input, slice))
 }
 
 #[cfg(test)]

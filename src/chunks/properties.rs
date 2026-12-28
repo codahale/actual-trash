@@ -428,6 +428,9 @@ fn large_padding_round_trip_and_mismatch() {
     let mut padded = Vec::with_capacity(pad_len as usize);
     let h_pad = write_padding(&mut padded, &cm, pad_len).unwrap();
     assert_eq!(padded.len() as u64, pad_len);
+    let mut expected = padding_hasher(&cm);
+    expected.update(&padded);
+    assert_eq!(h_pad, expected.finalize());
     assert_eq!(
         hash_padding(&mut padded.as_slice(), &cm, pad_len).unwrap(),
         h_pad
