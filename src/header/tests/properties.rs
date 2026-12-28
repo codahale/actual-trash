@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    MAX_MESSAGE_LEN, chunks,
+    chunks,
     digest::{Hash, TreeDomain},
     keys::sign_bytes,
     layout::{
@@ -429,10 +429,10 @@ fn check_discovery(
     assert_eq!(opened.identities.sender, *f.sender.verifying_key());
     assert_eq!(opened.retained, suffix[..opened.retained.len()]);
     assert_eq!(input.bytes, &suffix[opened.retained.len()..]);
-    let mut stream =
-        FrameReader::new(&mut input, MAX_MESSAGE_LEN).with_retained(opened.retained.clone());
+    let mut stream = opened.retained.as_slice().chain(&mut input);
     let mut out = Vec::new();
     chunks::verify_body(&opened, &mut stream, Some(&mut out)).unwrap();
+    assert!(crate::io_util::next_byte(&mut stream).unwrap().is_none());
     assert!(out == f.plain);
 }
 

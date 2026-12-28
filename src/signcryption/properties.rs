@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 
-use super::FrameReader;
+use super::has_trailing_byte;
 use proptest::prelude::*;
 
 /// Reader over deterministic bytes that tracks exact inner bytes read and simulates
@@ -51,42 +51,38 @@ fn check_frame_reader(
     interrupt_every: usize,
 ) {
     let mut inner = TrackedReader::new(data_len, step, interrupt_every);
-    let expected_data = inner.data.clone();
-    let max_u64 = max_frame as u64;
-    let mut reader = FrameReader::new(&mut inner, max_u64);
+    let mut reader = (&mut inner).take(max_frame as u64);
 
-    // Phase 1: read up to `first_read` bytes in `step`-sized requests.
+    // Header discovery and the body share the same limit.
     let mut got = Vec::new();
-    let mut buf = vec![0u8; step.clamp(1, 64)];
-    while got.len() < first_read {
-        let want = (first_read - got.len()).min(buf.len());
-        let n = reader.read(&mut buf[..want]).unwrap();
-        if n == 0 {
-            break;
-        }
-        got.extend_from_slice(&buf[..n]);
-    }
-    assert!(got.len() <= data_len.min(max_frame));
-    assert_eq!(got, expected_data[..got.len()]);
+    reader
+        .by_ref()
+        .take(first_read as u64)
+        .read_to_end(&mut got)
+        .unwrap();
+    assert_eq!(got.len(), first_read.min(data_len).min(max_frame));
+    assert_eq!(got, reader.get_ref().data[..got.len()]);
 
-    // Phase 2: split off `retained` tail and wrap with `with_retained`.
-    let retained_count = retain_len.min(got.len());
-    let retained = got.split_off(got.len() - retained_count);
-    let mut stream = reader.with_retained(retained);
-
-    // Phase 3: read the rest of the frame up to `max_frame`.
-    loop {
-        let n = stream.read(&mut buf).unwrap();
-        if n == 0 {
-            break;
-        }
-        got.extend_from_slice(&buf[..n]);
-    }
+    let retained = got.split_off(got.len() - retain_len.min(got.len()));
+    let mut stream = retained.as_slice().chain(reader);
+    stream.read_to_end(&mut got).unwrap();
     let expected_len = data_len.min(max_frame);
-    assert_eq!(got, expected_data[..expected_len]);
-    assert_eq!(stream.has_trailing_byte().unwrap(), data_len > max_frame);
-    drop(stream);
-    assert!(inner.pos <= data_len.min(max_frame + 1));
+    assert_eq!(
+        stream.get_ref().1.limit(),
+        (max_frame - expected_len) as u64
+    );
+    assert_eq!(has_trailing_byte(stream).unwrap(), data_len > max_frame);
+    assert_eq!(got, inner.data[..expected_len]);
+    assert_eq!(inner.pos, data_len.min(max_frame + 1));
+}
+
+#[test]
+fn trailing_lookahead_does_not_probe_the_input() {
+    let mut input = TrackedReader::new(1, 1, 0);
+    let mut stream = b"xy".as_slice().chain((&mut input).take(0));
+    stream.read_exact(&mut [0]).unwrap();
+    assert!(has_trailing_byte(stream).unwrap());
+    assert_eq!(input.calls, 0);
 }
 
 fn frame_reader_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, usize, usize)> {

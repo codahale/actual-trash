@@ -19,7 +19,6 @@ use crate::{
     io_util::read_exact,
     keys::sign_bytes,
     layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, padding_len},
-    signcryption::FrameReader,
 };
 
 struct EncryptedChunk {
@@ -205,12 +204,12 @@ fn verify_inline_node(
     Ok(())
 }
 
-/// Verify chunks, inline postorder tree nodes, padding, EOF `σ_end`, and exact
-/// frame EOF (§6.2). When `staging` is `Some`, decrypts and writes plaintext
-/// chunks to private staging; when `None`, skips AES-CTR payload decryption (§6.2.1).
-pub(crate) fn verify_body<R: Read>(
+/// Verify chunks, inline postorder tree nodes, padding, and the signed trailer
+/// (§6.2). The caller checks for trailing bytes. Decrypt into private staging
+/// when supplied, otherwise skip payload decryption (§6.2.1).
+pub(crate) fn verify_body(
     opened: &Opened,
-    stream: &mut FrameReader<R>,
+    stream: &mut impl Read,
     mut staging: Option<&mut dyn Write>,
 ) -> Result<u64, Error> {
     let decrypt = staging.is_some();
@@ -279,7 +278,6 @@ pub(crate) fn verify_body<R: Read>(
     if l_trailer != l_seen
         || !bool::from(body_root_computed.ct_eq(&body_root_trailer))
         || !bool::from(h_pad_computed.ct_eq(&h_pad_trailer))
-        || stream.has_trailing_byte()?
     {
         return Err(Error::InvalidMessage);
     }

@@ -14,7 +14,6 @@ use crate::{
         CHUNK_HEADER_SIZE, MIN_PADDED_RECIPIENTS, TRAILER_SIZE, body_len, chunk_count,
         chunk_offset, node_location, padding_len, padme,
     },
-    signcryption::FrameReader,
     vectors::{ENCRYPTION, REJECT, Vector},
 };
 
@@ -360,10 +359,10 @@ fn random_assignment_and_streaming_round_trip() {
         assert_eq!(opened.identities.recipient, (exp_id, exp_ek.clone()));
         assert_eq!(opened.identities.sender, *sender.verifying_key());
         assert_eq!(opened.padded_recipient_count, MIN_PADDED_RECIPIENTS as u16);
-        let mut stream =
-            FrameReader::new(reader, crate::MAX_MESSAGE_LEN).with_retained(opened.retained.clone());
+        let mut stream = opened.retained.as_slice().chain(reader);
         let mut plain = Vec::new();
         chunks::verify_body(&opened, &mut stream, Some(&mut plain)).unwrap();
+        assert!(crate::io_util::next_byte(&mut stream).unwrap().is_none());
         assert_eq!(plain, b"hello");
     }
 }

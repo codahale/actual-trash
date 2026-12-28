@@ -182,7 +182,7 @@ pub(crate) fn encrypt_stream(
 
 /// Header state returned after recipient search and `H_R` check (§6.2).
 /// Sender authenticity is established only when `σ_end` verifies at EOF.
-/// Pass `opened.retained` to `FrameReader::with_retained` for sequential reads.
+/// Sequential reads must replay `retained` before resuming the input stream.
 pub(crate) struct Opened {
     pub(crate) identities: Identities,
     pub(crate) cm: [u8; 64],

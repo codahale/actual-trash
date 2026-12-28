@@ -71,93 +71,10 @@ pub struct Authentication {
     pub payload_len: u64,
 }
 
-/// Wraps an input stream, enforcing the `max_frame` ceiling and prepending
-/// retained recipient-search lookahead bytes (§6.2).
-pub(crate) struct FrameReader<R> {
-    inner: R,
-    retained: Vec<u8>,
-    retained_pos: usize,
-    bytes_read: u64,
-    max_frame: u64,
-    eof: bool,
-    exceeded: bool,
-}
-
-impl<R: Read> FrameReader<R> {
-    pub(crate) fn new(inner: R, max_frame: u64) -> Self {
-        Self {
-            inner,
-            retained: Vec::new(),
-            retained_pos: 0,
-            bytes_read: 0,
-            max_frame,
-            eof: false,
-            exceeded: false,
-        }
-    }
-
-    pub(crate) fn has_trailing_byte(&mut self) -> Result<bool, Error> {
-        if self.retained_pos < self.retained.len() || self.exceeded {
-            return Ok(true);
-        }
-        if self.eof {
-            return Ok(false);
-        }
-        let mut byte = [0u8; 1];
-        let n = self.read(&mut byte)?;
-        Ok(n > 0 || self.exceeded)
-    }
-
-    /// Prepend `retained` lookahead bytes ahead of the unread tail while
-    /// preserving `max_frame` enforcement even if `inner` already crossed it.
-    pub(crate) fn with_retained(mut self, retained: Vec<u8>) -> Self {
-        debug_assert_eq!(self.retained_pos, self.retained.len());
-        self.retained = retained;
-        self.retained_pos = 0;
-        self
-    }
-}
-
-impl<R: Read> Read for FrameReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.retained_pos < self.retained.len() {
-            let avail = &self.retained[self.retained_pos..];
-            let n = avail.len().min(buf.len());
-            buf[..n].copy_from_slice(&avail[..n]);
-            self.retained_pos += n;
-            if self.retained_pos == self.retained.len() {
-                self.retained = Vec::new();
-                self.retained_pos = 0;
-            }
-            return Ok(n);
-        }
-        if self.eof || self.exceeded {
-            return Ok(0);
-        }
-        let allowed = (self.max_frame + 1 - self.bytes_read).min(buf.len() as u64) as usize;
-        loop {
-            match self.inner.read(&mut buf[..allowed]) {
-                Ok(0) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                Ok(n) => {
-                    self.bytes_read += n as u64;
-                    if self.bytes_read > self.max_frame {
-                        self.exceeded = true;
-                        let valid = n.saturating_sub((self.bytes_read - self.max_frame) as usize);
-                        return Ok(valid);
-                    }
-                    return Ok(n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
+// Probe the original input for EOF even if the frame used its entire allowance.
+fn has_trailing_byte(stream: io::Chain<&[u8], io::Take<impl Read>>) -> io::Result<bool> {
+    let (retained, mut input) = stream.into_inner();
+    Ok(!retained.is_empty() || crate::io_util::next_byte(input.get_mut())?.is_some())
 }
 
 fn verify_message<S: Borrow<Identity>>(
@@ -166,11 +83,14 @@ fn verify_message<S: Borrow<Identity>>(
     input: impl Read,
     output: Option<&mut dyn Write>,
 ) -> Result<Authentication, Error> {
-    let mut reader = FrameReader::new(input, MAX_MESSAGE_LEN);
-    let mut opened = header::read(&mut reader, receivers, senders)?;
-    let retained = std::mem::take(&mut opened.retained);
-    let mut stream = reader.with_retained(retained);
+    let mut reader = input.take(MAX_MESSAGE_LEN);
+    let opened = header::read(&mut reader, receivers, senders)?;
+    // Discovery already counted these bytes against the frame limit.
+    let mut stream = opened.retained.as_slice().chain(reader);
     let payload_len = chunks::verify_body(&opened, &mut stream, output)?;
+    if has_trailing_byte(stream)? {
+        return Err(Error::InvalidMessage);
+    }
     Ok(Authentication {
         identities: opened.identities,
         payload_len,
