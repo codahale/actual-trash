@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{
     Error, VerifyingKey87, boxed,
-    digest::{self, Hash, NODE_SIZE, TreeDomain, leaf_count, left_count, node_count},
+    digest::{self, Hash, NODE_SIZE, Salt, TreeDomain, leaf_count, left_count, node_count},
     io_util::next_byte,
-    keys::verify_bytes,
+    keys::{MLDSA_SIGNATURE_SIZE, verify_bytes},
 };
 
 const EMIT_BATCH_MIN_LEAVES: u64 = 16;
@@ -80,6 +80,29 @@ fn skip_exact(input: &mut impl Read, mut remaining: u64) -> Result<(), Error> {
     Ok(())
 }
 
+pub(super) fn read_header(
+    input: &mut impl Read,
+    verifying_key: &VerifyingKey87,
+    salt: &Salt,
+    sig: &[u8; MLDSA_SIGNATURE_SIZE],
+) -> Result<(u64, Hash), Error> {
+    let mut len_bytes = [0; 8];
+    read_field(input, &mut len_bytes)?;
+    let length = u64::from_be_bytes(len_bytes);
+    let mut root = [0; 64];
+    read_field(input, &mut root)?;
+    if length == 0 && root != TreeDomain::DETACHED.empty(salt) {
+        return Err(Error::InvalidSignature);
+    }
+    verify_bytes(
+        verifying_key,
+        &transcript(salt, length, root),
+        DETACHED_SIG_CTX,
+        sig,
+    )?;
+    Ok((length, root))
+}
+
 /// Rebuild an indexed signature from a flat (`tag == 0`) or indexed (`tag == 1`)
 /// detached signature and the signed file (§7.1).
 ///
@@ -122,20 +145,7 @@ pub fn index_signature(
             write(&flat, length, &root, scratch, output)
         }
         TAG_INDEXED => {
-            let mut len_bytes = [0; 8];
-            read_field(&mut signature, &mut len_bytes)?;
-            let l_hdr = u64::from_be_bytes(len_bytes);
-            let mut root_hdr = [0; 64];
-            read_field(&mut signature, &mut root_hdr)?;
-            if l_hdr == 0 && root_hdr != TreeDomain::DETACHED.empty(salt) {
-                return Err(Error::InvalidSignature);
-            }
-            verify_bytes(
-                &verifying_key,
-                &transcript(salt, l_hdr, root_hdr),
-                DETACHED_SIG_CTX,
-                sig,
-            )?;
+            let (l_hdr, root_hdr) = read_header(&mut signature, &verifying_key, salt, sig)?;
             let outboard_bytes = node_count(l_hdr)
                 .checked_mul(NODE_SIZE)
                 .ok_or(Error::InvalidSignature)?;
@@ -193,6 +203,31 @@ mod tests {
         verify,
     };
     use std::io::Cursor;
+
+    #[test]
+    fn signed_empty_index_requires_the_empty_root() {
+        let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let signers = [Identity::from(key.verifying_key())];
+        let mut flat = crate::sign(&key, io::empty()).unwrap();
+        let root = [0; 64];
+        let msg = transcript(split(&flat).2, 0, root);
+        let sig = crate::keys::sign_bytes(&key, &msg, DETACHED_SIG_CTX).unwrap();
+        flat[crate::signature::SIG_OFFSET..].copy_from_slice(&*sig);
+        let mut indexed = Vec::new();
+        write(&flat, 0, &root, Cursor::new(Vec::new()), &mut indexed).unwrap();
+
+        assert!(matches!(
+            verify(&signers, io::empty(), &indexed),
+            Err(Error::InvalidSignature)
+        ));
+        let mut scratch = Cursor::new(Vec::new());
+        scratch.set_position(1);
+        assert!(matches!(
+            index_signature(indexed.as_slice(), io::empty(), &mut scratch, io::sink()),
+            Err(Error::InvalidSignature)
+        ));
+        assert_eq!(scratch.position(), 1);
+    }
 
     #[test]
     fn rebuild_reference_indexes_and_strip_prefix() {

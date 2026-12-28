@@ -9,7 +9,8 @@ use std::{
 
 use super::{
     DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, Verification, find_signer,
-    index::read_field, split, transcript,
+    index::{read_field, read_header},
+    split, transcript,
 };
 use crate::{
     Error, Identity, VerifyingKey87, boxed,
@@ -51,23 +52,11 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
             }
             TAG_INDEXED => {
                 let key = find_signer(signers, vk_bytes)?;
-                let mut bytes = [0; 8];
-                read_field(&mut input, &mut bytes)?;
-                let length = u64::from_be_bytes(bytes);
-                let mut root = [0; 64];
-                read_field(&mut input, &mut root)?;
                 let verifying_key = Box::new(VerifyingKey87::from_bytes(vk_bytes));
-                verify_bytes(
-                    &verifying_key,
-                    &transcript(salt, length, root),
-                    DETACHED_SIG_CTX,
-                    sig,
-                )?;
+                let (length, root) = read_header(&mut input, &verifying_key, salt, sig)?;
                 let mut pending = Vec::new();
                 if length != 0 {
                     pending.push((leaf_count(length), root));
-                } else if root != TreeDomain::DETACHED.empty(salt) {
-                    return Err(Error::InvalidSignature);
                 }
                 Ok(Self::Indexed(Index {
                     key,
