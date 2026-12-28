@@ -7,7 +7,8 @@ use zeroize::Zeroizing;
 
 use super::{
     ChunkBuf, ChunkMeta, MESSAGE_SIG_CTX, hash_padding, message_sign_message, open_chunk_header,
-    pipeline::Pipeline, read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
+    pipeline::{Operation, Pipeline},
+    read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
     seal_chunk_header_with_key, seal_trailer, write_padding,
 };
 use crate::{
@@ -46,45 +47,6 @@ fn encrypt_chunk(
     Ok(EncryptedChunk { hdr, leaf, data })
 }
 
-fn drive_encrypt<'a, 'scope, F>(
-    cm: &'scope [u8; 64],
-    dem: &'scope Dem,
-    mut body: impl Read,
-    pipe: &mut Pipeline<'a, 'scope, EncryptedChunk, F>,
-) -> Result<u64, Error>
-where
-    F: FnMut(EncryptedChunk) -> Result<ChunkBuf, Error>,
-{
-    let mut carry = None;
-    let mut payload_len = 0u64;
-    let mut index = 0u64;
-    loop {
-        let mut buf = pipe.acquire_buf()?;
-        let lookahead = read_chunk_with_lookahead(&mut body, carry, &mut buf)?;
-        payload_len = payload_len
-            .checked_add(buf.len() as u64)
-            .filter(|&total| total <= MAX_PAYLOAD_LEN)
-            .ok_or(Error::InvalidLength)?;
-        if payload_len == MAX_PAYLOAD_LEN && lookahead.is_some() {
-            return Err(Error::InvalidLength);
-        }
-
-        let cur = index;
-        index += 1;
-        let is_final = lookahead.is_none();
-        pipe.submit(cur, move || encrypt_chunk(cm, dem, cur, is_final, buf))?;
-
-        if let Some(next) = lookahead {
-            carry = Some(next);
-        } else {
-            break;
-        }
-    }
-
-    pipe.finish()?;
-    Ok(payload_len)
-}
-
 /// Header metadata passed from [`crate::header::encrypt_stream`] to [`encrypt_body`].
 pub(crate) struct BodyContext<'a> {
     pub(crate) cm: &'a [u8; 64],
@@ -99,7 +61,7 @@ pub(crate) struct BodyContext<'a> {
 pub(crate) fn encrypt_body(
     sender: &SigningKey87,
     ctx: &BodyContext<'_>,
-    body: impl Read,
+    mut body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
     let mut tree = Tree::new(TreeDomain::BODY, ctx.cm);
@@ -114,7 +76,8 @@ pub(crate) fn encrypt_body(
         Ok(())
     };
 
-    let payload_len = {
+    let mut payload_len = 0u64;
+    {
         let on_ready = |chunk: EncryptedChunk| -> Result<ChunkBuf, Error> {
             output.write_all(&chunk.hdr)?;
             if !chunk.data.is_empty() {
@@ -125,10 +88,26 @@ pub(crate) fn encrypt_body(
             }
             Ok(chunk.data)
         };
-        Pipeline::run(true, on_ready, |pipe| {
-            drive_encrypt(ctx.cm, ctx.dem, body, pipe)
-        })?
-    };
+        let mut carry = None;
+        Pipeline::run(
+            Operation::Encrypt,
+            |index, mut buf| {
+                carry = read_chunk_with_lookahead(&mut body, carry, &mut buf)?;
+                payload_len = payload_len
+                    .checked_add(buf.len() as u64)
+                    .filter(|&total| total <= MAX_PAYLOAD_LEN)
+                    .ok_or(Error::InvalidLength)?;
+                if payload_len == MAX_PAYLOAD_LEN && carry.is_some() {
+                    return Err(Error::InvalidLength);
+                }
+                let is_final = carry.is_none();
+                Ok((is_final, move || {
+                    encrypt_chunk(ctx.cm, ctx.dem, index, is_final, buf)
+                }))
+            },
+            on_ready,
+        )?;
+    }
 
     let body_root = tree.root(|children| emit_node(&mut output, children))?;
 
@@ -226,58 +205,6 @@ fn verify_inline_node(
     Ok(())
 }
 
-fn drive_verify<'a, 'scope, F>(
-    opened: &'scope Opened,
-    stream: &mut impl Read,
-    decrypt: bool,
-    pipe: &mut Pipeline<'a, 'scope, VerifiedChunk, F>,
-) -> Result<u64, Error>
-where
-    F: FnMut(VerifiedChunk) -> Result<ChunkBuf, Error>,
-{
-    let (mut l_seen, mut i) = (0u64, 0u64);
-    let result = loop {
-        let mut buf = pipe.acquire_buf()?;
-        let step = read_chunk(opened, stream, i, l_seen, &mut buf).and_then(
-            |(len_i, is_final_i, body_key)| {
-                let merges = if len_i > 0 {
-                    (i + 1).trailing_zeros() as usize
-                } else {
-                    0
-                };
-                let inline_nodes = read_inline_nodes(stream, merges)?;
-                Ok((len_i, is_final_i, body_key, inline_nodes))
-            },
-        );
-        match step {
-            Ok((len_i, is_final_i, body_key, inline_nodes)) => {
-                let index = i;
-                l_seen += u64::from(len_i);
-                i += 1;
-                pipe.submit(index, move || {
-                    let leaf = (len_i > 0).then(|| TreeDomain::BODY.leaf(&opened.cm, index, &buf));
-                    if decrypt && len_i > 0 {
-                        Dem::apply_chunk_with_key(&body_key, &mut buf);
-                    }
-                    Ok(VerifiedChunk {
-                        data: buf,
-                        leaf,
-                        inline_nodes,
-                    })
-                })?;
-                if is_final_i {
-                    break Ok(l_seen);
-                }
-            }
-            Err(err) => break Err(err),
-        }
-    };
-
-    // Errors from earlier chunks take precedence over a later read failure.
-    pipe.finish()?;
-    result
-}
-
 /// Verify chunks, inline postorder tree nodes, padding, EOF `σ_end`, and exact
 /// frame EOF (§6.2). When `staging` is `Some`, decrypts and writes plaintext
 /// chunks to private staging; when `None`, skips AES-CTR payload decryption (§6.2.1).
@@ -291,7 +218,8 @@ pub(crate) fn verify_body<R: Read>(
     let mut tree_cipher = TreeCipher::default();
     let mut node_idx = 0u64;
 
-    let l_seen = {
+    let mut l_seen = 0u64;
+    {
         let on_ready = |chunk: VerifiedChunk| -> Result<ChunkBuf, Error> {
             if let Some(leaf) = chunk.leaf {
                 let mut nodes = chunk.inline_nodes.into_iter();
@@ -308,10 +236,34 @@ pub(crate) fn verify_body<R: Read>(
             }
             Ok(chunk.data)
         };
-        Pipeline::run(decrypt, on_ready, |pipe| {
-            drive_verify(opened, stream, decrypt, pipe)
-        })?
-    };
+        let operation = if decrypt {
+            Operation::Decrypt
+        } else {
+            Operation::Authenticate
+        };
+        Pipeline::run(
+            operation,
+            |index, mut buf| {
+                let (len, is_final, body_key) =
+                    read_chunk(opened, stream, index, l_seen, &mut buf)?;
+                l_seen += u64::from(len);
+                let merges = (index + 1).trailing_zeros() as usize;
+                let inline_nodes = read_inline_nodes(stream, merges)?;
+                Ok((is_final, move || {
+                    let leaf = (len > 0).then(|| TreeDomain::BODY.leaf(&opened.cm, index, &buf));
+                    if decrypt && len > 0 {
+                        Dem::apply_chunk_with_key(&body_key, &mut buf);
+                    }
+                    Ok(VerifiedChunk {
+                        data: buf,
+                        leaf,
+                        inline_nodes,
+                    })
+                }))
+            },
+            on_ready,
+        )?;
+    }
 
     let body_root_computed = tree.root(|expected| {
         let pair = read_encrypted_node(stream)?;

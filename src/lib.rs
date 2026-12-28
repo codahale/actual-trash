@@ -118,8 +118,9 @@
 //!
 //! # Performance and memory
 //!
-//! [`encrypt`], [`decrypt`], and [`authenticate`] run a bounded Rayon pipeline
-//! with up to four workers and at most five 1 MiB chunk buffers (5 MiB total),
+//! [`encrypt`], [`decrypt`], and [`authenticate`] process a single body chunk
+//! on the calling thread. Larger bodies use a bounded Rayon pipeline with
+//! up to four workers and at most five 1 MiB chunk buffers (5 MiB total),
 //! growing incrementally from 64 KiB on smaller inputs, plus `< 2 KiB` of
 //! Merkle stack state. [`DecryptReader`] caches one verified chunk of up to
 //! 1 MiB plus the 64-byte authenticated body root. Whole-file detached signing

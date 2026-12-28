@@ -1,5 +1,5 @@
-//! Bounded in-order chunk pipeline supporting synchronous (`workers == 1`) and
-//! Rayon-parallel (`workers > 1`) execution with reusable chunk buffers.
+//! Bounded in-order chunk pipeline with reusable buffers. Single chunks and
+//! single-worker pools run synchronously.
 use std::{
     collections::VecDeque,
     panic::{self, AssertUnwindSafe},
@@ -71,11 +71,17 @@ impl<T> Parallel<'_, '_, T> {
     }
 }
 
+pub(super) enum Operation {
+    Encrypt,
+    Decrypt,
+    Authenticate,
+}
+
 pub(super) struct Pipeline<'a, 'scope, T, F> {
     par: Option<Parallel<'a, 'scope, T>>,
     free: Vec<ChunkBuf>,
     max_buffers: usize,
-    allocated: usize,
+    allocated: usize, // Includes the first buffer read before pipeline setup.
     sensitive: bool,
     on_ready: F,
 }
@@ -85,11 +91,45 @@ where
     T: Send + 'scope,
     F: FnMut(T) -> Result<ChunkBuf, Error>,
 {
-    pub(super) fn run<R>(
-        sensitive: bool,
-        on_ready: F,
-        drive: impl FnOnce(&mut Pipeline<'_, 'scope, T, F>) -> Result<R, Error>,
-    ) -> Result<R, Error> {
+    /// Read each chunk on the caller, returning its final flag and the work
+    /// to run. Deliver completed chunks to `on_ready` in wire order.
+    pub(super) fn run<W>(
+        operation: Operation,
+        mut read: impl FnMut(u64, ChunkBuf) -> Result<(bool, W), Error>,
+        mut on_ready: F,
+    ) -> Result<(), Error>
+    where
+        W: FnOnce() -> Result<T, Error> + Send + 'scope,
+    {
+        let sensitive = !matches!(operation, Operation::Authenticate);
+        let (is_final, first) = read(0, ChunkBuf::new(Vec::new(), sensitive))?;
+        if is_final {
+            // No second chunk to overlap with. Avoid even starting the Rayon pool.
+            on_ready(first()?)?;
+            return Ok(());
+        }
+
+        let drive = |pipe: &mut Pipeline<'_, 'scope, T, F>| {
+            pipe.submit(0, first)?;
+            for index in 1.. {
+                let buf = pipe.acquire_buf()?;
+                let (is_final, work) = match read(index, buf) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        // Earlier verification errors take precedence over a later read failure.
+                        if !matches!(operation, Operation::Encrypt) {
+                            pipe.finish()?;
+                        }
+                        return Err(err);
+                    }
+                };
+                pipe.submit(index, work)?;
+                if is_final {
+                    break;
+                }
+            }
+            pipe.finish()
+        };
         let workers = worker_budget();
         if workers == 1 {
             let mut pipe = Pipeline::sync(sensitive, on_ready);
@@ -107,7 +147,7 @@ where
             par: None,
             free: Vec::with_capacity(1),
             max_buffers: 1,
-            allocated: 0,
+            allocated: 1,
             sensitive,
             on_ready,
         }
@@ -132,13 +172,13 @@ where
             }),
             free: Vec::with_capacity(max_buffers),
             max_buffers,
-            allocated: 0,
+            allocated: 1,
             sensitive,
             on_ready,
         }
     }
 
-    pub(super) fn acquire_buf(&mut self) -> Result<ChunkBuf, Error> {
+    fn acquire_buf(&mut self) -> Result<ChunkBuf, Error> {
         if let Some(p) = &mut self.par {
             p.drain_ready(&mut self.free, &mut self.on_ready)?;
             while self.free.is_empty() && self.allocated == self.max_buffers {
@@ -153,7 +193,7 @@ where
         }))
     }
 
-    pub(super) fn submit(
+    fn submit(
         &mut self,
         index: u64,
         work: impl FnOnce() -> Result<T, Error> + Send + 'scope,
@@ -184,7 +224,7 @@ where
         Ok(())
     }
 
-    pub(super) fn finish(&mut self) -> Result<(), Error> {
+    fn finish(&mut self) -> Result<(), Error> {
         if let Some(p) = &mut self.par {
             while p.in_flight > 0 {
                 let msg = recv_item(&p.rx);
@@ -204,6 +244,23 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn single_chunk_runs_on_the_caller() {
+        let caller = std::thread::current().id();
+        Pipeline::run(
+            Operation::Encrypt,
+            |index, buf| {
+                assert_eq!(index, 0);
+                Ok((true, move || {
+                    assert_eq!(std::thread::current().id(), caller);
+                    Ok(buf)
+                }))
+            },
+            Ok,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn worker_panic_reaches_the_caller() {
         let (tx, rx) = mpsc::channel();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -212,10 +269,18 @@ mod tests {
             .unwrap();
         pool.spawn(move || {
             let result = panic::catch_unwind(|| {
-                Pipeline::run(false, Ok, |pipe| {
-                    pipe.submit(0, || panic!("chunk worker panic"))?;
-                    pipe.finish()
-                })
+                Pipeline::run(
+                    Operation::Authenticate,
+                    |i, buf| {
+                        Ok((i == 1, move || {
+                            if i == 0 {
+                                panic!("chunk worker panic");
+                            }
+                            Ok(buf)
+                        }))
+                    },
+                    Ok,
+                )
             });
             let _ = tx.send(result);
         });
