@@ -27,6 +27,11 @@ class Progress:
     runs: int = 0
     generated: int = 0
     generation_seconds: float = 0
+    initial_cov: int = 0
+    final_cov: int = 0
+    initial_ft: int = 0
+    final_ft: int = 0
+    peak_rss_mb: int = 0
 
     def capture(self, stream, log, timer):
         # Time the engine phases directly. Cargo and fixture setup happen
@@ -40,6 +45,10 @@ class Progress:
                 ready = time.monotonic()
                 timer.start()
                 initial = int(match[1])
+                if cov := re.search(rb"\bcov:\s*(\d+)", line):
+                    self.initial_cov = int(cov[1])
+                if ft := re.search(rb"\bft:\s*(\d+)", line):
+                    self.initial_ft = int(ft[1])
                 if start is not None:
                     self.replay_seconds = ready - start
                     # Exclude the empty callback. With no seed corpus the
@@ -47,10 +56,16 @@ class Progress:
                     self.replayed = initial - 1
             elif ready is not None and re.match(rb"^#\d+\s+DONE\b", line):
                 self.generation_seconds = time.monotonic() - ready
+                if cov := re.search(rb"\bcov:\s*(\d+)", line):
+                    self.final_cov = int(cov[1])
+                if ft := re.search(rb"\bft:\s*(\d+)", line):
+                    self.final_ft = int(ft[1])
             elif match := re.match(rb"stat::number_of_executed_units:\s*(\d+)", line):
                 self.runs = int(match[1])
                 if initial is not None:
                     self.generated = max(0, self.runs - initial)
+            elif match := re.match(rb"stat::peak_rss_mb:\s*(\d+)", line):
+                self.peak_rss_mb = int(match[1])
 
     def result(self, seconds, before):
         if self.generation_seconds <= 0 or not self.runs:
@@ -148,6 +163,12 @@ def check_discovery(report, targets):
     print(f"Weekly matrix matches all {len(found)} discovered fuzz targets.")
 
 
+def target_dict(target, repo_root=REPO_ROOT):
+    """Return fuzz/dicts/<target>.dict if committed for this target."""
+    path = repo_root / "fuzz" / "dicts" / f"{target}.dict"
+    return path if path.is_file() else None
+
+
 def seed_committed_corpus(target, corpus, max_bytes=MAX_BYTES, repo_root=REPO_ROOT):
     """Copy any committed fuzz/corpus/<target>/ regressions into the run corpus."""
     committed = repo_root / "fuzz" / "corpus" / target
@@ -222,14 +243,26 @@ def low_throughput_warning(result, threshold=LOW_THROUGHPUT_PER_SEC):
     return None
 
 
+def metric_range(initial, final):
+    if not initial and not final:
+        return "—"
+    if initial:
+        return f"{initial}->{final}"
+    return str(final)
+
+
 def summary_row(result):
     replay_rate = rate(result["replayed"], result["replay_seconds"])
     generation_rate = rate(result["generated"], result["generation_seconds"])
+    cov = metric_range(result.get("initial_cov", 0), result.get("final_cov", 0))
+    ft = metric_range(result.get("initial_ft", 0), result.get("final_ft", 0))
+    rss = str(result["peak_rss_mb"]) if result.get("peak_rss_mb") else "—"
     return (
         f"| `{result['target']}` | {result['status']} | {result['seconds']} | "
         f"{result['elapsed_seconds']:.1f} | {result['runs']} | "
         f"{result['replayed']} | {result['replay_seconds']:.3f} | {replay_rate} | "
         f"{result['generated']} | {result['generation_seconds']:.2f} | {generation_rate} | "
+        f"{cov} | {ft} | {rss} | "
         f"{result['before']} | {result['after']} | {result['saved']} |"
     )
 
@@ -242,8 +275,8 @@ def summarize(report, targets, rows, passed, errors=(), warnings=()):
     lines = [
         f"### Fuzz results for {count} targets",
         "| Target | Result | Budget (s) | Elapsed (s) | Executions | Replayed | Replay (s) | "
-        "Replay/s | After replay | Generation (s) | New/s | Corpus before | After | Saved |",
-        "|---|---|" + "---:|" * 12,
+        "Replay/s | After replay | Generation (s) | New/s | Cov | Ft | RSS (MB) | Corpus before | After | Saved |",
+        "|---|---|" + "---:|" * 15,
         *(rows[name] for name in sorted(rows)),
         f"\n{passed} passed, {count - passed} failed or skipped.",
     ]
@@ -353,6 +386,8 @@ def main():
                 f"-stop_file={stop_file}",
                 f"-artifact_prefix={failures}/",
             ]
+            if dictionary := target_dict(name):
+                command.append(f"-dict={dictionary}")
             # libFuzzer checks for a nonempty file between mutation batches.
             timer = Timer(seconds, stop_file.write_bytes, args=(b"1",))
             try:

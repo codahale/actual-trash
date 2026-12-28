@@ -165,7 +165,10 @@ class WeeklyFuzz(unittest.TestCase):
                 )
                 summary = (report / "summary.md").read_text()
                 self.assertIn("Fuzz results for 2 targets", summary)
-                self.assertIn("| 362 | 0 | 0.000 | — | 360 | 180.00 | 2.0 | 0 | 1 | 1 |", summary)
+                self.assertIn(
+                    "| 362 | 0 | 0.000 | — | 360 | 180.00 | 2.0 | — | — | — | 0 | 1 | 1 |",
+                    summary,
+                )
                 self.assertIn("Warning: `long_target` ran at 2.0 new inputs/s", summary)
                 self.assertNotIn("Warning: `short`", summary)
                 if scenario == "passed":
@@ -314,10 +317,11 @@ class WeeklyFuzz(unittest.TestCase):
                 def stream():
                     yield b"INFO: seed corpus: files: 392\n"
                     timer.start.assert_not_called()
-                    yield b"#393\tINITED cov: 100\n"
+                    yield b"#393\tINITED cov: 100 ft: 250 corp: 10/1Kb\n"
                     timer.start.assert_called_once_with()
-                    yield f"#{393 + new}\tDONE cov: 200\n".encode()
+                    yield f"#{393 + new}\tDONE cov: 200 ft: 512 corp: 14/2Kb\n".encode()
                     yield f"stat::number_of_executed_units: {393 + new}\n".encode()
+                    yield b"stat::peak_rss_mb: 148\n"
 
                 with patch.object(weekly.time, "monotonic", side_effect=[10, 30, 30 + seconds]):
                     progress.capture(stream(), io.BytesIO(), timer)
@@ -325,6 +329,11 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertEqual(progress.replay_seconds, 20)
                 self.assertEqual(progress.generated, new)
                 self.assertEqual(progress.generation_seconds, seconds)
+                self.assertEqual(progress.initial_cov, 100)
+                self.assertEqual(progress.final_cov, 200)
+                self.assertEqual(progress.initial_ft, 250)
+                self.assertEqual(progress.final_ft, 512)
+                self.assertEqual(progress.peak_rss_mb, 148)
                 self.assertEqual(progress.result(120, 392), expected)
                 self.assertEqual(progress.result(120, 393), "incomplete corpus replay")
 
@@ -367,6 +376,58 @@ class WeeklyFuzz(unittest.TestCase):
                 self.assertEqual(weekly.main(), int(crash))
                 self.assertFalse(runner.call_args.kwargs["timer"].is_alive())
                 self.assertFalse(stop_file.exists())
+
+    def test_target_dict_passed_only_when_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            dicts = repo / "fuzz/dicts"
+            dicts.mkdir(parents=True)
+            dict_path = dicts / "with_dict.dict"
+            dict_path.write_text('"tag0"="\\x00"\n')
+            self.assertEqual(weekly.target_dict("with_dict", repo_root=repo), dict_path)
+            self.assertIsNone(weekly.target_dict("no_dict", repo_root=repo))
+
+            seen = []
+
+            def run(command, log, progress=None, timer=None):
+                seen.append(command)
+                if "-merge=1" in command:
+                    return "passed"
+                progress.runs = 20
+                progress.generated = 19
+                progress.generation_seconds = 2
+                progress.initial_cov = 40
+                progress.final_cov = 75
+                progress.initial_ft = 80
+                progress.final_ft = 130
+                progress.peak_rss_mb = 96
+                return "passed"
+
+            orig_target_dict = weekly.target_dict
+            run_dir = Path(tmp) / "run"
+            with (
+                patch("sys.argv", ["weekly-fuzz.py", str(run_dir)]),
+                patch("sys.stdout", new_callable=io.StringIO),
+                patch.object(
+                    weekly,
+                    "matrix",
+                    return_value={
+                        "with_dict": weekly.TargetConfig(2, 4096),
+                        "no_dict": weekly.TargetConfig(2, 4096),
+                    },
+                ),
+                patch.object(
+                    weekly,
+                    "target_dict",
+                    side_effect=lambda name: orig_target_dict(name, repo_root=repo),
+                ),
+                patch.object(weekly, "run", side_effect=run),
+            ):
+                self.assertEqual(weekly.main(), 0)
+            self.assertIn(f"-dict={dict_path}", seen[0])
+            self.assertFalse(any(arg.startswith("-dict=") for arg in seen[1]))
+            summary = (run_dir / "report/summary.md").read_text()
+            self.assertIn("| 40->75 | 80->130 | 96 |", summary)
 
     def test_fuzz_manifest_pins_same_verified_garbage_rev(self):
         import re

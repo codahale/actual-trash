@@ -88,6 +88,9 @@ jobs:
           for target in $(cargo +nightly fuzz list); do
             dir="$RUNNER_TEMP/smoke/$target"
             mkdir -p "$dir"
+            if [[ -d "fuzz/corpus/$target" ]]; then
+              cp -R "fuzz/corpus/$target/." "$dir/"
+            fi
             cargo +nightly fuzz run "$target" "$dir" -- -runs=16 -artifact_prefix="$dir/"
           done
       - name: Check for lockfile changes
