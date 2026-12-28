@@ -440,6 +440,34 @@ class WeeklyFuzz(unittest.TestCase):
         self.assertIsNotNone(fuzz_rev)
         self.assertEqual(workspace_rev[1], fuzz_rev[1])
 
+    def test_fuzz_bins_and_dicts_match_weekly_matrix(self):
+        import re
+
+        root = weekly.REPO_ROOT
+        bins = set(
+            re.findall(
+                r'\[\[bin\]\]\s+name\s*=\s*"([^"]+)"',
+                (root / "fuzz/Cargo.toml").read_text(),
+            )
+        )
+        matrix_targets = set(
+            re.findall(
+                r'target:\s*"([^"]+)"',
+                (root / ".github/workflows/weekly-fuzz.yml").read_text(),
+            )
+        )
+        self.assertEqual(bins, matrix_targets)
+        dicts_dir = root / "fuzz/dicts"
+        if dicts_dir.is_dir():
+            for path in dicts_dir.iterdir():
+                if path.is_file() and path.suffix == ".dict":
+                    self.assertIn(path.stem, bins)
+        corpus_dir = root / "fuzz/corpus"
+        if corpus_dir.is_dir():
+            for path in corpus_dir.iterdir():
+                if path.is_dir():
+                    self.assertIn(path.name, bins)
+
 
 if __name__ == "__main__":
     unittest.main()

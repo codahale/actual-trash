@@ -1,0 +1,17 @@
+# libFuzzer dictionary for detached signature framing and range bounds
+tag_flat="\x00"
+tag_indexed="\x01"
+tag_invalid_2="\x02"
+tag_invalid_ff="\xff"
+
+# Big-endian u64 boundary lengths
+len_zero="\x00\x00\x00\x00\x00\x00\x00\x00"
+len_one="\x00\x00\x00\x00\x00\x00\x00\x01"
+len_chunk_minus1="\x00\x00\x00\x00\x00\x0f\xff\xff"
+len_chunk="\x00\x00\x00\x00\x00\x10\x00\x00"
+len_chunk_plus1="\x00\x00\x00\x00\x00\x10\x00\x01"
+len_max="\xff\xff\xff\xff\xff\xff\xff\xff"
+
+# Little-endian u16 structural sizes (FLAT=7252, OUTBOARD=7324)
+flat_le="\x54\x1c"
+outboard_le="\x9c\x1c"

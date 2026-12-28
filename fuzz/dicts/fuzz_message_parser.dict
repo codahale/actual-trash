@@ -1,0 +1,18 @@
+# libFuzzer dictionary for encrypted message framing boundaries
+s_min="\x00\x08"
+s_invalid_9="\x00\x09"
+s_10="\x00\x0a"
+s_max="\x10\x00"
+s_over="\x10\x01"
+
+# Structural sizes in little-endian u32 (PREFIX=2738, ENTRY=2104, HDR8=19570, MIN_MSG=24576, TRAILER=4779)
+prefix_le="\xb2\x0a\x00\x00"
+entry_le="\x38\x08\x00\x00"
+hdr8_le="\x72\x4c\x00\x00"
+min_msg_le="\x00\x60\x00\x00"
+trailer_le="\xab\x12\x00\x00"
+
+# Chunk metadata flag bytes
+flag_nonfinal="\x00"
+flag_final="\x01"
+flag_invalid="\x02"
