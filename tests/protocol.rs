@@ -1,9 +1,9 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    DecapsulationKey1024, Error, SigningKey256s, VerifyingKey256s, authenticate, decrypt,
-    decrypt_reader, encrypt, index_signature, sign, sign_indexed, strip_index, verify,
-    verify_reader, verify_stream,
+    DecapsulationKey1024, Error, Identity, SigningKey87, authenticate, decrypt, decrypt_reader,
+    encrypt, index_signature, sign, sign_indexed, strip_index, verify, verify_reader,
+    verify_stream,
 };
 
 mod support;
@@ -14,14 +14,16 @@ use support::{
     keys::seeded_key,
     layout::{
         CHUNK, CHUNK_HEADER, COMMITMENT, ENTRY, FLAT, MIN_PADDED_RECIPIENTS, PREFIX, SEGMENT,
-        SUBTREE_CERT, TRAILER, body_end, header_len, message_len, padded_recipient_count,
+        TRAILER, body_end, header_len, message_len, padded_recipient_count,
     },
     messages::{check_damaged_message, message_fixtures},
     scheduled::Scheduled,
 };
 
-fn generate_key() -> (SigningKey256s, DecapsulationKey1024) {
-    let sk = SigningKey256s::generate().unwrap();
+fn generate_key() -> (SigningKey87, DecapsulationKey1024) {
+    let mut mldsa_seed = [0u8; 32];
+    getrandom::fill(&mut mldsa_seed).unwrap();
+    let sk = SigningKey87::from_seed(&mldsa_seed).unwrap();
     let mut kem_seed = [0u8; 64];
     getrandom::fill(&mut kem_seed).unwrap();
     let dk = DecapsulationKey1024::from_seed(&kem_seed).unwrap();
@@ -32,20 +34,23 @@ fn generate_key() -> (SigningKey256s, DecapsulationKey1024) {
 fn generated_key_round_trip() {
     let (sk, dk) = generate_key();
     let vk = sk.verifying_key().clone();
+    let id = Identity::from_verifying_key(&vk);
     let ek = dk.encapsulation_key().clone();
 
     let file = b"some contents".as_slice();
     let sig = sign(&sk, file).unwrap();
     assert_eq!(sig.len(), FLAT);
     assert_ne!(sig, sign(&sk, file).unwrap());
-    verify(&[&vk], file, sig.as_slice()).unwrap();
+    let senders = [id];
+    let verified = verify(&senders, file, sig.as_slice()).unwrap();
+    assert_eq!(verified.verifying_key, vk);
 
     let mut msg = Vec::new();
-    encrypt(&sk, &[(&vk, &ek)], file, &mut msg).unwrap();
+    encrypt(&sk, &[(id, &ek)], file, &mut msg).unwrap();
     let mut plain = Vec::new();
-    let matched = decrypt(&[(&vk, &dk)], &[&vk], msg.as_slice(), &mut plain).unwrap();
+    let matched = decrypt(&[(id, &dk)], &senders, msg.as_slice(), &mut plain).unwrap();
     assert_eq!(matched.sender, vk);
-    assert_eq!(matched.recipient, (vk, ek));
+    assert_eq!(matched.recipient, (id, ek));
     assert_eq!(plain, file);
 }
 
@@ -54,22 +59,28 @@ fn multiple_recipients_and_chunks() {
     let (sender, _) = generate_key();
     let receivers = [generate_key(), generate_key()];
     let receiver_refs = [
-        (receivers[0].0.verifying_key(), &receivers[0].1),
-        (receivers[1].0.verifying_key(), &receivers[1].1),
+        (
+            Identity::from(receivers[0].0.verifying_key()),
+            &receivers[0].1,
+        ),
+        (
+            Identity::from(receivers[1].0.verifying_key()),
+            &receivers[1].1,
+        ),
     ];
     let recipients = [
         (
-            receivers[0].0.verifying_key(),
+            Identity::from(receivers[0].0.verifying_key()),
             receivers[0].1.encapsulation_key(),
         ),
         (
-            receivers[1].0.verifying_key(),
+            Identity::from(receivers[1].0.verifying_key()),
             receivers[1].1.encapsulation_key(),
         ),
     ];
     let senders = [
-        receivers[1].0.verifying_key().clone(),
-        sender.verifying_key().clone(),
+        Identity::from(receivers[1].0.verifying_key()),
+        Identity::from(sender.verifying_key()),
     ];
     let body: Vec<_> = (0..=250u8).cycle().take(2 * CHUNK + 17).collect();
     let mut msg = Vec::new();
@@ -90,10 +101,10 @@ fn multiple_recipients_and_chunks() {
             &mut output,
         )
         .unwrap();
-        assert_eq!(matched.sender, senders[1]);
+        assert_eq!(&matched.sender, sender.verifying_key());
         assert_eq!(
             matched.recipient,
-            (recipients[i].0.clone(), recipients[i].1.clone())
+            (recipients[i].0, recipients[i].1.clone())
         );
         assert_eq!(output, body);
     }
@@ -105,15 +116,15 @@ fn multiple_recipients_and_chunks() {
 #[test]
 fn every_recipient_can_decrypt() {
     let (sender, _) = seeded_key(0);
-    let senders = [sender.verifying_key().clone()];
+    let senders = [Identity::from(sender.verifying_key())];
     let receivers: Vec<_> = (1..=33).map(seeded_key).collect();
     let receiver_refs: Vec<_> = receivers
         .iter()
-        .map(|(sk, dk)| (sk.verifying_key(), dk))
+        .map(|(sk, dk)| (Identity::from(sk.verifying_key()), dk))
         .collect();
     let recipients: Vec<_> = receivers
         .iter()
-        .map(|(sk, dk)| (sk.verifying_key(), dk.encapsulation_key()))
+        .map(|(sk, dk)| (Identity::from(sk.verifying_key()), dk.encapsulation_key()))
         .collect();
     let body = b"shared message";
     for n in [15, 16, 17, 33] {
@@ -132,10 +143,10 @@ fn every_recipient_can_decrypt() {
                 &mut out,
             )
             .unwrap();
-            assert_eq!(matched.sender, senders[0]);
+            assert_eq!(&matched.sender, sender.verifying_key());
             assert_eq!(
                 matched.recipient,
-                (recipients[i].0.clone(), recipients[i].1.clone())
+                (recipients[i].0, recipients[i].1.clone())
             );
             assert_eq!(out, body);
         }
@@ -145,7 +156,7 @@ fn every_recipient_can_decrypt() {
 #[test]
 fn reject_invalid_recipient_lists_before_output() {
     let (sk, dk) = generate_key();
-    let target = (sk.verifying_key(), dk.encapsulation_key());
+    let target = (Identity::from(sk.verifying_key()), dk.encapsulation_key());
     for list in [
         vec![],
         vec![target, target],
@@ -180,9 +191,10 @@ impl Seek for Counted {
 fn authentication_reads_the_message_once_and_stops_at_eof() {
     let (sender, _) = generate_key();
     let (r_sk, r_dk) = generate_key();
-    let keys = [(r_sk.verifying_key(), &r_dk)];
-    let senders = [sender.verifying_key().clone()];
-    let recipient = (r_sk.verifying_key(), r_dk.encapsulation_key());
+    let r_id = Identity::from(r_sk.verifying_key());
+    let keys = [(r_id, &r_dk)];
+    let senders = [Identity::from(sender.verifying_key())];
+    let recipient = (r_id, r_dk.encapsulation_key());
     let mut msg = b"prefix".to_vec();
     encrypt(
         &sender,
@@ -195,10 +207,10 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
     let mut input = Counted(Cursor::new(msg), 0);
     input.0.set_position(6);
     let result: actual_trash::Authentication = authenticate(&keys, &senders, &mut input).unwrap();
-    assert_eq!(result.identities.sender, senders[0]);
+    assert_eq!(&result.identities.sender, sender.verifying_key());
     assert_eq!(
         result.identities.recipient,
-        (recipient.0.clone(), recipient.1.clone())
+        (recipient.0, recipient.1.clone())
     );
     assert_eq!(result.payload_len, 4);
     assert_eq!(input.1, end - 6);
@@ -208,9 +220,10 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
 #[test]
 fn into_inner_preserves_the_ciphertext_position() {
     let (sk, dk) = generate_key();
-    let keys = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let mut msg = Vec::new();
     encrypt(
         &sk,
@@ -235,9 +248,10 @@ fn into_inner_preserves_the_ciphertext_position() {
 #[test]
 fn buffered_plaintext_reads_share_the_seek_position() {
     let (sk, dk) = generate_key();
-    let keys = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let mut body = vec![b'x'; CHUNK - 3];
     let start = body.len() as u64;
     body.extend_from_slice(b"first\nlast");
@@ -262,19 +276,20 @@ fn buffered_plaintext_reads_share_the_seek_position() {
 #[test]
 fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
     let (sk, dk) = generate_key();
-    let keys = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let body: Vec<_> = (0..=250u8).cycle().take(2 * CHUNK + 23).collect();
     let mut msg = b"prefix".to_vec();
     encrypt(&sk, &recipients, body.as_slice(), &mut msg).unwrap();
     let mut input = Counted(Cursor::new(msg), 0);
     input.0.set_position(6);
     let (matched, mut reader) = decrypt_reader(&keys, &senders, &mut input).unwrap();
-    assert_eq!(matched.sender, senders[0]);
+    assert_eq!(&matched.sender, sk.verifying_key());
     assert_eq!(
         matched.recipient,
-        (recipients[0].0.clone(), recipients[0].1.clone())
+        (recipients[0].0, recipients[0].1.clone())
     );
     assert_eq!(reader.payload_len(), body.len() as u64);
     assert_eq!(reader.stream_position().unwrap(), 0);
@@ -295,14 +310,9 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
     // Header + trailer on open (plus up to 1 lookahead entry when the match is past slot 0),
-    // plus 3 subtree certs, chunk 1, and chunk 2 (chunk 0 was never read).
-    let base_reads = header_len(MIN_PADDED_RECIPIENTS)
-        + TRAILER
-        + 3 * SUBTREE_CERT
-        + CHUNK_HEADER
-        + CHUNK
-        + CHUNK_HEADER
-        + 23;
+    // plus chunk 1 and chunk 2 (chunk 0 was never read).
+    let base_reads =
+        header_len(MIN_PADDED_RECIPIENTS) + TRAILER + CHUNK_HEADER + CHUNK + CHUNK_HEADER + 23;
     assert!(input.1 == base_reads || input.1 == base_reads + ENTRY);
 
     let mut msg = Vec::new();
@@ -316,21 +326,19 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
 fn decrypt_reader_caps_recipient_search_to_largest_fitting_count() {
     let (sk, dk) = generate_key();
     let (other_sk, other_dk) = generate_key();
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key()];
+    let id = Identity::from(sk.verifying_key());
+    let other_id = Identity::from(other_sk.verifying_key());
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let mut msg = Vec::new();
     encrypt(&sk, &recipients, io::empty(), &mut msg).unwrap();
-    assert_eq!(msg.len(), 59_392);
+    assert_eq!(msg.len(), 36_864);
 
-    // For a 59,392-byte frame, at most s = 8 recipients fit; recipient search
+    // For a 36,864-byte frame, at most s = 8 recipients fit; recipient search
     // must stop at 8 entries instead of reading into the body.
     let mut input = Counted(Cursor::new(msg), 0);
     assert!(matches!(
-        decrypt_reader(
-            &[(other_sk.verifying_key(), &other_dk)],
-            &senders,
-            &mut input
-        ),
+        decrypt_reader(&[(other_id, &other_dk)], &senders, &mut input),
         Err(Error::InvalidMessage)
     ));
     assert_eq!(input.1, header_len(MIN_PADDED_RECIPIENTS));
@@ -341,36 +349,38 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     let (sender, sender_dk) = generate_key();
     let (r_sk, r_dk) = generate_key();
     let (other_sk, other_dk) = generate_key();
-    let receivers = [(r_sk.verifying_key(), &r_dk)];
-    let senders = [sender.verifying_key().clone()];
+    let sender_id = Identity::from(sender.verifying_key());
+    let r_id = Identity::from(r_sk.verifying_key());
+    let other_id = Identity::from(other_sk.verifying_key());
+    let receivers = [(r_id, &r_dk)];
+    let senders = [sender_id];
     let recipients = [
-        (r_sk.verifying_key(), r_dk.encapsulation_key()),
-        (sender.verifying_key(), sender_dk.encapsulation_key()),
+        (r_id, r_dk.encapsulation_key()),
+        (sender_id, sender_dk.encapsulation_key()),
     ];
     let mut msg = Vec::new();
     encrypt(&sender, &recipients, b"payload".as_slice(), &mut msg).unwrap();
-    let reject = |keys: &[(&VerifyingKey256s, &DecapsulationKey1024)],
-                  acceptable: &[VerifyingKey256s],
-                  data: &[u8]| {
-        assert!(matches!(
-            decrypt_reader(keys, acceptable, Cursor::new(data)),
-            Err(Error::InvalidMessage)
-        ));
-        assert!(matches!(
-            authenticate(keys, acceptable, data),
-            Err(Error::InvalidMessage)
-        ));
-        let mut output = Vec::new();
-        assert!(matches!(
-            decrypt(keys, acceptable, data, &mut output),
-            Err(Error::InvalidMessage)
-        ));
-        assert!(output.is_empty());
-    };
+    let reject =
+        |keys: &[(Identity, &DecapsulationKey1024)], acceptable: &[Identity], data: &[u8]| {
+            assert!(matches!(
+                decrypt_reader(keys, acceptable, Cursor::new(data)),
+                Err(Error::InvalidMessage)
+            ));
+            assert!(matches!(
+                authenticate(keys, acceptable, data),
+                Err(Error::InvalidMessage)
+            ));
+            let mut output = Vec::new();
+            assert!(matches!(
+                decrypt(keys, acceptable, data, &mut output),
+                Err(Error::InvalidMessage)
+            ));
+            assert!(output.is_empty());
+        };
     reject(&[], &senders, &msg);
     reject(&receivers, &[], &msg);
-    reject(&receivers, &[r_sk.verifying_key().clone()], &msg);
-    reject(&[(other_sk.verifying_key(), &other_dk)], &senders, &msg);
+    reject(&receivers, &[r_id], &msg);
+    reject(&[(other_id, &other_dk)], &senders, &msg);
     let body = header_len(MIN_PADDED_RECIPIENTS);
     for n in [
         0,
@@ -399,7 +409,7 @@ fn authentication_failures_are_opaque_and_release_nothing() {
         reject(&receivers, &senders, &msg);
         msg[i] ^= 1;
     }
-    for i in [body, body + 3 * SUBTREE_CERT + CHUNK_HEADER + 6] {
+    for i in [body, body + CHUNK_HEADER + 6] {
         msg[i] ^= 1;
         assert!(matches!(
             authenticate(&receivers, &senders, msg.as_slice()),
@@ -425,15 +435,15 @@ fn authentication_failures_are_opaque_and_release_nothing() {
 #[test]
 fn verified_prefix_and_independent_range_reads() {
     let (sk, dk) = generate_key();
-    let keys = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let first = vec![7; CHUNK];
     let mut msg = Vec::new();
     encrypt(&sk, &recipients, first.as_slice().chain(&[8][..]), &mut msg).unwrap();
     // Corrupt chunk 1's ciphertext byte.
-    let chunk1_byte =
-        header_len(MIN_PADDED_RECIPIENTS) + 3 * SUBTREE_CERT + CHUNK_HEADER + CHUNK + CHUNK_HEADER;
+    let chunk1_byte = header_len(MIN_PADDED_RECIPIENTS) + CHUNK_HEADER + CHUNK + CHUNK_HEADER;
     msg[chunk1_byte] ^= 1;
     let mut output = Vec::new();
     assert!(matches!(
@@ -459,18 +469,19 @@ fn verified_prefix_and_independent_range_reads() {
 #[test]
 fn padme_padding_and_exact_frame_boundaries() {
     let (sk, dk) = generate_key();
-    let keys = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
-    for plain in [b"".as_slice(), b"data", &[0x5a; 753]] {
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
+    for plain in [b"".as_slice(), b"data", &[0x5a; 712]] {
         let mut msg = Vec::new();
         encrypt(&sk, &recipients, plain, &mut msg).unwrap();
-        assert_eq!(msg.len(), 59_392);
+        assert_eq!(msg.len(), 36_864);
         assert_eq!(msg.len(), message_len(MIN_PADDED_RECIPIENTS, plain.len()));
         let mut output = Vec::new();
         decrypt(&keys, &senders, msg.as_slice(), &mut output).unwrap();
         assert_eq!(output, plain);
-        if plain.len() < 753 {
+        if plain.len() < 712 {
             // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
             let pad_pos = body_end(MIN_PADDED_RECIPIENTS, plain.len());
             msg[pad_pos] ^= 1;
@@ -534,9 +545,10 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
         }
     }
     let (sk, dk) = generate_key();
-    let keys = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let mut bytes = Vec::new();
     encrypt(&sk, &recipients, b"hello".as_slice(), &mut bytes).unwrap();
     for n in [
@@ -566,25 +578,23 @@ fn maximum_recipient_count() {
 
     // 9 real recipients pad to s = 10 across encrypt, decrypt, authenticate, and decrypt_reader.
     let (sk, _) = generate_key();
+    let id = Identity::from(sk.verifying_key());
     let dks: Vec<_> = (0u8..9)
         .map(|i| DecapsulationKey1024::from_seed(&[200 + i; 64]).unwrap())
         .collect();
-    let recipients: Vec<_> = dks
-        .iter()
-        .map(|dk| (sk.verifying_key(), dk.encapsulation_key()))
-        .collect();
-    let receiver = [(sk.verifying_key(), &dks[0])];
-    let senders = [sk.verifying_key().clone()];
+    let recipients: Vec<_> = dks.iter().map(|dk| (id, dk.encapsulation_key())).collect();
+    let receiver = [(id, &dks[0])];
+    let senders = [id];
     let mut msg = Vec::new();
     encrypt(&sk, &recipients, b"nine recips".as_slice(), &mut msg).unwrap();
     assert_eq!(msg.len(), message_len(10, 11));
 
     let mut output = Vec::new();
     let matched = decrypt(&receiver, &senders, msg.as_slice(), &mut output).unwrap();
-    assert_eq!(matched.sender, senders[0]);
+    assert_eq!(&matched.sender, sk.verifying_key());
     assert_eq!(
         matched.recipient,
-        (recipients[0].0.clone(), recipients[0].1.clone())
+        (recipients[0].0, recipients[0].1.clone())
     );
     assert_eq!(output, b"nine recips");
 
@@ -602,9 +612,10 @@ fn nested_rayon_calls_do_not_deadlock() {
     use rayon::prelude::*;
 
     let (sk, dk) = seeded_key(3);
-    let receiver = [(sk.verifying_key(), &dk)];
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
-    let senders = [sk.verifying_key().clone()];
+    let id = Identity::from(sk.verifying_key());
+    let receiver = [(id, &dk)];
+    let recipients = [(id, dk.encapsulation_key())];
+    let senders = [id];
     let body = vec![0x5a; 2 * CHUNK + 17];
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -635,7 +646,7 @@ fn check_encryption_scheduled(
     output: &[usize],
 ) {
     let (sk, receivers, senders, recipients) = keys();
-    let expected_recipient = (recipients[0].0.clone(), recipients[0].1.clone());
+    let expected_recipient = (recipients[0].0, recipients[0].1.clone());
     let mut msg = vec![0; offset];
     encrypt(
         sk,
@@ -656,7 +667,7 @@ fn check_encryption_scheduled(
     .unwrap();
     assert_eq!(input.position(), input.get_ref().len() as u64);
     assert!(out == body);
-    assert!(matched.sender == senders[0]);
+    assert_eq!(&matched.sender, sk.verifying_key());
     assert!(matched.recipient == expected_recipient);
 
     if offset > 0 {
@@ -673,7 +684,7 @@ fn check_encryption_scheduled(
         .unwrap();
         assert_eq!(zero_based.position(), (raw.len() - offset) as u64);
         assert!(out == body);
-        assert!(matched.sender == senders[0]);
+        assert_eq!(&matched.sender, sk.verifying_key());
         assert!(matched.recipient == expected_recipient);
     }
 }

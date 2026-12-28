@@ -13,7 +13,7 @@ use super::{
     split, transcript,
 };
 use crate::{
-    Error, LEAF_SIZE, VerifyingKey256s, boxed,
+    Error, Identity, LEAF_SIZE, VerifyingKey87, boxed,
     digest::{self, Hash, Salt, Tree, batch},
     io_util::next_byte,
     keys::verify_bytes,
@@ -21,6 +21,7 @@ use crate::{
 
 struct Index<'a, S, R> {
     key: &'a S,
+    verifying_key: Box<VerifyingKey87>,
     salt: Salt,
     length: u64,
     input: R,
@@ -33,31 +34,32 @@ enum Opened<'a, S, R> {
     Indexed(Index<'a, S, R>),
 }
 
-impl<'a, S: Borrow<VerifyingKey256s>, R: Read> Opened<'a, S, R> {
+impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
     fn read(signers: &'a [S], mut input: R) -> Result<Self, Error> {
         if signers.is_empty() {
             return Err(Error::InvalidSignature);
         }
         let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
         read_field(&mut input, &mut *flat)?;
-        let (tag, vk, salt, sig) = split(&flat);
+        let (tag, vk_bytes, salt, sig) = split(&flat);
         match tag {
             TAG_FLAT => {
-                let key = find_signer(signers, &vk)?;
+                let key = find_signer(signers, vk_bytes)?;
                 if next_byte(&mut input)?.is_some() {
                     return Err(Error::InvalidSignature);
                 }
                 Ok(Self::Flat { key, flat })
             }
             TAG_INDEXED => {
-                let key = find_signer(signers, &vk)?;
+                let key = find_signer(signers, vk_bytes)?;
                 let mut bytes = [0; 8];
                 read_field(&mut input, &mut bytes)?;
                 let length = u64::from_be_bytes(bytes);
                 let mut root = [0; 64];
                 read_field(&mut input, &mut root)?;
+                let verifying_key = Box::new(VerifyingKey87::from_bytes(vk_bytes));
                 verify_bytes(
-                    key.borrow(),
+                    &verifying_key,
                     &transcript(salt, length, root),
                     DETACHED_SIG_CTX,
                     sig,
@@ -70,6 +72,7 @@ impl<'a, S: Borrow<VerifyingKey256s>, R: Read> Opened<'a, S, R> {
                 }
                 Ok(Self::Indexed(Index {
                     key,
+                    verifying_key,
                     salt: *salt,
                     length,
                     input,
@@ -117,8 +120,9 @@ impl<S, R: Read> Index<'_, S, R> {
 }
 
 /// Verify a flat or indexed signature from a reader, copy the checked file
-/// bytes to `staging` in one pass, and return the first matching signer in
-/// `signers` along with the authenticated file length (§7.3).
+/// bytes to `staging` in one pass, and return the first matching signer
+/// identity in `signers` along with the authenticated [`VerifyingKey87`] and
+/// file length (§7.3).
 ///
 /// For flat signatures, bytes are written to `staging` before the signature can
 /// be checked at EOF; for indexed signatures, a later leaf or trailing byte can
@@ -130,15 +134,16 @@ impl<S, R: Read> Index<'_, S, R> {
 /// # Examples
 ///
 /// ```
-/// use actual_trash::{SigningKey256s, sign, verify_reader};
+/// use actual_trash::{Identity, SigningKey87, sign, verify_reader};
 ///
-/// let key = SigningKey256s::generate().unwrap();
-/// let signers = [key.verifying_key()];
+/// let key = SigningKey87::from_seed(&[3; 32]).unwrap();
+/// let signers = [Identity::from(key.verifying_key())];
 /// let file = b"release notes".as_slice();
 /// let signature = sign(&key, file)?;
 /// let mut verified = Vec::new();
 /// let result = verify_reader(&signers, file, signature.as_slice(), &mut verified)?;
 /// assert_eq!(*result.signer, signers[0]);
+/// assert_eq!(result.verifying_key, *key.verifying_key());
 /// assert_eq!(result.file_len, file.len() as u64);
 /// assert_eq!(verified, b"release notes");
 /// # Ok::<(), actual_trash::Error>(())
@@ -149,7 +154,7 @@ impl<S, R: Read> Index<'_, S, R> {
 /// index is invalid, or no identity matches, [`Error::Io`] on a read, write, or
 /// flush failure, or [`Error::InvalidLength`] for files larger than `u64::MAX`
 /// bytes.
-pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
+pub fn verify_reader<S: Borrow<Identity>>(
     signers: &[S],
     mut file: impl Read,
     signature: impl Read,
@@ -158,7 +163,7 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
     let opened = Opened::read(signers, signature)?;
     match opened {
         Opened::Flat { key, flat } => {
-            let (_, _, salt, sig) = split(&flat);
+            let (_, vk_bytes, salt, sig) = split(&flat);
             let mut tree = Tree::default();
             let mut hashes = Vec::new();
             let mut first = 0u64;
@@ -170,8 +175,9 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
                 Ok(())
             })?;
             let root = tree.root(salt, &mut io::sink())?;
+            let verifying_key = VerifyingKey87::from_bytes(vk_bytes);
             verify_bytes(
-                key.borrow(),
+                &verifying_key,
                 &transcript(salt, length, root),
                 DETACHED_SIG_CTX,
                 sig,
@@ -179,6 +185,7 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
             staging.flush()?;
             Ok(Verification {
                 signer: key,
+                verifying_key,
                 file_len: length,
             })
         }
@@ -202,6 +209,7 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
             staging.flush()?;
             Ok(Verification {
                 signer: index.key,
+                verifying_key: *index.verifying_key,
                 file_len: length,
             })
         }
@@ -211,17 +219,18 @@ pub fn verify_reader<S: Borrow<VerifyingKey256s>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SigningKey256s, sign};
+    use crate::{SigningKey87, sign};
 
     #[test]
     fn first_duplicate_signer_pointer_is_preserved() {
-        let key = SigningKey256s::from_seed(&[1; 96]);
-        let id = key.verifying_key().clone();
-        let signers = [id.clone(), id];
+        let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let id = Identity::from(key.verifying_key());
+        let signers = [id, id];
         let sig = sign(&key, b"hello".as_slice()).unwrap();
         let matched =
             verify_reader(&signers, b"hello".as_slice(), sig.as_slice(), io::sink()).unwrap();
         assert!(std::ptr::eq(matched.signer, &signers[0]));
+        assert_eq!(matched.verifying_key, *key.verifying_key());
         assert_eq!(matched.file_len, 5);
     }
 }

@@ -16,7 +16,7 @@ pub enum Error {
     /// or a receiver or sender list was empty.
     InvalidMessage,
     /// The recipient list is empty, exceeds [`crate::MAX_RECIPIENTS`], or
-    /// contains duplicate recipient targets `(vk_R, ek_R)`.
+    /// contains duplicate recipient targets `(id_R, ek_R)`.
     InvalidRecipients,
     /// The file size, encrypted message size, or byte range is out of bounds.
     /// (Out-of-bounds seeks on [`crate::DecryptReader`] return

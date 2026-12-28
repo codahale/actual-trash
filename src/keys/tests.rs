@@ -1,14 +1,21 @@
-use verified_garbage::{mlkem1024::DecapsulationKey1024, slhdsa_shake_256s::SigningKey256s};
+use verified_garbage::{mldsa87::SigningKey87, mlkem1024::DecapsulationKey1024};
 
-use super::pkh_kem;
+use super::{Identity, pkh_kem};
 use crate::vectors::KEYS;
 
 #[test]
 fn key_vectors() {
-    let slh_seed = KEYS.bytes::<96>("slh_seed");
-    let sk = SigningKey256s::from_seed(&slh_seed);
-    assert_eq!(sk.as_bytes(), &KEYS.bytes::<128>("sk"));
-    assert_eq!(sk.verifying_key().as_bytes(), &KEYS.bytes::<64>("vk"));
+    let mldsa_seed = KEYS.bytes::<32>("mldsa_seed");
+    let sk = SigningKey87::from_seed(&mldsa_seed).unwrap();
+    assert_eq!(sk.verifying_key().as_bytes(), &KEYS.bytes::<2592>("vk"));
+    assert_eq!(
+        Identity::from_verifying_key(sk.verifying_key()).as_bytes(),
+        &KEYS.bytes::<64>("id")
+    );
+    assert_eq!(
+        Identity::from(sk.verifying_key()),
+        Identity::from_bytes(KEYS.bytes::<64>("id"))
+    );
 
     let dk0 = DecapsulationKey1024::from_seed(&KEYS.bytes::<64>("kem_seed_0")).unwrap();
     let dk1 = DecapsulationKey1024::from_seed(&KEYS.bytes::<64>("kem_seed_1")).unwrap();

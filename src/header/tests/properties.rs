@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     MAX_MESSAGE_LEN, boxed, chunks,
-    hypertree::{HypertreeSigner, WOTS_N, WotsAddr, pub_seed_of, wots_sign},
     layout::{
         MIN_PADDED_RECIPIENTS, TRAILER_SIZE, is_valid_padded_recipient_count,
         padded_recipient_count, padding_len,
@@ -19,28 +18,32 @@ impl<K: Eq + Hash> ManifestCache<K> {
         Self(Mutex::new(HashMap::new()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sealed(
         &self,
         key: K,
-        sender: &SigningKey256s,
+        sender: &SigningKey87,
         keys: &MessageKeys,
-        fields: &[u8; METADATA_SIZE],
+        s: u16,
+        h_r: &[u8; 64],
+        ephem_vk: &VerifyingKey87,
         sign_real: bool,
     ) -> Arc<[u8]> {
         if !sign_real {
             let zero = boxed::zeroed();
-            return Arc::from(&seal_manifest(keys, fields, &zero)[..]);
+            return Arc::from(
+                &seal_manifest(keys, sender.verifying_key(), s, h_r, ephem_vk, &zero)[..],
+            );
         }
         if let Some(cached) = self.0.lock().unwrap().get(&key).cloned() {
             return cached;
         }
-        let sig = sign_bytes(
-            sender,
-            &header_sign_message(&keys.cm, fields),
-            HEADER_SIG_CTX,
-        )
-        .unwrap();
-        let sealed: Arc<[u8]> = Arc::from(&seal_manifest(keys, fields, &sig)[..]);
+        let sender_id = Identity::from(sender.verifying_key());
+        let ephem_id = pkh_mldsa(ephem_vk);
+        let sig_msg = header_sign_message(&keys.cm, sender_id.as_bytes(), s, h_r, &ephem_id);
+        let sig = sign_bytes(sender, &sig_msg, HEADER_SIG_CTX).unwrap();
+        let sealed: Arc<[u8]> =
+            Arc::from(&seal_manifest(keys, sender.verifying_key(), s, h_r, ephem_vk, &sig)[..]);
         self.0
             .lock()
             .unwrap()
@@ -67,43 +70,41 @@ impl Read for Bounded<'_> {
 const DISCOVERY_MAX_POS: usize = 1024;
 
 struct SignedFieldFixture {
-    sender: SigningKey256s,
+    sender: SigningKey87,
     keys: MessageKeys,
-    receiver_vk: VerifyingKey256s,
+    receiver_id: Identity,
     receiver_dk: DecapsulationKey1024,
-    senders: [VerifyingKey256s; 1],
-    expected_rec: (VerifyingKey256s, EncapsulationKey1024),
+    senders: [Identity; 1],
+    expected_rec: (Identity, EncapsulationKey1024),
     entry: [u8; RECIPIENT_ENTRY_SIZE],
-    tree_seed: [u8; WOTS_N],
-    ht_root: [u8; WOTS_N],
-    trailer_pk: [u8; WOTS_N],
+    ephem: SigningKey87,
     empty_body: Vec<u8>,
-    signed_manifests: ManifestCache<[u8; METADATA_SIZE]>,
+    signed_manifests: ManifestCache<(u16, [u8; 64])>,
 }
 
 fn signed_field_fixture() -> &'static SignedFieldFixture {
     static FIXTURE: std::sync::LazyLock<SignedFieldFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[0];
-        let sender = SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
-        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.verifying_key());
-        let (receiver_vk, receiver_dk) = v.recipient_secret(0);
-        let expected_rec = (receiver_vk.clone(), receiver_dk.encapsulation_key().clone());
+        let sender = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed")).unwrap();
+        let sender_id = Identity::from(sender.verifying_key());
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), &sender_id);
+        let (receiver_id, receiver_dk) = v.recipient_secret(0);
+        let expected_rec = (receiver_id, receiver_dk.encapsulation_key().clone());
         let entry = v.bytes_at::<RECIPIENT_ENTRY_SIZE>("header", PREFIX);
         let (_, ref_frame) = reconstruct_reference_frame(v);
         let body_off = v.u64("body_offset") as usize;
         let body_len = v.u64("body_length") as usize;
         let empty_body = ref_frame[body_off..body_off + body_len].to_vec();
+        let ephem = SigningKey87::from_seed(&v.bytes("ephem_seed")).unwrap();
         SignedFieldFixture {
-            senders: [sender.verifying_key().clone()],
+            senders: [sender_id],
             sender,
             keys,
-            receiver_vk,
+            receiver_id,
             receiver_dk,
             expected_rec,
             entry,
-            tree_seed: v.bytes("tree_seed"),
-            ht_root: v.bytes("ht_root"),
-            trailer_pk: v.bytes("trailer_pk"),
+            ephem,
             empty_body,
             signed_manifests: ManifestCache::new(),
         }
@@ -121,36 +122,33 @@ fn check_signed_fields(count: u16) {
     let mut reg = region_hasher();
     reg.update(&region);
     let h_r = reg.finalize();
-    let fields = ManifestMetadata {
-        vk_s: f.sender.verifying_key().clone(),
-        padded_recipient_count: count,
-        h_r,
-        ht_root: f.ht_root,
-        trailer_pk: f.trailer_pk,
-    }
-    .encode();
 
     // Metadata bounds reject before verifying σ_hdr; only sign valid combinations
     // and reuse cached signatures across identical manifests.
-    let sealed = f
-        .signed_manifests
-        .sealed(fields, &f.sender, &f.keys, &fields, valid);
+    let sealed = f.signed_manifests.sealed(
+        (count, h_r),
+        &f.sender,
+        &f.keys,
+        count,
+        &h_r,
+        f.ephem.verifying_key(),
+        valid,
+    );
     let frame = [&f.keys.cm[..], &sealed[..], &region[..]].concat();
     let mut input = Bounded {
         bytes: &frame,
         max_request: 64 * 1024,
         chunk: usize::MAX,
     };
-    let receivers = [(&f.receiver_vk, &f.receiver_dk)];
+    let receivers = [(f.receiver_id, &f.receiver_dk)];
     let result = read(&mut input, &receivers, &f.senders);
 
     if valid {
         let opened = result.unwrap();
-        assert_eq!(opened.identities.sender, f.senders[0]);
+        assert_eq!(opened.identities.sender, *f.sender.verifying_key());
         assert_eq!(opened.identities.recipient, f.expected_rec);
         assert_eq!(opened.padded_recipient_count, count_usize);
-        assert_eq!(opened.ht_root, f.ht_root);
-        assert_eq!(opened.trailer_pk, f.trailer_pk);
+        assert_eq!(opened.ephem_vk.verifying_key(), f.ephem.verifying_key());
         assert!(opened.retained.is_empty());
         assert!(input.bytes.is_empty());
     } else {
@@ -168,13 +166,8 @@ fn check_signed_fields(count: u16) {
             header_len(count_usize).unwrap() + f.empty_body.len() as u64 + TRAILER_SIZE as u64,
         );
         let h_pad = chunks::write_padding(&mut full, &f.keys.cm, pad).unwrap();
-        let d_end = chunks::trailer_digest(&f.keys.cm, 0, &h_pad);
-        let sig_end = wots_sign(
-            &f.tree_seed,
-            pub_seed_of(&f.keys.cm),
-            WotsAddr::trailer(),
-            &d_end,
-        );
+        let trailer_msg = chunks::trailer_sign_message(&f.keys.cm, 0, &h_pad);
+        let sig_end = sign_bytes(&f.ephem, &trailer_msg, chunks::TRAILER_SIG_CTX).unwrap();
         let trailer =
             chunks::seal_trailer(&Dem::new(&f.keys.stream), &f.keys.cm, 0, &h_pad, &sig_end);
         full.extend_from_slice(&*trailer);
@@ -183,7 +176,7 @@ fn check_signed_fields(count: u16) {
     let dec = crate::decrypt(&receivers, &f.senders, full.as_slice(), &mut out);
     if valid {
         let matched = dec.unwrap();
-        assert_eq!(matched.sender, f.senders[0]);
+        assert_eq!(matched.sender, *f.sender.verifying_key());
         assert_eq!(matched.recipient, f.expected_rec);
     } else {
         assert!(matches!(dec, Err(Error::InvalidMessage)));
@@ -268,55 +261,45 @@ fn discovery_scenario_strategy() -> impl Strategy<Value = DiscoveryScenario> {
 }
 
 struct DiscoveryFixture {
-    sender: SigningKey256s,
-    decoy_sender: VerifyingKey256s,
+    sender: SigningKey87,
+    sender_id: Identity,
+    decoy_sender: Identity,
     keys: MessageKeys,
     decoy_entry: [u8; RECIPIENT_ENTRY_SIZE],
-    receivers: [[(VerifyingKey256s, DecapsulationKey1024); 2]; 2],
-    first: (VerifyingKey256s, EncapsulationKey1024),
+    receivers: [[(Identity, DecapsulationKey1024); 2]; 2],
+    first: (Identity, EncapsulationKey1024),
     entries: [u8; 2 * RECIPIENT_ENTRY_SIZE],
     plain: Vec<u8>,
     body: Vec<u8>,
-    tree_seed: [u8; WOTS_N],
-    ht_root: [u8; WOTS_N],
-    trailer_pk: [u8; WOTS_N],
+    ephem: SigningKey87,
     signed_manifests: ManifestCache<(usize, bool)>,
 }
 
 fn discovery_fixture() -> &'static DiscoveryFixture {
     static FIXTURE: std::sync::LazyLock<DiscoveryFixture> = std::sync::LazyLock::new(|| {
         let v = &ENCRYPTION[7]; // [-, A, B, -]
-        let sender = SigningKey256s::from_seed(&v.bytes("sender_slh_seed"));
-        let decoy_sender = SigningKey256s::from_seed(&[9; 96]).verifying_key().clone();
-        let keys = MessageKeys::derive(&v.bytes::<64>("z"), sender.verifying_key());
+        let sender = SigningKey87::from_seed(&v.bytes("sender_mldsa_seed")).unwrap();
+        let sender_id = Identity::from(sender.verifying_key());
+        let decoy_sender =
+            Identity::from(SigningKey87::from_seed(&[9; 32]).unwrap().verifying_key());
+        let keys = MessageKeys::derive(&v.bytes::<64>("z"), &sender_id);
         let r1 = v.recipient_secret(1);
         let r2 = v.recipient_secret(2);
-        let first = (r1.0.clone(), r1.1.encapsulation_key().clone());
+        let first = (r1.0, r1.1.encapsulation_key().clone());
         let receivers = [[r1, r2], [v.recipient_secret(2), v.recipient_secret(1)]];
         let entries =
             v.bytes_at::<{ 2 * RECIPIENT_ENTRY_SIZE }>("header", PREFIX + RECIPIENT_ENTRY_SIZE);
         let plain = crate::vectors::contents(8 * RECIPIENT_ENTRY_SIZE);
         let dem = Dem::new(&keys.stream);
-        let tree_seed = [0x33; WOTS_N];
-        let (mut ht, ht_root, trailer_pk) =
-            HypertreeSigner::from_seed(Zeroizing::new(tree_seed), &keys.cm);
-        let (certs, sub3) = ht.prepare_chunk(0, &dem, &keys.cm);
+        let ephem = SigningKey87::from_seed(&[0x33; 32]).unwrap();
         let mut ct_0 = plain.clone();
         dem.apply_chunk(0, &mut ct_0);
         let meta = chunks::chunk_meta(ct_0.len() as u32, true);
         let d_0 = chunks::chunk_digest(&keys.cm, 0, &meta, &ct_0);
-        let sig_0 = wots_sign(
-            ht.tree_seed(),
-            pub_seed_of(&keys.cm),
-            WotsAddr::chunk(0),
-            &d_0,
-        );
-        let path_0 = sub3.auth_path(0);
-        let hdr_0 = chunks::seal_chunk_header(&dem, &keys.cm, 0, &meta, &sig_0, &path_0);
+        let chunk_msg = chunks::chunk_sign_message(&keys.cm, 0, &meta, &d_0);
+        let sig_0 = sign_bytes(&ephem, &chunk_msg, chunks::CHUNK_SIG_CTX).unwrap();
+        let hdr_0 = chunks::seal_chunk_header(&dem, &keys.cm, 0, &meta, &sig_0);
         let mut body = Vec::new();
-        for cert in &certs {
-            body.extend_from_slice(cert);
-        }
         body.extend_from_slice(&*hdr_0);
         body.extend_from_slice(&ct_0);
 
@@ -327,6 +310,7 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
 
         DiscoveryFixture {
             sender,
+            sender_id,
             decoy_sender,
             keys,
             decoy_entry,
@@ -335,9 +319,7 @@ fn discovery_fixture() -> &'static DiscoveryFixture {
             entries,
             plain,
             body,
-            tree_seed,
-            ht_root,
-            trailer_pk,
+            ephem,
             signed_manifests: ManifestCache::new(),
         }
     });
@@ -377,32 +359,22 @@ fn check_discovery(
     tail[..copy_len].copy_from_slice(&f.entries[..copy_len]);
     let mut reg = region_hasher();
     reg.update(&region);
-    let fields = ManifestMetadata {
-        vk_s: f.sender.verifying_key().clone(),
-        padded_recipient_count: count as u16,
-        h_r: reg.finalize(),
-        ht_root: f.ht_root,
-        trailer_pk: f.trailer_pk,
-    }
-    .encode();
+    let h_r = reg.finalize();
     let will_verify = scenario != DiscoveryScenario::TruncatedRegion;
     let sealed = f.signed_manifests.sealed(
         (position, has_decoy),
         &f.sender,
         &f.keys,
-        &fields,
+        count as u16,
+        &h_r,
+        f.ephem.verifying_key(),
         will_verify,
     );
     let pad = padding_len(header_len(count).unwrap() + f.body.len() as u64 + TRAILER_SIZE as u64);
     let mut suffix = f.body.clone();
     let h_pad = chunks::write_padding(&mut suffix, &f.keys.cm, pad).unwrap();
-    let d_end = chunks::trailer_digest(&f.keys.cm, f.plain.len() as u64, &h_pad);
-    let sig_end = wots_sign(
-        &f.tree_seed,
-        pub_seed_of(&f.keys.cm),
-        WotsAddr::trailer(),
-        &d_end,
-    );
+    let trailer_msg = chunks::trailer_sign_message(&f.keys.cm, f.plain.len() as u64, &h_pad);
+    let sig_end = sign_bytes(&f.ephem, &trailer_msg, chunks::TRAILER_SIG_CTX).unwrap();
     let trailer = chunks::seal_trailer(
         &Dem::new(&f.keys.stream),
         &f.keys.cm,
@@ -412,15 +384,11 @@ fn check_discovery(
     );
     suffix.extend_from_slice(&*trailer);
     let mut frame = [&f.keys.cm[..], &sealed[..], &region[..], &suffix[..]].concat();
-    let senders: Vec<&VerifyingKey256s> = match scenario {
+    let senders: Vec<Identity> = match scenario {
         DiscoveryScenario::MultipleSenders => {
-            vec![
-                &f.decoy_sender,
-                f.sender.verifying_key(),
-                f.sender.verifying_key(),
-            ]
+            vec![f.decoy_sender, f.sender_id, f.sender_id]
         }
-        _ => vec![f.sender.verifying_key()],
+        _ => vec![f.sender_id],
     };
     if scenario == DiscoveryScenario::TruncatedRegion {
         let cut = PREFIX + (position - 1) * RECIPIENT_ENTRY_SIZE + (chunk % RECIPIENT_ENTRY_SIZE);
@@ -438,8 +406,8 @@ fn check_discovery(
     };
     let receiver_pair = &f.receivers[usize::from(reverse)];
     let receivers = [
-        (&receiver_pair[0].0, &receiver_pair[0].1),
-        (&receiver_pair[1].0, &receiver_pair[1].1),
+        (receiver_pair[0].0, &receiver_pair[0].1),
+        (receiver_pair[1].0, &receiver_pair[1].1),
     ];
     let result = pool.install(|| read(&mut input, &receivers, &senders));
     if scenario == DiscoveryScenario::TruncatedRegion {

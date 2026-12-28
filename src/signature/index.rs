@@ -129,7 +129,7 @@ pub(super) fn read_field(input: &mut impl Read, field: &mut [u8]) -> Result<(), 
 mod tests {
     use super::*;
     use crate::{
-        SigningKey256s, sign_indexed,
+        Identity, SigningKey87, sign_indexed,
         vectors::{KEYS, SIGNATURES},
         verify,
     };
@@ -138,8 +138,8 @@ mod tests {
     #[test]
     fn rebuild_reference_indexes_and_strip_prefix() {
         let mut scratch = Cursor::new(Vec::new());
-        let sk = SigningKey256s::from_seed(&KEYS.bytes("slh_seed"));
-        let signers = [sk.verifying_key()];
+        let sk = SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+        let signers = [Identity::from(sk.verifying_key())];
         for vector in SIGNATURES {
             let file = vector.file();
             let flat = vector.bytes("flat");
@@ -159,13 +159,14 @@ mod tests {
 
     #[test]
     fn sign_and_rebuild_from_a_pipe() {
-        let key = SigningKey256s::from_seed(&KEYS.bytes("slh_seed"));
+        let key = SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+        let id = Identity::from(key.verifying_key());
         let file = SIGNATURES.last().unwrap().file();
         let mut scratch = tempfile::tempfile().unwrap();
         let mut indexed = Vec::new();
         sign_indexed(&key, file.as_slice(), &mut scratch, &mut indexed).unwrap();
         let flat = strip_index(indexed.as_slice()).unwrap();
-        verify(&[key.verifying_key()], file.as_slice(), &*flat).unwrap();
+        verify(&[id], file.as_slice(), &*flat).unwrap();
         let mut rebuilt = Vec::new();
         index_signature(&flat, file.as_slice(), scratch, &mut rebuilt).unwrap();
         assert_eq!(indexed, rebuilt);

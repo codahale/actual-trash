@@ -1,17 +1,17 @@
 #![allow(dead_code)]
 
-use actual_trash::{DecapsulationKey1024, SigningKey256s};
+use actual_trash::{DecapsulationKey1024, SigningKey87};
 
 pub fn seeded_key_with_seeds(
-    slh_seed: &[u8; 96],
+    mldsa_seed: &[u8; 32],
     kem_seed: &[u8; 64],
-) -> (SigningKey256s, DecapsulationKey1024) {
+) -> (SigningKey87, DecapsulationKey1024) {
     (
-        SigningKey256s::from_seed(slh_seed),
+        SigningKey87::from_seed(mldsa_seed).unwrap(),
         DecapsulationKey1024::from_seed(kem_seed).unwrap(),
     )
 }
 
-pub fn seeded_key(id: u8) -> (SigningKey256s, DecapsulationKey1024) {
-    seeded_key_with_seeds(&[id; 96], &[id.wrapping_add(1); 64])
+pub fn seeded_key(id: u8) -> (SigningKey87, DecapsulationKey1024) {
+    seeded_key_with_seeds(&[id; 32], &[id.wrapping_add(1); 64])
 }

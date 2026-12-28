@@ -7,11 +7,10 @@ pub const NODE: usize = 128;
 
 pub const MIN_PADDED_RECIPIENTS: usize = 8;
 pub const COMMITMENT: usize = 64;
-pub const PREFIX: usize = 30_066;
+pub const PREFIX: usize = 9_957;
 pub const ENTRY: usize = 2_104;
-pub const SUBTREE_CERT: usize = 2_384;
-pub const CHUNK_HEADER: usize = 2_357;
-pub const TRAILER: usize = 2_232;
+pub const CHUNK_HEADER: usize = 4_648;
+pub const TRAILER: usize = 4_715;
 
 pub const fn padme(x: usize) -> usize {
     if x < 8 {
@@ -36,18 +35,7 @@ pub const fn header_len(entries: usize) -> usize {
     PREFIX + entries * ENTRY
 }
 
-pub fn certs_at(chunk_index: usize) -> usize {
-    usize::from(chunk_index.is_multiple_of(64))
-        + usize::from(chunk_index.is_multiple_of(4_096))
-        + usize::from(chunk_index.is_multiple_of(262_144))
-}
-
-pub fn total_certs(chunks: usize) -> usize {
-    chunks.div_ceil(64) + chunks.div_ceil(4_096) + chunks.div_ceil(262_144)
-}
-
-// Every chunk i >= 0 is preceded by any subtree boundary certificates for
-// leaf i and a 2,357-byte chunk header.
+// Every chunk i >= 0 is preceded by a 4,648-byte chunk header.
 pub fn ciphertext_chunks(
     entries: usize,
     payload: usize,
@@ -57,10 +45,7 @@ pub fn ciphertext_chunks(
         .step_by(CHUNK)
         .enumerate()
         .map(move |(i, start)| {
-            let first = header
-                + i * (CHUNK_HEADER + CHUNK)
-                + total_certs(i + 1) * SUBTREE_CERT
-                + CHUNK_HEADER;
+            let first = header + i * (CHUNK_HEADER + CHUNK) + CHUNK_HEADER;
             let end = first + CHUNK.min(payload - start);
             first..end
         })
@@ -68,7 +53,7 @@ pub fn ciphertext_chunks(
 
 pub fn body_end(entries: usize, payload: usize) -> usize {
     let n = payload.div_ceil(CHUNK).max(1);
-    header_len(entries) + payload + n * CHUNK_HEADER + total_certs(n) * SUBTREE_CERT
+    header_len(entries) + payload + n * CHUNK_HEADER
 }
 
 pub fn unpadded_message_len(entries: usize, payload: usize) -> usize {
@@ -93,9 +78,9 @@ pub fn verified_prefix(body: &[u8], entries: usize, at: usize) -> &[u8] {
 }
 
 pub const TAG: usize = 1;
-pub const VK: usize = 64;
+pub const VK: usize = 2_592;
 pub const SALT: usize = 32;
-pub const FLAT: usize = 29_889;
+pub const FLAT: usize = 7_252;
 pub const INDEX_ROOT: usize = FLAT + 8;
 pub const OUTBOARD: usize = INDEX_ROOT + 64;
 

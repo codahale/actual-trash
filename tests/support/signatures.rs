@@ -63,7 +63,8 @@ pub enum SigMutation {
 
 pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     let keys = test_keys();
-    let senders = &keys.verifying[1..3];
+    let senders = &keys.identities[1..3];
+    let sender_vk = &keys.verifying[1];
     let fixtures = sig_fixtures();
     let len = SIG_LENGTHS[case];
     let leaves = len.div_ceil(SEGMENT);
@@ -113,10 +114,12 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     if intact {
         let verified = reader_res.unwrap();
         assert!(std::ptr::eq(verified.signer, &senders[0]));
+        assert_eq!(&verified.verifying_key, sender_vk);
         assert_eq!(verified.file_len, len as u64);
         assert!(out == base_file);
         let whole = verify(senders, file, sig).unwrap();
         assert!(std::ptr::eq(whole.signer, &senders[0]));
+        assert_eq!(&whole.verifying_key, sender_vk);
         assert_eq!(whole.file_len, len as u64);
     } else {
         assert!(matches!(reader_res, Err(Error::InvalidSignature)));
@@ -174,6 +177,7 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     if intact {
         let verified = stream_res.unwrap();
         assert!(std::ptr::eq(verified.signer, &senders[0]));
+        assert_eq!(&verified.verifying_key, sender_vk);
         assert_eq!(verified.file_len, len as u64);
     } else {
         assert!(matches!(stream_res, Err(Error::InvalidSignature)));
@@ -195,6 +199,7 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     if intact {
         let verified = range_res.unwrap();
         assert!(std::ptr::eq(verified.signer, &senders[0]));
+        assert_eq!(&verified.verifying_key, sender_vk);
         assert_eq!(verified.file_len, len as u64);
     } else {
         assert!(matches!(range_res, Err(Error::InvalidSignature)));

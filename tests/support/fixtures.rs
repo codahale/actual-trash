@@ -3,7 +3,8 @@
 use std::{io::Cursor, sync::LazyLock};
 
 use actual_trash::{
-    DecapsulationKey1024, EncapsulationKey1024, SigningKey256s, VerifyingKey256s, sign_indexed,
+    DecapsulationKey1024, EncapsulationKey1024, Identity, SigningKey87, VerifyingKey87,
+    sign_indexed,
 };
 use verified_garbage::hashes::sha3::Shake256;
 
@@ -16,9 +17,10 @@ pub fn payload(seed: u64, len: usize) -> Vec<u8> {
 }
 
 pub struct TestKeys {
-    pub signing: Vec<SigningKey256s>,
+    pub signing: Vec<SigningKey87>,
     pub decapsulation: Vec<DecapsulationKey1024>,
-    pub verifying: Vec<VerifyingKey256s>,
+    pub verifying: Vec<VerifyingKey87>,
+    pub identities: Vec<Identity>,
     pub encapsulation: Vec<EncapsulationKey1024>,
 }
 
@@ -27,10 +29,13 @@ pub fn test_keys() -> &'static TestKeys {
         let mut signing = Vec::with_capacity(10);
         let mut decapsulation = Vec::with_capacity(10);
         let mut verifying = Vec::with_capacity(10);
+        let mut identities = Vec::with_capacity(10);
         let mut encapsulation = Vec::with_capacity(10);
         for i in 0..10u8 {
             let (sk, dk) = seeded_key(i);
-            verifying.push(sk.verifying_key().clone());
+            let vk = sk.verifying_key().clone();
+            identities.push(Identity::from_verifying_key(&vk));
+            verifying.push(vk);
             encapsulation.push(dk.encapsulation_key().clone());
             signing.push(sk);
             decapsulation.push(dk);
@@ -39,52 +44,46 @@ pub fn test_keys() -> &'static TestKeys {
             signing,
             decapsulation,
             verifying,
+            identities,
             encapsulation,
         }
     });
     &KEYS
 }
 
-pub fn receiver_pairs() -> &'static [(&'static VerifyingKey256s, &'static DecapsulationKey1024); 10]
-{
-    static PAIRS: LazyLock<[(&'static VerifyingKey256s, &'static DecapsulationKey1024); 10]> =
-        LazyLock::new(|| {
-            let keys = test_keys();
-            std::array::from_fn(|i| (&keys.verifying[i], &keys.decapsulation[i]))
-        });
+pub fn receiver_pairs() -> &'static [(Identity, &'static DecapsulationKey1024); 10] {
+    static PAIRS: LazyLock<[(Identity, &'static DecapsulationKey1024); 10]> = LazyLock::new(|| {
+        let keys = test_keys();
+        std::array::from_fn(|i| (keys.identities[i], &keys.decapsulation[i]))
+    });
     &PAIRS
 }
 
-pub fn recipient_pairs() -> &'static [(&'static VerifyingKey256s, &'static EncapsulationKey1024); 10]
-{
-    static PAIRS: LazyLock<[(&'static VerifyingKey256s, &'static EncapsulationKey1024); 10]> =
-        LazyLock::new(|| {
-            let keys = test_keys();
-            std::array::from_fn(|i| (&keys.verifying[i], &keys.encapsulation[i]))
-        });
+pub fn recipient_pairs() -> &'static [(Identity, &'static EncapsulationKey1024); 10] {
+    static PAIRS: LazyLock<[(Identity, &'static EncapsulationKey1024); 10]> = LazyLock::new(|| {
+        let keys = test_keys();
+        std::array::from_fn(|i| (keys.identities[i], &keys.encapsulation[i]))
+    });
     &PAIRS
 }
 
-pub fn recipient_id(index: usize) -> (VerifyingKey256s, EncapsulationKey1024) {
+pub fn recipient_id(index: usize) -> (Identity, EncapsulationKey1024) {
     let keys = test_keys();
-    (
-        keys.verifying[index].clone(),
-        keys.encapsulation[index].clone(),
-    )
+    (keys.identities[index], keys.encapsulation[index].clone())
 }
 
 #[allow(clippy::type_complexity)]
 pub fn keys() -> (
-    &'static SigningKey256s,
-    &'static [(&'static VerifyingKey256s, &'static DecapsulationKey1024); 1],
-    &'static [VerifyingKey256s; 1],
-    &'static [(&'static VerifyingKey256s, &'static EncapsulationKey1024); 1],
+    &'static SigningKey87,
+    &'static [(Identity, &'static DecapsulationKey1024); 1],
+    &'static [Identity; 1],
+    &'static [(Identity, &'static EncapsulationKey1024); 1],
 ) {
     let keys = test_keys();
     (
         &keys.signing[1],
         receiver_pairs()[1..2].try_into().unwrap(),
-        keys.verifying[1..2].try_into().unwrap(),
+        keys.identities[1..2].try_into().unwrap(),
         recipient_pairs()[1..2].try_into().unwrap(),
     )
 }
@@ -102,7 +101,7 @@ pub fn pools() -> &'static (rayon::ThreadPool, rayon::ThreadPool) {
     &POOLS
 }
 
-pub fn indexed(key: &SigningKey256s, file: &[u8]) -> Vec<u8> {
+pub fn indexed(key: &SigningKey87, file: &[u8]) -> Vec<u8> {
     let mut signature = Vec::new();
     sign_indexed(key, file, Cursor::new(Vec::new()), &mut signature).unwrap();
     signature

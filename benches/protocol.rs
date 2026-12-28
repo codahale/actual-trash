@@ -12,8 +12,8 @@ use std::{
 };
 
 use actual_trash::{
-    CHUNK_SIZE, DecapsulationKey1024, Error, SigningKey256s, authenticate, decrypt, decrypt_reader,
-    encrypt, sign, sign_indexed, strip_index, verify,
+    CHUNK_SIZE, DecapsulationKey1024, Error, Identity, SigningKey87, authenticate, decrypt,
+    decrypt_reader, encrypt, sign, sign_indexed, strip_index, verify,
 };
 use rayon::prelude::*;
 use verified_garbage::hashes::sha3::Shake256;
@@ -29,7 +29,7 @@ mod layout;
 
 const MIB: u64 = 1 << 20;
 const CHUNK: u64 = CHUNK_SIZE as u64;
-const SLH_SEED: [u8; 96] = [42; 96];
+const MLDSA_SEED: [u8; 32] = [42; 32];
 const KEM_SEED: [u8; 64] = [43; 64];
 const RANGE: usize = 4096;
 const LARGE: u64 = 64 * MIB;
@@ -141,15 +141,15 @@ fn discovery(op: &str) {
         }
     }
     frame.extend_from_slice(&fixture[PREFIX + RECIPIENT_ENTRY_SIZE..]);
-    let sender = SigningKey256s::from_seed(&std::array::from_fn(|i| i as u8));
-    let senders = [sender.verifying_key().clone()];
+    let sender = SigningKey87::from_seed(&std::array::from_fn(|i| i as u8)).unwrap();
+    let senders = [Identity::from(sender.verifying_key())];
     let miss = op == "miss";
     let (r_sk, r_dk) = if miss {
-        seeded_key(&[2; 96], &[2; 64])
+        seeded_key(&[2; 32], &[2; 64])
     } else {
-        seeded_key(&[1; 96], &[1; 64])
+        seeded_key(&[1; 32], &[1; 64])
     };
-    let receivers = [(r_sk.verifying_key(), &r_dk)];
+    let receivers = [(Identity::from(r_sk.verifying_key()), &r_dk)];
     measure(|| {
         let result = authenticate(&receivers, &senders, frame.as_slice());
         if miss {
@@ -168,9 +168,10 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
         "first" | "middle" | "last" | "miss" => return discovery(op),
         _ => {}
     }
-    let (sk, dk) = seeded_key(&SLH_SEED, &KEM_SEED);
-    let keys = [(sk.verifying_key(), &dk)];
-    let senders = [sk.verifying_key().clone()];
+    let (sk, dk) = seeded_key(&MLDSA_SEED, &KEM_SEED);
+    let id = Identity::from(sk.verifying_key());
+    let keys = [(id, &dk)];
+    let senders = [id];
     match op {
         "sign" => measure(|| sign(&sk, body(n)).unwrap()),
         "sign-indexed" => measure(|| {
@@ -187,8 +188,8 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
             measure(|| verify(&senders, body(n), &sig).unwrap());
         }
         "encrypt" => {
-            // Keep recipient key setup outside the timing loop (reuse one verifying key
-            // with distinct ML-KEM keys to avoid 1024 SLH-DSA keygens in setup).
+            // Keep recipient key setup outside the timing loop (reuse one identity
+            // with distinct ML-KEM keys to avoid 1024 ML-DSA keygens in setup).
             let eks: Vec<_> = (0..recipients)
                 .map(|idx| {
                     let mut kem_seed = [0; 64];
@@ -199,7 +200,7 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
                         .clone()
                 })
                 .collect();
-            let targets: Vec<_> = eks.iter().map(|ek| (sk.verifying_key(), ek)).collect();
+            let targets: Vec<_> = eks.iter().map(|ek| (id, ek)).collect();
             measure(|| encrypt(&sk, &targets, body(n), io::sink()).unwrap());
         }
         "decrypt" => {
@@ -325,8 +326,8 @@ fn main() {
 
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    let (sk, dk) = seeded_key(&SLH_SEED, &KEM_SEED);
-    let recipients = [(sk.verifying_key(), dk.encapsulation_key())];
+    let (sk, dk) = seeded_key(&MLDSA_SEED, &KEM_SEED);
+    let recipients = [(Identity::from(sk.verifying_key()), dk.encapsulation_key())];
     println!(
         "operation          bytes recipients workers   first ms    warm ms      MiB/s   peak MiB"
     );

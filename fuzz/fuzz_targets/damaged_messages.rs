@@ -28,7 +28,7 @@ fuzz_target!(
     let boundaries = &fixture.boundaries;
     // Keep truncations across all regions, but start bit-flips after the header
     // on 16-32 MiB fixtures so corrupted headers don't trigger three 4,096-entry
-    // fallback scans per fuzz input; the four 58 KiB fixtures cover all header bytes.
+    // fallback scans per fuzz input; the four 36 KiB fixtures cover all header bytes.
     let first_region = if fixture.body.len() >= CHUNK && change != 2 {
         boundaries
             .iter()

@@ -6,16 +6,18 @@ use subtle::ConstantTimeEq;
 use verified_garbage::{
     error::MlKemError,
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
-    slhdsa_shake_256s::VerifyingKey256s,
 };
 use zeroize::Zeroizing;
 
 use super::{MANIFEST_SIZE, METADATA_SIZE, MessageKeys, open_gcm, region_hasher, seal_gcm};
 use crate::{
-    Error, Identities, boxed,
+    Error, Identity, boxed,
     dem::Dem,
     kemeleon::{self, ENCODED_SIZE},
-    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, hkdf_extract, pkh_kem},
+    keys::{
+        MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, hkdf_expand, hkdf_extract, pkh_kem,
+        pkh_mldsa_bytes,
+    },
     layout::RECIPIENT_ENTRY_SIZE,
 };
 
@@ -23,10 +25,22 @@ const RECIPIENT_LABEL: &[u8] = b"actual-trash-v1 kdf:recipient";
 const WRAPPED_SIZE: usize = 64 + 16;
 
 pub(super) struct Matched {
-    pub(super) identities: Identities,
+    pub(super) sender_id: Identity,
+    pub(super) recipient: (Identity, EncapsulationKey1024),
     pub(super) dem: Dem,
-    pub(super) manifest_meta: [u8; METADATA_SIZE],
-    pub(super) header_sig: Box<[u8; SLH_SIGNATURE_SIZE]>,
+    manifest_plain: Box<[u8; MANIFEST_SIZE]>,
+}
+
+impl Matched {
+    pub(super) fn manifest_meta(&self) -> &[u8; METADATA_SIZE] {
+        self.manifest_plain[..METADATA_SIZE].try_into().unwrap()
+    }
+
+    pub(super) fn header_sig(&self) -> &[u8; MLDSA_SIGNATURE_SIZE] {
+        self.manifest_plain[METADATA_SIZE..METADATA_SIZE + MLDSA_SIGNATURE_SIZE]
+            .try_into()
+            .unwrap()
+    }
 }
 
 /// Serialized recipient region `R` stored in wire order (§§5.2, 6.1).
@@ -35,19 +49,19 @@ pub(super) struct Region {
 }
 
 impl Region {
-    pub(super) fn build<'a>(
-        assignment: &[Option<(&'a VerifyingKey256s, &'a EncapsulationKey1024)>],
+    pub(super) fn build(
+        assignment: &[Option<(Identity, &EncapsulationKey1024)>],
         cm: &[u8; 64],
         z: &[u8; 64],
     ) -> Result<(Self, [u8; 64]), Error> {
         let mut entries = vec![[0u8; RECIPIENT_ENTRY_SIZE]; assignment.len()];
         let fill_slot = |(entry_out, slot): (
             &mut [u8; RECIPIENT_ENTRY_SIZE],
-            &Option<(&VerifyingKey256s, &EncapsulationKey1024)>,
+            &Option<(Identity, &EncapsulationKey1024)>,
         )|
          -> Result<(), Error> {
             match slot {
-                Some((vk, ek)) => generate_real_into(vk, ek, cm, z, entry_out),
+                Some((id, ek)) => generate_real_into(id, ek, cm, z, entry_out),
                 None => getrandom::fill(entry_out).map_err(|_| Error::Randomness),
             }
         };
@@ -75,19 +89,24 @@ impl Region {
 }
 
 pub(super) fn assign<'a>(
-    recipients: &[(&'a VerifyingKey256s, &'a EncapsulationKey1024)],
+    recipients: &[(Identity, &'a EncapsulationKey1024)],
     padded_recipient_count: usize,
-) -> Result<Vec<Option<(&'a VerifyingKey256s, &'a EncapsulationKey1024)>>, Error> {
+) -> Result<Vec<Option<(Identity, &'a EncapsulationKey1024)>>, Error> {
     if recipients.is_empty() || recipients.len() > padded_recipient_count {
         return Err(Error::InvalidRecipients);
     }
     let mut recipient_entries = Vec::with_capacity(padded_recipient_count);
     recipient_entries.extend(recipients.iter().copied().map(Some));
-    // Reject duplicate recipient targets `(vk_R, ek_R)`; one identity `vk_R` may
+    // Reject duplicate recipient targets `(id_R, ek_R)`; one identity `id_R` may
     // appear with distinct encapsulation keys and one encapsulation key `ek_R`
     // may appear under distinct identities (§§2.1, 6.1).
-    recipient_entries
-        .sort_unstable_by_key(|recipient| recipient.map(|(vk, ek)| (vk.as_bytes(), ek.as_bytes())));
+    recipient_entries.sort_unstable_by(|a, b| match (a, b) {
+        (Some((id_a, ek_a)), Some((id_b, ek_b))) => id_a
+            .as_bytes()
+            .cmp(id_b.as_bytes())
+            .then_with(|| ek_a.as_bytes().cmp(ek_b.as_bytes())),
+        _ => unreachable!(),
+    });
     if recipient_entries.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Error::InvalidRecipients);
     }
@@ -116,25 +135,20 @@ pub(super) fn assign<'a>(
 
 fn recipient_info(
     cm: &[u8; 64],
-    vk: &VerifyingKey256s,
+    id: &Identity,
     pkh: &[u8; 64],
 ) -> [u8; RECIPIENT_LABEL.len() + 64 + 64 + 64] {
     let mut info = [0; RECIPIENT_LABEL.len() + 64 + 64 + 64];
     let a = RECIPIENT_LABEL.len();
     info[..a].copy_from_slice(RECIPIENT_LABEL);
     info[a..a + 64].copy_from_slice(cm);
-    info[a + 64..a + 128].copy_from_slice(vk.as_bytes());
+    info[a + 64..a + 128].copy_from_slice(id.as_bytes());
     info[a + 128..].copy_from_slice(pkh);
     info
 }
 
-fn derive(
-    ss: &[u8; 32],
-    cm: &[u8; 64],
-    vk: &VerifyingKey256s,
-    pkh: &[u8; 64],
-) -> Zeroizing<[u8; 96]> {
-    hkdf_expand(&hkdf_extract(ss), &recipient_info(cm, vk, pkh))
+fn derive(ss: &[u8; 32], cm: &[u8; 64], id: &Identity, pkh: &[u8; 64]) -> Zeroizing<[u8; 96]> {
+    hkdf_expand(&hkdf_extract(ss), &recipient_info(cm, id, pkh))
 }
 
 fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
@@ -146,18 +160,18 @@ fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
 
 #[cfg(test)]
 pub(super) fn generate_real(
-    vk: &VerifyingKey256s,
+    id: &Identity,
     ek: &EncapsulationKey1024,
     cm: &[u8; 64],
     z: &[u8; 64],
 ) -> Result<[u8; RECIPIENT_ENTRY_SIZE], Error> {
     let mut entry = [0; RECIPIENT_ENTRY_SIZE];
-    generate_real_into(vk, ek, cm, z, &mut entry)?;
+    generate_real_into(id, ek, cm, z, &mut entry)?;
     Ok(entry)
 }
 
 fn generate_real_into(
-    vk: &VerifyingKey256s,
+    id: &Identity,
     ek: &EncapsulationKey1024,
     cm: &[u8; 64],
     z: &[u8; 64],
@@ -168,7 +182,7 @@ fn generate_real_into(
         _ => Error::Cryptography,
     })?;
     let pkh = pkh_kem(ek);
-    let keys = derive(&Zeroizing::new(ss), cm, vk, &pkh);
+    let keys = derive(&Zeroizing::new(ss), cm, id, &pkh);
     let encoded = kemeleon::encode(&ct)?;
     wrap_into(&encoded, &keys, cm, z, out);
     Ok(())
@@ -206,14 +220,14 @@ pub(super) fn find(
     entry: &[u8; RECIPIENT_ENTRY_SIZE],
     cm: &[u8; 64],
     manifest_sealed: &[u8; MANIFEST_SIZE],
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])],
+    receivers: &[(Identity, &DecapsulationKey1024, [u8; 64])],
 ) -> Result<Option<Box<Matched>>, Error> {
     let (encoded, rest) = entry.split_first_chunk::<ENCODED_SIZE>().unwrap();
     let (rcm, wrapped) = rest.split_at(64);
     let ct = kemeleon::decode(encoded);
-    for (vk, dk, pkh) in receivers {
+    for (id, dk, pkh) in receivers {
         let ss = Zeroizing::new(dk.decapsulate(&ct).map_err(|_| Error::InvalidMessage)?);
-        let info = recipient_info(cm, vk, pkh);
+        let info = recipient_info(cm, id, pkh);
         let hkdf = hkdf_extract(&*ss);
         // Check the first 64-byte HKDF block (rcm_i) before expanding the wrap key block.
         let expected = hkdf_expand::<64>(&hkdf, &info);
@@ -229,25 +243,22 @@ pub(super) fn find(
         let z: &[u8; 64] = z_slice.try_into().unwrap();
         let z_hkdf = hkdf_extract(z);
         let (stream_key, manifest_key) = MessageKeys::derive_keys_from(&z_hkdf);
-        let mut manifest_buf = manifest_sealed.to_vec();
-        let Ok(plain) = open_gcm(&manifest_key, cm, &mut manifest_buf) else {
+        let mut manifest_plain = boxed::from_slice::<MANIFEST_SIZE>(manifest_sealed);
+        let Ok(plain) = open_gcm(&manifest_key, cm, &mut *manifest_plain) else {
             continue;
         };
-        let (manifest_meta, sig_slice) = plain.split_first_chunk::<METADATA_SIZE>().unwrap();
-        let vk_s_bytes: &[u8; 64] = manifest_meta[..64].try_into().unwrap();
-        let vk_s = VerifyingKey256s::from_bytes(vk_s_bytes);
-        let cm_check = MessageKeys::derive_cm_from(&z_hkdf, &vk_s);
+        let vk_s_bytes: &[u8; MLDSA_PUBLIC_KEY_SIZE] =
+            plain[..MLDSA_PUBLIC_KEY_SIZE].try_into().unwrap();
+        let sender_id = Identity::from_bytes(pkh_mldsa_bytes(vk_s_bytes));
+        let cm_check = MessageKeys::derive_cm_from(&z_hkdf, &sender_id);
         if !bool::from(cm_check.ct_eq(cm)) {
             continue;
         }
         return Ok(Some(Box::new(Matched {
-            identities: Identities {
-                sender: vk_s,
-                recipient: ((*vk).clone(), dk.encapsulation_key().clone()),
-            },
+            sender_id,
+            recipient: (*id, dk.encapsulation_key().clone()),
             dem: Dem::new(&stream_key),
-            manifest_meta: *manifest_meta,
-            header_sig: boxed::from_slice(sig_slice),
+            manifest_plain,
         })));
     }
     Ok(None)
@@ -256,7 +267,7 @@ pub(super) fn find(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SigningKey256s, layout::PREFIX, vectors::ENCRYPTION};
+    use crate::{SigningKey87, layout::PREFIX, vectors::ENCRYPTION};
 
     #[test]
     fn reference_recipient_entries() {
@@ -264,9 +275,9 @@ mod tests {
             let cm = v.bytes("cm");
             let z = v.bytes("z");
             for i in v.recipient_indices() {
-                let (vk, dk) = v.recipient_secret(i);
+                let (id, dk) = v.recipient_secret(i);
                 let pkh = pkh_kem(dk.encapsulation_key());
-                let keys = derive(&v.bytes(&format!("ss_{i}")), &cm, &vk, &pkh);
+                let keys = derive(&v.bytes(&format!("ss_{i}")), &cm, &id, &pkh);
                 assert_eq!(keys[..64], v.bytes::<64>(&format!("rcm_{i}")));
                 assert_eq!(keys[64..], v.bytes::<32>(&format!("w_{i}")));
                 let offset = PREFIX + i * RECIPIENT_ENTRY_SIZE;
@@ -280,12 +291,12 @@ mod tests {
     #[test]
     fn a_valid_rewrap_of_a_different_message_secret_does_not_match() {
         let v = &ENCRYPTION[4];
-        let (vk, dk) = v.recipient_secret(0);
+        let (id, dk) = v.recipient_secret(0);
         let pkh = pkh_kem(dk.encapsulation_key());
-        let pairs = [(&vk, &dk, pkh)];
+        let pairs = [(id, &dk, pkh)];
         let cm = v.bytes("cm");
         let manifest: [u8; MANIFEST_SIZE] = v.bytes_at("header", 64);
-        let keys = derive(&v.bytes("ss_0"), &cm, &vk, &pkh);
+        let keys = derive(&v.bytes("ss_0"), &cm, &id, &pkh);
         let encoded = v.bytes_at::<ENCODED_SIZE>("header", PREFIX);
         let original = wrap(&encoded, &keys, &cm, &v.bytes("z"));
         assert!(find(&original, &cm, &manifest, &pairs).unwrap().is_some());
@@ -298,12 +309,12 @@ mod tests {
 
     #[test]
     fn same_identity_distinct_kem_keys_are_accepted() {
-        let sk = SigningKey256s::from_seed(&[5; 96]);
+        let sk = SigningKey87::from_seed(&[5; 32]).unwrap();
         let dk1 = DecapsulationKey1024::from_seed(&[10; 64]).unwrap();
         let dk2 = DecapsulationKey1024::from_seed(&[11; 64]).unwrap();
-        let vk = sk.verifying_key();
-        let r1 = (vk, dk1.encapsulation_key());
-        let r2 = (vk, dk2.encapsulation_key());
+        let id = Identity::from(sk.verifying_key());
+        let r1 = (id, dk1.encapsulation_key());
+        let r2 = (id, dk2.encapsulation_key());
         assert!(assign(&[r1, r2], 2).is_ok());
         assert!(matches!(
             assign(&[r1, r1], 2),

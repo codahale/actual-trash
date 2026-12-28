@@ -146,7 +146,7 @@ fn check_encryption(
     output: &[usize],
 ) {
     let (sk, receivers, senders, recipients) = keys();
-    let expected_recipient = (recipients[0].0.clone(), recipients[0].1.clone());
+    let expected_recipient = (recipients[0].0, recipients[0].1.clone());
     let mut msg = vec![0; offset];
     encrypt(
         sk,
@@ -167,7 +167,7 @@ fn check_encryption(
     .unwrap();
     assert_eq!(input.position(), input.get_ref().len() as u64);
     assert!(out == body);
-    assert!(matched.sender == senders[0]);
+    assert_eq!(&matched.sender, sk.verifying_key());
     assert!(matched.recipient == expected_recipient);
 }
 
@@ -195,21 +195,23 @@ fn first_acceptable_signer() {
             };
             let mut signers: Vec<_> = others
                 .into_iter()
-                .map(|id| fixture_keys.verifying[usize::from(id)].clone())
+                .map(|id| fixture_keys.identities[usize::from(id)])
                 .collect();
             assert!(matches!(
                 verify(&signers, file, sig),
                 Err(Error::InvalidSignature)
             ));
 
-            signers.insert(i, fixture_keys.verifying[0].clone());
-            signers.insert(j, fixture_keys.verifying[0].clone());
+            signers.insert(i, fixture_keys.identities[0]);
+            signers.insert(j, fixture_keys.identities[0]);
             let matched = verify(&signers, file, sig).unwrap();
             assert!(std::ptr::eq(matched.signer, &signers[i.min(j)]));
+            assert_eq!(matched.verifying_key, fixture_keys.verifying[0]);
             assert_eq!(matched.file_len, file.len() as u64);
             let mut out = Vec::new();
             let staged = verify_reader(&signers, file, sig, &mut out).unwrap();
             assert!(std::ptr::eq(staged.signer, &signers[i.min(j)]));
+            assert_eq!(staged.verifying_key, fixture_keys.verifying[0]);
             assert_eq!(staged.file_len, file.len() as u64);
             assert_eq!(out, file);
         }
@@ -394,11 +396,8 @@ fn signcryption_propagates_io_failures() {
                 // corrupt chunk 1 and simultaneously fail the read inside chunk 2.
                 if body.len() > 2 * CHUNK {
                     let mut bad = msg.clone();
-                    let chunk1_ct = header_len(MIN_PADDED_RECIPIENTS)
-                        + 3 * SUBTREE_CERT
-                        + CHUNK_HEADER
-                        + CHUNK
-                        + CHUNK_HEADER;
+                    let chunk1_ct =
+                        header_len(MIN_PADDED_RECIPIENTS) + CHUNK_HEADER + CHUNK + CHUNK_HEADER;
                     let chunk2_start = chunk1_ct + CHUNK;
                     bad[chunk1_ct] ^= 1;
                     let mut out = Vec::new();
@@ -476,10 +475,7 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
             let sender = &fixture_keys.signing[0];
             let receivers = &receiver_pairs()[1..=recipients];
             let rec_targets = &recipient_pairs()[1..=recipients];
-            let senders = [
-                fixture_keys.verifying[9].clone(),
-                fixture_keys.verifying[0].clone(),
-            ];
+            let senders = [fixture_keys.identities[9], fixture_keys.identities[0]];
             let s = padded_recipient_count(recipients);
             let body = payload(seed, len);
             let expected_len = message_len(s, len);
@@ -501,7 +497,7 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                     let accepted =
                         authenticate(std::slice::from_ref(receiver), &senders, frame.as_slice())
                             .unwrap();
-                    assert_eq!(&accepted.identities.sender, &senders[1]);
+                    assert_eq!(&accepted.identities.sender, &fixture_keys.verifying[0]);
                     assert_eq!(accepted.identities.recipient, expected_recipient);
                     assert_eq!(accepted.payload_len, len as u64);
                     let mut out = Vec::new();

@@ -1,8 +1,8 @@
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, SigningKey256s, VerifyingKey256s, sign, strip_index, verify, verify_range,
-    verify_reader, verify_stream,
+    Error, Identity, SigningKey87, sign, strip_index, verify, verify_range, verify_reader,
+    verify_stream,
 };
 
 mod support;
@@ -17,18 +17,21 @@ use support::{
 
 #[test]
 fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
-    let [a, b] = [1, 2].map(|x| SigningKey256s::from_seed(&[x; 96]));
+    let [a, b] = [1, 2].map(|x| SigningKey87::from_seed(&[x; 32]).unwrap());
     let signers = [
-        a.verifying_key().clone(),
-        b.verifying_key().clone(),
-        b.verifying_key().clone(),
+        Identity::from(a.verifying_key()),
+        Identity::from(b.verifying_key()),
+        Identity::from(b.verifying_key()),
     ];
     let file = vec![5; 4 * S + 1];
     let idx = indexed(&b, &file);
     let flat = sign(&a, file.as_slice()).unwrap();
     let steps = [0, 311, 19];
 
-    for (sig, expected_idx) in [(idx.as_slice(), 1), (flat.as_slice(), 0)] {
+    for (sig, expected_idx, expected_vk) in [
+        (idx.as_slice(), 1, b.verifying_key()),
+        (flat.as_slice(), 0, a.verifying_key()),
+    ] {
         let mut staged = Vec::new();
         let matched = verify_reader(
             &signers,
@@ -38,6 +41,7 @@ fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
         )
         .unwrap();
         assert!(std::ptr::eq(matched.signer, &signers[expected_idx]));
+        assert_eq!(&matched.verifying_key, expected_vk);
         assert_eq!(matched.file_len, file.len() as u64);
         assert_eq!(staged, file);
     }
@@ -45,11 +49,11 @@ fn flat_and_indexed_signatures_verify_and_stage_in_one_pass() {
 
 #[test]
 fn verify_rejects_empty_signer_list() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let file = b"data".as_slice();
     let flat = sign(&key, file).unwrap();
     let idx = indexed(&key, file);
-    let empty: &[VerifyingKey256s] = &[];
+    let empty: &[Identity] = &[];
     assert!(matches!(
         verify(empty, file, flat.as_slice()),
         Err(Error::InvalidSignature)
@@ -77,8 +81,8 @@ fn verify_rejects_empty_signer_list() {
 
 #[test]
 fn an_invalid_index_never_counts_as_its_prefix() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
-    let signers = [key.verifying_key().clone()];
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let signers = [Identity::from(key.verifying_key())];
     for length in [0, 1, 2 * S + 13] {
         let file = vec![42; length];
         let mut sig = indexed(&key, &file);
@@ -110,13 +114,18 @@ fn an_invalid_index_never_counts_as_its_prefix() {
 
 #[test]
 fn a_signature_read_error_fails_the_whole_operation() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let file = vec![0; S + 1];
     let sig = indexed(&key, &file);
     for at in [0, FLAT, OUTBOARD, sig.len()] {
         let reader = FailReadAfter::new(&sig, at);
         assert!(matches!(
-            verify_reader(&[key.verifying_key()], file.as_slice(), reader, io::sink()),
+            verify_reader(
+                &[Identity::from(key.verifying_key())],
+                file.as_slice(),
+                reader,
+                io::sink()
+            ),
             Err(Error::Io(_))
         ));
     }
@@ -124,8 +133,8 @@ fn a_signature_read_error_fails_the_whole_operation() {
 
 #[test]
 fn release_precedes_later_read_and_end_checks() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
-    let keys = [key.verifying_key().clone()];
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let keys = [Identity::from(key.verifying_key())];
     let data = vec![7; S + 3];
     let sig = indexed(&key, &data);
     let mut out = Vec::new();
@@ -148,14 +157,15 @@ fn release_precedes_later_read_and_end_checks() {
     let file = Scheduled::new(data.as_slice(), &[37, 0, 1017]);
     let verified = verify_stream(&keys, file, reader, &mut out).unwrap();
     assert!(std::ptr::eq(verified.signer, &keys[0]));
+    assert_eq!(&verified.verifying_key, key.verifying_key());
     assert_eq!(verified.file_len, data.len() as u64);
     assert_eq!(out, data);
 }
 
 #[test]
 fn empty_reads_check_signature_and_length() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
-    let keys = [key.verifying_key().clone()];
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let keys = [Identity::from(key.verifying_key())];
     for data in [b"".as_slice(), b"x"] {
         let good = indexed(&key, data);
         let flat = strip_index(good.as_slice()).unwrap();
@@ -201,8 +211,8 @@ fn empty_reads_check_signature_and_length() {
 
 #[test]
 fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
-    let keys = [key.verifying_key().clone()];
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let keys = [Identity::from(key.verifying_key())];
     let mut file: Vec<u8> = (0u8..=250).cycle().take(6 * S + 37).collect();
     let mut sig = indexed(&key, &file);
     for (x, n) in [
@@ -223,6 +233,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
         )
         .unwrap();
         assert!(std::ptr::eq(verified.signer, &keys[0]));
+        assert_eq!(&verified.verifying_key, key.verifying_key());
         assert_eq!(verified.file_len, file.len() as u64);
         assert_eq!(out, &file[x..x + n]);
     }
@@ -256,7 +267,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
 
 #[test]
 fn range_offsets_are_relative_to_the_current_positions() {
-    let key = SigningKey256s::from_seed(&[1; 96]);
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let file = vec![42; 2 * S + 1];
     let sig = indexed(&key, &file[3..]);
     let mut data = Cursor::new(file);
@@ -265,7 +276,7 @@ fn range_offsets_are_relative_to_the_current_positions() {
     input.seek(SeekFrom::Start(7)).unwrap();
     let mut out = Vec::new();
     verify_range(
-        &[key.verifying_key()],
+        &[Identity::from(key.verifying_key())],
         &mut data,
         input,
         S as u64,
@@ -293,11 +304,11 @@ fn range_paths_seek_only_to_roots_and_right_subtrees() {
         }
     }
 
-    let key = SigningKey256s::from_seed(&[1; 96]);
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let file = vec![17; 3 * S + 1];
     let mut index = Tracked(Cursor::new(indexed(&key, &file)), Vec::new());
     verify_range(
-        &[key.verifying_key()],
+        &[Identity::from(key.verifying_key())],
         Cursor::new(file),
         &mut index,
         0,
@@ -328,13 +339,13 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
             Ok(n)
         }
     }
-    let key = SigningKey256s::from_seed(&[1; 96]);
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let data = vec![17; S + 1];
     let mut index = Changed(Cursor::new(indexed(&key, &data)));
     let mut out = Vec::new();
     assert!(matches!(
         verify_range(
-            &[key.verifying_key()],
+            &[Identity::from(key.verifying_key())],
             Cursor::new(&data),
             &mut index,
             (S - 1) as u64,

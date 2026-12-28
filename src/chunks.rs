@@ -1,5 +1,5 @@
-//! 16 MiB chunks authenticated by ephemeral WOTS+ hypertrees, RBG padding,
-//! and trailer (§§5.3–5.4, 6).
+//! 16 MiB chunks authenticated by ephemeral `ML-DSA-87` signatures, RBG padding,
+//! and trailer (§§5.3, 6).
 mod pipeline;
 mod seek;
 mod stream;
@@ -9,18 +9,17 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
+use verified_garbage::{
+    aead::aes_gcm::AesGcm, hashes::sha512::Sha512, mldsa87::PreparedVerifyingKey87,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     CHUNK_SIZE, Error, boxed,
     dem::Dem,
     header::{open_gcm, seal_gcm},
-    hypertree::{
-        HT_AUTH_SIZE, WOTS_N, WOTS_SIG_SIZE, WotsAddr, truncate_sha512, verify_standalone,
-        verify_subtree_proof,
-    },
     io_util::{next_byte, read_exact},
+    keys::{MLDSA_SIGNATURE_SIZE, verify_prepared},
     layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE},
 };
 
@@ -29,21 +28,25 @@ pub(crate) use stream::{encrypt_body, verify_body};
 
 const CHUNK_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:chunk";
 const PADDING_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:padding";
-const TRAILER_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:trailer";
+pub(crate) const CHUNK_SIG_CTX: &[u8] = b"actual-trash-v1 sig:chunk";
+pub(crate) const TRAILER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:trailer";
 
 pub(crate) const CHUNK_META_SIZE: usize = 4 + 1;
 const CHUNK_SIG_OFFSET: usize = CHUNK_META_SIZE;
-const CHUNK_PATH_OFFSET: usize = CHUNK_SIG_OFFSET + WOTS_SIG_SIZE;
-const CHUNK_HEADER_PLAIN: usize = CHUNK_PATH_OFFSET + HT_AUTH_SIZE;
-const TRAILER_PLAIN: usize = 8 + 64 + WOTS_SIG_SIZE;
+const CHUNK_HEADER_PLAIN: usize = CHUNK_SIG_OFFSET + MLDSA_SIGNATURE_SIZE;
+const TRAILER_PLAIN: usize = 8 + 64 + MLDSA_SIGNATURE_SIZE;
+const CHUNK_SIGN_MSG_SIZE: usize = 64 + 8 + CHUNK_META_SIZE + 64;
+const TRAILER_SIGN_MSG_SIZE: usize = 64 + 8 + 64;
 const PAD_BUF_SIZE: usize = 64 * 1024;
 const READ_STEP: usize = 64 * 1024;
 const MID_STEP: usize = 1024 * 1024;
 
-const _: () = assert!(CHUNK_HEADER_PLAIN == 2_341);
+const _: () = assert!(CHUNK_HEADER_PLAIN == 4_632);
 const _: () = assert!(CHUNK_HEADER_PLAIN + AesGcm::TAG_SIZE == CHUNK_HEADER_SIZE);
-const _: () = assert!(TRAILER_PLAIN == 2_216);
+const _: () = assert!(TRAILER_PLAIN == 4_699);
 const _: () = assert!(TRAILER_PLAIN + AesGcm::TAG_SIZE == TRAILER_SIZE);
+const _: () = assert!(CHUNK_SIGN_MSG_SIZE == 141);
+const _: () = assert!(TRAILER_SIGN_MSG_SIZE == 136);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChunkMeta {
@@ -80,14 +83,40 @@ pub(crate) fn chunk_digest(
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
     ct_i: &[u8],
-) -> [u8; WOTS_N] {
+) -> [u8; 64] {
     let mut h = Sha512::default();
     h.update(CHUNK_HASH_LABEL);
     h.update(cm);
     h.update(&i.to_be_bytes());
     h.update(meta);
     h.update(ct_i);
-    truncate_sha512(h.finalize())
+    h.finalize()
+}
+
+pub(crate) fn chunk_sign_message(
+    cm: &[u8; 64],
+    i: u64,
+    meta: &[u8; CHUNK_META_SIZE],
+    digest: &[u8; 64],
+) -> [u8; CHUNK_SIGN_MSG_SIZE] {
+    let mut msg = [0u8; CHUNK_SIGN_MSG_SIZE];
+    msg[..64].copy_from_slice(cm);
+    msg[64..72].copy_from_slice(&i.to_be_bytes());
+    msg[72..77].copy_from_slice(meta);
+    msg[77..141].copy_from_slice(digest);
+    msg
+}
+
+pub(crate) fn trailer_sign_message(
+    cm: &[u8; 64],
+    payload_len: u64,
+    h_pad: &[u8; 64],
+) -> [u8; TRAILER_SIGN_MSG_SIZE] {
+    let mut msg = [0u8; TRAILER_SIGN_MSG_SIZE];
+    msg[..64].copy_from_slice(cm);
+    msg[64..72].copy_from_slice(&payload_len.to_be_bytes());
+    msg[72..136].copy_from_slice(h_pad);
+    msg
 }
 
 fn chunk_aad(cm: &[u8; 64], i: u64) -> [u8; 72] {
@@ -102,17 +131,11 @@ fn seal_chunk_header_with_key(
     cm: &[u8; 64],
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
-    sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
-    auth_path: &[u8; HT_AUTH_SIZE],
+    sig: &[u8; MLDSA_SIGNATURE_SIZE],
 ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
     let mut bytes = boxed::zeroed::<CHUNK_HEADER_SIZE>();
     bytes[..CHUNK_META_SIZE].copy_from_slice(meta);
-    sign_wots(
-        (&mut bytes[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET])
-            .try_into()
-            .unwrap(),
-    );
-    bytes[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN].copy_from_slice(auth_path);
+    bytes[CHUNK_SIG_OFFSET..CHUNK_HEADER_PLAIN].copy_from_slice(sig);
     seal_gcm(hdr_key, &chunk_aad(cm, i), &mut *bytes);
     bytes
 }
@@ -123,18 +146,10 @@ pub(crate) fn seal_chunk_header(
     cm: &[u8; 64],
     i: u64,
     meta: &[u8; CHUNK_META_SIZE],
-    wots_sig: &[u8; WOTS_SIG_SIZE],
-    auth_path: &[u8; HT_AUTH_SIZE],
+    sig: &[u8; MLDSA_SIGNATURE_SIZE],
 ) -> Box<[u8; CHUNK_HEADER_SIZE]> {
     let (hdr_key, _) = dem.chunk_keys(i);
-    seal_chunk_header_with_key(
-        &hdr_key,
-        cm,
-        i,
-        meta,
-        |slot| slot.copy_from_slice(wots_sig),
-        auth_path,
-    )
+    seal_chunk_header_with_key(&hdr_key, cm, i, meta, sig)
 }
 
 pub(super) struct ParsedChunkHeader {
@@ -152,26 +167,17 @@ impl ParsedChunkHeader {
         &self,
         cm: &[u8; 64],
         index: u64,
-        expected_root: &[u8; WOTS_N],
+        ephem_vk: &PreparedVerifyingKey87,
         decrypt: bool,
         data: &mut [u8],
     ) -> bool {
         let meta_bytes: &[u8; CHUNK_META_SIZE] = self.plain[..CHUNK_META_SIZE].try_into().unwrap();
-        let wots_sig: &[u8; WOTS_SIG_SIZE] = self.plain[CHUNK_SIG_OFFSET..CHUNK_PATH_OFFSET]
-            .try_into()
-            .unwrap();
-        let auth_path: &[u8; HT_AUTH_SIZE] = self.plain[CHUNK_PATH_OFFSET..CHUNK_HEADER_PLAIN]
+        let sig: &[u8; MLDSA_SIGNATURE_SIZE] = self.plain[CHUNK_SIG_OFFSET..CHUNK_HEADER_PLAIN]
             .try_into()
             .unwrap();
         let d_i = chunk_digest(cm, index, meta_bytes, data);
-        let ok = verify_subtree_proof(
-            cm,
-            WotsAddr::chunk(index),
-            &d_i,
-            wots_sig,
-            auth_path,
-            expected_root,
-        );
+        let msg = chunk_sign_message(cm, index, meta_bytes, &d_i);
+        let ok = verify_prepared(ephem_vk, &msg, CHUNK_SIG_CTX, sig).is_ok();
         if ok && decrypt {
             Dem::apply_chunk_with_key(&self.body_key, data);
         }
@@ -197,48 +203,26 @@ fn open_chunk_header(
     })
 }
 
-pub(crate) fn trailer_digest(cm: &[u8; 64], payload_len: u64, h_pad: &[u8; 64]) -> [u8; WOTS_N] {
-    let mut h = Sha512::default();
-    h.update(TRAILER_HASH_LABEL);
-    h.update(cm);
-    h.update(&payload_len.to_be_bytes());
-    h.update(h_pad);
-    truncate_sha512(h.finalize())
-}
-
-fn seal_trailer_with(
-    dem: &Dem,
-    cm: &[u8; 64],
-    payload_len: u64,
-    h_pad: &[u8; 64],
-    sign_wots: impl FnOnce(&mut [u8; WOTS_SIG_SIZE]),
-) -> Box<[u8; TRAILER_SIZE]> {
-    let key = dem.trailer_key();
-    let mut bytes = boxed::zeroed::<TRAILER_SIZE>();
-    bytes[..8].copy_from_slice(&payload_len.to_be_bytes());
-    bytes[8..72].copy_from_slice(h_pad);
-    sign_wots((&mut bytes[72..TRAILER_PLAIN]).try_into().unwrap());
-    seal_gcm(&key, cm, &mut *bytes);
-    bytes
-}
-
-#[cfg(test)]
 pub(crate) fn seal_trailer(
     dem: &Dem,
     cm: &[u8; 64],
     payload_len: u64,
     h_pad: &[u8; 64],
-    wots_sig: &[u8; WOTS_SIG_SIZE],
+    sig: &[u8; MLDSA_SIGNATURE_SIZE],
 ) -> Box<[u8; TRAILER_SIZE]> {
-    seal_trailer_with(dem, cm, payload_len, h_pad, |slot| {
-        slot.copy_from_slice(wots_sig);
-    })
+    let key = dem.trailer_key();
+    let mut bytes = boxed::zeroed::<TRAILER_SIZE>();
+    bytes[..8].copy_from_slice(&payload_len.to_be_bytes());
+    bytes[8..72].copy_from_slice(h_pad);
+    bytes[72..TRAILER_PLAIN].copy_from_slice(sig);
+    seal_gcm(&key, cm, &mut *bytes);
+    bytes
 }
 
 fn read_and_verify_trailer(
     dem: &Dem,
     cm: &[u8; 64],
-    trailer_pk: &[u8; WOTS_N],
+    ephem_vk: &PreparedVerifyingKey87,
     input: &mut impl Read,
 ) -> Result<(u64, [u8; 64]), Error> {
     let mut trailer_bytes = boxed::zeroed::<TRAILER_SIZE>();
@@ -247,11 +231,9 @@ fn read_and_verify_trailer(
     let plain = open_gcm(&key, cm, &mut *trailer_bytes)?;
     let l_trailer = u64::from_be_bytes(plain[..8].try_into().unwrap());
     let h_pad: [u8; 64] = plain[8..72].try_into().unwrap();
-    let sig_end: &[u8; WOTS_SIG_SIZE] = plain[72..].try_into().unwrap();
-    let d_end = trailer_digest(cm, l_trailer, &h_pad);
-    if !verify_standalone(cm, WotsAddr::trailer(), &d_end, sig_end, trailer_pk) {
-        return Err(Error::InvalidMessage);
-    }
+    let sig_end: &[u8; MLDSA_SIGNATURE_SIZE] = plain[72..].try_into().unwrap();
+    let msg = trailer_sign_message(cm, l_trailer, &h_pad);
+    verify_prepared(ephem_vk, &msg, TRAILER_SIG_CTX, sig_end).map_err(|_| Error::InvalidMessage)?;
     Ok((l_trailer, h_pad))
 }
 

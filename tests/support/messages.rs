@@ -16,7 +16,7 @@ pub const FIXTURES: [usize; 9] = [
     0,
     1,
     17,
-    753,
+    712,
     CHUNK - 1,
     CHUNK,
     CHUNK + 1,
@@ -100,21 +100,14 @@ pub fn message_fixtures() -> &'static [MessageFixture; 9] {
         let keys = &receiver_pairs()[1..2];
         let recipients = &recipient_pairs()[1..2];
         let sender = &fixture_keys.signing[2];
-        let senders = &fixture_keys.verifying[2..3];
+        let senders = &fixture_keys.identities[2..3];
         let bytes = payload(17, 2 * CHUNK + 17);
         let s = MIN_PADDED_RECIPIENTS;
         FIXTURES.map(|len| {
             let body = bytes[..len].to_vec();
             let padding = padding_len(s, len);
             let mut boundaries = vec![0, COMMITMENT, PREFIX, header_len(1), header_len(s)];
-            if len == 0 {
-                boundaries.push(header_len(s) + 3 * SUBTREE_CERT);
-            }
-            for (i, chunk) in ciphertext_chunks(s, len).enumerate() {
-                let certs = certs_at(i) * SUBTREE_CERT;
-                if certs > 0 {
-                    boundaries.push(chunk.start - CHUNK_HEADER - certs);
-                }
+            for chunk in ciphertext_chunks(s, len) {
                 boundaries.push(chunk.start - CHUNK_HEADER);
                 boundaries.extend([chunk.start, chunk.end]);
             }
@@ -158,7 +151,8 @@ pub fn check_damaged_message(
     let fixture_keys = test_keys();
     let keys = &receiver_pairs()[1..2];
     let recipient = recipient_id(1);
-    let senders = &fixture_keys.verifying[2..3];
+    let senders = &fixture_keys.identities[2..3];
+    let sender_vk = &fixture_keys.verifying[2];
     let fixture = &message_fixtures()[case];
     let body = fixture.body.as_slice();
     let frame = fixture.frame.as_slice();
@@ -179,7 +173,7 @@ pub fn check_damaged_message(
         if first >= end && received == end {
             let auth = auth.unwrap();
             assert_eq!(auth.payload_len, body.len() as u64);
-            assert_eq!(auth.identities.sender, senders[0]);
+            assert_eq!(&auth.identities.sender, sender_vk);
             assert_eq!(auth.identities.recipient, recipient);
             assert_eq!(result.unwrap(), auth.identities);
             assert!(out == body);
@@ -209,21 +203,17 @@ pub fn check_damaged_message(
             assert!(matches!(opened, Err(Error::InvalidMessage)));
         } else {
             let (ids, mut reader) = opened.unwrap();
-            assert_eq!(ids.sender, senders[0]);
+            assert_eq!(&ids.sender, sender_vk);
             assert_eq!(ids.recipient, recipient);
             assert_eq!(reader.payload_len(), body.len() as u64);
             // Check every chunk that contains an edit (must fail InvalidData) plus one
             // undamaged chunk (must decrypt cleanly), avoiding redundant 32 MiB reads.
             let mut checked_clean = false;
-            let certs_start = hdr_end;
-            let certs_end = certs_start + 3 * SUBTREE_CERT;
-            let certs_damaged = edits.iter().any(|&at| at >= certs_start && at < certs_end);
             for (i, ct_range) in ciphertext_chunks(s, body.len()).enumerate() {
                 let wire_start = ct_range.start - CHUNK_HEADER;
-                let chunk_damaged = certs_damaged
-                    || edits
-                        .iter()
-                        .any(|&at| at >= wire_start && at < ct_range.end);
+                let chunk_damaged = edits
+                    .iter()
+                    .any(|&at| at >= wire_start && at < ct_range.end);
                 if !chunk_damaged && checked_clean {
                     continue;
                 }

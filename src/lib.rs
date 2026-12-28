@@ -1,18 +1,21 @@
 //! Sign, encrypt, and verify files with Actual Trash.
 //!
-//! This is an experimental post-quantum protocol combining `SLH-DSA-SHAKE-256s`
-//! identities, `ML-KEM-1024` confidentiality keys (with Kemeleon ciphertext
-//! encoding), ephemeral 4-layer WOTS+ hypertrees for chunk authentication,
-//! `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, and `HKDF-SHA-512`. Neither the
-//! protocol nor this implementation has been independently reviewed or audited.
-//! Use disposable keys and test data. See `MESSAGES.md` in the repository root
-//! for the wire formats, threat model, and security arguments.
+//! This is an experimental post-quantum protocol combining `ML-DSA-87`
+//! identities (identified compactly by 64-byte `pkh_mldsa` [`Identity`] hashes,
+//! with full sender verifying keys embedded in messages and detached signatures
+//! for offline discovery), `ML-KEM-1024` confidentiality keys (with Kemeleon
+//! ciphertext encoding), fresh per-message ephemeral `ML-DSA-87` keys for chunk
+//! and trailer authentication, `AES-256-GCM`, `AES-256-CTR`, `SHA-512`, and
+//! `HKDF-SHA-512`. Neither the protocol nor this implementation has been
+//! independently reviewed or audited. Use disposable keys and test data. See
+//! `MESSAGES.md` in the repository root for the wire formats, threat model, and
+//! security arguments.
 //!
 //! # Operations at a glance
 //!
 //! | Goal | API |
 //! |---|---|
-//! | Cryptographic key types (re-exported from `verified-garbage`) | [`SigningKey256s`], [`VerifyingKey256s`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
+//! | Cryptographic key types (re-exported from `verified-garbage`) and identity hash | [`Identity`], [`SigningKey87`], [`VerifyingKey87`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`] |
 //! | Verify and decrypt a whole message | [`decrypt`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`] |
@@ -24,18 +27,20 @@
 //!
 //! # Encrypt and decrypt
 //!
-//! Pass `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` keys directly:
+//! Pass `ML-DSA-87` and `ML-KEM-1024` keys (and compact [`Identity`] hashes)
+//! directly:
 //!
 //! ```
 //! use actual_trash::{
-//!     DecapsulationKey1024, SigningKey256s, decrypt, encrypt,
+//!     DecapsulationKey1024, Identity, SigningKey87, decrypt, encrypt,
 //! };
 //!
-//! let alice_sk = SigningKey256s::generate().unwrap();
-//! let bob_sk = SigningKey256s::generate().unwrap();
+//! let alice_sk = SigningKey87::from_seed(&[1; 32]).unwrap();
+//! let bob_sk = SigningKey87::from_seed(&[2; 32]).unwrap();
+//! let bob_id = Identity::from(bob_sk.verifying_key());
 //! let bob_dk = DecapsulationKey1024::from_seed(&[7; 64]).unwrap();
-//! let recipients = [(bob_sk.verifying_key(), bob_dk.encapsulation_key())];
-//! let senders = [alice_sk.verifying_key()];
+//! let recipients = [(bob_id, bob_dk.encapsulation_key())];
+//! let senders = [Identity::from(alice_sk.verifying_key())];
 //! let mut message = Vec::new();
 //! encrypt(
 //!     &alice_sk,
@@ -46,13 +51,13 @@
 //!
 //! let mut file = Vec::new();
 //! let matched = decrypt(
-//!     &[(bob_sk.verifying_key(), &bob_dk)],
+//!     &[(bob_id, &bob_dk)],
 //!     &senders,
 //!     message.as_slice(),
 //!     &mut file,
 //! )?;
 //! assert_eq!(matched.sender, *alice_sk.verifying_key());
-//! assert_eq!(matched.recipient.0, *bob_sk.verifying_key());
+//! assert_eq!(matched.recipient.0, bob_id);
 //! assert_eq!(matched.recipient.1, *bob_dk.encapsulation_key());
 //! assert_eq!(file, b"Hello, Bob.");
 //! # Ok::<(), actual_trash::Error>(())
@@ -60,17 +65,18 @@
 //!
 //! # Sign and verify a file
 //!
-//! Detached signatures use only `SLH-DSA-SHAKE-256s` keys:
+//! Detached signatures use only `ML-DSA-87` keys:
 //!
 //! ```
-//! use actual_trash::{SigningKey256s, sign, verify};
+//! use actual_trash::{Identity, SigningKey87, sign, verify};
 //!
-//! let key = SigningKey256s::generate().unwrap();
-//! let signers = [key.verifying_key()];
+//! let key = SigningKey87::from_seed(&[3; 32]).unwrap();
+//! let signers = [Identity::from(key.verifying_key())];
 //! let file = b"release notes".as_slice();
 //! let signature = sign(&key, file)?;
 //! let verified = verify(&signers, file, signature.as_slice())?;
 //! assert_eq!(*verified.signer, signers[0]);
+//! assert_eq!(verified.verifying_key, *key.verifying_key());
 //! assert_eq!(verified.file_len, file.len() as u64);
 //! # Ok::<(), actual_trash::Error>(())
 //! ```
@@ -81,11 +87,11 @@
 //! without signing again.
 //!
 //! ```
-//! use actual_trash::{SigningKey256s, index_signature, sign, strip_index, verify_range};
+//! use actual_trash::{Identity, SigningKey87, index_signature, sign, strip_index, verify_range};
 //! use std::io::Cursor;
 //!
-//! let key = SigningKey256s::generate().unwrap();
-//! let signers = [key.verifying_key()];
+//! let key = SigningKey87::from_seed(&[3; 32]).unwrap();
+//! let signers = [Identity::from(key.verifying_key())];
 //! let file = b"release notes".as_slice();
 //! let flat = sign(&key, file)?;
 //! let mut indexed = Vec::new();
@@ -102,13 +108,13 @@
 //!
 //! - **Key management is out of scope.** This crate does not manage key
 //!   storage, distribution, rotation, expiration, or revocation; callers supply
-//!   trusted `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` keys directly.
+//!   trusted `ML-DSA-87` / `ML-KEM-1024` keys and [`Identity`] hashes directly.
 //! - **Mandatory Padmé padding.** [`encrypt`] always pads recipient counts with
 //!   `max(8, Padmé(r))` (grouping 1–8 real recipients into 8 entries) and pads
 //!   transmitted message lengths to `Padmé(M)`. Receivers enforce both rules.
 //! - **Detached signature disclosure.** Detached signatures carry a 1-byte
-//!   encoding tag and the signer's 64-byte `SLH-DSA-SHAKE-256s` verifying key,
-//!   and indexed signatures also publish the exact file length and Merkle tree
+//!   encoding tag and the signer's 2,592-byte `ML-DSA-87` verifying key, and
+//!   indexed signatures also publish the exact file length and Merkle tree
 //!   hashes.
 //!
 //! # Performance and memory
@@ -116,10 +122,10 @@
 //! [`encrypt`], [`decrypt`], and [`authenticate`] run a bounded Rayon pipeline
 //! with up to four workers and at most five 16 MiB chunk buffers (80 MiB total),
 //! growing incrementally from 64 KiB on smaller inputs. [`DecryptReader`] caches
-//! one verified chunk of up to 16 MiB plus up to three verified hypertree subtree
-//! roots. Whole-file detached signing and verification buffer up to 8 MiB of 1 MiB
-//! leaves across Rayon workers; [`verify_stream`] and [`verify_range`] buffer one
-//! 1 MiB leaf at a time.
+//! one verified chunk of up to 16 MiB plus the prepared ephemeral `ML-DSA-87`
+//! verifying key (~68 KiB). Whole-file detached signing and verification buffer
+//! up to 8 MiB of 1 MiB leaves across Rayon workers; [`verify_stream`] and
+//! [`verify_range`] buffer one 1 MiB leaf at a time.
 #![forbid(unsafe_code)]
 
 mod boxed;
@@ -128,7 +134,6 @@ mod dem;
 mod digest;
 mod error;
 mod header;
-mod hypertree;
 mod io_util;
 mod kemeleon;
 mod keys;
@@ -137,6 +142,7 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
+pub use keys::Identity;
 pub use signature::{
     FLAT_SIGNATURE_SIZE, Verification, index_signature, sign, sign_indexed, strip_index, verify,
     verify_range, verify_reader, verify_stream,
@@ -145,8 +151,8 @@ pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
 };
 pub use verified_garbage::{
+    mldsa87::{SigningKey87, VerifyingKey87},
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
-    slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
 };
 
 /// Maximum number of recipient targets (`2^12 = 4,096`), including dummy

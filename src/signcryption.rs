@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-    CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, MAX_MESSAGE_LEN, SigningKey256s,
-    VerifyingKey256s,
+    CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, Identity, MAX_MESSAGE_LEN,
+    SigningKey87, VerifyingKey87,
     chunks::{self, ChunkBuf, SeekableState},
     header,
     layout::{MIN_MESSAGE_LEN, max_padded_recipients_for_frame, padme},
@@ -16,23 +16,25 @@ use crate::{
 /// The authenticated sender verifying key and matched recipient target of a message (§6.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identities {
-    /// The authenticated 64-byte sender verifying key `vk_S`.
-    pub sender: VerifyingKey256s,
-    /// The matched recipient target `(vk_R, ek_R)` corresponding to the local
+    /// The authenticated 2,592-byte sender `ML-DSA-87` verifying key `vk_S`,
+    /// discovered from the message manifest (`Identity::from(&sender)` matches
+    /// an acceptable sender identity).
+    pub sender: VerifyingKey87,
+    /// The matched recipient target `(id_R, ek_R)` corresponding to the local
     /// receiver key pair that opened the message.
     ///
     /// Matches are selected in recipient-entry order within the message first,
     /// and then in local receiver-key order.
-    pub recipient: (VerifyingKey256s, EncapsulationKey1024),
+    pub recipient: (Identity, EncapsulationKey1024),
 }
 
 /// Sign a file and encrypt it once for all recipient targets (§6.1).
 ///
-/// Supply the sender's `SLH-DSA-SHAKE-256s` signing key and each recipient's
-/// `(vk_R, ek_R)` key pair. The same verifying key `vk_R` may appear in
-/// multiple targets with distinct encapsulation keys, and the same
-/// encapsulation key `ek_R` may appear under distinct identities; duplicate
-/// `(vk_R, ek_R)` targets are rejected.
+/// Supply the sender's `ML-DSA-87` signing key and each recipient's
+/// `(id_R, ek_R)` target pair. The same identity `id_R` may appear in multiple
+/// targets with distinct encapsulation keys, and the same encapsulation key
+/// `ek_R` may appear under distinct identities; duplicate `(id_R, ek_R)`
+/// targets are rejected.
 ///
 /// Recipient counts are always padded with `max(8, Padmé(r))` (grouping 1–8
 /// real recipients into 8 entries) and transmitted message lengths are always
@@ -44,13 +46,13 @@ pub struct Identities {
 ///
 /// # Errors
 /// Returns [`Error::InvalidRecipients`] if the list is empty, exceeds
-/// [`crate::MAX_RECIPIENTS`], or contains a duplicate `(vk_R, ek_R)` target.
+/// [`crate::MAX_RECIPIENTS`], or contains a duplicate `(id_R, ek_R)` target.
 ///
 /// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`].
 /// Other failures return [`Error::Io`], [`Error::Randomness`], or [`Error::Cryptography`].
 pub fn encrypt(
-    sender: &SigningKey256s,
-    recipients: &[(&VerifyingKey256s, &EncapsulationKey1024)],
+    sender: &SigningKey87,
+    recipients: &[(Identity, &EncapsulationKey1024)],
     body: impl Read,
     output: impl Write,
 ) -> Result<(), Error> {
@@ -60,7 +62,7 @@ pub fn encrypt(
 /// The result of checking a whole message with [`authenticate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authentication {
-    /// The authenticated sender identity and matched recipient target.
+    /// The authenticated sender verifying key and matched recipient target.
     pub identities: Identities,
     /// Size of the original file in bytes, excluding all padding.
     pub payload_len: u64,
@@ -155,8 +157,8 @@ impl<R: Read> Read for FrameReader<R> {
     }
 }
 
-fn verify_message<S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+fn verify_message<S: Borrow<Identity>>(
+    receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
     output: Option<&mut dyn Write>,
@@ -174,16 +176,17 @@ fn verify_message<S: Borrow<VerifyingKey256s>>(
 
 /// Verify an entire encrypted message without decrypting the file contents (§6.2.1).
 ///
-/// Supply your receiver `(vk_R, dk_R)` pairs in `receivers` and acceptable
-/// sender verifying keys (`VerifyingKey256s` or `&VerifyingKey256s`) in
-/// `senders`. On success returns the matched identities and original file size.
+/// Supply your receiver `(id_R, dk_R)` pairs in `receivers` and acceptable
+/// sender identities (`Identity` or `&Identity`) in `senders`. On success
+/// returns the matched identities (including the authenticated sender
+/// [`VerifyingKey87`]) and original file size.
 ///
 /// # Errors
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, or failed authentication, and
 /// [`Error::Io`] if reading fails.
-pub fn authenticate<S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+pub fn authenticate<S: Borrow<Identity>>(
+    receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
 ) -> Result<Authentication, Error> {
@@ -192,10 +195,10 @@ pub fn authenticate<S: Borrow<VerifyingKey256s>>(
 
 /// Verify and decrypt one complete message in a single pass (§6.2).
 ///
-/// Supply your receiver `(vk_R, dk_R)` pairs in `receivers` and acceptable
-/// sender verifying keys (`VerifyingKey256s` or `&VerifyingKey256s`) in
-/// `senders`. On success this flushes `output` and returns the authenticated
-/// sender verifying key and matched recipient target.
+/// Supply your receiver `(id_R, dk_R)` pairs in `receivers` and acceptable
+/// sender identities (`Identity` or `&Identity`) in `senders`. On success this
+/// flushes `output` and returns the authenticated sender verifying key and
+/// matched recipient target.
 ///
 /// Each 16 MiB chunk is verified before the function writes it to `output`.
 /// Verification can still fail after the last byte of the original file has
@@ -207,8 +210,8 @@ pub fn authenticate<S: Borrow<VerifyingKey256s>>(
 /// Returns [`Error::InvalidMessage`] for empty key lists, malformed or
 /// truncated messages, missing matches, or failed authentication. Other read,
 /// write, and flush failures return [`Error::Io`].
-pub fn decrypt<S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+pub fn decrypt<S: Borrow<Identity>>(
+    receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
     input: impl Read,
     mut output: impl Write,
@@ -224,10 +227,10 @@ pub fn decrypt<S: Borrow<VerifyingKey256s>>(
 /// offset from zero through [`Self::payload_len`], inclusive. Seeking
 /// outside that range returns [`io::ErrorKind::InvalidInput`].
 ///
-/// The reader caches one decrypted chunk of up to 16 MiB and verified hypertree
-/// subtree roots. Each time it loads a chunk, it verifies its subtree
-/// certificates and WOTS+ proof before decrypting it, reporting authentication
-/// failures as [`io::ErrorKind::InvalidData`].
+/// The reader caches one decrypted chunk of up to 16 MiB and the prepared
+/// ephemeral `ML-DSA-87` verifying key. Each time it loads a chunk, it
+/// verifies its `ML-DSA-87` chunk signature before decrypting it, reporting
+/// authentication failures as [`io::ErrorKind::InvalidData`].
 pub struct DecryptReader<R> {
     input: R,
     state: SeekableState,
@@ -240,18 +243,19 @@ pub struct DecryptReader<R> {
 ///
 /// Use the same keys as for [`decrypt`]. The message must occupy the rest of
 /// `input` from its current position. This function checks the sender's header
-/// signature, trailer WOTS+ signature, and encrypted message size, then returns
-/// the matched identities and a reader at the start of the original file.
+/// signature, ephemeral trailer signature, and encrypted message size, then
+/// returns the matched identities and a reader at the start of the original
+/// file.
 ///
-/// The reader verifies only the subtree certificates and chunks you read. It
-/// skips padding even if you read to the end. Use [`authenticate`] or
-/// [`decrypt`] to verify the entire message.
+/// The reader verifies only the chunks you read. It skips padding even if you
+/// read to the end. Use [`authenticate`] or [`decrypt`] to verify the entire
+/// message.
 ///
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
 /// Subsequent reads report authentication failures as [`io::ErrorKind::InvalidData`].
-pub fn decrypt_reader<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+pub fn decrypt_reader<R: Read + Seek, S: Borrow<Identity>>(
+    receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
     mut input: R,
 ) -> Result<(Identities, DecryptReader<R>), Error> {
@@ -268,8 +272,7 @@ pub fn decrypt_reader<R: Read + Seek, S: Borrow<VerifyingKey256s>>(
     input.seek(SeekFrom::Start(base))?;
     let mut limited = (&mut input).take(frame_len);
     let opened = header::read_capped(&mut limited, receivers, senders, max_candidates)?;
-    let matched = opened.identities.clone();
-    let state = SeekableState::open(opened, base, frame_len, &mut input)?;
+    let (matched, state) = SeekableState::open(opened, base, frame_len, &mut input)?;
     input.seek(SeekFrom::Start(end))?;
     let reader = DecryptReader {
         input,
@@ -373,23 +376,23 @@ mod tests {
 
     #[test]
     fn reloaded_chunks_are_reverified() {
-        let sk = SigningKey256s::from_seed(&[9; 96]);
+        let sk = SigningKey87::from_seed(&[9; 32]).unwrap();
         let dk = DecapsulationKey1024::from_seed(&[9; 64]).unwrap();
-        let vk = sk.verifying_key();
+        let id = Identity::from(sk.verifying_key());
         let mut frame = Vec::new();
         encrypt(
             &sk,
-            &[(vk, dk.encapsulation_key())],
+            &[(id, dk.encapsulation_key())],
             io::repeat(7).take(CHUNK_SIZE as u64 + 1),
             &mut frame,
         )
         .unwrap();
-        let (_, mut reader) = decrypt_reader(&[(vk, &dk)], &[vk], Cursor::new(frame)).unwrap();
+        let (_, mut reader) = decrypt_reader(&[(id, &dk)], &[id], Cursor::new(frame)).unwrap();
         reader.seek(SeekFrom::End(-1)).unwrap();
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
         let h = crate::layout::header_len(crate::layout::MIN_PADDED_RECIPIENTS).unwrap();
-        let ct1_pos = (crate::layout::chunk_hdr_offset(h, 1)
-            + crate::layout::CHUNK_HEADER_SIZE as u64) as usize;
+        let ct1_pos =
+            (crate::layout::chunk_offset(h, 1) + crate::layout::CHUNK_HEADER_SIZE as u64) as usize;
         reader.input.get_mut()[ct1_pos] ^= 1;
         assert_eq!(reader.fill_buf().unwrap(), &[7]);
         reader.rewind().unwrap();

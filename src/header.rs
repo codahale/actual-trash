@@ -9,17 +9,19 @@ use verified_garbage::{
     aead::aes_gcm::AesGcm,
     hashes::sha512::Sha512,
     kdf::hkdf::Hkdf,
+    mldsa87::{PreparedVerifyingKey87, SigningKey87, VerifyingKey87},
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
-    slhdsa_shake_256s::{SigningKey256s, VerifyingKey256s},
 };
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Identities, MAX_RECIPIENTS, boxed, chunks,
+    Error, Identities, Identity, MAX_RECIPIENTS, boxed, chunks,
     dem::Dem,
-    hypertree::{HypertreeSigner, WOTS_N},
     io_util::{read_at_least, read_exact},
-    keys::{SLH_SIGNATURE_SIZE, hkdf_expand, hkdf_extract, sign_bytes, verify_bytes},
+    keys::{
+        MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, generate_ephemeral_key, hkdf_expand,
+        hkdf_extract, pkh_mldsa, pkh_mldsa_bytes, sign_bytes, verify_bytes,
+    },
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
 };
 
@@ -31,13 +33,15 @@ const MESSAGE_LABEL: &[u8] = b"actual-trash-v1 kdf:message";
 const REGION_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:recipients";
 const HEADER_SIG_CTX: &[u8] = b"actual-trash-v1 sig:header";
 const NONCE: &[u8; 12] = &[0; 12];
-pub(crate) const METADATA_SIZE: usize = 64 + 2 + 64 + 32 + 32;
-pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + SLH_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+pub(crate) const METADATA_SIZE: usize = MLDSA_PUBLIC_KEY_SIZE + 2 + 64 + MLDSA_PUBLIC_KEY_SIZE;
+pub(crate) const MANIFEST_SIZE: usize = METADATA_SIZE + MLDSA_SIGNATURE_SIZE + AesGcm::TAG_SIZE;
+pub(crate) const HEADER_SIGN_MSG_SIZE: usize = 64 + 64 + 2 + 64 + 64;
 const BATCH: usize = 128;
 
-const _: () = assert!(METADATA_SIZE == 194);
-const _: () = assert!(MANIFEST_SIZE == 30_002);
+const _: () = assert!(METADATA_SIZE == 5_250);
+const _: () = assert!(MANIFEST_SIZE == 9_893);
 const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
+const _: () = assert!(HEADER_SIGN_MSG_SIZE == 258);
 const _: () = assert!(MAX_RECIPIENTS <= u16::MAX as usize);
 
 struct MessageKeys {
@@ -47,10 +51,10 @@ struct MessageKeys {
 }
 
 impl MessageKeys {
-    fn derive_cm_from(hkdf: &Hkdf<Sha512>, vk_s: &VerifyingKey256s) -> [u8; 64] {
+    fn derive_cm_from(hkdf: &Hkdf<Sha512>, id_s: &Identity) -> [u8; 64] {
         let mut info = [0; COMMITMENT_LABEL.len() + 64];
         info[..COMMITMENT_LABEL.len()].copy_from_slice(COMMITMENT_LABEL);
-        info[COMMITMENT_LABEL.len()..].copy_from_slice(vk_s.as_bytes());
+        info[COMMITMENT_LABEL.len()..].copy_from_slice(id_s.as_bytes());
         *hkdf_expand::<64>(hkdf, &info)
     }
 
@@ -62,9 +66,9 @@ impl MessageKeys {
         )
     }
 
-    fn derive(z: &[u8; 64], sender: &VerifyingKey256s) -> Self {
+    fn derive(z: &[u8; 64], sender_id: &Identity) -> Self {
         let hkdf = hkdf_extract(z);
-        let cm = Self::derive_cm_from(&hkdf, sender);
+        let cm = Self::derive_cm_from(&hkdf, sender_id);
         let (stream, manifest) = Self::derive_keys_from(&hkdf);
         Self {
             cm,
@@ -102,62 +106,73 @@ pub(super) fn region_hasher() -> Sha512 {
     h
 }
 
-fn header_sign_message(
+pub(crate) fn header_sign_message(
     cm: &[u8; 64],
-    manifest_meta: &[u8; METADATA_SIZE],
-) -> [u8; 64 + METADATA_SIZE] {
-    let mut msg = [0u8; 64 + METADATA_SIZE];
+    id_s: &[u8; 64],
+    s: u16,
+    h_r: &[u8; 64],
+    ephem_id: &[u8; 64],
+) -> [u8; HEADER_SIGN_MSG_SIZE] {
+    let mut msg = [0u8; HEADER_SIGN_MSG_SIZE];
     msg[..64].copy_from_slice(cm);
-    msg[64..].copy_from_slice(manifest_meta);
+    msg[64..128].copy_from_slice(id_s);
+    msg[128..130].copy_from_slice(&s.to_be_bytes());
+    msg[130..194].copy_from_slice(h_r);
+    msg[194..258].copy_from_slice(ephem_id);
     msg
 }
 
-struct ManifestMetadata {
-    vk_s: VerifyingKey256s,
+struct ManifestMetaFields<'a> {
+    vk_s_bytes: &'a [u8; MLDSA_PUBLIC_KEY_SIZE],
     padded_recipient_count: u16,
-    h_r: [u8; 64],
-    ht_root: [u8; WOTS_N],
-    trailer_pk: [u8; WOTS_N],
+    h_r: &'a [u8; 64],
+    ephem_vk_bytes: &'a [u8; MLDSA_PUBLIC_KEY_SIZE],
 }
 
-impl ManifestMetadata {
-    fn encode(&self) -> [u8; METADATA_SIZE] {
-        let mut bytes = [0; METADATA_SIZE];
-        bytes[..64].copy_from_slice(self.vk_s.as_bytes());
-        bytes[64..66].copy_from_slice(&self.padded_recipient_count.to_be_bytes());
-        bytes[66..130].copy_from_slice(&self.h_r);
-        bytes[130..162].copy_from_slice(&self.ht_root);
-        bytes[162..194].copy_from_slice(&self.trailer_pk);
-        bytes
-    }
-
-    fn decode(bytes: &[u8; METADATA_SIZE]) -> Self {
-        Self {
-            vk_s: VerifyingKey256s::from_bytes(bytes[..64].try_into().unwrap()),
-            padded_recipient_count: u16::from_be_bytes(bytes[64..66].try_into().unwrap()),
-            h_r: bytes[66..130].try_into().unwrap(),
-            ht_root: bytes[130..162].try_into().unwrap(),
-            trailer_pk: bytes[162..194].try_into().unwrap(),
-        }
+fn parse_manifest_meta(bytes: &[u8; METADATA_SIZE]) -> ManifestMetaFields<'_> {
+    let vk_s_bytes = bytes[..MLDSA_PUBLIC_KEY_SIZE].try_into().unwrap();
+    let s_off = MLDSA_PUBLIC_KEY_SIZE;
+    let padded_recipient_count = u16::from_be_bytes(bytes[s_off..s_off + 2].try_into().unwrap());
+    let h_r_off = s_off + 2;
+    let h_r = bytes[h_r_off..h_r_off + 64].try_into().unwrap();
+    let ephem_off = h_r_off + 64;
+    let ephem_vk_bytes = bytes[ephem_off..].try_into().unwrap();
+    ManifestMetaFields {
+        vk_s_bytes,
+        padded_recipient_count,
+        h_r,
+        ephem_vk_bytes,
     }
 }
 
 fn seal_manifest(
     keys: &MessageKeys,
-    manifest_meta: &[u8; METADATA_SIZE],
-    header_sig: &[u8; SLH_SIGNATURE_SIZE],
+    vk_s: &VerifyingKey87,
+    padded_recipient_count: u16,
+    h_r: &[u8; 64],
+    ephem_vk: &VerifyingKey87,
+    header_sig: &[u8; MLDSA_SIGNATURE_SIZE],
 ) -> Box<[u8; MANIFEST_SIZE]> {
     let mut bytes = boxed::zeroed::<MANIFEST_SIZE>();
-    bytes[..METADATA_SIZE].copy_from_slice(manifest_meta);
-    bytes[METADATA_SIZE..METADATA_SIZE + SLH_SIGNATURE_SIZE].copy_from_slice(header_sig);
+    let mut off = 0;
+    bytes[off..off + MLDSA_PUBLIC_KEY_SIZE].copy_from_slice(vk_s.as_bytes());
+    off += MLDSA_PUBLIC_KEY_SIZE;
+    bytes[off..off + 2].copy_from_slice(&padded_recipient_count.to_be_bytes());
+    off += 2;
+    bytes[off..off + 64].copy_from_slice(h_r);
+    off += 64;
+    bytes[off..off + MLDSA_PUBLIC_KEY_SIZE].copy_from_slice(ephem_vk.as_bytes());
+    off += MLDSA_PUBLIC_KEY_SIZE;
+    debug_assert_eq!(off, METADATA_SIZE);
+    bytes[off..off + MLDSA_SIGNATURE_SIZE].copy_from_slice(header_sig);
     seal_gcm(&keys.manifest, &keys.cm, &mut *bytes);
     bytes
 }
 
 /// Sign and encrypt an entire message in a single pipe-to-pipe pass (§6.1).
 pub(crate) fn encrypt_stream(
-    sender: &SigningKey256s,
-    recipients: &[(&VerifyingKey256s, &EncapsulationKey1024)],
+    sender: &SigningKey87,
+    recipients: &[(Identity, &EncapsulationKey1024)],
     body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
@@ -166,28 +181,38 @@ pub(crate) fn encrypt_stream(
     let assignment = recipients::assign(recipients, padded_recipient_count)?;
     let mut z = Zeroizing::new([0; 64]);
     getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let keys = MessageKeys::derive(&z, sender.verifying_key());
+    let sender_vk = sender.verifying_key();
+    let sender_id = Identity::from_verifying_key(sender_vk);
+    let keys = MessageKeys::derive(&z, &sender_id);
     let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
     let dem = Dem::new(&keys.stream);
 
-    let (ht, ht_root, trailer_pk) = HypertreeSigner::generate(&keys.cm)?;
-    let manifest_meta = ManifestMetadata {
-        vk_s: sender.verifying_key().clone(),
-        padded_recipient_count: padded_recipient_count as u16,
-        h_r: region_digest,
-        ht_root,
-        trailer_pk,
-    }
-    .encode();
-    let sig_msg = header_sign_message(&keys.cm, &manifest_meta);
+    let ephem = generate_ephemeral_key()?;
+    let ephem_vk = ephem.signing_key().verifying_key();
+    let ephem_id = pkh_mldsa(ephem_vk);
+    let s_u16 = padded_recipient_count as u16;
+    let sig_msg = header_sign_message(
+        &keys.cm,
+        sender_id.as_bytes(),
+        s_u16,
+        &region_digest,
+        &ephem_id,
+    );
     let header_sig = sign_bytes(sender, &sig_msg, HEADER_SIG_CTX)?;
-    let manifest = seal_manifest(&keys, &manifest_meta, &header_sig);
+    let manifest = seal_manifest(
+        &keys,
+        sender_vk,
+        s_u16,
+        &region_digest,
+        ephem_vk,
+        &header_sig,
+    );
 
     output.write_all(&keys.cm)?;
     output.write_all(&*manifest)?;
     region.write_to(&mut output)?;
 
-    chunks::encrypt_body(&keys.cm, &dem, h, ht, body, output)
+    chunks::encrypt_body(&keys.cm, &dem, h, &ephem, body, output)
 }
 
 /// Verified header state returned only after `σ_hdr` and `H_R` pass (§6.2).
@@ -199,22 +224,21 @@ pub(crate) struct Opened {
     #[cfg(test)]
     pub(crate) padded_recipient_count: usize,
     pub(crate) header_len: u64,
-    pub(crate) ht_root: [u8; WOTS_N],
-    pub(crate) trailer_pk: [u8; WOTS_N],
+    pub(crate) ephem_vk: Box<PreparedVerifyingKey87>,
     pub(crate) retained: Vec<u8>,
 }
 
-pub(crate) fn read<S: Borrow<VerifyingKey256s>>(
+pub(crate) fn read<S: Borrow<Identity>>(
     input: &mut impl Read,
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+    receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
 ) -> Result<Opened, Error> {
     read_capped(input, receivers, senders, MAX_RECIPIENTS)
 }
 
-pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
+pub(crate) fn read_capped<S: Borrow<Identity>>(
     input: &mut impl Read,
-    receivers: &[(&VerifyingKey256s, &DecapsulationKey1024)],
+    receivers: &[(Identity, &DecapsulationKey1024)],
     senders: &[S],
     max_candidates: usize,
 ) -> Result<Opened, Error> {
@@ -222,9 +246,9 @@ pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
     if receivers.is_empty() || senders.is_empty() || max_candidates == 0 {
         return Err(Error::InvalidMessage);
     }
-    let receiver_entries: Vec<(&VerifyingKey256s, &DecapsulationKey1024, [u8; 64])> = receivers
+    let receiver_entries: Vec<(Identity, &DecapsulationKey1024, [u8; 64])> = receivers
         .iter()
-        .map(|&(vk, dk)| (vk, dk, crate::keys::pkh_kem(dk.encapsulation_key())))
+        .map(|&(id, dk)| (id, dk, crate::keys::pkh_kem(dk.encapsulation_key())))
         .collect();
 
     let mut cm = [0; 64];
@@ -242,6 +266,10 @@ pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
         let n =
             partial + read_at_least(input, &mut batch[partial..], RECIPIENT_ENTRY_SIZE - partial)?;
         let (candidates, tail) = batch[..n].as_chunks::<RECIPIENT_ENTRY_SIZE>();
+        // `find_map_first` always returns the lowest-index match in wire order,
+        // so an earlier candidate with `i < s` always beats a lookahead match at
+        // `i >= s`, and a match at `i >= s` can reject immediately below without
+        // scanning further.
         let check = |(i, entry): (usize, &[u8; RECIPIENT_ENTRY_SIZE])| {
             recipients::find(entry, &cm, &sealed, &receiver_entries)
                 .transpose()
@@ -274,14 +302,12 @@ pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
         batch.resize(next.min(max_candidates - count) * RECIPIENT_ENTRY_SIZE, 0);
     };
 
-    let manifest_meta = &matched.manifest_meta;
-    let meta = ManifestMetadata::decode(manifest_meta);
-    debug_assert_eq!(meta.vk_s, matched.identities.sender);
+    let meta = parse_manifest_meta(matched.manifest_meta());
     let s = usize::from(meta.padded_recipient_count);
 
     if !senders
         .iter()
-        .any(|sender| sender.borrow() == &matched.identities.sender)
+        .any(|sender| sender.borrow() == &matched.sender_id)
         || index >= s
         || s > max_candidates
     {
@@ -291,14 +317,17 @@ pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
 
     // Verify σ_hdr before reading the remaining bytes of R so a forged signature
     // rejects immediately without reading up to h (§6.2).
-    let sig_msg = header_sign_message(&cm, manifest_meta);
-    verify_bytes(
-        &matched.identities.sender,
-        &sig_msg,
-        HEADER_SIG_CTX,
-        &matched.header_sig,
-    )
-    .map_err(|_| Error::InvalidMessage)?;
+    let sender_vk = VerifyingKey87::from_bytes(meta.vk_s_bytes);
+    let ephem_id = pkh_mldsa_bytes(meta.ephem_vk_bytes);
+    let sig_msg = header_sign_message(
+        &cm,
+        matched.sender_id.as_bytes(),
+        meta.padded_recipient_count,
+        meta.h_r,
+        &ephem_id,
+    );
+    verify_bytes(&sender_vk, &sig_msg, HEADER_SIG_CTX, matched.header_sig())
+        .map_err(|_| Error::InvalidMessage)?;
 
     // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
     let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;
@@ -326,19 +355,23 @@ pub(crate) fn read_capped<S: Borrow<VerifyingKey256s>>(
         missing -= n;
     }
 
-    if region.finalize() != meta.h_r {
+    if &region.finalize() != meta.h_r {
         return Err(Error::InvalidMessage);
     }
 
+    let ephem_vk = Box::new(VerifyingKey87::from_bytes(meta.ephem_vk_bytes).prepare());
+
     Ok(Opened {
-        identities: matched.identities,
+        identities: Identities {
+            sender: sender_vk,
+            recipient: matched.recipient,
+        },
         cm,
         dem: matched.dem,
         #[cfg(test)]
         padded_recipient_count: s,
         header_len: h,
-        ht_root: meta.ht_root,
-        trailer_pk: meta.trailer_pk,
+        ephem_vk,
         retained,
     })
 }

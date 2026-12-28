@@ -1,22 +1,15 @@
-//! Message lengths, mandatory Padmé padding, subtree certificate counts, and chunk offsets (§§5.1, 5.3).
+//! Message lengths, mandatory Padmé padding, and chunk offsets (§§5.1, 5.3).
 use crate::{CHUNK_SIZE, Error, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, MAX_RECIPIENTS, kemeleon};
 
 pub(crate) const MIN_PADDED_RECIPIENTS: usize = 8;
-pub(crate) const PREFIX: usize = 30_066;
+pub(crate) const PREFIX: usize = 9_957;
 pub(crate) const RECIPIENT_ENTRY_SIZE: usize = kemeleon::ENCODED_SIZE + 64 + 64 + 16;
-pub(crate) const SUBTREE_CERT_SIZE: usize = 2_384;
-pub(crate) const CHUNK_HEADER_SIZE: usize = 2_357;
-pub(crate) const TRAILER_SIZE: usize = 2_232;
-pub(crate) const MIN_MESSAGE_LEN: u64 = 59_392;
+pub(crate) const CHUNK_HEADER_SIZE: usize = 4_648;
+pub(crate) const TRAILER_SIZE: usize = 4_715;
+pub(crate) const MIN_MESSAGE_LEN: u64 = 36_864;
 const C: u64 = CHUNK_SIZE as u64;
-pub(crate) const L1_STRIDE: u64 = 64 * 64 * 64;
-pub(crate) const L2_STRIDE: u64 = 64 * 64;
-pub(crate) const L3_STRIDE: u64 = 64;
-pub(crate) const LAYER_STRIDES: [(u8, u64); 3] = [(1, L1_STRIDE), (2, L2_STRIDE), (3, L3_STRIDE)];
 
 const _: () = assert!(RECIPIENT_ENTRY_SIZE == 2_104);
-const _: () = assert!(L1_STRIDE == 262_144);
-const _: () = assert!(L2_STRIDE == 4_096);
 const _: () = assert!(
     min_frame_len((PREFIX + MIN_PADDED_RECIPIENTS * RECIPIENT_ENTRY_SIZE) as u64)
         == MIN_MESSAGE_LEN
@@ -24,9 +17,7 @@ const _: () = assert!(
 const _: () = {
     let max_header = (PREFIX + MAX_RECIPIENTS * RECIPIENT_ENTRY_SIZE) as u64;
     let max_chunks = MAX_PAYLOAD_LEN / C;
-    let max_body = MAX_PAYLOAD_LEN
-        + max_chunks * CHUNK_HEADER_SIZE as u64
-        + total_certs(max_chunks) * SUBTREE_CERT_SIZE as u64;
+    let max_body = MAX_PAYLOAD_LEN + max_chunks * CHUNK_HEADER_SIZE as u64;
     let max_unpadded = max_header + max_body + TRAILER_SIZE as u64;
     assert!(padme(max_unpadded) == MAX_MESSAGE_LEN);
     assert!(padme(MAX_RECIPIENTS as u64) == MAX_RECIPIENTS as u64);
@@ -85,53 +76,9 @@ pub(crate) fn chunk_size(plaintext_len: u64, i: u64) -> Result<usize, Error> {
     Ok((plaintext_len - i * C).min(C) as usize)
 }
 
-/// Number of subtree boundary certificates emitted immediately before `chunk_hdr_i`.
-pub(crate) const fn certs_at(i: u64) -> u64 {
-    (i.is_multiple_of(L1_STRIDE) as u64)
-        + (i.is_multiple_of(L2_STRIDE) as u64)
-        + (i.is_multiple_of(L3_STRIDE) as u64)
-}
-
-/// Total subtree boundary certificates emitted strictly before record `i`.
-pub(crate) const fn certs_before(i: u64) -> u64 {
-    if i == 0 {
-        0
-    } else {
-        ((i - 1) / L1_STRIDE + 1) + ((i - 1) / L2_STRIDE + 1) + ((i - 1) / L3_STRIDE + 1)
-    }
-}
-
-/// Total subtree boundary certificates emitted in a message with `n >= 1` chunks.
-pub(crate) const fn total_certs(chunks: u64) -> u64 {
-    chunks.div_ceil(L1_STRIDE) + chunks.div_ceil(L2_STRIDE) + chunks.div_ceil(L3_STRIDE)
-}
-
-/// Frame byte offset where record `i` (its boundary certificates or `chunk_hdr_i`) begins.
-pub(crate) const fn chunk_record_offset(header: u64, i: u64) -> u64 {
-    header + i * (CHUNK_HEADER_SIZE as u64 + C) + certs_before(i) * SUBTREE_CERT_SIZE as u64
-}
-
-/// Frame byte offset where `chunk_hdr_i` begins.
-pub(crate) const fn chunk_hdr_offset(header: u64, i: u64) -> u64 {
-    chunk_record_offset(header, i) + certs_at(i) * SUBTREE_CERT_SIZE as u64
-}
-
-/// Frame byte offset of subtree boundary certificate `(layer, tree)` (`layer ∈ {1, 2, 3}`).
-pub(crate) const fn cert_offset(header: u64, layer: u8, tree: u32) -> u64 {
-    let t = tree as u64;
-    match layer {
-        1 => chunk_record_offset(header, t * L1_STRIDE),
-        2 => {
-            chunk_record_offset(header, t * L2_STRIDE)
-                + (t.is_multiple_of(64) as u64) * SUBTREE_CERT_SIZE as u64
-        }
-        3 => {
-            chunk_record_offset(header, t * L3_STRIDE)
-                + ((t.is_multiple_of(4_096) as u64) + (t.is_multiple_of(64) as u64))
-                    * SUBTREE_CERT_SIZE as u64
-        }
-        _ => unreachable!(),
-    }
+/// Frame byte offset where `chunk_hdr_i` begins (§5.3).
+pub(crate) const fn chunk_offset(header: u64, i: u64) -> u64 {
+    header + i * (CHUNK_HEADER_SIZE as u64 + C)
 }
 
 pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
@@ -140,20 +87,16 @@ pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
     }
     let n = chunk_count(plaintext_len);
     let headers = n * CHUNK_HEADER_SIZE as u64;
-    let certs = total_certs(n) * SUBTREE_CERT_SIZE as u64;
-    Ok(plaintext_len + headers + certs)
+    Ok(plaintext_len + headers)
 }
 
 pub(crate) const fn min_frame_len(header: u64) -> u64 {
-    padme(header + 3 * SUBTREE_CERT_SIZE as u64 + CHUNK_HEADER_SIZE as u64 + TRAILER_SIZE as u64)
+    padme(header + CHUNK_HEADER_SIZE as u64 + TRAILER_SIZE as u64)
 }
 
 /// Largest valid padded recipient count `s` whose minimum frame length fits in `frame_len` (§6.2.2).
 pub(crate) const fn max_padded_recipients_for_frame(frame_len: u64) -> usize {
-    const FIXED_OVERHEAD: u64 = PREFIX as u64
-        + 3 * SUBTREE_CERT_SIZE as u64
-        + CHUNK_HEADER_SIZE as u64
-        + TRAILER_SIZE as u64;
+    const FIXED_OVERHEAD: u64 = PREFIX as u64 + CHUNK_HEADER_SIZE as u64 + TRAILER_SIZE as u64;
     if frame_len < MIN_MESSAGE_LEN {
         return 0;
     }
@@ -209,16 +152,8 @@ mod tests {
             assert_eq!(padme(unpadded), v.message_len());
             let chunks = chunk_count(length);
             assert_eq!(chunks, v.u64("chunks"));
-            assert_eq!(total_certs(chunks), v.u64("subtree_certs"));
             for i in 0..chunks {
-                assert_eq!(
-                    chunk_record_offset(header, i),
-                    v.u64(&format!("chunk_record_offset_{i}"))
-                );
-                assert_eq!(
-                    chunk_hdr_offset(header, i),
-                    v.u64(&format!("chunk_hdr_offset_{i}"))
-                );
+                assert_eq!(chunk_offset(header, i), v.u64(&format!("chunk_offset_{i}")));
             }
         }
     }
@@ -226,55 +161,51 @@ mod tests {
     #[test]
     fn appendix_a_table_and_limits() {
         let rows = [
-            (8, 0, 46_898, 1, 3, 9_509, 2_232, 58_639, 59_392, 753),
-            (8, 753, 46_898, 1, 3, 10_262, 2_232, 59_392, 59_392, 0),
+            (8, 0, 26_789, 1, 4_648, 4_715, 36_152, 36_864, 712),
+            (8, 712, 26_789, 1, 5_360, 4_715, 36_864, 36_864, 0),
             (
-                8, 16_777_216, 46_898, 1, 3, 16_786_725, 2_232, 16_835_855, 17_301_504, 465_649,
+                8, 16_777_216, 26_789, 1, 16_781_864, 4_715, 16_813_368, 17_301_504, 488_136,
             ),
             (
-                8, 16_777_217, 46_898, 2, 3, 16_789_083, 2_232, 16_838_213, 17_301_504, 463_291,
+                8, 16_777_217, 26_789, 2, 16_786_513, 4_715, 16_818_017, 17_301_504, 483_487,
             ),
             (
                 10,
                 1_073_741_824,
-                51_106,
+                30_997,
                 64,
-                3,
-                1_073_899_824,
-                2_232,
-                1_073_953_162,
+                1_074_039_296,
+                4_715,
+                1_074_075_008,
                 1_107_296_256,
-                33_343_094,
+                33_221_248,
             ),
             (
                 10,
                 1_073_741_825,
-                51_106,
+                30_997,
                 65,
-                4,
-                1_073_904_566,
-                2_232,
-                1_073_957_904,
+                1_074_043_945,
+                4_715,
+                1_074_079_657,
                 1_107_296_256,
-                33_338_352,
+                33_216_599,
             ),
             (
                 4_096,
                 MAX_PAYLOAD_LEN,
-                8_648_050,
+                8_627_941,
                 16_777_216,
-                266_304,
-                281_515_155_477_504,
-                2_232,
-                281_515_164_127_786,
+                281_552_957_210_624,
+                4_715,
+                281_552_965_843_280,
                 MAX_MESSAGE_LEN,
-                4_357_859_093_974,
+                4_320_057_378_480,
             ),
         ];
-        for (s, l, h, n, certs, b, t, m, p, pad) in rows {
+        for (s, l, h, n, b, t, m, p, pad) in rows {
             assert_eq!(header_len(s).unwrap(), h);
             assert_eq!(chunk_count(l), n);
-            assert_eq!(total_certs(n), certs);
             assert_eq!(body_len(l).unwrap(), b);
             assert_eq!(TRAILER_SIZE as u64, t);
             assert_eq!(unpadded_message_len(s, l).unwrap(), m);
@@ -287,36 +218,6 @@ mod tests {
         assert!(chunk_size(MAX_PAYLOAD_LEN, u64::MAX).is_err());
         for bad_s in [0, 1, 7, 9, 11, 3_969, 4_095, MAX_RECIPIENTS + 1] {
             assert!(header_len(bad_s).is_err(), "bad_s={bad_s}");
-        }
-    }
-
-    #[test]
-    fn cert_offset_identities_across_boundaries() {
-        let h = header_len(MIN_PADDED_RECIPIENTS).unwrap();
-        for i in [
-            0u64,
-            1,
-            63,
-            64,
-            65,
-            4_095,
-            4_096,
-            4_097,
-            262_143,
-            262_144,
-            262_145,
-            (1 << 24) - 1,
-        ] {
-            assert_eq!(certs_before(i) + certs_at(i), certs_before(i + 1));
-            assert_eq!(certs_before(i + 1), total_certs(i + 1));
-            let mut cursor = chunk_record_offset(h, i);
-            for (layer, stride) in LAYER_STRIDES {
-                if i.is_multiple_of(stride) {
-                    assert_eq!(cert_offset(h, layer, (i / stride) as u32), cursor);
-                    cursor += SUBTREE_CERT_SIZE as u64;
-                }
-            }
-            assert_eq!(cursor, chunk_hdr_offset(h, i));
         }
     }
 

@@ -11,8 +11,3 @@ pub(crate) fn from_slice<const N: usize>(src: &[u8]) -> Box<[u8; N]> {
     out.copy_from_slice(src);
     out
 }
-
-/// Allocate a zeroed `Box<[[u8; M]; N]>` directly on the heap without staging it on the stack.
-pub(crate) fn zeroed_chunks<const M: usize, const N: usize>() -> Box<[[u8; M]; N]> {
-    vec![[0u8; M]; N].into_boxed_slice().try_into().unwrap()
-}
