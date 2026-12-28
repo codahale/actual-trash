@@ -397,7 +397,7 @@ fn signcryption_propagates_io_failures() {
                     assert_io_error(authenticate(receivers, senders, input));
                 }
 
-                // Exercise `Pipeline` `deferred_err` wire-order precedence on 3-chunk messages:
+                // Exercise wire-order error precedence on 3-chunk messages:
                 // corrupt chunk 1 (causing inline node 0 verification to fail) and simultaneously
                 // fail the read inside chunk 2.
                 if body.len() > 2 * CHUNK {

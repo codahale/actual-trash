@@ -138,12 +138,6 @@ where
         }
     }
 
-    pub(super) fn is_idle(&self) -> bool {
-        self.par
-            .as_ref()
-            .is_none_or(|p| p.in_flight == 0 && p.pending.is_empty())
-    }
-
     pub(super) fn acquire_buf(&mut self) -> Result<ChunkBuf, Error> {
         if let Some(p) = &mut self.par {
             p.drain_ready(&mut self.free, &mut self.on_ready)?;

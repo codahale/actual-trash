@@ -236,8 +236,7 @@ where
     F: FnMut(VerifiedChunk) -> Result<ChunkBuf, Error>,
 {
     let (mut l_seen, mut i) = (0u64, 0u64);
-    let mut deferred_err = None;
-    loop {
+    let result = loop {
         let mut buf = pipe.acquire_buf()?;
         let step = read_chunk(opened, stream, i, l_seen, &mut buf).and_then(
             |(len_i, is_final_i, body_key)| {
@@ -267,22 +266,16 @@ where
                     })
                 })?;
                 if is_final_i {
-                    break;
+                    break Ok(l_seen);
                 }
             }
-            Err(err) if pipe.is_idle() => return Err(err),
-            Err(err) => {
-                deferred_err = Some(err);
-                break;
-            }
+            Err(err) => break Err(err),
         }
-    }
+    };
 
+    // Errors from earlier chunks take precedence over a later read failure.
     pipe.finish()?;
-    if let Some(err) = deferred_err {
-        return Err(err);
-    }
-    Ok(l_seen)
+    result
 }
 
 /// Verify chunks, inline postorder tree nodes, padding, EOF `σ_end`, and exact
