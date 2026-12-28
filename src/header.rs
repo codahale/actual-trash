@@ -148,26 +148,28 @@ pub(crate) fn encrypt_stream(
 ) -> Result<(), Error> {
     let padded_recipient_count = padded_recipient_count(recipients.len())?;
     let h = header_len(padded_recipient_count)?;
-    let assignment = recipients::assign(recipients, padded_recipient_count)?;
-    let mut z = Zeroizing::new([0; 64]);
-    getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-    let sender_vk = sender.verifying_key();
-    let sender_id = Identity::from_verifying_key(sender_vk);
-    let keys = MessageKeys::derive(&z, &sender_id);
-    let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
-    let dem = Dem::new(&keys.stream);
-
     let s_u16 = padded_recipient_count as u16;
-    let manifest = seal_manifest(&keys, sender_vk, s_u16, &region_digest);
+    // Release the recipient region and temporary keys before allocating chunk buffers.
+    let (cm, dem, region_digest) = {
+        let assignment = recipients::assign(recipients, padded_recipient_count)?;
+        let mut z = Zeroizing::new([0; 64]);
+        getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
+        let sender_vk = sender.verifying_key();
+        let sender_id = Identity::from_verifying_key(sender_vk);
+        let keys = MessageKeys::derive(&z, &sender_id);
+        let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
+        let manifest = seal_manifest(&keys, sender_vk, s_u16, &region_digest);
 
-    output.write_all(&keys.cm)?;
-    output.write_all(&*manifest)?;
-    region.write_to(&mut output)?;
+        output.write_all(&keys.cm)?;
+        output.write_all(&*manifest)?;
+        region.write_to(&mut output)?;
+        (keys.cm, Dem::new(&keys.stream), region_digest)
+    };
 
     chunks::encrypt_body(
         sender,
         &chunks::BodyContext {
-            cm: &keys.cm,
+            cm: &cm,
             dem: &dem,
             padded_recipient_count: s_u16,
             region_digest: &region_digest,
