@@ -198,7 +198,12 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
         let input = || file[..at].chain(failure());
         let reader = || sig[..field].chain(failure());
         let mut out = Vec::new();
-        assert_io_kind(index_signature(&flat, input(), scratch(), &mut out), kind);
+        assert_io_kind(
+            index_signature(flat.as_slice(), input(), scratch(), &mut out),
+            kind,
+        );
+        assert!(out.is_empty());
+        assert_io_kind(index_signature(reader(), file, scratch(), &mut out), kind);
         assert!(out.is_empty());
         assert_io_kind(verify_reader(senders, input(), sig, &mut out), kind);
         if !parallel {
@@ -239,7 +244,12 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
 
         if field < sig.len() {
             let mut output = Fail::new(scratch(), Fault::Write(field));
-            assert_io_error(index_signature(&flat, file, scratch(), &mut output));
+            assert_io_error(index_signature(
+                flat.as_slice(),
+                file,
+                scratch(),
+                &mut output,
+            ));
             assert_eq!(output.inner.get_ref(), &sig[..field]);
         }
         if at < file.len() {
@@ -318,12 +328,17 @@ fn conversion_scratch_and_final_flush_failures_preserve_output() {
     ] {
         let kind = if let Fault::Read(k) = fault { k } else { Other };
         let mut out = Vec::new();
-        let result = index_signature(&flat, file, Fail::new(scratch(), fault), &mut out);
+        let result = index_signature(flat.as_slice(), file, Fail::new(scratch(), fault), &mut out);
         assert_io_kind(result, kind);
         assert_eq!(out, sig[..written]);
     }
     let mut output = Fail::new(Vec::new(), Fault::Flush);
-    assert_io_error(index_signature(&flat, file, scratch(), &mut output));
+    assert_io_error(index_signature(
+        flat.as_slice(),
+        file,
+        scratch(),
+        &mut output,
+    ));
     assert_eq!(output.inner, sig);
     output.inner.clear();
     assert_io_error(verify_reader(senders, file, sig.as_slice(), &mut output));

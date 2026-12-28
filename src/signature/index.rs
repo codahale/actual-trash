@@ -1,10 +1,14 @@
 //! Emit the detached index in preorder from postorder scratch records.
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use super::{FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, split};
+use super::{
+    DETACHED_SIG_CTX, FLAT_SIGNATURE_SIZE, Flat, TAG_FLAT, TAG_INDEXED, split, transcript,
+};
 use crate::{
-    Error, boxed,
-    digest::{self, Hash, NODE_SIZE, leaf_count, left_count},
+    Error, VerifyingKey87, boxed,
+    digest::{self, Hash, NODE_SIZE, TreeDomain, leaf_count, left_count, node_count},
+    io_util::next_byte,
+    keys::verify_bytes,
 };
 
 const EMIT_BATCH_MIN_LEAVES: u64 = 16;
@@ -62,28 +66,92 @@ pub(super) fn write(
     Ok(())
 }
 
-/// Rebuild an indexed signature from a flat signature and the signed file (§7.1).
+fn skip_exact(input: &mut impl Read, mut remaining: u64) -> Result<(), Error> {
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match input.read(&mut buf[..want]) {
+            Ok(0) => return Err(Error::InvalidSignature),
+            Ok(n) => remaining -= n as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild an indexed signature from a flat (`tag == 0`) or indexed (`tag == 1`)
+/// detached signature and the signed file (§7.1).
 ///
-/// Requires `flat[0] == 0` (flat encoding tag), writes leading tag `1`
-/// followed by `vk ‖ salt ‖ σ ‖ u64(L) ‖ root ‖ outboard`, and flushes
-/// `output` on success. This preserves the signature without verifying it; use
-/// [`crate::verify`] to check the result.
+/// Accepts either encoding idempotently, rejecting any other leading tag. For a
+/// flat signature, requires EOF immediately after byte [`FLAT_SIGNATURE_SIZE`].
+/// For an indexed signature, requires a valid indexed header, exact total length
+/// `7,324 + 128 * max(ceil(L_hdr / S) - 1, 0)`, and that `L` and `root`
+/// recomputed from `file` match the header. In both cases verifies the embedded
+/// `ML-DSA-87` signature under `vk_S` before emitting
+/// `u8(1) ‖ vk_S ‖ salt ‖ σ ‖ u64(L) ‖ root ‖ outboard` and flushing `output`.
 ///
 /// # Errors
-/// Returns [`Error::InvalidSignature`] if `flat[0] != 0`, [`Error::Io`] on I/O
-/// failure, or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
+/// Returns [`Error::InvalidSignature`] if the signature encoding, length,
+/// embedded signature, or file hash is invalid, [`Error::Io`] on I/O failure,
+/// or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn index_signature(
-    flat: &[u8; FLAT_SIGNATURE_SIZE],
+    mut signature: impl Read,
     file: impl Read,
     mut scratch: impl Read + Write + Seek,
     output: impl Write,
 ) -> Result<(), Error> {
-    if flat[0] != TAG_FLAT {
-        return Err(Error::InvalidSignature);
+    let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
+    read_field(&mut signature, &mut *flat)?;
+    let (tag, vk_bytes, salt, sig) = split(&flat);
+    let verifying_key = VerifyingKey87::from_bytes(vk_bytes);
+
+    match tag {
+        TAG_FLAT => {
+            if next_byte(&mut signature)?.is_some() {
+                return Err(Error::InvalidSignature);
+            }
+            scratch.rewind()?;
+            let (length, root) = digest::build_detached(salt, file, &mut scratch)?;
+            verify_bytes(
+                &verifying_key,
+                &transcript(salt, length, root),
+                DETACHED_SIG_CTX,
+                sig,
+            )?;
+            write(&flat, length, &root, scratch, output)
+        }
+        TAG_INDEXED => {
+            let mut len_bytes = [0; 8];
+            read_field(&mut signature, &mut len_bytes)?;
+            let l_hdr = u64::from_be_bytes(len_bytes);
+            let mut root_hdr = [0; 64];
+            read_field(&mut signature, &mut root_hdr)?;
+            if l_hdr == 0 && root_hdr != TreeDomain::DETACHED.empty(salt) {
+                return Err(Error::InvalidSignature);
+            }
+            verify_bytes(
+                &verifying_key,
+                &transcript(salt, l_hdr, root_hdr),
+                DETACHED_SIG_CTX,
+                sig,
+            )?;
+            let outboard_bytes = node_count(l_hdr)
+                .checked_mul(NODE_SIZE)
+                .ok_or(Error::InvalidSignature)?;
+            skip_exact(&mut signature, outboard_bytes)?;
+            if next_byte(&mut signature)?.is_some() {
+                return Err(Error::InvalidSignature);
+            }
+            scratch.rewind()?;
+            let (length, root) = digest::build_detached(salt, file, &mut scratch)?;
+            if length != l_hdr || root != root_hdr {
+                return Err(Error::InvalidSignature);
+            }
+            write(&flat, length, &root, scratch, output)
+        }
+        _ => Err(Error::InvalidSignature),
     }
-    scratch.rewind()?;
-    let (length, root) = digest::build_detached(split(flat).2, file, &mut scratch)?;
-    write(flat, length, &root, scratch, output)
 }
 
 /// Extract the [`FLAT_SIGNATURE_SIZE`]-byte flat signature from a flat or
@@ -131,11 +199,21 @@ mod tests {
         let signers = [Identity::from(sk.verifying_key())];
         for vector in SIGNATURES {
             let file = vector.file();
-            let flat = vector.bytes("flat");
+            let flat = vector.bytes::<FLAT_SIGNATURE_SIZE>("flat");
             let mut indexed = Vec::new();
-            index_signature(&flat, file.as_slice(), &mut scratch, &mut indexed).unwrap();
+            index_signature(flat.as_slice(), file.as_slice(), &mut scratch, &mut indexed).unwrap();
             verify(&signers, file.as_slice(), &indexed).unwrap();
             assert_eq!(indexed, vector.bytes_vec("indexed"));
+            // Rebuilding from an already-indexed signature is idempotent (§7.1).
+            let mut idempotent = Vec::new();
+            index_signature(
+                indexed.as_slice(),
+                file.as_slice(),
+                &mut scratch,
+                &mut idempotent,
+            )
+            .unwrap();
+            assert_eq!(idempotent, indexed);
             let mut input = indexed.as_slice();
             assert_eq!(*strip_index(&mut input).unwrap(), flat);
             assert_eq!(input, &indexed[FLAT_SIGNATURE_SIZE..]);
@@ -156,26 +234,76 @@ mod tests {
         sign_indexed(&key, file.as_slice(), &mut scratch, &mut indexed).unwrap();
         let flat = strip_index(indexed.as_slice()).unwrap();
         verify(&[id], file.as_slice(), &*flat).unwrap();
+
         let mut rebuilt = Vec::new();
-        index_signature(&flat, file.as_slice(), scratch, &mut rebuilt).unwrap();
+        index_signature(flat.as_slice(), file.as_slice(), &mut scratch, &mut rebuilt).unwrap();
         assert_eq!(indexed, rebuilt);
+
+        // Idempotent rebuild repairs corrupted outboard bytes when header, σ, length, and file match.
+        let mut damaged_outboard = indexed.clone();
+        *damaged_outboard.last_mut().unwrap() ^= 1;
+        rebuilt.clear();
+        index_signature(
+            damaged_outboard.as_slice(),
+            file.as_slice(),
+            &mut scratch,
+            &mut rebuilt,
+        )
+        .unwrap();
+        assert_eq!(indexed, rebuilt);
+
         assert!(matches!(
-            index_signature(&flat, file.as_slice(), Cursor::new([0; 1]), io::sink()),
+            index_signature(
+                flat.as_slice(),
+                file.as_slice(),
+                Cursor::new([0; 1]),
+                io::sink()
+            ),
             Err(Error::Io(_))
         ));
 
+        let reject = |sig: &[u8], body: &[u8]| {
+            let mut out = Vec::new();
+            assert!(matches!(
+                index_signature(sig, body, Cursor::new(Vec::new()), &mut out),
+                Err(Error::InvalidSignature)
+            ));
+            assert!(out.is_empty());
+        };
+
+        // Trailing bytes on flat or indexed, truncation, bad tag, wrong file, and forged σ all fail.
+        let mut flat_extra = flat.to_vec();
+        flat_extra.push(0);
+        reject(&flat_extra, file.as_slice());
+        reject(&flat[..FLAT_SIGNATURE_SIZE - 1], file.as_slice());
+
+        let mut indexed_extra = indexed.clone();
+        indexed_extra.push(0);
+        reject(&indexed_extra, file.as_slice());
+        reject(&indexed[..indexed.len() - 1], file.as_slice());
+        reject(&indexed[..FLAT_SIGNATURE_SIZE], file.as_slice());
+        reject(&indexed[..FLAT_SIGNATURE_SIZE + 71], file.as_slice());
+
+        // Mismatched file must fail verification before writing output.
+        reject(flat.as_slice(), &file[..file.len() - 1]);
+        reject(indexed.as_slice(), &file[..file.len() - 1]);
+        let mut altered_file = file.clone();
+        altered_file[0] ^= 1;
+        reject(flat.as_slice(), altered_file.as_slice());
+        reject(indexed.as_slice(), altered_file.as_slice());
+
+        // Corrupted signature bytes must fail verification before writing output.
+        let mut bad_sig_flat = flat.clone();
+        bad_sig_flat[FLAT_SIGNATURE_SIZE - 1] ^= 1;
+        reject(bad_sig_flat.as_slice(), file.as_slice());
+        let mut bad_sig_indexed = indexed.clone();
+        bad_sig_indexed[FLAT_SIGNATURE_SIZE - 1] ^= 1;
+        reject(bad_sig_indexed.as_slice(), file.as_slice());
+
+        // Invalid leading tag rejects in both index_signature and strip_index.
         let mut bad_tag = flat;
-        bad_tag[0] = TAG_INDEXED;
-        assert!(matches!(
-            index_signature(
-                &bad_tag,
-                file.as_slice(),
-                Cursor::new(Vec::new()),
-                io::sink()
-            ),
-            Err(Error::InvalidSignature)
-        ));
         bad_tag[0] = 2;
+        reject(bad_tag.as_slice(), file.as_slice());
         assert!(matches!(
             strip_index(bad_tag.as_slice()),
             Err(Error::InvalidSignature)

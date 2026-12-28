@@ -3,8 +3,8 @@
 use std::{io::Cursor as IoCursor, sync::LazyLock};
 
 use actual_trash::{
-    Error, authenticate, decrypt, decrypt_reader, encrypt, sign, strip_index, verify, verify_range,
-    verify_reader, verify_stream,
+    Error, authenticate, decrypt, decrypt_reader, encrypt, index_signature, sign, strip_index,
+    verify, verify_range, verify_reader, verify_stream,
 };
 use actual_trash_fuzz::{
     Cursor,
@@ -139,6 +139,14 @@ fuzz_target!(
                 &mut out,
             ),
             Err(Error::InvalidSignature | Error::InvalidLength)
+        ));
+        assert!(out.is_empty());
+
+        // index_signature verifies σ under the embedded vk_S before emitting output.
+        out.clear();
+        assert!(matches!(
+            index_signature(bytes, bytes, IoCursor::new(Vec::new()), &mut out),
+            Err(Error::InvalidSignature)
         ));
         assert!(out.is_empty());
 

@@ -109,7 +109,16 @@ fn check_signature(body: &[u8], sign_sched: &[usize], check: &[usize], indexed_m
         let flat = strip_index(Scheduled::new(sig.as_slice(), check)).unwrap();
         let mut rebuilt = Vec::new();
         index_signature(
-            &flat,
+            Scheduled::new(flat.as_slice(), check),
+            Scheduled::new(body, sign_sched),
+            Cursor::new(Vec::new()),
+            Scheduled::new(&mut rebuilt, check),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, sig);
+        rebuilt.clear();
+        index_signature(
+            Scheduled::new(sig.as_slice(), check),
             Scheduled::new(body, sign_sched),
             Cursor::new(Vec::new()),
             Scheduled::new(&mut rebuilt, check),

@@ -94,7 +94,7 @@
 //! let file = b"release notes".as_slice();
 //! let flat = sign(&key, file)?;
 //! let mut indexed = Vec::new();
-//! index_signature(&flat, file, Cursor::new(Vec::new()), &mut indexed)?;
+//! index_signature(flat.as_slice(), file, Cursor::new(Vec::new()), &mut indexed)?;
 //! assert_eq!(strip_index(indexed.as_slice())?, flat);
 //!
 //! let mut part = Vec::new();

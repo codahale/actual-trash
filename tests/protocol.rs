@@ -823,7 +823,16 @@ fn block_and_chunk_boundaries() {
         }
         let mut rebuilt = Vec::new();
         index_signature(
-            &flat,
+            Scheduled::new(flat.as_slice(), steps),
+            Scheduled::new(&body[..], steps),
+            Cursor::new(Vec::new()),
+            Scheduled::new(&mut rebuilt, steps),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, idx_sig);
+        rebuilt.clear();
+        index_signature(
+            Scheduled::new(idx_sig.as_slice(), steps),
             Scheduled::new(&body[..], steps),
             Cursor::new(Vec::new()),
             Scheduled::new(&mut rebuilt, steps),
