@@ -5,7 +5,10 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{Error, VerifiedReader, verify, verify_range, verify_reader, verify_stream};
+use actual_trash::{
+    Error, Identity, Verification, VerifiedReader, verify, verify_range, verify_reader,
+    verify_stream,
+};
 
 use super::{
     fixtures::{indexed, payload, test_keys},
@@ -111,26 +114,26 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
         || (matches!(mutation, SigMutation::SigTruncate) && at >= size)
         || (matches!(mutation, SigMutation::FileTruncate) && at >= len);
 
-    // Truncating an indexed signature at FLAT leaves leading tag 1, so it is rejected.
-    let mut out = Vec::new();
-    let reader_res = verify_reader(senders, file, sig, &mut out);
-    if intact {
-        let verified = reader_res.unwrap();
+    let check_metadata = |verified: Verification<'_, Identity>| {
         assert!(std::ptr::eq(verified.signer, &senders[0]));
         assert_eq!(&verified.verifying_key, sender_vk);
         assert_eq!(verified.file_len, len as u64);
+    };
+    let check_result = |result: Result<_, Error>| {
+        if intact {
+            check_metadata(result.unwrap());
+        } else {
+            assert!(matches!(result, Err(Error::InvalidSignature)));
+        }
+    };
+
+    let mut out = Vec::new();
+    check_result(verify_reader(senders, file, sig, &mut out));
+    check_result(verify(senders, file, sig));
+    if intact {
         assert!(out == base_file);
-        let whole = verify(senders, file, sig).unwrap();
-        assert!(std::ptr::eq(whole.signer, &senders[0]));
-        assert_eq!(&whole.verifying_key, sender_vk);
-        assert_eq!(whole.file_len, len as u64);
     } else {
-        assert!(matches!(reader_res, Err(Error::InvalidSignature)));
         assert!(file.starts_with(&out));
-        assert!(matches!(
-            verify(senders, file, sig),
-            Err(Error::InvalidSignature)
-        ));
     }
 
     // Only intact indexed signatures + files pass verify_stream and verify_range.
@@ -176,57 +179,41 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
     };
 
     out.clear();
-    let stream_res = verify_stream(senders, file, sig, &mut out);
-    if intact {
-        let verified = stream_res.unwrap();
-        assert!(std::ptr::eq(verified.signer, &senders[0]));
-        assert_eq!(&verified.verifying_key, sender_vk);
-        assert_eq!(verified.file_len, len as u64);
-    } else {
-        assert!(matches!(stream_res, Err(Error::InvalidSignature)));
-    }
+    check_result(verify_stream(senders, file, sig, &mut out));
     assert!(
         out == base_file[..stream_prefix],
         "stream mismatch for case={case} mutation={mutation:?} at={at}"
     );
 
     out.clear();
-    let range_res = verify_range(
+    check_result(verify_range(
         senders,
         Cursor::new(file),
         Cursor::new(sig),
         0,
         None,
         &mut out,
-    );
-    if intact {
-        let verified = range_res.unwrap();
-        assert!(std::ptr::eq(verified.signer, &senders[0]));
-        assert_eq!(&verified.verifying_key, sender_vk);
-        assert_eq!(verified.file_len, len as u64);
-    } else {
-        assert!(matches!(range_res, Err(Error::InvalidSignature)));
-    }
+    ));
     assert!(
         out == base_file[..range_prefix],
         "range mismatch for case={case} mutation={mutation:?} at={at}"
     );
 
     out.clear();
-    match VerifiedReader::open(senders, Cursor::new(file), Cursor::new(sig)) {
-        Ok((metadata, mut reader)) => {
-            assert!(std::ptr::eq(metadata.signer, &senders[0]));
-            assert_eq!(&metadata.verifying_key, sender_vk);
-            assert_eq!(metadata.file_len, len as u64);
-            let result = reader.read_to_end(&mut out);
-            if intact {
-                assert_eq!(result.unwrap(), len);
-            } else {
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-            }
+    // Opening checks the signed header and both lengths. The reader checks
+    // outboard nodes and file data only when it reaches the affected leaf.
+    let opened = VerifiedReader::open(senders, Cursor::new(file), Cursor::new(sig));
+    if file.len() != len || sig.len() != size || sig[..OUTBOARD] != base_sig[..OUTBOARD] {
+        assert!(matches!(opened, Err(Error::InvalidSignature)));
+    } else {
+        let (metadata, mut reader) = opened.unwrap();
+        check_metadata(metadata);
+        let result = reader.read_to_end(&mut out);
+        if intact {
+            assert_eq!(result.unwrap(), len);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
-        Err(Error::InvalidSignature) => assert!(!intact),
-        Err(e) => panic!("unexpected open failure: {e}"),
     }
     assert!(out == base_file[..range_prefix]);
 }
