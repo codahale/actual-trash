@@ -107,6 +107,10 @@ pub(crate) fn body_len(plaintext_len: u64) -> Result<u64, Error> {
     Ok(plaintext_len + n_chunks * CHUNK_HEADER_SIZE as u64 + n_nodes * NODE_SIZE)
 }
 
+pub(crate) fn unpadded_message_len(header: u64, plaintext_len: u64) -> Result<u64, Error> {
+    Ok(header + body_len(plaintext_len)? + TRAILER_SIZE as u64)
+}
+
 /// Closed-form `(byte_offset, node_index)` of the inline postorder internal
 /// tree node covering leaves `[base, base + leaves)` (`leaves > 1`, §5.3).
 pub(crate) fn node_location(header: u64, plaintext_len: u64, base: u64, leaves: u64) -> (u64, u64) {
@@ -154,13 +158,6 @@ mod tests {
     use crate::{digest::left_count, vectors::ENCRYPTION};
     use std::collections::HashMap;
 
-    fn unpadded_message_len(
-        padded_recipient_count: usize,
-        plaintext_len: u64,
-    ) -> Result<u64, Error> {
-        Ok(header_len(padded_recipient_count)? + body_len(plaintext_len)? + TRAILER_SIZE as u64)
-    }
-
     #[test]
     fn reference_layouts() {
         for v in ENCRYPTION {
@@ -170,7 +167,7 @@ mod tests {
             let header = header_len(s).unwrap();
             assert_eq!(header, v.u64("body_offset"));
             assert_eq!(body_len(length).unwrap(), v.u64("body_length"));
-            let unpadded = unpadded_message_len(s, length).unwrap();
+            let unpadded = unpadded_message_len(header, length).unwrap();
             assert_eq!(padding_len(unpadded), v.u64("padding_length"));
             assert_eq!(padme(unpadded), v.message_len());
             let chunks = chunk_count(length);
@@ -298,7 +295,7 @@ mod tests {
             assert_eq!(node_count(l), nodes);
             assert_eq!(body_len(l).unwrap(), b);
             assert_eq!(TRAILER_SIZE as u64, t);
-            assert_eq!(unpadded_message_len(s, l).unwrap(), m);
+            assert_eq!(unpadded_message_len(h, l).unwrap(), m);
             assert_eq!(padding_len(m), pad);
             assert_eq!(padme(m), p);
         }

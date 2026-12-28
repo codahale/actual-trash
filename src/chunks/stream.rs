@@ -18,7 +18,7 @@ use crate::{
     header::Opened,
     io_util::read_exact,
     keys::sign_bytes,
-    layout::{CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, padding_len},
+    layout::{CHUNK_HEADER_SIZE, padding_len, unpadded_message_len},
 };
 
 struct EncryptedChunk {
@@ -110,7 +110,7 @@ pub(crate) fn encrypt_body(
 
     let body_root = tree.root(|children| emit_node(&mut output, children))?;
 
-    let unpadded = ctx.header_len + body_len(payload_len)? + TRAILER_SIZE as u64;
+    let unpadded = unpadded_message_len(ctx.header_len, payload_len)?;
     let pad = padding_len(unpadded);
     let h_pad = write_padding(&mut output, ctx.cm, pad)?;
 
@@ -269,8 +269,8 @@ pub(crate) fn verify_body(
         verify_inline_node(&opened.dem, &mut tree_cipher, &mut node_idx, pair, expected)
     })?;
 
-    let b = body_len(l_seen).map_err(|_| Error::InvalidMessage)?;
-    let unpadded = opened.header_len + b + TRAILER_SIZE as u64;
+    let unpadded =
+        unpadded_message_len(opened.header_len, l_seen).map_err(|_| Error::InvalidMessage)?;
     let pad = padding_len(unpadded);
     let h_pad_computed = hash_padding(stream, &opened.cm, pad)?;
 

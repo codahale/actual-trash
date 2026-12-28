@@ -5,14 +5,14 @@ use subtle::ConstantTimeEq;
 
 use super::{ChunkBuf, ChunkMeta, open_chunk_header, read_and_verify_trailer, read_exact_growing};
 use crate::{
-    Error, Identities, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN,
+    Error, Identities, MAX_MESSAGE_LEN,
     dem::{Dem, TreeCipher},
     digest::{TreeDomain, TreePath},
     header::Opened,
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, TRAILER_SIZE, body_len, chunk_count, chunk_offset, chunk_size,
-        min_frame_len, node_location, padme,
+        CHUNK_HEADER_SIZE, TRAILER_SIZE, chunk_count, chunk_offset, chunk_size, min_frame_len,
+        node_location, padme, unpadded_message_len,
     },
 };
 
@@ -41,15 +41,12 @@ impl SeekableState {
         }
         input.seek(SeekFrom::Start(base + frame_len - TRAILER_SIZE as u64))?;
         let (l_trailer, body_root, _) = read_and_verify_trailer(&opened, input)?;
-        if l_trailer > MAX_PAYLOAD_LEN {
+        let unpadded = unpadded_message_len(opened.header_len, l_trailer)
+            .map_err(|_| Error::InvalidMessage)?;
+        if frame_len != padme(unpadded) {
             return Err(Error::InvalidMessage);
         }
         if l_trailer == 0 && !bool::from(body_root.ct_eq(&TreeDomain::BODY.empty(&opened.cm))) {
-            return Err(Error::InvalidMessage);
-        }
-        let b = body_len(l_trailer).map_err(|_| Error::InvalidMessage)?;
-        let m = opened.header_len + b + TRAILER_SIZE as u64;
-        if frame_len != padme(m) {
             return Err(Error::InvalidMessage);
         }
         Ok((
