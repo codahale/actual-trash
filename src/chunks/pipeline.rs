@@ -1,6 +1,10 @@
 //! Bounded in-order chunk pipeline supporting synchronous (`workers == 1`) and
 //! Rayon-parallel (`workers > 1`) execution with reusable chunk buffers.
-use std::{collections::VecDeque, sync::mpsc};
+use std::{
+    collections::VecDeque,
+    panic::{self, AssertUnwindSafe},
+    sync::mpsc,
+};
 
 use super::ChunkBuf;
 use crate::Error;
@@ -169,7 +173,17 @@ where
                 p.in_flight += 1;
                 let tx = p.tx.clone();
                 p.scope.spawn(move |_| {
-                    let _ = tx.send(work().map(|item| (index, item)));
+                    match panic::catch_unwind(AssertUnwindSafe(work)) {
+                        Ok(result) => {
+                            let _ = tx.send(result.map(|item| (index, item)));
+                        }
+                        Err(payload) => {
+                            // Wake the coordinator so it can leave the scope.
+                            // Rayon propagates the original panic at scope exit.
+                            let _ = tx.send(Err(Error::Cryptography));
+                            panic::resume_unwind(payload);
+                        }
+                    }
                 });
             }
         }
@@ -187,5 +201,34 @@ where
         }
         self.free.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn worker_panic_reaches_the_caller() {
+        let (tx, rx) = mpsc::channel();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.spawn(move || {
+            let result = panic::catch_unwind(|| {
+                Pipeline::run(false, Ok, |pipe| {
+                    pipe.submit(0, || panic!("chunk worker panic"))?;
+                    pipe.finish()
+                })
+            });
+            let _ = tx.send(result);
+        });
+        let payload = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"chunk worker panic"));
     }
 }
