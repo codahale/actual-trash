@@ -10,7 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-actual-trash = { path = ".." }
+actual-trash = { path = "..", features = ["fuzzing"] }
 libfuzzer-sys = "0.4"
 rayon = "1"
 verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
@@ -45,6 +45,20 @@ bench = false
 [[bin]]
 name = "fuzz_streaming_io"
 path = "fuzz_targets/fuzz_streaming_io.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kemeleon"
+path = "fuzz_targets/fuzz_kemeleon.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_protocol_semantics"
+path = "fuzz_targets/fuzz_protocol_semantics.rs"
 test = false
 doc = false
 bench = false

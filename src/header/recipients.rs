@@ -149,8 +149,8 @@ fn aad(cm: &[u8; 64], rcm: &[u8]) -> [u8; 128] {
     bytes
 }
 
-#[cfg(test)]
-pub(super) fn generate_real(
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn generate_real(
     id: &Identity,
     ek: &EncapsulationKey1024,
     cm: &[u8; 64],

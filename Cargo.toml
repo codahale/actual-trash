@@ -27,6 +27,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+fuzzing = []
+
 [dependencies]
 getrandom.workspace = true
 rayon = "1"

@@ -129,7 +129,7 @@ struct VerifiedChunk {
     inline_nodes: Vec<[Hash; 2]>,
 }
 
-pub(super) fn read_chunk(
+pub(crate) fn read_chunk(
     opened: &Opened,
     stream: &mut impl Read,
     i: u64,

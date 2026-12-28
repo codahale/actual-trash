@@ -10,7 +10,7 @@ use crate::{
     keys::{MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, pkh_mldsa_bytes, sign_bytes},
 };
 
-mod index;
+pub(crate) mod index;
 mod verify;
 pub use index::{index_signature, strip_index};
 pub use verify::{VerifiedReader, verify_range, verify_reader, verify_stream};

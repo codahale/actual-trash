@@ -24,6 +24,8 @@ use crate::{
 };
 
 pub(crate) use seek::SeekableState;
+#[cfg(feature = "fuzzing")]
+pub(crate) use stream::read_chunk;
 pub(crate) use stream::{BodyContext, encrypt_body, verify_body};
 
 const PADDING_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:padding";
@@ -71,7 +73,7 @@ impl ChunkMeta {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn chunk_meta(len: u32, is_final: bool) -> [u8; CHUNK_META_SIZE] {
     ChunkMeta { len, is_final }.encode()
 }
@@ -115,7 +117,7 @@ fn seal_chunk_header_with_key(
     bytes
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn seal_chunk_header(
     dem: &Dem,
     cm: &[u8; 64],
@@ -198,7 +200,7 @@ impl ChunkBuf {
         Self::new(bytes, true)
     }
 
-    fn new(bytes: Vec<u8>, sensitive: bool) -> Self {
+    pub(crate) fn new(bytes: Vec<u8>, sensitive: bool) -> Self {
         Self { bytes, sensitive }
     }
 }

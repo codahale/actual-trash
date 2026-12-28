@@ -23,7 +23,7 @@ use crate::{
     layout::{PREFIX, RECIPIENT_ENTRY_SIZE, header_len, padded_recipient_count},
 };
 
-mod recipients;
+pub(crate) mod recipients;
 use recipients::Region;
 
 const COMMITMENT_LABEL: &[u8] = b"actual-trash-v1 kdf:commitment";
@@ -39,9 +39,9 @@ const _: () = assert!(MANIFEST_SIZE == 2_674);
 const _: () = assert!(64 + MANIFEST_SIZE == PREFIX);
 const _: () = assert!(MAX_RECIPIENTS <= u16::MAX as usize);
 
-struct MessageKeys {
-    cm: [u8; 64],
-    stream: Zeroizing<[u8; 32]>,
+pub(crate) struct MessageKeys {
+    pub(crate) cm: [u8; 64],
+    pub(crate) stream: Zeroizing<[u8; 32]>,
     manifest: Zeroizing<[u8; 32]>,
 }
 
@@ -61,7 +61,7 @@ impl MessageKeys {
         )
     }
 
-    fn derive(z: &[u8; 64], sender_id: &Identity) -> Self {
+    pub(crate) fn derive(z: &[u8; 64], sender_id: &Identity) -> Self {
         let hkdf = hkdf_extract(z);
         let cm = Self::derive_cm_from(&hkdf, sender_id);
         let (stream, manifest) = Self::derive_keys_from(&hkdf);
@@ -95,7 +95,7 @@ pub(crate) fn open_gcm<'a>(
     Ok(data)
 }
 
-pub(super) fn region_hasher() -> Sha512 {
+pub(crate) fn region_hasher() -> Sha512 {
     let mut h = Sha512::default();
     h.update(REGION_HASH_LABEL);
     h
@@ -120,7 +120,7 @@ fn parse_manifest_meta(bytes: &[u8; METADATA_SIZE]) -> ManifestMetaFields<'_> {
     }
 }
 
-fn seal_manifest(
+pub(crate) fn seal_manifest(
     keys: &MessageKeys,
     vk_s: &VerifyingKey87,
     padded_recipient_count: u16,

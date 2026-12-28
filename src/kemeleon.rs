@@ -3,22 +3,22 @@ use verified_garbage::mlkem1024::EncapsulationKey1024;
 
 use crate::Error;
 
-const Q: u32 = 3329;
+pub(crate) const Q: u32 = 3329;
 const Q_U64: u64 = Q as u64;
-const Q2: u64 = Q_U64 * Q_U64;
+pub(crate) const Q2: u64 = Q_U64 * Q_U64;
 const Q4: u64 = Q2 * Q2;
 const WIDTHS: [usize; 5] = [11, 11, 11, 11, 5];
 const POLYS: usize = WIDTHS.len();
 const DIGITS: usize = 64;
 const LIMBS: usize = 49;
-const VECTOR_SIZE: usize = LIMBS * 8;
-const MULTIPLIER_BYTES: usize = 18;
+pub(crate) const VECTOR_SIZE: usize = LIMBS * 8;
+pub(crate) const MULTIPLIER_BYTES: usize = 18;
 const MULTIPLIER_LIMBS: usize = 3;
 const M_SHIFT: u32 = 47;
 const M_MASK: u64 = (1 << M_SHIFT) - 1;
 const ENCODE_ROWS: usize = DIGITS + MULTIPLIER_LIMBS;
 const RNG_BUF_SIZE: usize = 704;
-const CT_SIZE: usize = EncapsulationKey1024::CIPHERTEXT_SIZE;
+pub(crate) const CT_SIZE: usize = EncapsulationKey1024::CIPHERTEXT_SIZE;
 pub(crate) const ENCODED_SIZE: usize = POLYS * VECTOR_SIZE;
 
 const fn compress<const W: usize>(a: u32) -> u32 {
@@ -480,9 +480,9 @@ pub(crate) fn decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
     ct
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[allow(dead_code)]
-fn encode_digits(
+pub(crate) fn encode_digits(
     digits_q2: &[u32; 128],
     out: &mut [u8; VECTOR_SIZE],
     byte: &mut impl FnMut() -> Result<u8, Error>,
@@ -510,9 +510,9 @@ fn encode_digits(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[allow(dead_code)]
-fn encode_with(
+pub(crate) fn encode_with(
     ct: &[u8; CT_SIZE],
     mut byte: impl FnMut() -> Result<u8, Error>,
 ) -> Result<[u8; ENCODED_SIZE], Error> {

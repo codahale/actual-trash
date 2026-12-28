@@ -177,6 +177,11 @@ pub const MAX_MESSAGE_LEN: u64 = 65 * (1 << 42);
 /// signatures, in bytes (1 MiB).
 pub const CHUNK_SIZE: usize = 1 << 20;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+#[path = "fuzz_hooks.rs"]
+pub mod __fuzz;
+
 #[cfg(test)]
 #[path = "../tests/support/proptest.rs"]
 mod proptest_support;

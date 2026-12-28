@@ -27,6 +27,8 @@ jobs:
           - {target: "fuzz_message_parser", seconds: 120, max_len: 32768}
           - {target: "fuzz_seekable_readers", seconds: 120, max_len: 512}
           - {target: "fuzz_streaming_io", seconds: 120, max_len: 4096}
+          - {target: "fuzz_kemeleon", seconds: 120, max_len: 4096}
+          - {target: "fuzz_protocol_semantics", seconds: 120, max_len: 2048}
     defaults:
       run:
         shell: bash

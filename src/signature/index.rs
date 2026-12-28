@@ -14,7 +14,7 @@ use crate::{
 const EMIT_BATCH_LEAVES: std::ops::RangeInclusive<u64> = 16..=512;
 
 // `start` counts postorder records in scratch or in the buffered subtree.
-fn emit(
+pub(crate) fn emit(
     scratch: &mut (impl Read + Seek),
     output: &mut impl Write,
     start: u64,

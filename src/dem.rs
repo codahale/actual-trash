@@ -43,7 +43,7 @@ impl Dem {
         hkdf_expand(&self.0, TRAILER_LABEL)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn apply_chunk(&self, i: u64, bytes: &mut [u8]) {
         if bytes.is_empty() {
             return;
