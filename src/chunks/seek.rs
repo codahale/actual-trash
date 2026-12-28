@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use subtle::ConstantTimeEq;
 
-use super::{ChunkBuf, ChunkMeta, open_chunk_header, read_and_verify_trailer, read_exact_growing};
+use super::{ChunkBuf, read_and_verify_trailer, read_chunk_header, read_exact_growing};
 use crate::{
     Error, Identities, MAX_MESSAGE_LEN,
     dem::{Dem, TreeCipher},
@@ -11,8 +11,8 @@ use crate::{
     header::Opened,
     io_util::read_exact,
     layout::{
-        CHUNK_HEADER_SIZE, TRAILER_SIZE, chunk_count, chunk_offset, chunk_size, min_frame_len,
-        node_location, padme, unpadded_message_len,
+        TRAILER_SIZE, chunk_count, chunk_offset, chunk_size, min_frame_len, node_location, padme,
+        unpadded_message_len,
     },
 };
 
@@ -85,20 +85,11 @@ impl SeekableState {
                     Ok(pair)
                 })?;
 
-        let n = chunk_count(self.payload_len);
         let offset = self.base + chunk_offset(self.header_len, i);
         input.seek(SeekFrom::Start(offset))?;
-        let mut hdr_bytes = [0u8; CHUNK_HEADER_SIZE];
-        read_exact(input, &mut hdr_bytes)?;
-        let (
-            ChunkMeta {
-                len: len_i,
-                is_final: is_final_i,
-            },
-            body_key,
-        ) = open_chunk_header(&self.dem, &self.cm, i, hdr_bytes)?;
-        let expect_final = i == n - 1;
-        if len_i as usize != expected_len || is_final_i != expect_final {
+        let (meta, body_key) = read_chunk_header(input, &self.dem, &self.cm, i)?;
+        let expect_final = i == chunk_count(self.payload_len) - 1;
+        if meta.len as usize != expected_len || meta.is_final != expect_final {
             return Err(Error::InvalidMessage);
         }
         read_exact_growing(input, expected_len, out)?;

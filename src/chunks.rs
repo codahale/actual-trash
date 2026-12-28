@@ -14,7 +14,7 @@ use verified_garbage::{aead::aes_gcm::AesGcm, hashes::sha512::Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    CHUNK_SIZE, Error, Identity, boxed,
+    CHUNK_SIZE, Error, Identity, MAX_PAYLOAD_LEN, boxed,
     dem::Dem,
     digest::Hash,
     header::{Opened, open_gcm, seal_gcm},
@@ -54,14 +54,20 @@ impl ChunkMeta {
         bytes
     }
 
-    fn decode(bytes: &[u8; CHUNK_META_SIZE]) -> Result<Self, Error> {
+    fn decode(i: u64, bytes: &[u8; CHUNK_META_SIZE]) -> Result<Self, Error> {
         let len = u32::from_be_bytes(bytes[..4].try_into().unwrap());
         let is_final = match bytes[4] {
-            0 => false,
-            1 => true,
+            0 if len as usize == CHUNK_SIZE => false,
+            1 if len as usize <= CHUNK_SIZE && (i == 0 || len > 0) => true,
             _ => return Err(Error::InvalidMessage),
         };
         Ok(Self { len, is_final })
+    }
+
+    // Only the final chunk can exhaust the payload limit.
+    fn end_offset(self, start: u64) -> Option<u64> {
+        let end = start.checked_add(u64::from(self.len))?;
+        (end < MAX_PAYLOAD_LEN || (self.is_final && end == MAX_PAYLOAD_LEN)).then_some(end)
     }
 }
 
@@ -120,15 +126,17 @@ pub(crate) fn seal_chunk_header(
     seal_chunk_header_with_key(&hdr_key, cm, i, meta)
 }
 
-fn open_chunk_header(
+fn read_chunk_header(
+    input: &mut impl Read,
     dem: &Dem,
     cm: &[u8; 64],
     i: u64,
-    mut bytes: [u8; CHUNK_HEADER_SIZE],
 ) -> Result<(ChunkMeta, Zeroizing<[u8; 32]>), Error> {
+    let mut bytes = [0; CHUNK_HEADER_SIZE];
+    read_exact(input, &mut bytes)?;
     let (hdr_key, body_key) = dem.chunk_keys(i);
     let plain = open_gcm(&hdr_key, &chunk_aad(cm, i), &mut bytes)?;
-    let meta = ChunkMeta::decode(plain.try_into().unwrap())?;
+    let meta = ChunkMeta::decode(i, plain.try_into().unwrap())?;
     Ok((meta, body_key))
 }
 

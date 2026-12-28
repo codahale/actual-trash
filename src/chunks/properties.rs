@@ -169,13 +169,16 @@ fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
 
     let mut cursor = Cursor::new(wire.as_slice());
     let mut data = ChunkBuf::new(Vec::new(), false);
-    let res = read_chunk(&opened, &mut cursor, i, l_seen, &mut data);
+    let mut seen = l_seen;
+    let res = read_chunk(&opened, &mut cursor, i, &mut seen, &mut data);
     if valid && ct_len == len_i as usize {
-        let (got_len, got_final, _body_key) = res.unwrap();
-        assert_eq!((got_len, got_final), (len_i, true));
+        let (got_final, _body_key) = res.unwrap();
+        assert!(got_final);
+        assert_eq!(seen, l_seen + u64::from(len_i));
         assert_eq!(&*data, &ct);
     } else {
         assert!(matches!(res, Err(Error::InvalidMessage)));
+        assert_eq!(seen, l_seen);
         if !valid {
             assert!(data.is_empty());
         }

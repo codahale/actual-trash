@@ -6,13 +6,13 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::{
-    ChunkBuf, ChunkMeta, MESSAGE_SIG_CTX, hash_padding, message_sign_message, open_chunk_header,
+    ChunkBuf, ChunkMeta, MESSAGE_SIG_CTX, hash_padding, message_sign_message,
     pipeline::{Operation, Pipeline},
-    read_and_verify_trailer, read_chunk_with_lookahead, read_exact_growing,
+    read_and_verify_trailer, read_chunk_header, read_chunk_with_lookahead, read_exact_growing,
     seal_chunk_header_with_key, seal_trailer, write_padding,
 };
 use crate::{
-    CHUNK_SIZE, Error, Identity, MAX_PAYLOAD_LEN, SigningKey87,
+    Error, Identity, SigningKey87,
     dem::{Dem, TreeCipher},
     digest::{Hash, Tree, TreeDomain},
     header::Opened,
@@ -31,17 +31,12 @@ fn encrypt_chunk(
     cm: &[u8; 64],
     dem: &Dem,
     index: u64,
-    is_final: bool,
+    meta: ChunkMeta,
     mut data: ChunkBuf,
 ) -> Result<EncryptedChunk, Error> {
     let (hdr_key, body_key) = dem.chunk_keys(index);
     Dem::apply_chunk_with_key(&body_key, &mut data);
-    let meta = ChunkMeta {
-        len: data.len() as u32,
-        is_final,
-    }
-    .encode();
-    let hdr = seal_chunk_header_with_key(&hdr_key, cm, index, &meta);
+    let hdr = seal_chunk_header_with_key(&hdr_key, cm, index, &meta.encode());
     let leaf = (!data.is_empty()).then(|| TreeDomain::BODY.leaf(cm, index, &data));
     Ok(EncryptedChunk { hdr, leaf, data })
 }
@@ -92,16 +87,13 @@ pub(crate) fn encrypt_body(
             Operation::Encrypt,
             |index, mut buf| {
                 carry = read_chunk_with_lookahead(&mut body, carry, &mut buf)?;
-                payload_len = payload_len
-                    .checked_add(buf.len() as u64)
-                    .filter(|&total| total <= MAX_PAYLOAD_LEN)
-                    .ok_or(Error::InvalidLength)?;
-                if payload_len == MAX_PAYLOAD_LEN && carry.is_some() {
-                    return Err(Error::InvalidLength);
-                }
-                let is_final = carry.is_none();
-                Ok((is_final, move || {
-                    encrypt_chunk(ctx.cm, ctx.dem, index, is_final, buf)
+                let meta = ChunkMeta {
+                    len: buf.len() as u32,
+                    is_final: carry.is_none(),
+                };
+                payload_len = meta.end_offset(payload_len).ok_or(Error::InvalidLength)?;
+                Ok((meta.is_final, move || {
+                    encrypt_chunk(ctx.cm, ctx.dem, index, meta, buf)
                 }))
             },
             on_ready,
@@ -141,37 +133,14 @@ pub(super) fn read_chunk(
     opened: &Opened,
     stream: &mut impl Read,
     i: u64,
-    l_seen: u64,
+    l_seen: &mut u64,
     data: &mut ChunkBuf,
-) -> Result<(u32, bool, Zeroizing<[u8; 32]>), Error> {
-    let mut hdr_bytes = [0u8; CHUNK_HEADER_SIZE];
-    read_exact(stream, &mut hdr_bytes)?;
-    let (
-        ChunkMeta {
-            len: len_i,
-            is_final: is_final_i,
-        },
-        body_key,
-    ) = open_chunk_header(&opened.dem, &opened.cm, i, hdr_bytes)?;
-    if !is_final_i {
-        if len_i as usize != CHUNK_SIZE
-            || l_seen
-                .checked_add(u64::from(len_i))
-                .is_none_or(|next| next >= MAX_PAYLOAD_LEN)
-        {
-            return Err(Error::InvalidMessage);
-        }
-    } else if (i > 0 && len_i == 0)
-        || len_i as usize > CHUNK_SIZE
-        || l_seen
-            .checked_add(u64::from(len_i))
-            .is_none_or(|next| next > MAX_PAYLOAD_LEN)
-    {
-        return Err(Error::InvalidMessage);
-    }
-
-    read_exact_growing(stream, len_i as usize, data)?;
-    Ok((len_i, is_final_i, body_key))
+) -> Result<(bool, Zeroizing<[u8; 32]>), Error> {
+    let (meta, body_key) = read_chunk_header(stream, &opened.dem, &opened.cm, i)?;
+    let end = meta.end_offset(*l_seen).ok_or(Error::InvalidMessage)?;
+    read_exact_growing(stream, meta.len as usize, data)?;
+    *l_seen = end;
+    Ok((meta.is_final, body_key))
 }
 
 fn read_encrypted_node(stream: &mut impl Read) -> Result<[Hash; 2], Error> {
@@ -243,14 +212,14 @@ pub(crate) fn verify_body(
         Pipeline::run(
             operation,
             |index, mut buf| {
-                let (len, is_final, body_key) =
-                    read_chunk(opened, stream, index, l_seen, &mut buf)?;
-                l_seen += u64::from(len);
+                let (is_final, body_key) =
+                    read_chunk(opened, stream, index, &mut l_seen, &mut buf)?;
                 let merges = (index + 1).trailing_zeros() as usize;
                 let inline_nodes = read_inline_nodes(stream, merges)?;
                 Ok((is_final, move || {
-                    let leaf = (len > 0).then(|| TreeDomain::BODY.leaf(&opened.cm, index, &buf));
-                    if decrypt && len > 0 {
+                    let leaf =
+                        (!buf.is_empty()).then(|| TreeDomain::BODY.leaf(&opened.cm, index, &buf));
+                    if decrypt && !buf.is_empty() {
                         Dem::apply_chunk_with_key(&body_key, &mut buf);
                     }
                     Ok(VerifiedChunk {
