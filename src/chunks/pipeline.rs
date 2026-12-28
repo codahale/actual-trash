@@ -9,11 +9,7 @@ use std::{
 use super::ChunkBuf;
 use crate::Error;
 
-const MAX_WORKERS: usize = 4;
-
-fn worker_budget() -> usize {
-    rayon::current_num_threads().clamp(1, MAX_WORKERS)
-}
+const MAX_BUFFERS: usize = 9;
 
 // Receive without deadlocking when the caller itself runs on a Rayon worker thread.
 fn recv_item<T>(rx: &mpsc::Receiver<T>) -> T {
@@ -130,7 +126,7 @@ where
             }
             pipe.finish()
         };
-        let workers = worker_budget();
+        let workers = rayon::current_num_threads();
         if workers == 1 {
             let mut pipe = Pipeline::sync(sensitive, on_ready);
             drive(&mut pipe)
@@ -159,7 +155,8 @@ where
         sensitive: bool,
         on_ready: F,
     ) -> Self {
-        let max_buffers = workers + 1;
+        // Allow the caller to fill another chunk while the pool is busy.
+        let max_buffers = (workers + 1).min(MAX_BUFFERS);
         let (tx, rx) = mpsc::channel();
         Self {
             par: Some(Parallel {
