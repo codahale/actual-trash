@@ -252,6 +252,7 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
             updated.update(candidates.as_flattened());
             candidates.iter().enumerate().find_map(check)
         };
+        partial = tail.len();
         if let Some((i, result)) = found {
             batch.truncate(n);
             break (count + i, result?, updated);
@@ -261,7 +262,6 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
             return Err(Error::InvalidMessage);
         }
         region = updated;
-        partial = tail.len();
         batch.copy_within(n - partial..n, 0);
         let next = (batch.len() / RECIPIENT_ENTRY_SIZE * 4).clamp(8, BATCH);
         batch.resize(next.min(max_candidates - count) * RECIPIENT_ENTRY_SIZE, 0);
@@ -286,16 +286,13 @@ pub(crate) fn read_capped<S: Borrow<Identity>>(
     // Finish hashing H_R over exact msg[PREFIX..h], retaining any lookahead bytes past h.
     let remaining = (s - count) * RECIPIENT_ENTRY_SIZE;
     let used = remaining.min(batch.len());
-    let candidates_bytes = batch
-        .as_chunks::<RECIPIENT_ENTRY_SIZE>()
-        .0
-        .as_flattened()
-        .len();
-    if used < candidates_bytes {
+    // The speculative hash covers complete entries only, excluding the partial tail.
+    let hashed = batch.len() - partial;
+    if hashed > used {
         region.update(&batch[..used]);
     } else {
         region = updated;
-        region.update(&batch[candidates_bytes..used]);
+        region.update(&batch[hashed..used]);
     }
     let retained = batch[used..].to_vec();
     let mut missing = remaining - used;

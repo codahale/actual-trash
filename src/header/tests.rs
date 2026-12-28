@@ -450,12 +450,16 @@ fn discovery_excludes_body_bytes_from_the_region_hash() {
     } else {
         &keys[..1]
     };
-    let mut input = frame.as_slice();
-    let opened = read(&mut input, second, &senders).unwrap();
-    let body = &frame[PREFIX + MIN_PADDED_RECIPIENTS * RECIPIENT_ENTRY_SIZE..];
-    // Batch 1 reads slot 0; batch 2 reads slots 1..9 (7 remaining header entries + 1 body entry).
-    assert_eq!(opened.retained, &body[..RECIPIENT_ENTRY_SIZE]);
-    assert_eq!(input, &body[RECIPIENT_ENTRY_SIZE..]);
+    let header_len = PREFIX + MIN_PADDED_RECIPIENTS * RECIPIENT_ENTRY_SIZE;
+    let body = &frame[header_len..];
+    // The second batch has room for seven header entries and one entry of body bytes.
+    for available in [0, 1, RECIPIENT_ENTRY_SIZE - 1, body.len()] {
+        let mut input = &frame[..header_len + available];
+        let opened = read(&mut input, second, &senders).unwrap();
+        let retained = available.min(RECIPIENT_ENTRY_SIZE);
+        assert_eq!(opened.retained, &body[..retained]);
+        assert_eq!(input, &body[retained..available]);
+    }
 }
 
 #[test]
