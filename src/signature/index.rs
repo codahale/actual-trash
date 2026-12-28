@@ -11,43 +11,39 @@ use crate::{
     keys::{MLDSA_SIGNATURE_SIZE, verify_bytes},
 };
 
-const EMIT_BATCH_MIN_LEAVES: u64 = 16;
-const EMIT_BATCH_MAX_LEAVES: u64 = 512;
+const EMIT_BATCH_LEAVES: std::ops::RangeInclusive<u64> = 16..=512;
 
-fn emit_buffered(nodes: &[u8], output: &mut impl Write, leaves: u64) -> io::Result<()> {
-    if leaves <= 1 {
-        return Ok(());
-    }
-    let parent_off = (leaves as usize - 2) * NODE_SIZE as usize;
-    output.write_all(&nodes[parent_off..parent_off + NODE_SIZE as usize])?;
-    let k = left_count(leaves);
-    let left_bytes = (k as usize - 1) * NODE_SIZE as usize;
-    emit_buffered(&nodes[..left_bytes], output, k)?;
-    emit_buffered(&nodes[left_bytes..parent_off], output, leaves - k)
-}
-
+// `start` counts postorder records in scratch or in the buffered subtree.
 fn emit(
     scratch: &mut (impl Read + Seek),
     output: &mut impl Write,
     start: u64,
     leaves: u64,
+    buffered: Option<&[[u8; NODE_SIZE as usize]]>,
 ) -> io::Result<()> {
     if leaves <= 1 {
         return Ok(());
     }
-    if (EMIT_BATCH_MIN_LEAVES..=EMIT_BATCH_MAX_LEAVES).contains(&leaves) {
-        let mut nodes = vec![0; (leaves as usize - 1) * NODE_SIZE as usize];
-        scratch.seek(SeekFrom::Start(start))?;
-        scratch.read_exact(&mut nodes)?;
-        return emit_buffered(&nodes, output, leaves);
+    let parent = start + leaves - 2;
+    if let Some(nodes) = buffered {
+        output.write_all(&nodes[parent as usize])?;
+    } else if EMIT_BATCH_LEAVES.contains(&leaves) {
+        let mut nodes = vec![[0; NODE_SIZE as usize]; leaves as usize - 1];
+        scratch.seek(SeekFrom::Start(start * NODE_SIZE))?;
+        scratch.read_exact(nodes.as_flattened_mut())?;
+        return emit(scratch, output, 0, leaves, Some(&nodes));
+    } else {
+        let mut pair = [0; NODE_SIZE as usize];
+        scratch.seek(SeekFrom::Start(parent * NODE_SIZE))?;
+        scratch.read_exact(&mut pair)?;
+        output.write_all(&pair)?;
     }
-    let mut pair = [0; NODE_SIZE as usize];
-    scratch.seek(SeekFrom::Start(start + (leaves - 2) * NODE_SIZE))?;
-    scratch.read_exact(&mut pair)?;
-    output.write_all(&pair)?;
-    let k = left_count(leaves);
-    emit(scratch, output, start, k)?;
-    emit(scratch, output, start + (k - 1) * NODE_SIZE, leaves - k)
+    if leaves > 2 {
+        let k = left_count(leaves);
+        emit(scratch, output, start, k, buffered)?;
+        emit(scratch, output, start + k - 1, leaves - k, buffered)?;
+    }
+    Ok(())
 }
 
 pub(super) fn write(
@@ -61,7 +57,7 @@ pub(super) fn write(
     output.write_all(&flat[1..])?;
     output.write_all(&length.to_be_bytes())?;
     output.write_all(root)?;
-    emit(&mut scratch, &mut output, 0, leaf_count(length))?;
+    emit(&mut scratch, &mut output, 0, leaf_count(length), None)?;
     output.flush()?;
     Ok(())
 }
@@ -367,8 +363,10 @@ mod tests {
             unbatched(scratch, output, start + (k - 1) * NODE_SIZE, leaves - k)
         }
 
-        for leaves in [15u64, 16, 17, 31, 32, 33, 512, 513, 530] {
-            let mut records = vec![0u8; (leaves as usize - 1) * NODE_SIZE as usize];
+        for leaves in [
+            0u64, 1, 2, 3, 15, 16, 17, 31, 32, 33, 511, 512, 513, 530, 1025,
+        ] {
+            let mut records = vec![0u8; leaves.saturating_sub(1) as usize * NODE_SIZE as usize];
             for (idx, chunk) in records
                 .as_chunks_mut::<{ NODE_SIZE as usize }>()
                 .0
@@ -380,7 +378,7 @@ mod tests {
             }
             let mut fast = Vec::new();
             let mut expected = Vec::new();
-            emit(&mut Cursor::new(&records), &mut fast, 0, leaves).unwrap();
+            emit(&mut Cursor::new(&records), &mut fast, 0, leaves, None).unwrap();
             unbatched(&mut Cursor::new(&records), &mut expected, 0, leaves).unwrap();
             assert_eq!(fast, expected, "leaves={leaves}");
         }
