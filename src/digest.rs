@@ -264,18 +264,18 @@ mod tests {
     fn staged_batch_reservation() {
         let capacity = 8 * CHUNK_SIZE;
         let probe = CHUNK_SIZE + 1;
-        let two = 2 * CHUNK_SIZE;
-        for (n, expected) in [
-            (probe, two),
-            (two, two),
-            (two + 1, capacity),
-            (capacity, capacity),
-        ] {
-            let mut input = io::repeat(1).take((n - probe) as u64);
-            let mut buffer = vec![1; probe];
-            batch::fill_batch(&mut input, &mut buffer, capacity).unwrap();
-            assert_eq!(buffer.len(), n);
-            assert_eq!(buffer.capacity(), expected);
+        for initial in [probe, 2 * CHUNK_SIZE, 3 * CHUNK_SIZE] {
+            for n in [probe, initial, initial + 1, capacity] {
+                let mut input = io::repeat(1).take((n - probe) as u64);
+                let mut buffer = Vec::with_capacity(initial);
+                buffer.resize(probe, 1);
+                batch::fill_batch(&mut input, &mut buffer, capacity).unwrap();
+                assert_eq!(buffer.len(), n);
+                assert_eq!(
+                    buffer.capacity(),
+                    if n <= initial { initial } else { capacity }
+                );
+            }
         }
     }
 

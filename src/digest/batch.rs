@@ -8,25 +8,20 @@ pub(super) fn fill_batch(
     buffer: &mut Vec<u8>,
     capacity: usize,
 ) -> io::Result<()> {
-    // Fill two leaves before reserving a whole batch. Further growth steps
-    // would repeatedly copy the first batch on large inputs.
-    if capacity > 2 * CHUNK_SIZE && buffer.capacity() < capacity {
-        let remaining = 2 * CHUNK_SIZE - buffer.len();
-        buffer.reserve_exact(remaining);
-        if input.take(remaining as u64).read_to_end(buffer)? < remaining {
+    // Use the probe's spare capacity first. Grow once, only if more input follows.
+    loop {
+        let limit = capacity.min(buffer.capacity());
+        let remaining = limit - buffer.len();
+        input.take(remaining as u64).read_to_end(buffer)?;
+        if buffer.len() < limit || limit == capacity {
             return Ok(());
         }
         let Some(byte) = next_byte(input)? else {
             return Ok(());
         };
-        buffer.reserve_exact(capacity - buffer.len());
+        buffer.reserve_exact(capacity - limit);
         buffer.push(byte);
-    } else {
-        buffer.reserve_exact(capacity - buffer.len());
     }
-    let remaining = capacity - buffer.len();
-    input.take(remaining as u64).read_to_end(buffer)?;
-    Ok(())
 }
 
 pub(crate) fn batches(
@@ -52,7 +47,6 @@ pub(crate) fn batches(
         probe?;
         if !buffer.is_empty() {
             submit(&buffer)?;
-            buffer.clear();
         }
         return Ok(total);
     }
@@ -67,15 +61,13 @@ pub(crate) fn batches(
     probe?;
     loop {
         fill_batch(&mut input, &mut buffer, capacity)?;
-        let n = buffer.len();
-        if n == 0 {
+        if !buffer.is_empty() {
+            submit(&buffer)?;
+        }
+        if buffer.len() < capacity {
             break;
         }
-        submit(&buffer)?;
         buffer.clear();
-        if n != capacity {
-            break;
-        }
     }
     Ok(total)
 }
