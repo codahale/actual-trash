@@ -236,9 +236,12 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/worker.rs"]
+mod worker;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn single_chunk_runs_on_the_caller() {
@@ -258,33 +261,51 @@ mod tests {
     }
 
     #[test]
-    fn worker_panic_reaches_the_caller() {
-        let (tx, rx) = mpsc::channel();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        pool.spawn(move || {
-            let result = panic::catch_unwind(|| {
-                Pipeline::run(
-                    Operation::Authenticate,
-                    |i, buf| {
-                        Ok((i == 1, move || {
-                            if i == 0 {
-                                panic!("chunk worker panic");
-                            }
-                            Ok(buf)
-                        }))
-                    },
-                    Ok,
-                )
+    fn full_pipeline_waits_for_the_missing_first_chunk() {
+        worker::run(1, || {
+            // Drive the parallel implementation on one worker so only an
+            // explicit yield can run queued work. Complete chunk 1 first.
+            let mut delivered = Vec::new();
+            rayon::in_place_scope(|scope| {
+                let mut pipe = Pipeline::parallel(scope, 1, false, |buf: ChunkBuf| {
+                    delivered.push(buf[0]);
+                    Ok(buf)
+                });
+                let first = ChunkBuf::new(vec![0], false);
+                let mut second = pipe.acquire_buf().unwrap();
+                second.push(1);
+                pipe.submit(1, move || Ok(second)).unwrap();
+                assert!(matches!(rayon::yield_now(), Some(rayon::Yield::Executed)));
+                pipe.submit(0, move || Ok(first)).unwrap();
+
+                // Neither buffer is reusable until acquire_buf drives chunk 0.
+                let reused = pipe.acquire_buf().unwrap();
+                assert_eq!(pipe.allocated, 2);
+                assert_eq!(reused.len(), 1);
+                assert_eq!(delivered, [0, 1]);
             });
-            let _ = tx.send(result);
-        });
-        let payload = rx
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap()
-            .unwrap_err();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn worker_panic_reaches_the_caller() {
+        let payload = worker::run(2, || {
+            Pipeline::run(
+                Operation::Authenticate,
+                |i, buf| {
+                    Ok((i == 1, move || {
+                        if i == 0 {
+                            panic!("chunk worker panic");
+                        }
+                        Ok(buf)
+                    }))
+                },
+                Ok,
+            )
+            .unwrap();
+        })
+        .unwrap_err();
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"chunk worker panic"));
     }
 }

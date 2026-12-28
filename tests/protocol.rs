@@ -7,6 +7,8 @@ use actual_trash::{
 };
 
 mod support;
+#[path = "support/worker.rs"]
+mod worker;
 use support::{
     fail_read_after::FailReadAfter,
     fault::{Fail, Fault},
@@ -617,17 +619,13 @@ fn maximum_recipient_count() {
 fn nested_rayon_calls_do_not_deadlock() {
     use rayon::prelude::*;
 
-    let (sk, dk) = seeded_key(3);
-    let id = Identity::from(sk.verifying_key());
-    let receiver = [(id, &dk)];
-    let recipients = [(id, dk.encapsulation_key())];
-    let senders = [id];
-    let body = vec![0x5a; 2 * CHUNK + 17];
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
-    pool.install(|| {
+    worker::run(2, || {
+        let (sk, dk) = seeded_key(3);
+        let id = Identity::from(sk.verifying_key());
+        let receiver = [(id, &dk)];
+        let recipients = [(id, dk.encapsulation_key())];
+        let senders = [id];
+        let body = vec![0x5a; 2 * CHUNK + 17];
         (0..4).into_par_iter().for_each(|_| {
             let mut msg = Vec::new();
             encrypt(&sk, &recipients, body.as_slice(), &mut msg).unwrap();
@@ -635,7 +633,8 @@ fn nested_rayon_calls_do_not_deadlock() {
             decrypt(&receiver, &senders, msg.as_slice(), &mut out).unwrap();
             assert_eq!(out, body);
         });
-    });
+    })
+    .unwrap();
 }
 
 #[track_caller]
