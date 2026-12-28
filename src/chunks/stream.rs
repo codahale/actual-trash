@@ -207,7 +207,7 @@ pub(crate) fn verify_body(
         let operation = if decrypt {
             Operation::Decrypt
         } else {
-            Operation::Authenticate
+            Operation::Hash
         };
         Pipeline::run(
             operation,

@@ -120,16 +120,18 @@
 //!
 //! # Performance and memory
 //!
-//! [`encrypt`], [`decrypt`], and [`authenticate`] process a single body chunk
-//! on the calling thread. Larger bodies use a bounded Rayon pipeline with
-//! at most one more chunk buffer than the pool's thread count, capped at
-//! nine 1 MiB buffers (9 MiB total). Buffers grow incrementally from 64 KiB
-//! on smaller inputs. The pipeline also uses `< 2 KiB` of
-//! Merkle stack state. [`DecryptReader`] caches one verified chunk of up to
-//! 1 MiB and one authenticated tree path (at most 28 nodes). Detached signing
-//! and verification (including [`verify_range`]) batch up to eight 1 MiB leaves
-//! across Rayon workers. [`verify_stream`] and [`VerifiedReader`] buffer one
-//! 1 MiB leaf at a time. [`VerifiedReader`] also caches one tree path.
+//! [`encrypt`], [`decrypt`], [`authenticate`], detached signing, index construction,
+//! and flat signature verification process a single chunk on the calling thread.
+//! Larger inputs use a bounded Rayon pipeline with at most one more chunk buffer
+//! than the pool's thread count, capped at nine 1 MiB buffers (9 MiB total).
+//! Buffers grow from 64 KiB. The Merkle stack holds at most 28 hashes for
+//! messages or 44 for detached signatures.
+//!
+//! [`DecryptReader`] caches one verified chunk of up to 1 MiB and one authenticated
+//! tree path (at most 28 nodes). Indexed verification with [`verify_reader`] or
+//! [`verify_range`] batches up to eight 1 MiB leaves across Rayon workers.
+//! [`verify_stream`] and [`VerifiedReader`] buffer one 1 MiB leaf at a time.
+//! [`VerifiedReader`] also caches one tree path.
 #![forbid(unsafe_code)]
 
 mod boxed;

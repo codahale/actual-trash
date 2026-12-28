@@ -220,7 +220,7 @@ impl<'a, S, R: Read> Index<'a, S, R> {
 /// bytes.
 pub fn verify_reader<S: Borrow<Identity>>(
     signers: &[S],
-    file: impl Read,
+    mut file: impl Read,
     signature: impl Read,
     mut staging: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
@@ -228,7 +228,8 @@ pub fn verify_reader<S: Borrow<Identity>>(
     match opened {
         Opened::Flat { key, flat } => {
             let (_, vk_bytes, salt, sig) = split(&flat);
-            let (length, root) = digest::build_detached(salt, file, io::sink(), &mut staging)?;
+            let (length, root) =
+                digest::build_detached(salt, &mut file, &mut io::sink(), &mut staging)?;
             let verifying_key = VerifyingKey87::from_bytes(vk_bytes);
             verify_bytes(
                 &verifying_key,

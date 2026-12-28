@@ -1,6 +1,6 @@
 //! 1 MiB chunks interleaved with inline postorder Merkle tree nodes, RBG padding,
 //! and EOF `ML-DSA-87` trailer (§§5.3, 6).
-mod pipeline;
+pub(crate) mod pipeline;
 pub(crate) mod reader;
 mod seek;
 mod stream;
@@ -186,7 +186,7 @@ fn read_and_verify_trailer(
 }
 
 /// Chunk buffer that bulk-zeroizes its heap allocation on drop only when holding
-/// plaintext (`encrypt` / `decrypt`), skipping wipes for ciphertext in `authenticate`.
+/// plaintext (`encrypt` / `decrypt`), skipping wipes when only hashing input.
 pub(crate) struct ChunkBuf {
     bytes: Vec<u8>,
     sensitive: bool,
@@ -289,7 +289,7 @@ fn read_up_to(
     Ok(true)
 }
 
-fn read_chunk_with_lookahead(
+pub(crate) fn read_chunk_with_lookahead(
     input: &mut impl Read,
     carry: Option<u8>,
     buf: &mut ChunkBuf,

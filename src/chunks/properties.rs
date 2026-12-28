@@ -15,6 +15,24 @@ use crate::{
 };
 use proptest::prelude::*;
 
+#[test]
+fn lookahead_reuses_the_chunk_allocation() {
+    let mut input = io::repeat(1).take((2 * CHUNK_SIZE + 1) as u64);
+    let mut buf = ChunkBuf::new(Vec::new(), false);
+    let carry = read_chunk_with_lookahead(&mut input, None, &mut buf).unwrap();
+    assert_eq!(buf.capacity(), CHUNK_SIZE);
+    let allocation = buf.as_ptr();
+    let carry = read_chunk_with_lookahead(&mut input, carry, &mut buf).unwrap();
+    assert_eq!(buf.as_ptr(), allocation);
+    assert_eq!(carry, Some(1));
+    assert_eq!(
+        read_chunk_with_lookahead(&mut input, carry, &mut buf).unwrap(),
+        None
+    );
+    assert_eq!(buf.as_ptr(), allocation);
+    assert_eq!(buf.len(), 1);
+}
+
 struct ChunkTestFixture {
     sender: SigningKey87,
     recipient: (Identity, EncapsulationKey1024),

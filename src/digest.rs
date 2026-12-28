@@ -5,9 +5,13 @@ use std::io::{Read, Write};
 use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 
-use crate::{CHUNK_SIZE, Error};
-
-pub(crate) mod batch;
+use crate::{
+    CHUNK_SIZE, Error,
+    chunks::{
+        pipeline::{Operation, Pipeline},
+        read_chunk_with_lookahead,
+    },
+};
 
 pub(crate) type Salt = [u8; 32];
 pub(crate) type Hash = [u8; 64];
@@ -206,26 +210,51 @@ impl TreePath {
 }
 
 /// Flush scratch for index emission. The caller flushes staging after verification.
+/// Keep a single pipeline instantiation across signing, indexing and verification.
 pub(crate) fn build_detached(
     salt: &Salt,
-    file: impl Read,
-    mut scratch: impl Write,
-    mut staging: impl Write,
+    mut file: &mut dyn Read,
+    scratch: &mut dyn Write,
+    staging: &mut dyn Write,
 ) -> Result<(u64, Hash), Error> {
     let mut tree = Tree::new(TreeDomain::DETACHED, salt);
-    let mut hashes = Vec::new();
     let mut write_node = |children: &[Hash; 2]| -> Result<(), Error> {
         scratch.write_all(children.as_flattened())?;
         Ok(())
     };
-    let length = batch::batches(batch_size, file, |bytes| {
-        detached_leaves(salt, tree.count, bytes, &mut hashes);
-        for &hash in &hashes {
-            tree.push(hash, &mut write_node)?;
-        }
-        staging.write_all(bytes)?;
-        Ok(())
-    })?;
+    let mut length = 0u64;
+    let mut carry = None;
+    let mut probe_error = None;
+    Pipeline::run(
+        Operation::Hash,
+        |index, mut buf| {
+            carry = match read_chunk_with_lookahead(&mut file, carry, &mut buf) {
+                // A failed lookahead still leaves a complete leaf to stage.
+                Err(err) if buf.len() == CHUNK_SIZE => {
+                    probe_error = Some(err);
+                    None
+                }
+                result => result?,
+            };
+            length = length
+                .checked_add(buf.len() as u64)
+                .ok_or(Error::InvalidLength)?;
+            Ok((carry.is_none(), move || {
+                let hash = (!buf.is_empty()).then(|| TreeDomain::DETACHED.leaf(salt, index, &buf));
+                Ok((hash, buf))
+            }))
+        },
+        |(hash, buf)| {
+            if let Some(hash) = hash {
+                tree.push(hash, &mut write_node)?;
+                staging.write_all(&buf)?;
+            }
+            Ok(buf)
+        },
+    )?;
+    if let Some(err) = probe_error {
+        return Err(err);
+    }
     let root = tree.root(&mut write_node)?;
     scratch.flush()?;
     Ok((length, root))
@@ -239,43 +268,25 @@ mod properties;
 mod tests {
     use super::*;
     use crate::vectors::SIGNATURES;
-    use std::io::{self, Read};
+    use std::io;
 
     #[test]
-    fn single_leaf_inputs_skip_the_worker_query() {
+    fn single_leaf_detached_roots() {
+        let salt = [7; 32];
         for n in [0, 1024, CHUNK_SIZE] {
-            let mut calls = 0;
-            let length = batch::batches(
-                || panic!("unexpected worker query"),
-                io::repeat(1).take(n as u64),
-                |bytes| {
-                    assert_eq!(bytes.len(), n);
-                    calls += 1;
-                    Ok(())
-                },
-            )
-            .unwrap();
+            let bytes = vec![1; n];
+            let mut scratch = Vec::new();
+            let (length, root) =
+                build_detached(&salt, &mut bytes.as_slice(), &mut scratch, &mut io::sink())
+                    .unwrap();
+            let expected = if n == 0 {
+                TreeDomain::DETACHED.empty(&salt)
+            } else {
+                TreeDomain::DETACHED.leaf(&salt, 0, &bytes)
+            };
             assert_eq!(length, n as u64);
-            assert_eq!(calls, usize::from(n != 0));
-        }
-    }
-
-    #[test]
-    fn staged_batch_reservation() {
-        let capacity = 8 * CHUNK_SIZE;
-        let probe = CHUNK_SIZE + 1;
-        for initial in [probe, 2 * CHUNK_SIZE, 3 * CHUNK_SIZE] {
-            for n in [probe, initial, initial + 1, capacity] {
-                let mut input = io::repeat(1).take((n - probe) as u64);
-                let mut buffer = Vec::with_capacity(initial);
-                buffer.resize(probe, 1);
-                batch::fill_batch(&mut input, &mut buffer, capacity).unwrap();
-                assert_eq!(buffer.len(), n);
-                assert_eq!(
-                    buffer.capacity(),
-                    if n <= initial { initial } else { capacity }
-                );
-            }
+            assert_eq!(root, expected);
+            assert!(scratch.is_empty());
         }
     }
 

@@ -84,12 +84,12 @@ fn find_signer<'a, S: Borrow<Identity>>(
 
 fn sign_file(
     signer: &SigningKey87,
-    file: impl Read,
-    outboard: &mut impl Write,
+    mut file: impl Read,
+    outboard: &mut dyn Write,
 ) -> Result<(Box<Flat>, u64, Hash), Error> {
     let mut salt = [0; 32];
     getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
-    let (length, root) = digest::build_detached(&salt, file, outboard, io::sink())?;
+    let (length, root) = digest::build_detached(&salt, &mut file, outboard, &mut io::sink())?;
     let sig = sign_bytes(signer, &transcript(&salt, length, root), DETACHED_SIG_CTX)?;
     let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
     flat[0] = TAG_FLAT;

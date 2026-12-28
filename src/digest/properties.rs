@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::sync::LazyLock;
 
-use super::batch;
+use super::build_detached;
 use crate::{CHUNK_SIZE, Error};
 use proptest::prelude::*;
 use verified_garbage::hashes::sha3::Shake256;
@@ -9,7 +9,7 @@ use verified_garbage::hashes::sha3::Shake256;
 // Distinct leaves make a duplicated or reordered chunk observable.
 static SOURCE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let mut bytes = vec![0; 8 * CHUNK_SIZE + 1];
-    Shake256::digest(b"digest batch fixture", &mut bytes);
+    Shake256::digest(b"digest leaf fixture", &mut bytes);
     bytes
 });
 
@@ -32,7 +32,7 @@ impl Read for FaultyScheduled<'_> {
             && self.pos == at
             && !buf.is_empty()
         {
-            return Err(io::Error::other("injected batch read error"));
+            return Err(io::Error::other("injected leaf read error"));
         }
         let limit = self.fail_at.unwrap_or(usize::MAX).min(self.bytes.len());
         let n = buf.len().min(limit - self.pos).min(self.step);
@@ -42,18 +42,24 @@ impl Read for FaultyScheduled<'_> {
     }
 }
 
-fn check_batches(
+static POOLS: LazyLock<[rayon::ThreadPool; 4]> = LazyLock::new(|| {
+    [1, 2, 4, 8].map(|n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    })
+});
+
+fn check_leaves(
     len: usize,
-    workers: usize,
+    pool: &rayon::ThreadPool,
     step: usize,
     interrupt_every: usize,
     fail_at: Option<usize>,
 ) {
-    let capacity = workers * CHUNK_SIZE;
-    let mut capacity_queried = false;
-    let mut received = 0usize;
     let source = &SOURCE[..len];
-    let input = FaultyScheduled {
+    let mut input = FaultyScheduled {
         bytes: source,
         pos: 0,
         fail_at,
@@ -62,33 +68,17 @@ fn check_batches(
         calls: 0,
     };
 
-    let result = batch::batches(
-        || {
-            capacity_queried = true;
-            capacity
-        },
-        input,
-        |bytes| {
-            assert!(!bytes.is_empty());
-            let end = (received + capacity).min(len);
-            assert!(
-                bytes == &source[received..end],
-                "batch at {received} differs"
-            );
-            received = end;
-            Ok(())
-        },
-    );
-
+    let mut staged = Vec::new();
+    let result =
+        pool.install(|| build_detached(&[0; 32], &mut input, &mut io::sink(), &mut staged));
     if let Some(at) = fail_at.filter(|&at| at <= len) {
         assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
-        // Even a failed probe must deliver every complete batch before the fault.
-        assert_eq!(received, at / capacity * capacity);
+        // A failed probe still stages the preceding complete leaf. No partial
+        // leaf is staged, independent of how far the workers progressed.
+        assert!(staged == source[..at / CHUNK_SIZE * CHUNK_SIZE]);
     } else {
-        let total = result.unwrap();
-        assert_eq!(total, len as u64);
-        assert_eq!(received, len);
-        assert_eq!(capacity_queried, len > CHUNK_SIZE);
+        assert_eq!(result.unwrap().0, len as u64);
+        assert!(staged == source);
     }
 }
 
@@ -110,18 +100,18 @@ const LENGTHS: [usize; 15] = [
     8 * CHUNK_SIZE + 1,
 ];
 
-fn batch_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, Option<usize>)> {
-    let workers = prop::sample::select(&[1usize, 2, 4, 8][..]);
+fn leaf_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, Option<usize>)> {
+    let pool = 0..POOLS.len();
     let step = prop::sample::select(&[7001usize, 65536, CHUNK_SIZE / 2, CHUNK_SIZE + 17][..]);
     let interrupt = prop::sample::select(&[0usize, 3, 7][..]);
     (
         prop::sample::select(&LENGTHS[..]),
-        workers,
+        pool,
         0u8..6,
         interrupt,
         step,
     )
-        .prop_map(|(len, w, fault_mode, interrupt, step)| {
+        .prop_map(|(len, i, fault_mode, interrupt, step)| {
             let fail_at = match fault_mode {
                 0 | 1 => None,
                 2 => Some(0),
@@ -129,30 +119,47 @@ fn batch_inputs() -> impl Strategy<Value = (usize, usize, usize, usize, Option<u
                 4 => Some((2 * CHUNK_SIZE).min(len)),
                 _ => Some(len),
             };
-            (len, w, step, interrupt, fail_at)
+            (len, i, step, interrupt, fail_at)
         })
 }
 
 #[test]
-fn digest_batch_boundaries() {
+fn detached_leaf_boundaries() {
     for &len in &LENGTHS {
-        for workers in [1, 2, 4, 8] {
-            check_batches(len, workers, 65536, 5, None);
-            check_batches(len, workers, 65536, 0, Some(CHUNK_SIZE.min(len)));
+        for pool in POOLS.iter() {
+            check_leaves(len, pool, 65536, 5, None);
+            check_leaves(len, pool, 65536, 0, Some(CHUNK_SIZE.min(len)));
         }
     }
-    for workers in [1, 2, 4, 8] {
-        let capacity = workers * CHUNK_SIZE;
-        for at in [capacity - 1, capacity, capacity + 1] {
-            check_batches(capacity + 1, workers, 65536, 3, Some(at));
+    for pool in POOLS.iter() {
+        check_leaves(2 * CHUNK_SIZE + 1, pool, 65536, 3, Some(2 * CHUNK_SIZE));
+        let boundary = pool.current_num_threads() * CHUNK_SIZE;
+        for at in [boundary - 1, boundary, boundary + 1] {
+            check_leaves(boundary + 1, pool, 65536, 3, Some(at));
         }
     }
-    check_batches(2 * CHUNK_SIZE + 1, 4, 65536, 3, Some(2 * CHUNK_SIZE));
 }
 
 #[test]
-fn batches_preserve_bytes_and_error_boundaries() {
-    proptest!(crate::proptest_config(64, file!()), |((len, workers, step, interrupt, fail_at) in batch_inputs())| {
-        check_batches(len, workers, step, interrupt, fail_at);
+fn staging_error_precedes_a_later_read_error() {
+    for at in [CHUNK_SIZE, CHUNK_SIZE + 1] {
+        let mut input = FaultyScheduled {
+            bytes: &SOURCE,
+            pos: 0,
+            fail_at: Some(at),
+            step: CHUNK_SIZE,
+            interrupt_every: 0,
+            calls: 0,
+        };
+        let mut full = &mut [][..];
+        let result = build_detached(&[0; 32], &mut input, &mut io::sink(), &mut full);
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+    }
+}
+
+#[test]
+fn detached_leaves_preserve_bytes_and_error_boundaries() {
+    proptest!(crate::proptest_config(64, file!()), |((len, i, step, interrupt, fail_at) in leaf_inputs())| {
+        check_leaves(len, &POOLS[i], step, interrupt, fail_at);
     });
 }

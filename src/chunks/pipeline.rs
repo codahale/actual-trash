@@ -67,13 +67,13 @@ impl<T> Parallel<'_, '_, T> {
     }
 }
 
-pub(super) enum Operation {
+pub(crate) enum Operation {
     Encrypt,
     Decrypt,
-    Authenticate,
+    Hash,
 }
 
-pub(super) struct Pipeline<'a, 'scope, T, F> {
+pub(crate) struct Pipeline<'a, 'scope, T, F> {
     par: Option<Parallel<'a, 'scope, T>>,
     free: Vec<ChunkBuf>,
     max_buffers: usize,
@@ -89,7 +89,7 @@ where
 {
     /// Read each chunk on the caller, returning its final flag and the work
     /// to run. Deliver completed chunks to `on_ready` in wire order.
-    pub(super) fn run<W>(
+    pub(crate) fn run<W>(
         operation: Operation,
         mut read: impl FnMut(u64, ChunkBuf) -> Result<(bool, W), Error>,
         mut on_ready: F,
@@ -97,7 +97,7 @@ where
     where
         W: FnOnce() -> Result<T, Error> + Send + 'scope,
     {
-        let sensitive = !matches!(operation, Operation::Authenticate);
+        let sensitive = !matches!(operation, Operation::Hash);
         let (is_final, first) = read(0, ChunkBuf::new(Vec::new(), sensitive))?;
         if is_final {
             // No second chunk to overlap with. Avoid even starting the Rayon pool.
@@ -112,7 +112,7 @@ where
                 let (is_final, work) = match read(index, buf) {
                     Ok(next) => next,
                     Err(err) => {
-                        // Earlier verification errors take precedence over a later read failure.
+                        // Finish earlier leaves before reporting a later read failure.
                         if !matches!(operation, Operation::Encrypt) {
                             pipe.finish()?;
                         }
@@ -292,7 +292,7 @@ mod tests {
     fn worker_panic_reaches_the_caller() {
         let payload = worker::run(2, || {
             Pipeline::run(
-                Operation::Authenticate,
+                Operation::Hash,
                 |i, buf| {
                     Ok((i == 1, move || {
                         if i == 0 {
