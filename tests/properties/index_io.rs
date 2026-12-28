@@ -309,6 +309,30 @@ fn conversion_and_staging_preserve_io_errors_and_exact_prefixes() {
 }
 
 #[test]
+fn indexed_rebuild_stops_at_the_first_extra_byte() {
+    let (sk, ..) = keys();
+    for file in [b"".as_slice(), b"abc"] {
+        let sig = indexed(sk, file);
+        let bytes = [file, b"extra"].concat();
+        let mut output = Vec::new();
+        let rebuild = |limit, out: &mut Vec<u8>| {
+            index_signature(
+                sig.as_slice(),
+                FailReadAfter::new(&bytes, limit),
+                Cursor::new(Vec::new()),
+                out,
+            )
+        };
+        assert_io_error(rebuild(file.len(), &mut output));
+        assert!(matches!(
+            rebuild(file.len() + 1, &mut output),
+            Err(Error::InvalidSignature)
+        ));
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
 fn conversion_scratch_and_final_flush_failures_preserve_output() {
     let (sk, _, senders, _) = keys();
     let body = payload(59, 2 * CHUNK + 7);

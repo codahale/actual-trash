@@ -97,7 +97,7 @@ fn skip_exact(input: &mut impl Read, mut remaining: u64) -> Result<(), Error> {
 /// or [`Error::InvalidLength`] for files larger than `u64::MAX` bytes.
 pub fn index_signature(
     mut signature: impl Read,
-    file: impl Read,
+    mut file: impl Read,
     mut scratch: impl Read + Write + Seek,
     output: impl Write,
 ) -> Result<(), Error> {
@@ -144,8 +144,10 @@ pub fn index_signature(
                 return Err(Error::InvalidSignature);
             }
             scratch.rewind()?;
-            let (length, root) = digest::build_detached(salt, file, &mut scratch)?;
-            if length != l_hdr || root != root_hdr {
+            // Probe EOF separately so the bound also works at u64::MAX.
+            let (length, root) =
+                digest::build_detached(salt, file.by_ref().take(l_hdr), &mut scratch)?;
+            if length != l_hdr || root != root_hdr || next_byte(&mut file)?.is_some() {
                 return Err(Error::InvalidSignature);
             }
             write(&flat, length, &root, scratch, output)
