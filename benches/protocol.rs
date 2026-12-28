@@ -1,4 +1,5 @@
 //! Protocol benchmarks (run with `cargo xtask bench` or `cargo bench --locked --bench protocol`).
+//! Range and reader rates count requested bytes, including all 32 reads in a grouped operation.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -12,8 +13,9 @@ use std::{
 };
 
 use actual_trash::{
-    CHUNK_SIZE, DecapsulationKey1024, Error, Identity, SigningKey87, authenticate, decrypt,
-    decrypt_reader, encrypt, sign, sign_indexed, strip_index, verify,
+    CHUNK_SIZE, DecapsulationKey1024, Error, Identity, SigningKey87, VerifiedReader, authenticate,
+    decrypt, decrypt_reader, encrypt, sign, sign_indexed, strip_index, verify, verify_range,
+    verify_stream,
 };
 use rayon::prelude::*;
 use verified_garbage::hashes::sha3::Shake256;
@@ -32,6 +34,7 @@ const CHUNK: u64 = CHUNK_SIZE as u64;
 const MLDSA_SEED: [u8; 32] = [42; 32];
 const KEM_SEED: [u8; 64] = [43; 64];
 const RANGE: usize = 4096;
+const GROUP_READS: u64 = 32;
 const LARGE: u64 = 64 * MIB;
 const DISCOVERY_ENTRIES: usize = 1024;
 
@@ -160,6 +163,35 @@ fn discovery(op: &str) {
     });
 }
 
+// Measure one read on an already open reader. Stride across chunks for misses
+// or preload chunk zero and stay within it for hits.
+fn read_4k(mut reader: impl Read + Seek, cached: bool) {
+    let mut buf = [0; RANGE];
+    let mut offset = 0;
+    let (span, stride) = if cached {
+        reader.read_exact(&mut buf).unwrap();
+        (CHUNK, RANGE as u64)
+    } else {
+        (LARGE, CHUNK + RANGE as u64)
+    };
+    measure(|| {
+        offset = (offset + stride) % span;
+        reader.seek(SeekFrom::Start(offset)).unwrap();
+        reader.read_exact(&mut buf).unwrap();
+        black_box(&buf);
+    });
+}
+
+// Eight scattered reads per leaf across four successive leaves.
+fn grouped_reads(mut read: impl FnMut(u64, &mut [u8])) {
+    let mut buf = [0; RANGE];
+    for i in 0..GROUP_READS {
+        let offset = (11 + i / 8) * CHUNK + (i * 83 * RANGE as u64) % CHUNK;
+        read(offset, &mut buf);
+        black_box(&buf);
+    }
+}
+
 fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     match op {
         "encap" | "decap" | "encode" | "decode" | "encap+encode" | "decode+decap" => {
@@ -172,6 +204,11 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
     let id = Identity::from(sk.verifying_key());
     let keys = [(id, &dk)];
     let senders = [id];
+    let signed_inputs = || {
+        let file = File::open(dir.join("body")).unwrap();
+        let sig = File::open(dir.join("signature")).unwrap();
+        (file, sig)
+    };
     match op {
         "sign" => measure(|| sign(&sk, body(n)).unwrap()),
         "sign-indexed" => measure(|| {
@@ -186,6 +223,53 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
                 sig
             };
             measure(|| verify(&senders, body(n), &sig).unwrap());
+        }
+        "verify-stream" => {
+            let sig = fs::read(dir.join("signature")).unwrap();
+            measure(|| verify_stream(&senders, body(n), sig.as_slice(), io::sink()).unwrap());
+        }
+        "signed-random" | "signed-cached" => {
+            let (file, sig) = signed_inputs();
+            let (_, reader) = VerifiedReader::open(&senders, file, sig).unwrap();
+            read_4k(reader, op == "signed-cached");
+        }
+        "signed-grouped" => {
+            let (mut file, mut sig) = signed_inputs();
+            measure(|| {
+                file.rewind().unwrap();
+                sig.rewind().unwrap();
+                let (_, mut reader) = VerifiedReader::open(&senders, &mut file, &mut sig).unwrap();
+                grouped_reads(|offset, buf| {
+                    reader.seek(SeekFrom::Start(offset)).unwrap();
+                    reader.read_exact(buf).unwrap();
+                });
+            });
+        }
+        "range-grouped" => {
+            let (mut file, mut sig) = signed_inputs();
+            measure(|| {
+                grouped_reads(|offset, buf| {
+                    file.rewind().unwrap();
+                    sig.rewind().unwrap();
+                    let len = Some(buf.len() as u64);
+                    verify_range(&senders, &mut file, &mut sig, offset, len, buf).unwrap();
+                })
+            });
+        }
+        op if op.starts_with("range-") => {
+            let (mut file, mut sig) = signed_inputs();
+            let offset = match op {
+                "range-4K" | "range-offset" => 13 * CHUNK + 123,
+                "range-cross" => LARGE / 2 - n / 2,
+                "range-8M" => 13 * CHUNK,
+                "range-full" => 0,
+                _ => unreachable!(),
+            };
+            measure(|| {
+                file.rewind().unwrap();
+                sig.rewind().unwrap();
+                verify_range(&senders, &mut file, &mut sig, offset, Some(n), io::sink()).unwrap()
+            });
         }
         "encrypt" => {
             // Keep recipient key setup outside the timing loop (reuse one identity
@@ -219,25 +303,8 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
         }
         "random-4K" | "cached-4K" => {
             let msg = File::open(dir.join("message")).unwrap();
-            let (_, mut reader) = decrypt_reader(&keys, &senders, msg).unwrap();
-            let mut buf = [0; RANGE];
-            let mut offset = 0;
-            if op == "cached-4K" {
-                reader.read_exact(&mut buf).unwrap();
-            }
-            // Stride across chunks for random-4K so every read misses the cache;
-            // keep cached-4K inside chunk 0.
-            let (span, stride) = if op == "cached-4K" {
-                (CHUNK, RANGE as u64)
-            } else {
-                (LARGE, CHUNK + RANGE as u64)
-            };
-            measure(|| {
-                offset = (offset + stride) % span;
-                reader.seek(SeekFrom::Start(offset)).unwrap();
-                reader.read_exact(&mut buf).unwrap();
-                black_box(&buf);
-            });
+            let (_, reader) = decrypt_reader(&keys, &senders, msg).unwrap();
+            read_4k(reader, op == "cached-4K");
         }
         _ => unreachable!(),
     }
@@ -356,11 +423,21 @@ fn main() {
             let sig = File::create(dir.join("signature")).unwrap();
             sign_indexed(&sk, body(n), tempfile::tempfile().unwrap(), sig).unwrap();
         }
+        if n == LARGE {
+            // Seekable equivalent of body(n) for the indexed access cases.
+            File::create(dir.join("body")).unwrap().set_len(n).unwrap();
+        }
         let msg = File::create(dir.join("message")).unwrap();
         encrypt(&sk, &recipients, body(n), msg).unwrap();
         for threads in [1, 4] {
             if signatures {
-                for op in ["sign", "sign-indexed", "verify", "verify-indexed"] {
+                for op in [
+                    "sign",
+                    "sign-indexed",
+                    "verify",
+                    "verify-indexed",
+                    "verify-stream",
+                ] {
                     report(op, n, threads, dir, 0);
                 }
             }
@@ -371,6 +448,16 @@ fn main() {
                 for op in ["random-4K", "cached-4K"] {
                     report(op, RANGE as u64, threads, dir, 1);
                 }
+                for op in ["signed-random", "signed-cached", "range-4K", "range-cross"] {
+                    report(op, RANGE as u64, threads, dir, 0);
+                }
+                for op in ["range-grouped", "signed-grouped"] {
+                    report(op, GROUP_READS * RANGE as u64, threads, dir, 0);
+                }
+                for op in ["range-8M", "range-offset"] {
+                    report(op, 8 * MIB, threads, dir, 0);
+                }
+                report("range-full", n, threads, dir, 0);
             }
             if n == 1024 {
                 for recipients in [8, 16, 32, 64, 256, 1024] {
