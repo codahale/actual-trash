@@ -1,3 +1,7 @@
+#[path = "../../tests/support/fail_read_after.rs"]
+pub mod fail_read_after;
+#[path = "../../tests/support/fault.rs"]
+pub mod fault;
 #[path = "../../tests/support/fixtures.rs"]
 pub mod fixtures;
 #[path = "../../tests/support/keys.rs"]
@@ -6,6 +10,8 @@ pub mod keys;
 pub mod layout;
 #[path = "../../tests/support/messages.rs"]
 pub mod messages;
+#[path = "../../tests/support/scheduled.rs"]
+pub mod scheduled;
 #[path = "../../tests/support/signatures.rs"]
 pub mod signatures;
 
@@ -16,6 +22,10 @@ pub struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self(data)
+    }
+
+    pub fn remaining_len(&self) -> usize {
+        self.0.len()
     }
 
     pub fn u8(&mut self) -> u8 {
@@ -40,7 +50,89 @@ impl<'a> Cursor<'a> {
         u32::from_le_bytes([self.u8(), self.u8(), self.u8(), self.u8()])
     }
 
+    pub fn u64(&mut self) -> u64 {
+        u64::from_le_bytes([
+            self.u8(),
+            self.u8(),
+            self.u8(),
+            self.u8(),
+            self.u8(),
+            self.u8(),
+            self.u8(),
+            self.u8(),
+        ])
+    }
+
+    pub fn i64(&mut self) -> i64 {
+        i64::from_le_bytes(self.u64().to_le_bytes())
+    }
+
+    /// Consume a length-prefixed slice capped to `max_len` and the remaining input.
+    pub fn bytes(&mut self, max_len: usize) -> &'a [u8] {
+        let wanted = usize::from(self.u16()).min(max_len).min(self.0.len());
+        let (head, tail) = self.0.split_at(wanted);
+        self.0 = tail;
+        head
+    }
+
     pub fn rest(self) -> &'a [u8] {
         self.0
+    }
+}
+
+/// Apply a structural mutation (XOR-splice, truncate, delete, or insert) to a
+/// valid template so libFuzzer can reach both prefix/length checks and interior
+/// field mutations without building large valid prefixes from scratch.
+pub fn mutate_template(template: &[u8], op: u8, pos: u32, aux: u16, raw: &[u8]) -> Vec<u8> {
+    if template.is_empty() {
+        return raw.to_vec();
+    }
+    let len = template.len();
+    match op % 4 {
+        // XOR-splice `raw` starting at `pos`, appending any tail past `len`.
+        0 => {
+            let mut out = template.to_vec();
+            if !raw.is_empty() {
+                let start = (pos as usize) % len;
+                for (i, &b) in raw.iter().enumerate() {
+                    let idx = start + i;
+                    if idx < out.len() {
+                        out[idx] ^= b;
+                    } else {
+                        out.push(b);
+                    }
+                }
+            }
+            out
+        }
+        // Truncate at an arbitrary offset in `0..=len`.
+        1 => {
+            let cut = (pos as usize) % (len + 1);
+            template[..cut].to_vec()
+        }
+        // Delete a slice of length `1..=min(len, 1 + aux)` starting at `pos`.
+        2 => {
+            let start = (pos as usize) % len;
+            let del = (1 + usize::from(aux)).min(len - start);
+            let mut out = Vec::with_capacity(len - del);
+            out.extend_from_slice(&template[..start]);
+            out.extend_from_slice(&template[start + del..]);
+            out
+        }
+        // Insert `raw` (or a small non-empty byte run if `raw` is empty) at `pos`.
+        _ => {
+            let at = (pos as usize) % (len + 1);
+            let mut out = Vec::with_capacity(len + raw.len().max(1));
+            out.extend_from_slice(&template[..at]);
+            if raw.is_empty() {
+                let count = 1 + usize::from(aux % 64);
+                let fill = (aux >> 8) as u8;
+                out.resize(out.len() + count, fill);
+            } else {
+                out.extend_from_slice(raw);
+            }
+            out.extend_from_slice(&template[at..]);
+            out
+        }
     }
 }

@@ -2,8 +2,9 @@
 
 use actual_trash_fuzz::{
     Cursor,
+    fixtures::pools,
     layout::{FLAT, INDEX_ROOT, OUTBOARD, SALT, TAG, VK, indexed_len},
-    signatures::{SIG_LENGTHS, SigMutation, check_sig_mutation, sig_fixtures},
+    signatures::{SIG_LENGTHS, SigMutation, check_sig_mutation_with, sig_fixtures},
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -14,15 +15,17 @@ fuzz_target!(
     |data: &[u8]| {
     let mut input = Cursor::new(data);
     let case = usize::from(input.u8()) % SIG_LENGTHS.len();
-    let mutation = match input.u8() % 6 {
-        0 => SigMutation::Intact,
-        1 => SigMutation::SigTruncate,
-        2 => SigMutation::SigFlip,
-        3 => SigMutation::FileFlip,
-        4 => SigMutation::FileTruncate,
+    let mutation = match input.u8() % 5 {
+        0 => SigMutation::SigTruncate,
+        1 => SigMutation::SigFlip,
+        2 => SigMutation::FileFlip,
+        3 => SigMutation::FileTruncate,
         _ => SigMutation::FileAppend,
     };
     let region = input.u8();
+    let mask = input.u8().max(1);
+    let append_len = 1 + usize::from(input.u8() % 64);
+    let parallel = input.bool();
     let pos = input.u32() as usize;
 
     let len = SIG_LENGTHS[case];
@@ -55,5 +58,6 @@ fuzz_target!(
         }
         SigMutation::FileTruncate => pos % (len + 1),
     };
-    check_sig_mutation(case, mutation, at);
+    let pool = if parallel { &pools().1 } else { &pools().0 };
+    pool.install(|| check_sig_mutation_with(case, mutation, at, mask, append_len));
 });

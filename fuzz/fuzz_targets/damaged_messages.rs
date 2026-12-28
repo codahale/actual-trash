@@ -14,7 +14,7 @@ fuzz_target!(
     |data: &[u8]| {
     let mut input = Cursor::new(data);
     let case = usize::from(input.u8()) % FIXTURES.len();
-    let change = input.u8() % 6;
+    let change = input.u8() % 5;
     let parallel = input.bool();
     let region = input.u8();
     let other = input.u8();
@@ -29,7 +29,7 @@ fuzz_target!(
     // Keep truncations across all regions, but start bit-flips after the header
     // on multi-chunk fixtures so corrupted headers don't trigger three 4,096-entry
     // fallback scans per fuzz input; the four 24 KiB fixtures cover all header bytes.
-    let first_region = if fixture.body.len() >= CHUNK && change != 2 {
+    let first_region = if fixture.body.len() >= CHUNK && change != 1 {
         boundaries
             .iter()
             .position(|&b| b == header_len(MIN_PADDED_RECIPIENTS))
@@ -44,11 +44,10 @@ fuzz_target!(
     let b = boundaries[j] + second_pos % (boundaries[j + 1] - boundaries[j]);
 
     match change {
-        0 => check_damaged_message(case, &[], mask, end, parallel, true),
-        1 => check_damaged_message(case, &[a], mask, end, parallel, true),
-        2 => check_damaged_message(case, &[], mask, a, parallel, true),
-        3 => check_damaged_message(case, &[a, b], mask, end, parallel, true),
-        4 => check_damaged_message(case, &[a.min(b)], mask, a.max(b), parallel, true),
+        0 => check_damaged_message(case, &[a], mask, end, parallel, true),
+        1 => check_damaged_message(case, &[], mask, a, parallel, true),
+        2 => check_damaged_message(case, &[a, b], mask, end, parallel, true),
+        3 => check_damaged_message(case, &[a.min(b)], mask, a.max(b), parallel, true),
         _ => check_damaged_message(
             case,
             &[],

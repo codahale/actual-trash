@@ -68,6 +68,18 @@ pub enum SigMutation {
 }
 
 pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
+    check_sig_mutation_with(case, mutation, at, 1, 1);
+}
+
+pub fn check_sig_mutation_with(
+    case: usize,
+    mutation: SigMutation,
+    at: usize,
+    mask: u8,
+    append_len: usize,
+) {
+    let mask = mask.max(1);
+    let append_len = append_len.max(1);
     let keys = test_keys();
     let senders = &keys.identities[1..3];
     let sender_vk = &keys.verifying[1];
@@ -86,26 +98,26 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
         SigMutation::SigFlip => {
             sig_buf = base_sig.clone();
             if at >= size {
-                sig_buf.push(1);
+                sig_buf.resize(sig_buf.len() + append_len, mask);
             } else {
-                sig_buf[at] ^= 1;
+                sig_buf[at] ^= mask;
             }
             (base_file, sig_buf.as_slice())
         }
         SigMutation::FileFlip => {
             if len == 0 {
-                file_buf = vec![1];
+                file_buf = vec![mask; append_len];
             } else {
                 file_buf = base_file.to_vec();
-                file_buf[at % len] ^= 1;
+                file_buf[at % len] ^= mask;
             }
             (file_buf.as_slice(), base_sig.as_slice())
         }
         SigMutation::FileTruncate => (&base_file[..at.min(len)], base_sig.as_slice()),
         SigMutation::FileAppend => {
-            file_buf = Vec::with_capacity(len + 1);
+            file_buf = Vec::with_capacity(len + append_len);
             file_buf.extend_from_slice(base_file);
-            file_buf.push(1);
+            file_buf.resize(len + append_len, mask);
             (file_buf.as_slice(), base_sig.as_slice())
         }
     };
