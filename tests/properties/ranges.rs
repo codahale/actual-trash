@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::messages::Damaged;
 use actual_trash::{VerifiedReader, verify_range};
 
 const ENC_END: usize = 2 * CHUNK + 17;
@@ -16,63 +17,6 @@ const ENC_EDGES: [usize; 12] = [
     ENC_END + 1,
     usize::MAX,
 ];
-
-#[derive(Clone)]
-struct Patched<'a> {
-    data: &'a [u8],
-    base: usize,
-    flip: Option<usize>,
-    pos: u64,
-}
-
-impl<'a> Patched<'a> {
-    fn new(data: &'a [u8], base: usize, flip: Option<usize>) -> Self {
-        Self {
-            data,
-            base,
-            flip,
-            pos: base as u64,
-        }
-    }
-}
-
-impl Read for Patched<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let total = self.base + self.data.len();
-        let start = self.pos.min(total as u64) as usize;
-        let n = buf.len().min(total - start);
-        if n == 0 {
-            return Ok(0);
-        }
-        for (dst, idx) in buf[..n].iter_mut().zip(start..start + n) {
-            if idx < self.base {
-                *dst = 0xaa;
-            } else {
-                let rel = idx - self.base;
-                let mut byte = self.data[rel];
-                if self.flip == Some(rel) {
-                    byte ^= 1;
-                }
-                *dst = byte;
-            }
-        }
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for Patched<'_> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let total = (self.base + self.data.len()) as u64;
-        let next = match pos {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(n) => total.checked_add_signed(n),
-            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
-        };
-        self.pos = next.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        Ok(self.pos)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ReaderOp {
@@ -427,8 +371,8 @@ fn check_signed_range(
         }
     }
 
-    let file = Patched::new(body, file_base, file_flip);
-    let index = Patched::new(sig, sig_base, sig_flip);
+    let file = Damaged::prefixed(body, file_base, file_flip.as_slice());
+    let index = Damaged::prefixed(sig, sig_base, sig_flip.as_slice());
     let mut out = Vec::new();
     let result = verify_range(
         senders,
@@ -530,7 +474,12 @@ fn check_encrypted_range(
         }
     }
 
-    let (_, reader) = decrypt_reader(receivers, senders, Patched::new(frame, base, flip)).unwrap();
+    let (_, reader) = decrypt_reader(
+        receivers,
+        senders,
+        Damaged::prefixed(frame, base, flip.as_slice()),
+    )
+    .unwrap();
     check_reader_range(reader, body, start, length, stop, expected_fail);
 }
 

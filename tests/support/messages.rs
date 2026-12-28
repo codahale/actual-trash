@@ -24,26 +24,34 @@ pub const FIXTURES: [usize; 9] = [
     4 * CHUNK + 17,
 ];
 
+// Edit offsets are relative to the original data, excluding any prefix.
+#[derive(Clone)]
 pub struct Damaged<'a> {
     base: &'a [u8],
-    edits: [usize; 2],
-    edit_len: usize,
+    edits: &'a [usize],
     mask: u8,
+    prefix: usize,
     len: usize,
-    pub pos: usize,
+    pos: usize,
 }
 
 impl<'a> Damaged<'a> {
-    pub fn new(base: &'a [u8], edits: &[usize], mask: u8, len: usize) -> Self {
-        let mut arr = [0; 2];
-        arr[..edits.len()].copy_from_slice(edits);
+    fn new(base: &'a [u8], edits: &'a [usize], mask: u8, len: usize) -> Self {
         Self {
             base,
-            edits: arr,
-            edit_len: edits.len(),
+            edits,
             mask,
+            prefix: 0,
             len,
             pos: 0,
+        }
+    }
+
+    pub fn prefixed(base: &'a [u8], prefix: usize, edits: &'a [usize]) -> Self {
+        Self {
+            prefix,
+            pos: prefix,
+            ..Self::new(base, edits, 1, prefix + base.len())
         }
     }
 }
@@ -55,21 +63,19 @@ impl Read for Damaged<'_> {
         if n == 0 {
             return Ok(0);
         }
-        let start = self.pos;
-        let end = start + n;
-        let from_base = end.min(self.base.len()).saturating_sub(start);
-        if from_base > 0 {
-            buf[..from_base].copy_from_slice(&self.base[start..start + from_base]);
-        }
-        if from_base < n {
-            buf[from_base..n].fill(self.mask);
-        }
-        for &at in &self.edits[..self.edit_len] {
-            if at >= start && at < end {
-                buf[at - start] ^= self.mask;
+        let prefix = self.prefix.saturating_sub(self.pos).min(n);
+        let (padding, data) = buf[..n].split_at_mut(prefix);
+        padding.fill(0xaa);
+        let start = self.pos.saturating_sub(self.prefix);
+        let mut source = self.base.get(start..).unwrap_or_default();
+        let copied = source.read(data)?;
+        data[copied..].fill(self.mask);
+        for &at in self.edits {
+            if (start..start + data.len()).contains(&at) {
+                data[at - start] ^= self.mask;
             }
         }
-        self.pos = end;
+        self.pos += n;
         Ok(n)
     }
 }
