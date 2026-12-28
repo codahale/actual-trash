@@ -124,9 +124,9 @@
 //! nine 1 MiB buffers (9 MiB total). Buffers grow incrementally from 64 KiB
 //! on smaller inputs. The pipeline also uses `< 2 KiB` of
 //! Merkle stack state. [`DecryptReader`] caches one verified chunk of up to
-//! 1 MiB plus the 64-byte authenticated body root. Whole-file detached signing
-//! and verification buffer up to 8 MiB of 1 MiB leaves across Rayon workers;
-//! [`verify_stream`] and [`verify_range`] buffer one 1 MiB leaf at a time.
+//! 1 MiB plus the 64-byte authenticated body root. Detached signing and verification
+//! (including [`verify_range`]) batch up to eight 1 MiB leaves across Rayon
+//! workers. [`verify_stream`] buffers one 1 MiB leaf at a time.
 #![forbid(unsafe_code)]
 
 mod boxed;

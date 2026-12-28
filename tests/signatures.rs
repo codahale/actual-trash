@@ -266,6 +266,28 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
 }
 
 #[test]
+fn range_read_failure_releases_complete_leaves_across_batches() {
+    let (sk, _, signers, _) = keys();
+    let file = support::fixtures::payload(37, 6 * S + 17);
+    let sig = indexed(sk, &file);
+    // The second batch contains a complete leaf followed by a partial read.
+    support::fixtures::pools().1.install(|| {
+        let mut out = Vec::new();
+        let start = S + 7;
+        let result = verify_range(
+            signers,
+            FailReadAfter::new(&file, 5 * S + 3),
+            Cursor::new(&sig),
+            start as u64,
+            None,
+            &mut out,
+        );
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(out == file[start..6 * S]);
+    });
+}
+
+#[test]
 fn range_offsets_are_relative_to_the_current_positions() {
     let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let file = vec![42; 2 * S + 1];

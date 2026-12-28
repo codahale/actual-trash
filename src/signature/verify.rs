@@ -5,6 +5,7 @@ pub use range::{verify_range, verify_stream};
 use std::{
     borrow::Borrow,
     io::{self, Read, Write},
+    ops::Range,
 };
 
 use super::{
@@ -13,8 +14,8 @@ use super::{
     split, transcript,
 };
 use crate::{
-    Error, Identity, VerifyingKey87, boxed,
-    digest::{self, Hash, Salt, TreeDomain, batch, leaf_count, left_count},
+    CHUNK_SIZE, Error, Identity, VerifyingKey87, boxed,
+    digest::{self, Hash, Salt, TreeDomain, leaf_count, left_count},
     io_util::next_byte,
     keys::verify_bytes,
 };
@@ -72,7 +73,7 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
     }
 }
 
-impl<S, R: Read> Index<'_, S, R> {
+impl<'a, S, R: Read> Index<'a, S, R> {
     fn children(&mut self, expected: Hash) -> Result<[Hash; 2], Error> {
         let mut pair = [[0; 64]; 2];
         read_field(&mut self.input, pair.as_flattened_mut())?;
@@ -82,12 +83,77 @@ impl<S, R: Read> Index<'_, S, R> {
         Ok(pair)
     }
 
-    fn finish(&mut self, length: u64) -> Result<(), Error> {
-        if self.length != length
+    fn finish(self, output: &mut impl Write) -> Result<Verification<'a, S>, Error> {
+        output.flush()?;
+        Ok(Verification {
+            signer: self.key,
+            verifying_key: *self.verifying_key,
+            file_len: self.length,
+        })
+    }
+
+    fn copy_all(
+        mut self,
+        mut file: impl Read,
+        mut output: impl Write,
+        streaming: bool,
+    ) -> Result<Verification<'a, S>, Error> {
+        // Streaming releases the final partial leaf before checking EOF.
+        // Staging checks EOF before writing that leaf.
+        let stage_tail = !streaming && !self.length.is_multiple_of(CHUNK_SIZE as u64);
+        self.copy_leaves(0..self.length, streaming, &mut output, |leaf| {
+            read_field(&mut file, leaf)?;
+            if stage_tail && leaf.len() < CHUNK_SIZE && next_byte(&mut file)?.is_some() {
+                return Err(Error::InvalidSignature);
+            }
+            Ok(())
+        })?;
+        if (!stage_tail && next_byte(&mut file)?.is_some())
             || !self.pending.is_empty()
             || next_byte(&mut self.input)?.is_some()
         {
             return Err(Error::InvalidSignature);
+        }
+        self.finish(&mut output)
+    }
+
+    fn copy_leaves(
+        &mut self,
+        range: Range<u64>,
+        streaming: bool,
+        output: &mut impl Write,
+        mut read_leaf: impl FnMut(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        const S: u64 = CHUNK_SIZE as u64;
+        let mut at = range.start / S * S;
+        let end = range.end.div_ceil(S).saturating_mul(S).min(self.length);
+        let span = end - at;
+        let batch = if streaming || span <= S {
+            S
+        } else {
+            digest::batch_size() as u64
+        };
+        let mut buffer = vec![0; span.min(batch) as usize];
+        let mut hashes = Vec::new();
+        while at < range.end {
+            let bytes = &mut buffer[..(end - at).min(batch) as usize];
+            // Verify complete leaves before reporting a later read error.
+            let mut filled = 0;
+            let read: Result<(), Error> = bytes.chunks_mut(CHUNK_SIZE).try_for_each(|leaf| {
+                read_leaf(leaf)?;
+                filled += leaf.len();
+                Ok(())
+            });
+            let bytes = &bytes[..filled];
+            digest::detached_leaves(&self.salt, at / S, bytes, &mut hashes);
+            for (leaf, &hash) in bytes.chunks(CHUNK_SIZE).zip(&hashes) {
+                self.check_leaf(hash)?;
+                let from = range.start.saturating_sub(at) as usize;
+                let to = (range.end - at).min(S) as usize;
+                output.write_all(&leaf[from..to])?;
+                at += leaf.len() as u64;
+            }
+            read?;
         }
         Ok(())
     }
@@ -144,7 +210,7 @@ impl<S, R: Read> Index<'_, S, R> {
 /// bytes.
 pub fn verify_reader<S: Borrow<Identity>>(
     signers: &[S],
-    mut file: impl Read,
+    file: impl Read,
     signature: impl Read,
     mut staging: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
@@ -167,30 +233,7 @@ pub fn verify_reader<S: Borrow<Identity>>(
                 file_len: length,
             })
         }
-        Opened::Indexed(mut index) => {
-            let mut hashes = Vec::new();
-            let mut first = 0u64;
-            let bound = index.length.saturating_add(1);
-            let length = batch::batches(digest::batch_size, (&mut file).take(bound), |bytes| {
-                digest::detached_leaves(&index.salt, first, bytes, &mut hashes);
-                for &hash in &hashes {
-                    index.check_leaf(hash)?;
-                }
-                first += hashes.len() as u64;
-                staging.write_all(bytes)?;
-                Ok(())
-            })?;
-            if index.length == u64::MAX && next_byte(&mut file)?.is_some() {
-                return Err(Error::InvalidSignature);
-            }
-            index.finish(length)?;
-            staging.flush()?;
-            Ok(Verification {
-                signer: index.key,
-                verifying_key: *index.verifying_key,
-                file_len: length,
-            })
-        }
+        Opened::Indexed(index) => index.copy_all(file, staging, false),
     }
 }
 

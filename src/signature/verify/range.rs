@@ -4,11 +4,10 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
-use super::{Index, Opened, Verification, next_byte};
+use super::{Index, Opened, Verification, read_field};
 use crate::{
     CHUNK_SIZE, Error, Identity,
-    digest::{NODE_SIZE, TreeDomain, left_count, node_count},
-    signature::index::read_field,
+    digest::{NODE_SIZE, left_count, node_count},
 };
 
 const S: u64 = CHUNK_SIZE as u64;
@@ -42,27 +41,6 @@ impl<S, R: Read + Seek> Index<'_, S, R> {
     }
 }
 
-fn copy_range<S, R: Read>(
-    index: &mut Index<'_, S, R>,
-    file: &mut impl Read,
-    range: std::ops::Range<u64>,
-    output: &mut impl Write,
-) -> Result<(), Error> {
-    let size = index.length;
-    let mut buffer = vec![0; size.min(S) as usize];
-    (range.start / S..range.end.div_ceil(S)).try_for_each(|i| {
-        let at = i * S;
-        let bytes = &mut buffer[..(size - at).min(S) as usize];
-        read_field(file, bytes)?;
-        let hash = TreeDomain::DETACHED.leaf(&index.salt, i, bytes);
-        index.check_leaf(hash)?;
-        let from = range.start.saturating_sub(at) as usize;
-        let to = (range.end - at).min(S) as usize;
-        output.write_all(&bytes[from..to])?;
-        Ok(())
-    })
-}
-
 /// Verify a byte range of a signed file using an indexed signature, write only
 /// the requested bytes to `output`, and return the first matching signer
 /// identity in `signers` along with the authenticated [`crate::VerifyingKey87`]
@@ -73,6 +51,9 @@ fn copy_range<S, R: Read>(
 /// zero-length range (including at EOF) succeeds after checking the signature,
 /// file length, and index length without reading file data. `output` is flushed
 /// on success.
+///
+/// The verifier may read ahead by up to eight intersecting leaves to hash
+/// them in parallel. It checks and writes each leaf in order.
 ///
 /// Within a call, authenticated subtree hashes are reused across adjacent
 /// leaves. Changes to index bytes already checked may go unnoticed. Each
@@ -115,14 +96,11 @@ pub fn verify_range<S: Borrow<Identity>>(
         let start = offset / S;
         file.seek(SeekFrom::Start(base + start * S))?;
         index.seek_leaf(outboard, start)?;
-        copy_range(&mut index, &mut file, offset..offset + len, &mut output)?;
+        index.copy_leaves(offset..offset + len, false, &mut output, |leaf| {
+            read_field(&mut file, leaf)
+        })?;
     }
-    output.flush()?;
-    Ok(Verification {
-        signer: index.key,
-        verifying_key: *index.verifying_key,
-        file_len: size,
-    })
+    index.finish(&mut output)
 }
 
 /// Verify an indexed signature, copy authenticated 1 MiB leaves to `output` as
@@ -160,25 +138,12 @@ pub fn verify_range<S: Borrow<Identity>>(
 /// or invalid.
 pub fn verify_stream<S: Borrow<Identity>>(
     signers: &[S],
-    mut file: impl Read,
+    file: impl Read,
     signature: impl Read,
-    mut output: impl Write,
+    output: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
-    let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
+    let Opened::Indexed(index) = Opened::read(signers, signature)? else {
         return Err(Error::InvalidSignature);
     };
-    let size = index.length;
-    if size > 0 {
-        copy_range(&mut index, &mut file, 0..size, &mut output)?;
-    }
-    if next_byte(&mut file)?.is_some() {
-        return Err(Error::InvalidSignature);
-    }
-    index.finish(size)?;
-    output.flush()?;
-    Ok(Verification {
-        signer: index.key,
-        verifying_key: *index.verifying_key,
-        file_len: size,
-    })
+    index.copy_all(file, output, true)
 }
