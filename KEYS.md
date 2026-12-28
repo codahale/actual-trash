@@ -41,13 +41,13 @@ The specification spans three coupled parts of one layer:
 
    Identity states advance along a strictly monotonic three-tier ladder: `Absent / Active → Revoked → Burned`. `BurnIdentity` overrides every prior state (including `Revoked`), and `Revoke` overrides `Absent` and `Active`.
 
-2. **Transparency log, verifiable prefix maps, and HTTPS protocol (§§5–7).** A log server maintains an append-only RFC 9162 compact Merkle tree (`tlog`) of raw events alongside two compressed binary Merkle Prefix Trees deterministically folded from the tlog: the **`vk` map** (mapping `vk` to its winning event) and the **`ek` map** (mapping burned `pkh_kem(ek)` to its `BurnEk` event). One `ML-DSA-87`-signed checkpoint commits to `(origin_hash(canonical_log_url), pkh_mldsa(log_vk), tree_size, log_root, vk_count, vk_map_root, ek_count, ek_map_root)`. Verifying witnesses stream raw event tiles, validate every event, reproduce all three roots independently, and cosign the checkpoint. Clients discover `log_vk` over HTTPS (`GET /key`), verify witnessed checkpoints and tlog consistency proofs, and fetch immutable hash-prefixed bucket proofs (`GET /bucket-proof/...`, ~1.5 KiB) before fetching full buckets (`GET /bucket/...`) only when a bucket's `subtree_hash` changed, at a deterministic depth `bucket_depth(count)` (targeting 32–64 entries per bucket). Submissions use a stateless 2-step online `ML-KEM-1024` proof of possession (PoP) for `PublishEk` and 1-step submission for all other events.
+2. **Transparency log, verifiable prefix maps, and HTTPS protocol (§§5–7).** A log server maintains an append-only RFC 9162 compact Merkle tree (`tlog`) of raw events alongside two compressed binary Merkle Prefix Trees deterministically folded from the tlog: the **`vk` map** (mapping `vk` to its winning event) and the **`ek` map** (mapping burned `pkh_kem(ek)` to its `BurnEk` event). One `ML-DSA-87`-signed checkpoint commits to `(origin_hash(canonical_log_url), pkh_mldsa(log_vk), tree_size, log_root, vk_count, vk_map_root, ek_count, ek_map_root)`. Verifying witnesses stream raw event tiles, validate every event, reproduce all three roots independently, and cosign the checkpoint. Clients discover `log_vk` over HTTPS (`GET /key`), verify witnessed checkpoints and tlog consistency proofs, and fetch immutable hash-prefixed bucket proofs (`GET /bucket-proof/...`, ~1.5 KiB) before fetching full buckets (`GET /bucket/...`) only when a bucket's `subtree_hash` changed, at a deterministic depth `bucket_depth(count)` (targeting 32–64 entries per bucket). All four event types use a single 1-step submission endpoint (`POST /submit/event`); `PublishEk` uses the identity owner's `SLH-DSA` signature as a non-interactive statement of possession (following [RFC9883]) alongside [MESSAGES.md](MESSAGES.md) §2.4 key binding, avoiding any online `ML-KEM` decapsulation oracle.
 
 3. **Abstract local state and [MESSAGES.md](MESSAGES.md) integration (§8).** Local storage formats and encryption at rest are left to implementations. Logically, a client holds its own identity key, optional pre-generated `Revoke` cert, local `dk` set, per-log verified checkpoint and bucket hashes, and a secret nickname map pinning each contact's `vk` and log URL. Decrypting and verifying surface the distinction between *"revoked"* and *"burned"* to the local user, and gate decryption of messages addressed to a burned `ek` behind an explicit user override.
 
 ### 1.2 Operations
 
-1. **Key lifecycle publication (§§4, 7.3):** Publish/rotate an active `ek` (with online `ML-KEM` PoP), revoke an identity (live or pre-generated), burn an identity (`SK.seed`), or burn an encapsulation key (`d`).
+1. **Key lifecycle publication (§§4, 7.3):** Publish/rotate an active `ek`, revoke an identity (live or pre-generated), burn an identity (`SK.seed`), or burn an encapsulation key (`d`).
 2. **Asynchronous freshening (§§6, 7.2, 8.2):** Fetch `log_vk` and the latest witnessed checkpoint, verify witness quorum and tlog consistency from the prior checkpoint, and refresh hash-prefixed `vk` and `ek` buckets for tracked contacts and local keys.
 3. **Witness cosigning (§§6.2, 7.4):** Replay new event tiles, strictly validate every event and state transition, recompute `(log_root, vk_map_root, ek_map_root)`, and cosign matching checkpoints.
 4. **Offline [MESSAGES.md](MESSAGES.md) operations (§8.3):** Resolve recipient `(vk_R, active_ek)` targets for encryption and enforce sender `vk_S` and recipient `ek_R` status checks during decryption and detached signature verification.
@@ -71,7 +71,7 @@ This section states the adversarial model, security targets, and known limitatio
 ### 2.1 Actors and keys
 
 - **Participant (`vk`, `sk`, `ek`, `dk`):** An individual identified by a 64-byte `SLH-DSA-SHAKE-256s` verification key `vk` and holding zero or more `ML-KEM-1024` decapsulation key seeds `(d, z)` (with encapsulation keys `ek`). As in [MESSAGES.md](MESSAGES.md) §2.1, honest `SLH-DSA` and `ML-KEM` keys are generated independently from `RBG`.
-- **Log operator (`log_vk`, `log_sk`, PoP token key):** Operates an HTTPS server that validates submissions (including online `ML-KEM` PoP for `PublishEk` using a server-only authenticated-encryption token key, §7.3.1), appends events to the tlog, computes the `vk` and `ek` prefix maps, signs checkpoints with `ML-DSA-87`, and serves tiles and buckets.
+- **Log operator (`log_vk`, `log_sk`):** Operates an HTTPS server that validates submissions, appends events to the tlog, computes the `vk` and `ek` prefix maps, signs checkpoints with `ML-DSA-87`, and serves tiles and buckets.
 - **Verifying witness (`witness_vk`, `witness_sk`):** Independently streams raw event tiles from one or more configured logs, verifies every event and state transition, reproduces `(log_root, vk_count, vk_map_root, ek_count, ek_map_root)`, and cosigns checkpoints with `ML-DSA-87`. Each client configures its own trusted witness set and quorum policy locally; a log operator does not choose a client's witnesses.
 - **Auditor / monitor:** Any third party or key owner that streams raw event tiles from the tlog to independently verify state folding or monitor for unexpected events affecting its own keys.
 - **Outside observer:** Sees all public log tiles, checkpoints, bucket responses, and network traffic metadata (timing, IP addresses, sizes, and shared CDN/proxy cache timing).
@@ -80,15 +80,15 @@ This section states the adversarial model, security targets, and known limitatio
 
 As in [MESSAGES.md](MESSAGES.md) §2.2, the adversary knows the protocol and all public keys, may perform quantum computation, and interacts classically and **adaptively** with honest participants, logs, witnesses, and network intermediaries—adapting each key choice, event submission, query, cosign request, corruption, and network action to all earlier observations. The adversary may:
 
-- **Interact adaptively with online log and witness endpoints:** Submit arbitrary valid, malformed, forged, replayed, concurrent/racing, or out-of-order requests to any log endpoint (`GET` read paths, `POST /submit/ek/challenge`, `POST /submit/ek`, and `POST /submit/event`) and any witness endpoint (`GET /key` and `POST /cosign`). This includes interleaving PoP challenges and completions with competing state transitions, probing validation and state-transition responses, and (when controlling a log or network path) serving malformed, inconsistent, or delayed event tiles to witnesses during catch-up.
+- **Interact adaptively with online log and witness endpoints:** Submit arbitrary valid, malformed, forged, replayed, concurrent/racing, or out-of-order requests to any log endpoint (`GET` read paths and `POST /submit/event`) and any witness endpoint (`GET /key` and `POST /cosign`). This includes racing competing state transitions, probing validation and state-transition responses, and (when controlling a log or network path) serving malformed, inconsistent, or delayed event tiles to witnesses during catch-up.
 - **Interact adaptively with honest participants and keys:** Generate arbitrary adversarial `SLH-DSA` and `ML-KEM` keys (including prefix-colliding keys), induce or observe honest participants' key lifecycle events and freshening requests, and adapt subsequent actions to observed states.
 - **Perform remote timing and cache-timing measurements:** Measure response latencies, HTTP status codes, and shared CDN/proxy cache timing across adaptive requests to online log servers, verifying witnesses, and (where exposed) online client operations.
-- **Adaptively compromise the log operator:** Compromise `log_sk`, the server's PoP token key, and all server state at any point—including after clients have pinned `log_vk` and verified earlier checkpoints—attempting to forge user events, omit admitted events from buckets, alter `bucket_depth`, bypass PoP hygiene, or present conflicting checkpoints (split views) to different clients or witnesses.
+- **Adaptively compromise the log operator:** Compromise `log_sk` and all server state at any point—including after clients have pinned `log_vk` and verified earlier checkpoints—attempting to forge user events, omit admitted events from buckets, alter `bucket_depth`, or present conflicting checkpoints (split views) to different clients or witnesses.
 - **Adaptively compromise witnesses:** Compromise a subset of witnesses over time based on prior observations. Per-client upfront safety (non-omission and valid map folding for a checkpoint) assumes fewer than that client's configured witness quorum are compromised at the time that checkpoint is cosigned. Cross-client split-view resistance between two clients additionally assumes **quorum intersection**: every witness quorum accepted by one client and every witness quorum accepted by the other share at least one honest witness at cosigning time (otherwise a malicious log can present conflicting forks to disjoint honest witness sets). Returning clients that have already verified an earlier checkpoint still detect post-hoc equivocation via RFC 9162 consistency proofs even if the witness quorum is adaptively compromised later; by contrast, a fresh client bootstrapping after a witness quorum has already been compromised has no prior `old_cp` and cannot detect a split view relative to earlier clients. Authenticity targets hold unconditionally even if the log operator and *all* witnesses collude from the start.
 - **Adaptively compromise user keys:** Compromise individual `ML-KEM` decapsulation keys `dk` (without compromising `sk`), or compromise an identity's `SLH-DSA` signing access (either signing-only access to a hardware token, or full extraction of `SK.seed`), at any point—including after observing earlier honest rotations or messages.
 - **Actively control the network across all links:** Intercept, delay, drop, replay, or reorder network traffic between clients and logs, between logs and witnesses, and through CDNs or proxies (causing clients to operate on stale prefixes, delaying witness catch-up, or correlating traffic metadata).
 
-**Timing and side-channel boundary:** Remote execution-timing attacks against secret-bearing cryptographic operations and secret comparisons on online endpoints (log servers, verifying witnesses, and online clients) are **in scope** (§§2.3, 2.5, 7.3.1, 9). By contrast, **local and physical side channels** (such as power, electromagnetic, fault injection, or co-resident microarchitectural/cache attacks), **non-secret operational and structural timing** (such as bucket sizes, public validation stages, or witness catch-up latency), **offline client operation timing** ([MESSAGES.md](MESSAGES.md) §2.5), and **server availability/DoS** remain outside the cryptographic threat model (§2.5).
+**Timing and side-channel boundary:** Remote execution-timing attacks against secret-bearing cryptographic operations on online endpoints (log servers, verifying witnesses, and online clients) are **in scope** (§§2.3, 2.5, 9). By contrast, **local and physical side channels** (such as power, electromagnetic, fault injection, or co-resident microarchitectural/cache attacks), **non-secret operational and structural timing** (such as bucket sizes, public validation stages, or witness catch-up latency), **offline client operation timing** ([MESSAGES.md](MESSAGES.md) §2.5), and **server availability/DoS** remain outside the cryptographic threat model (§2.5).
 
 ### 2.3 Security targets
 
@@ -98,12 +98,12 @@ As in [MESSAGES.md](MESSAGES.md) §2.2, the adversary knows the protocol and all
 4. **Hardware-key hijack recovery (`Active → Revoke → Burn`).** If an adversary adaptively gains signing-only access to a non-exportable hardware `sk` and publishes unauthorized `PublishEk` rotations, the owner's pre-generated `Revoke(vk)` certificate (which omits `seq`) remains admissible at any `seq` and immediately terminates `vk` as `Revoked`. Publishing `BurnIdentity(vk)` always remains admissible and overrides `Absent`, `Active`, and `Revoked`. Timely detection of unauthorized events on `vk` relies on the owner (or a monitor) periodically auditing `vk` on the log (§§2.5, 8.2).
 5. **Bounded forward secrecy.** Adaptively compromising a `dk` exposes only messages encapsulated to its `ek`. Once the owner publishes a new `ek`, senders freshen, and the owner deletes old `dk`s, past messages encrypted under deleted `dk`s remain confidential against future adaptive compromise of the owner's remaining `dk`s or `sk`. Burning a compromised `ek` prevents freshened senders from encrypting new messages to it (with no fallback to older `ek`s) and alerts receivers before decrypting messages addressed to it.
 6. **Lookup k-anonymity (bounded by deterministic depth).** Because `bucket_depth(count)` is a deterministic function of the witnessed `vk_count` or `ek_count`, a malicious log operator cannot shrink bucket sizes below the deterministic target (~32–64 entries) to isolate a queried `vk` or `ek` without fabricating large numbers of Sybil entries (§2.5).
-7. **Remote timing resistance for secret operations (implementation-dependent).** Adaptive remote timing measurements against honest log servers, verifying witnesses, or online clients should not reveal secret signing keys (`log_sk`, `witness_sk`, `sk`), decapsulation keys (`dk`), server PoP token keys, or PoP shared secrets (`ss`). Because wire formats alone cannot enforce execution timing, this target combines protocol-level hedged signing randomness with normative constant-time implementation requirements for secret-bearing operations and secret comparisons on online endpoints (§§2.5, 7.3.1, 9; Appendix B.1).
+7. **Remote timing resistance for secret operations (implementation-dependent).** Adaptive remote timing measurements against honest log servers, verifying witnesses, or online clients should not reveal secret signing keys (`log_sk`, `witness_sk`, `sk`). Because wire formats alone cannot enforce execution timing, this target combines protocol-level hedged signing randomness with normative constant-time implementation requirements for secret-bearing operations on online endpoints (§§2.5, 9; Appendix B.1).
 
-### 2.4 Non-repudiation of burns and admission checks
+### 2.4 Non-repudiation of burns and statement of possession
 
 - **Anonymous sidewalk burns.** Any party holding a leaked `SK.seed` or `ML-KEM` seed `d` can construct and submit a valid `BurnIdentity` or `BurnEk` event without possessing any other key or knowing which identity owns `ek`.
-- **Online `ML-KEM` PoP (server-enforced hygiene).** The 2-step PoP on `PublishEk` (§7.3.1) prevents a client from accidentally or maliciously publishing an `ek` for which it does not hold `dk` (including copying another user's `ek`). Because `ML-KEM` has no publicly verifiable non-interactive PoP, PoP verification relies on the log server at admission time; confidentiality and key binding in [MESSAGES.md](MESSAGES.md) §2.4 do not depend on PoP soundness.
+- **Signed statement of possession for `PublishEk` (no online KEM PoP).** Because `ML-KEM-1024` cannot sign and an interactive decapsulation challenge-response would expose clients to a cross-protocol decapsulation oracle, require server-side PoP secrets, and prevent replaying `PublishEk` across mirror logs after deleting old `dk`s, `PublishEk` uses the identity owner's `SLH-DSA-SHAKE-256s` signature as a non-interactive statement of possession (following the dual-key attestation model of [RFC9883]). Explicit key binding in [MESSAGES.md](MESSAGES.md) §2.4 binds every recipient entry to `(vk_R, pkh_kem(ek_R))`, so an adversary copying another user's `ek` into its own `PublishEk` cannot misbind, redirect, or decrypt messages—it only makes messages encrypted to its own `(vk_M, ek)` undecryptable. Clients generating `PublishEk` MUST derive `ek` locally from a freshly generated `(d, z)` seed pair rather than signing arbitrary external `ek` bytes.
 
 ### 2.5 Known limitations
 
@@ -116,7 +116,7 @@ As in [MESSAGES.md](MESSAGES.md) §2.2, the adversary knows the protocol and all
 **Privacy, timing, and side channels:**
 - **Public write-side activity metadata.** Although events carry no human-readable names or timestamps, the append-only tlog is globally public: any observer streaming event tiles can observe relative event insertion order, per-identity `ek` rotation cadence (`seq`), and revocation or burn activity across the log.
 - **Cross-bucket query correlation, traffic metadata, and CDN cache timing.** Repeatedly refreshing the same set of bucket prefixes from one network origin allows the log operator or CDN to correlate those buckets as one user's contact set and link `PublishEk` submissions to lookup activity. Furthermore, because `/bucket-proof`, `/bucket`, and `/tile` responses are immutable and CDN-cacheable, an adversary probing the same CDN edge can use cache-hit vs. cache-miss timing to infer whether specific bucket prefixes were recently queried. Clients SHOULD use transport-layer privacy mechanisms (such as Oblivious HTTP [RFC9458], Tor, or shared proxies) when querying and submitting to public logs.
-- **Timing and side channels.** Online endpoints mitigate remote timing attacks on secret-bearing operations via constant-time implementations and fresh `RBG` hedged signing randomness (§§7.3.1, 9); note that `ML-DSA-87` signing [FIPS204] still executes a variable-iteration rejection-sampling loop, so timing resistance relies on constant-time per-step execution combined with fresh hedged randomness per call. Outside secret-bearing operations, public and structural timing remains observable over the network—including HTTP validation vs. state-conflict stages (`400`, `404`, `409`), event tag/size processing, bucket sizes, CDN cache timing (above), and witness catch-up latency (`200 OK` vs. `202 Accepted` and tile-fetch/folding time). Local and physical side channels (power, electromagnetic, fault injection, or co-resident microarchitectural/cache attacks) and offline client operation timing remain outside this protocol's threat model (see [MESSAGES.md](MESSAGES.md) §2.5).
+- **Timing and side channels.** Online endpoints mitigate remote timing attacks on secret-bearing operations via constant-time implementations and fresh `RBG` hedged signing randomness (§9); note that `ML-DSA-87` signing [FIPS204] still executes a variable-iteration rejection-sampling loop, so timing resistance relies on constant-time per-step execution combined with fresh hedged randomness per call. Outside secret-bearing operations, public and structural timing remains observable over the network—including HTTP validation vs. state-conflict stages (`400`, `404`, `409`), event tag/size processing, bucket sizes, CDN cache timing (above), and witness catch-up latency (`200 OK` vs. `202 Accepted` and tile-fetch/folding time). Local and physical side channels (power, electromagnetic, fault injection, or co-resident microarchitectural/cache attacks) and offline client operation timing remain outside this protocol's threat model (see [MESSAGES.md](MESSAGES.md) §2.5).
 - **Local vs. remote rejection exposure.** Distinguishing *"sender revoked"*, *"sender burned"*, and *"recipient `ek` burned"* on encrypted messages MUST be surfaced only to the local user. Exposing distinct rejection causes to remote or unauthenticated callers violates the opaque-rejection guidance of [MESSAGES.md](MESSAGES.md) §2.5.
 
 **Event and key semantics:**
@@ -148,7 +148,6 @@ MAX_WITNESSES         = 256      ; maximum witness entries in WitnessedCheckpoin
 MAX_INCLUSION_PROOF   = 64       ; maximum RFC 9162 inclusion proof hashes for u64 tree_size
 MAX_CONSISTENCY_PROOF = 65       ; maximum RFC 9162 consistency proof hashes for u64 tree_size
 MAX_TILE_LEVEL        = 7        ; maximum hash tile level L for u64 tree_size (2^(8·7) = 2^56)
-MAX_POP_TOKEN         = 1024     ; maximum byte length of stateless PoP challenge token
 
 ; Domain-separation helpers (reusing MESSAGES.md §3.1)
 Label(purpose)      = NAME ‖ "-v1 " ‖ purpose
@@ -173,7 +172,6 @@ All `purpose` strings extend the pairwise prefix-free `<role>:<name>` hierarchy 
 | SHA-512 | `Label("hash:map:val")` | Prefix-tree event value hash `MapVal` (§5.2) |
 | SHA-512 | `Label("hash:map:leaf")` | Prefix-tree leaf hash `MapLeaf` (§5.2) |
 | SHA-512 | `Label("hash:map:node")` | Prefix-tree internal node `MapNode` (§5.2) |
-| SHA-512 | `Label("hash:pop:ek")` | Online `ML-KEM` PoP response MAC `pop_mac` (§7.3.1) |
 | SLH-DSA | `Label("sig:key:publish-ek")` | `PublishEk` signature context (§4.1) |
 | SLH-DSA | `Label("sig:key:revoke")` | `Revoke` signature context (§4.1) |
 | ML-DSA | `Label("sig:log:checkpoint")` | Log operator checkpoint signature context (§6.1) |
@@ -194,9 +192,9 @@ Notation follows [MESSAGES.md](MESSAGES.md) §§3.1, 4.1 (including `SLH-DSA-SHA
 |---|---|
 | **Keys and primitives** | |
 | SLH-DSA-SHAKE-256s `vk` / `σ` / `SK.seed` | 64 / 29,792 / 32 |
-| ML-KEM-1024 `ek` / `ct` / `ss` / seed `d` | 1,568 / 1,568 / 32 / 32 |
+| ML-KEM-1024 `ek` / seed `d` | 1,568 / 32 |
 | ML-DSA-87 `pk` / `σ` | 2,592 / 4,627 |
-| SHA-512 digests (`pkh_kem`, `pkh_mldsa`, tree hashes, `pop_mac`) | 64 each |
+| SHA-512 digests (`pkh_kem`, `pkh_mldsa`, tree hashes) | 64 each |
 | **Key events (§4.1)** | |
 | `PublishEk` (tag `1`) | 31,433 (`1 + 64 + 8 + 1,568 + 29,792`) |
 | `Revoke` (tag `2`) | 29,857 (`1 + 64 + 29,792`) |
@@ -631,9 +629,12 @@ Upon receiving `checkpoint_body ‖ log_sig` (`4,971` bytes) at `POST /cosign` (
 - Full tile paths (`/tile/{level}/{index}` and `/tile/entries/{index}`) MUST return `200 OK` iff `avail = 256`, and `404` whenever `avail < 256` (servers MUST NOT return a short body for a full tile path).
 - Partial tile paths (`/tile/{level}/{index}.p/{width}` and `/tile/entries/{index}.p/{width}`, with `1 ≤ width ≤ 255`) MUST return `200 OK` containing the first `width` hashes or events whenever `avail ≥ width`—including after the tile has grown wider than `width` or become full—and `404` whenever `avail < width`. Serving the prefix slice of any grown tile keeps every partial tile path genuinely immutable for CDN caching, client consistency proofs (§5.1), and witness catch-up (§6.2).
 
-### 7.3 Log submission endpoints (`POST`)
+### 7.3 Log submission endpoint (`POST /submit/event`)
 
-Both submission flows return an **`InclusionReceipt`** on `200 OK`:
+All four event types—`PublishEk` (tag `1`), `Revoke` (tag `2`), `BurnIdentity` (tag `3`), and `BurnEk` (tag `4`)—are submitted to `POST /submit/event`:
+
+- **Request:** Raw event bytes (§4.1).
+- **Server checks:** Validate §4.1 (otherwise `400`); atomically validate §4.2 under the log's append lock (reject stale `seq`, unchanged `ek`, already-burned `ek`, invalid transitions, or duplicate burns with `409`); append the event to the tlog; update `VK` or `EK_BURNED` and the corresponding prefix-tree root; return `200 OK` with an **`InclusionReceipt`**:
 
 ```
 InclusionReceipt =
@@ -651,34 +652,6 @@ InclusionReceipt =
 5. If the verified trusted witnesses satisfy the client's quorum policy (and consistency from `old_cp` is verified when `old_cp` exists and `0 < old_cp.tree_size < checkpoint.tree_size`), the submission is **witness-confirmed**. Otherwise (e.g., `n_witnesses = 0` on a log that witnesses asynchronously), the receipt is a **provisional log-signed receipt**: the client MUST NOT persist `checkpoint` as its verified `WitnessedCheckpoint`, and SHOULD confirm witness inclusion on a subsequent `GET /checkpoint`.
 
 *(Interaction with checkpoint cadence: a log publishing bucket-snapshot checkpoints on a discrete cadence per §7.2 MAY either return a provisional `n_witnesses = 0` checkpoint in `InclusionReceipt`—without retaining a bucket snapshot for that intermediate `tree_size`—or wait for the next batched witnessed checkpoint before responding.)*
-
-#### 7.3.1 `PublishEk` submission (2-step stateless `ML-KEM` PoP)
-
-1. **Challenge (`POST /submit/ek/challenge`):**
-   - **Request:** `PublishEk` (`31,433` bytes).
-   - **Server checks:** Validate `PublishEk` against §4.1 (otherwise `400`) and current state §4.2 (otherwise `409`).
-   - **Challenge generation:** Run `(ss, ct) ← ML-KEM-1024.Encaps(ek)` using `RBG`. Construct an opaque, authenticated-encrypted stateless `token` (`1 ≤ |token| ≤ MAX_POP_TOKEN`, e.g., `AES-256-GCM` under a server-only secret key) binding `(ss, TLogLeaf(PublishEk), expiry_timestamp)`. Challenge validity (`expiry_timestamp`) SHOULD be at least 30 seconds.
-   - **Response (`200 OK`):**
-     ```
-     u16(|token|) ‖ token ‖ ct(1568)
-     ```
-     Clients MUST require exact byte length `2 + |token| + 1568` (no trailing bytes) and `1 ≤ |token| ≤ MAX_POP_TOKEN`.
-2. **Completion (`POST /submit/ek`):**
-   - **Client computation:** Decapsulate `ss ← ML-KEM-1024.Decaps(dk, ct)` and compute:
-     ```
-     pop_mac = SHA-512(Label("hash:pop:ek") ‖ ss ‖ u16(|token|) ‖ token ‖ TLogLeaf(PublishEk))
-     ```
-   - **Request:**
-     ```
-     PublishEk(31433) ‖ u16(|token|) ‖ token ‖ pop_mac(64)
-     ```
-   - **Server checks:** Require `1 ≤ |token| ≤ MAX_POP_TOKEN` and exact body length `31,499 + |token|`; open and authenticate `token` with constant-time AEAD tag verification (reject expired or invalid token with `400`); verify `TLogLeaf(PublishEk)` matches the token; verify `pop_mac` in constant time (otherwise `400`); atomically re-check §4.2 state rules under the log's append lock (reject stale `seq` or intervening revocation/burn with `409`); append `PublishEk` to the tlog; update `VK` and `vk_map_root`; return `200 OK` with `InclusionReceipt`.
-
-#### 7.3.2 Direct event submission (`POST /submit/event`)
-
-Used for `Revoke` (tag `2`), `BurnIdentity` (tag `3`), and `BurnEk` (tag `4`).
-- **Request:** Raw event bytes (§4.1). (Submitting tag `1` `PublishEk` here MUST be rejected with `400`.)
-- **Server checks:** Validate §4.1 (otherwise `400`); atomically validate §4.2 under the append lock (reject invalid transitions or duplicate burns with `409`); append event to tlog; update maps; return `200 OK` with `InclusionReceipt`.
 
 ### 7.4 Witness endpoints (`GET`, `POST`)
 
@@ -774,9 +747,9 @@ All [MESSAGES.md](MESSAGES.md) operations execute strictly **offline** against t
 
 ## 9. Randomness and constant-time execution
 
-All unpredictable values—`SLH-DSA-SHAKE-256s` key generation and hedged signing `addrnd`, `ML-KEM-1024` seed generation `(d, z)` and PoP encapsulation randomness `m`, `ML-DSA-87` key generation and hedged signing randomness, and server PoP challenge-token nonces/keys—MUST be drawn freshly from `RBG` ([MESSAGES.md](MESSAGES.md) §8). An `RBG` failure MUST fail the operation.
+All unpredictable values—`SLH-DSA-SHAKE-256s` key generation and hedged signing `addrnd`, `ML-KEM-1024` seed generation `(d, z)`, and `ML-DSA-87` key generation and hedged signing randomness—MUST be drawn freshly from `RBG` ([MESSAGES.md](MESSAGES.md) §8). An `RBG` failure MUST fail the operation.
 
-To resist remote timing attacks (§§2.2, 2.3), online log servers, verifying witnesses, and clients MUST use constant-time implementations with respect to secret inputs for all secret-bearing cryptographic operations and secret comparisons—including `ML-DSA-87` signing steps, `SLH-DSA-SHAKE-256s` signing, `ML-KEM-1024` PoP encapsulation and decapsulation, PoP challenge-token AEAD decryption/authentication, and `pop_mac` verification (§7.3.1). For `ML-DSA-87` [FIPS204], whose signing algorithm uses a variable-iteration rejection-sampling loop, each step MUST execute without secret-dependent branches or memory indexing, and fresh `RBG` hedged randomness MUST be used on every call so an adaptive adversary cannot induce repeatable deterministic signing traces.
+To resist remote timing attacks (§§2.2, 2.3), online log servers, verifying witnesses, and online clients MUST use constant-time implementations with respect to secret inputs for all secret-bearing cryptographic operations—including `ML-DSA-87` signing steps and `SLH-DSA-SHAKE-256s` signing. For `ML-DSA-87` [FIPS204], whose signing algorithm uses a variable-iteration rejection-sampling loop, each step MUST execute without secret-dependent branches or memory indexing, and fresh `RBG` hedged randomness MUST be used on every call so an adaptive adversary cannot induce repeatable deterministic signing traces.
 
 `BurnIdentity` verification, `BurnEk` verification, tlog hashing, prefix-map folding, and bucket proof verification operate solely on public inputs, are strictly deterministic, and use no randomness.
 
@@ -800,6 +773,7 @@ This specification defines version 1 (v1) of the Actual Trash key distribution l
 - **[RFC9110]** R. Fielding, M. Nottingham, and J. Reschke, Eds. *HTTP Semantics*. STD 97, RFC 9110, June 2022. https://doi.org/10.17487/RFC9110
 - **[RFC9162]** B. Laurie, E. Messeri, and R. Stradling. *Certificate Transparency Version 2.0*. RFC 9162, December 2021. https://doi.org/10.17487/RFC9162
 - **[RFC9458]** M. Thomson and C. A. Wood. *Oblivious HTTP*. RFC 9458, January 2024. https://doi.org/10.17487/RFC9458
+- **[RFC9883]** R. Housley. *An Attribute for Statement of Possession of a Private Key*. RFC 9883, October 2025. https://doi.org/10.17487/RFC9883
 
 ### Related specifications
 
@@ -822,9 +796,8 @@ Test vector suites for this specification SHOULD cover:
    - Tlog inclusion and consistency proofs across partial and full 256-entry tile boundaries (`tree_size = 1, 2, 3, 255, 256, 257, 513`), partial tile prefix slicing after tile growth (`.p/{w}` served after `avail > w`), and boundary proof lengths up to `MAX_INCLUSION_PROOF = 64` / `MAX_CONSISTENCY_PROOF = 65`.
    - Prefix-tree `vk_map_root` and `ek_map_root` invariance under insertion order.
    - Bucket completeness proofs covering all four `body` tags (`0`: normal with `n = 0, 1, 2, 64`; `1`: early-compressed empty; `2`: early-compressed stray leaf outside prefix; `3`: early-compressed single leaf inside prefix), plus `/bucket-proof` unchanged verification, plus rejections for unsorted/duplicate leaves, wrong prefix bits, wrong `depth`, and bad sibling hashes.
-4. **Checkpoints, PoP, and local resolution (§§6–8):**
+4. **Checkpoints and local resolution (§§6–8):**
    - `WitnessedCheckpoint` verification with `ML-DSA-87` (quorum met, quorum unmet, duplicate witness IDs, invalid trusted-witness signature rejected even when remaining witnesses meet quorum, `n_witnesses > MAX_WITNESSES`, wrong `origin_hash`, wrong `pkh_mldsa(log_vk)`, malformed genesis at `tree_size = 0`).
-   - `pop_mac` derivation for `POST /submit/ek` (and `|token| = 0` / `|token| > MAX_POP_TOKEN` rejections).
    - Local contact resolution: newly tracked key in an unchanged bucket forcing full `/bucket` fetch, out-of-band `Revoke`/`BurnIdentity`/`BurnEk` overriding a censoring log, overlapping contacts pinning the same `vk_S`, recipient deduplication, signing-only absent/unfreshened `vk`, direct `vk`-only signature verification, and burned-`ek` override gating.
 
 ## Appendix B. Security model and supporting arguments
@@ -834,10 +807,9 @@ This appendix summarizes the cryptographic assumptions and informal arguments su
 ### B.1 Cryptographic assumptions
 
 - **EUF-CMA / SUF-CMA of `SLH-DSA-SHAKE-256s` [FIPS205]** and **`ML-DSA-87` [FIPS204]** in pure hedged mode against the adaptive quantum adversary of §2.2 (with adaptive chosen-message queries), with distinct pure-mode context strings separating every signing role across [MESSAGES.md](MESSAGES.md) and this document.
-- **Collision resistance of `SHA-512` [FIPS180-4]** (full 64-byte output) against the quantum adversary, with pairwise prefix-free domain-separation labels separating all `hash:log:*`, `hash:tlog:*`, `hash:map:*`, `hash:pop:*`, `hash:kem-key`, and `hash:mldsa-key` inputs.
+- **Collision resistance of `SHA-512` [FIPS180-4]** (full 64-byte output) against the quantum adversary, with pairwise prefix-free domain-separation labels separating all `hash:log:*`, `hash:tlog:*`, `hash:map:*`, `hash:kem-key`, and `hash:mldsa-key` inputs.
 - **Preimage / key-recovery hardness of `SLH-DSA-SHAKE-256s` and `ML-KEM-1024` [FIPS203]:** finding `SK.seed` such that `slh_keygen_internal(SK.seed, 0^32, PK.seed)` yields `PK.root` (or finding `d` such that `pkh_kem(ML-KEM.KeyGen_internal(d, 0^32).ek) = ek_hash`) without compromising the respective secret seed requires breaking FIPS 205 key-recovery hardness (or `SHAKE256` preimage resistance) or FIPS 203 key-recovery / `SHA-512` preimage resistance.
-- **Online `PublishEk` PoP hygiene assumptions:** PoP soundness against an adaptive submitter relies on `ML-KEM-1024` one-wayness/IND-CCA2 [FIPS203], AEAD confidentiality and integrity of the server's stateless PoP `token` (§7.3.1), and MAC/PRF security of `SHA-512` keyed by `ss` in `pop_mac`. (As noted in §2.4, [MESSAGES.md](MESSAGES.md) confidentiality and key binding do not depend on PoP soundness.)
-- **Constant-time secret execution:** Online endpoints implement secret-bearing cryptographic operations and secret comparisons in constant time with respect to secret inputs and draw fresh `RBG` randomness (§9).
+- **Constant-time secret execution:** Online endpoints implement secret-bearing cryptographic operations in constant time with respect to secret inputs and draw fresh `RBG` randomness (§9).
 
 ### B.2 Argument sketches
 
@@ -845,5 +817,5 @@ This appendix summarizes the cryptographic assumptions and informal arguments su
 - **Prefix-map completeness and binding.** In `SubtreeHash` (§5.2), `MapEmpty`, `MapLeaf`, and `MapNode` use pairwise prefix-free domain labels, and `MapLeaf` commits to both the full 512-bit key `k` and `MapVal(ev)`. Under `SHA-512` collision resistance, a given `map_root` binds a unique finite set of `(k, ev)` pairs and a unique subtree hash at every `d`-bit prefix `P`. Consequently, any valid `MerkleWalk` proof (§5.4) commits to the exact complete subset of entries under `P`; omitting, adding, or altering any entry in bucket `P` requires a `SHA-512` collision. Likewise, an unchanged `subtree_hash` verified via `/bucket-proof` at the same `(kind, depth, P)` guarantees that the subset of entries under `P` is identical to the prior verified `/bucket` response, proving no state change for every key that was resolved from that prior response.
 - **Upfront non-omission and split-view resistance.** Every verifying witness (§6.2) checks `log_sig`, verifies append-only growth from its durably committed `last_checkpoint_body`, streams and validates every event in `[old_size, new_size)`, and signs `checkpoint_body` only when its independently folded `(log_root, vk_count, vk_map_root, ek_count, ek_map_root)` matches byte-for-byte. Under `ML-DSA-87` adaptive unforgeability and an honest witness quorum for a client (fewer than its quorum compromised when a checkpoint is cosigned), a malicious log cannot adaptively obtain quorum cosignatures on a `map_root` that omits an admitted tlog event. Whenever every quorum accepted by Client A and every quorum accepted by Client B share at least one honest witness at cosigning time (quorum intersection), the log cannot obtain valid cosignatures on two conflicting checkpoints for A and B because that shared honest witness refuses to cosign forks. Client-side RFC 9162 consistency proofs (§6.1) provide defense-in-depth across checkpoints for returning clients even if the witness quorum is adaptively compromised later (whereas fresh clients bootstrapping after quorum compromise rely on quorum honesty at bootstrap).
 - **Hardware-key hijack recovery.** Because `Revoke` accepts transitions from `Absent` or `Active` (§4.2) and omits `seq`, a pre-generated `Revoke` certificate remains valid even after an adversary with adaptive signing-only access to a hardware `sk` publishes unauthorized `PublishEk` rotations at arbitrary higher sequence numbers. Once `Revoke(vk)` enters the log, `VK[vk]` transitions to `Revoked` and contacts reject `vk` on their next freshening (§8.2); if `SK.seed` is later extracted or available, `BurnIdentity(vk)` always remains admissible to escalate `Revoked` to `Burned`.
-- **Bounded forward secrecy.** Each `PublishEk` increments `seq` by `+1` and replaces `vk`'s active `ek` in `VK` (re-checked atomically under the log's append lock against concurrent/racing submissions, §7.3.1). Replaying an earlier `PublishEk` fails the `seq = prev_seq + 1` check. Once senders freshen and the owner deletes old `(d, z)` seeds, messages encrypted to retired `ek`s cannot be decapsulated even if the owner's current `dk`s or `sk` are adaptively compromised later (as shown in [MESSAGES.md](MESSAGES.md) Appendix C).
-- **Adaptive and remote-timing resilience.** Hedged pure-mode signing with fresh `RBG` randomness (§9) prevents an adaptive adversary from triggering repeatable deterministic signing traces across repeated queries to `SLH-DSA-SHAKE-256s` or `ML-DSA-87` signers, while constant-time execution of secret-bearing cryptographic operations, AEAD tag verification, and `pop_mac` checks (§§7.3.1, 9) prevents remote latency measurements from leaking secret keys or PoP shared secrets. Durable pre-signing witness commits (§6.2) and atomic log append locks (§7.3) prevent concurrent or racing online requests from inducing split-view signatures or invalid state transitions. Non-secret structural timing, CDN cache timing, and local/physical side channels remain outside these cryptographic guarantees (§2.5).
+- **Bounded forward secrecy.** Each `PublishEk` increments `seq` by `+1` and replaces `vk`'s active `ek` in `VK` (re-checked atomically under the log's append lock against concurrent/racing submissions, §7.3). Replaying an earlier `PublishEk` fails the `seq = prev_seq + 1` check. Once senders freshen and the owner deletes old `(d, z)` seeds, messages encrypted to retired `ek`s cannot be decapsulated even if the owner's current `dk`s or `sk` are adaptively compromised later (as shown in [MESSAGES.md](MESSAGES.md) Appendix C).
+- **Adaptive and remote-timing resilience.** Hedged pure-mode signing with fresh `RBG` randomness (§9) prevents an adaptive adversary from triggering repeatable deterministic signing traces across repeated queries to `SLH-DSA-SHAKE-256s` or `ML-DSA-87` signers, while constant-time execution of secret-bearing cryptographic operations (§9) prevents remote latency measurements from leaking secret signing keys. Durable pre-signing witness commits (§6.2) and atomic log append locks (§7.3) prevent concurrent or racing online requests from inducing split-view signatures or invalid state transitions. Non-secret structural timing, CDN cache timing, and local/physical side channels remain outside these cryptographic guarantees (§2.5).
