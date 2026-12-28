@@ -17,6 +17,7 @@ const ENC_EDGES: [usize; 12] = [
     usize::MAX,
 ];
 
+#[derive(Clone)]
 struct Patched<'a> {
     data: &'a [u8],
     base: usize,
@@ -426,11 +427,13 @@ fn check_signed_range(
         }
     }
 
+    let file = Patched::new(body, file_base, file_flip);
+    let index = Patched::new(sig, sig_base, sig_flip);
     let mut out = Vec::new();
     let result = verify_range(
         senders,
-        Patched::new(body, file_base, file_flip),
-        Patched::new(sig, sig_base, sig_flip),
+        file.clone(),
+        index.clone(),
         start,
         length,
         &mut out,
@@ -447,6 +450,13 @@ fn check_signed_range(
         assert_eq!(verified.file_len, size as u64);
         assert!(out == body[start as usize..stop]);
     }
+
+    // All edits are in leaves or outboard nodes. Opening must succeed even
+    // when the first read will fail authentication.
+    let (verified, reader) = VerifiedReader::open(senders, file, index).unwrap();
+    assert!(std::ptr::eq(verified.signer, &senders[0]));
+    assert_eq!(verified.file_len, size as u64);
+    check_reader_range(reader, body, start, length, stop, expected_fail);
 }
 
 fn check_encrypted_range(
@@ -520,20 +530,41 @@ fn check_encrypted_range(
         }
     }
 
-    let (_, mut reader) =
-        decrypt_reader(receivers, senders, Patched::new(frame, base, flip)).unwrap();
+    let (_, reader) = decrypt_reader(receivers, senders, Patched::new(frame, base, flip)).unwrap();
+    check_reader_range(reader, body, start, length, stop, expected_fail);
+}
+
+fn check_reader_range(
+    mut reader: impl Read + Seek,
+    body: &[u8],
+    start: u64,
+    length: Option<u64>,
+    stop: usize,
+    expected_fail: bool,
+) {
+    // A seek beyond EOF fails, but an oversized take simply stops at EOF.
     let seek = reader.seek(SeekFrom::Start(start));
-    if start > size as u64 {
+    if start > body.len() as u64 {
         assert_eq!(seek.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(reader.stream_position().unwrap(), 0);
         return;
     }
     assert_eq!(seek.unwrap(), start);
     let mut out = Vec::new();
     let result = reader
+        .by_ref()
         .take(length.unwrap_or(u64::MAX))
         .read_to_end(&mut out);
+    assert_eq!(reader.stream_position().unwrap(), stop as u64);
     if expected_fail {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        if stop > start as usize {
+            // Revisit an authenticated leaf after the failed load.
+            reader.seek(SeekFrom::Start(start)).unwrap();
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], body[start as usize]);
+        }
     } else {
         assert_eq!(result.unwrap(), stop - start as usize);
     }
@@ -571,6 +602,11 @@ fn encrypted_and_signed_ranges_boundaries() {
         }
         check_signed_range(case, 1, Some(u64::MAX), Clean, false, 0);
         check_signed_range(case, size + 1, Some(0), Clean, false, 0);
+        let leaves = len.div_ceil(CHUNK);
+        if leaves > 2 {
+            // The last internal node can fail after an intact prefix.
+            check_signed_range(case, 0, None, TargetMetadata, true, (leaves - 2) as u8);
+        }
     }
     for (case, &len) in RANGE_ENC_SPECS.iter().enumerate() {
         let size = len as u64;
