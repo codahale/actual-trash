@@ -36,6 +36,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_seekable_readers"
+path = "fuzz_targets/fuzz_seekable_readers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_streaming_io"
+path = "fuzz_targets/fuzz_streaming_io.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "damaged_messages"
 path = "fuzz_targets/damaged_messages.rs"
 test = false
