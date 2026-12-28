@@ -288,42 +288,65 @@ fn range_offsets_are_relative_to_the_current_positions() {
 }
 
 #[test]
-fn range_paths_seek_only_to_roots_and_right_subtrees() {
-    struct Tracked(Cursor<Vec<u8>>, Vec<u64>);
+fn range_reads_each_required_pair_once() {
+    struct Tracked {
+        input: Cursor<Vec<u8>>,
+        nodes: Vec<u64>,
+        seeks: usize,
+    }
     impl Read for Tracked {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            self.0.read(bytes)
+            let start = self.input.position();
+            if start >= OUTBOARD as u64 {
+                self.nodes.push((start - OUTBOARD as u64) / NODE as u64);
+            }
+            self.input.read(bytes)
         }
     }
     impl Seek for Tracked {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            if let SeekFrom::Start(offset) = pos {
-                self.1.push(offset);
+            if !matches!(pos, SeekFrom::Current(0) | SeekFrom::End(0)) {
+                self.seeks += 1;
             }
-            self.0.seek(pos)
+            self.input.seek(pos)
         }
     }
 
     let key = SigningKey87::from_seed(&[1; 32]).unwrap();
-    let file = vec![17; 3 * S + 1];
-    let mut index = Tracked(Cursor::new(indexed(&key, &file)), Vec::new());
-    verify_range(
-        &[Identity::from(key.verifying_key())],
-        Cursor::new(file),
-        &mut index,
-        0,
-        None,
-        io::sink(),
-    )
-    .unwrap();
-    let root = OUTBOARD as u64;
-    let right = root + 2 * NODE as u64;
-    assert_eq!(index.1, [root, root, root, right, root, right]);
+    let file = vec![17; 6 * S + 1];
+    let mut index = Tracked {
+        input: Cursor::new(indexed(&key, &file)),
+        nodes: Vec::new(),
+        seeks: 0,
+    };
+    for (start, len, pairs, seeks) in [
+        (0, file.len(), &[0, 1, 2, 3, 4, 5][..], 1),
+        (3 * S - 1, 2 * S + 2, &[0, 1, 3, 4, 5], 2),
+        (4 * S, 1, &[0, 4, 5], 2),
+        (6 * S, 1, &[0, 4], 2),
+        (S, 0, &[], 0),
+    ] {
+        index.input.rewind().unwrap();
+        index.nodes.clear();
+        index.seeks = 0;
+        verify_range(
+            &[Identity::from(key.verifying_key())],
+            Cursor::new(&file),
+            &mut index,
+            start as u64,
+            Some(len as u64),
+            io::sink(),
+        )
+        .unwrap();
+        assert_eq!(index.nodes, pairs);
+        assert_eq!(index.seeks, seeks);
+    }
 }
 
 #[test]
-fn a_range_rechecks_the_original_root_after_an_index_changes() {
-    struct Changed(Cursor<Vec<u8>>);
+fn a_range_reuses_only_authenticated_hashes_within_one_call() {
+    // Change a byte in the backing store immediately after a particular read.
+    struct Changed(Cursor<Vec<u8>>, usize, usize);
     impl Seek for Changed {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             self.0.seek(pos)
@@ -331,25 +354,74 @@ fn a_range_rechecks_the_original_root_after_an_index_changes() {
     }
     impl Read for Changed {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            let start = self.0.position();
+            let start = self.0.position() as usize;
             let n = self.0.read(bytes)?;
-            if start == OUTBOARD as u64 && n > 0 {
-                self.0.get_mut()[OUTBOARD] ^= 1;
+            if start == self.1 && n > 0 {
+                self.0.get_mut()[self.2] ^= 1;
             }
             Ok(n)
         }
     }
+
     let key = SigningKey87::from_seed(&[1; 32]).unwrap();
-    let data = vec![17; S + 1];
-    let mut index = Changed(Cursor::new(indexed(&key, &data)));
+    let signers = [Identity::from(key.verifying_key())];
+    let data = vec![17; 3 * S + 1];
+    let sig = indexed(&key, &data);
+    let start = (2 * S - 1) as u64;
     let mut out = Vec::new();
+
+    // The root pair changes after it was read. Its authenticated right hash
+    // still verifies the second subtree, but a fresh call must check it again.
+    let mut index = Changed(Cursor::new(sig.clone()), OUTBOARD, OUTBOARD + NODE / 2);
+    verify_range(
+        &signers,
+        Cursor::new(&data),
+        &mut index,
+        start,
+        Some(2),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, [17, 17]);
+    index.rewind().unwrap();
+    out.clear();
     assert!(matches!(
         verify_range(
-            &[Identity::from(key.verifying_key())],
+            &signers,
             Cursor::new(&data),
             &mut index,
-            (S - 1) as u64,
-            None,
+            start,
+            Some(2),
+            &mut out
+        ),
+        Err(Error::InvalidSignature)
+    ));
+    assert!(out.is_empty());
+
+    // Changing the unread right pair or the unread file leaf (even outside
+    // the requested slice) must stop output at the first verified byte.
+    let changed_index = Changed(Cursor::new(sig.clone()), OUTBOARD, OUTBOARD + 2 * NODE);
+    assert!(matches!(
+        verify_range(
+            &signers,
+            Cursor::new(&data),
+            changed_index,
+            start,
+            Some(2),
+            &mut out
+        ),
+        Err(Error::InvalidSignature)
+    ));
+    assert_eq!(out, [17]);
+    out.clear();
+    let changed_file = Changed(Cursor::new(data), S, 3 * S - 1);
+    assert!(matches!(
+        verify_range(
+            &signers,
+            changed_file,
+            Cursor::new(sig),
+            start,
+            Some(2),
             &mut out
         ),
         Err(Error::InvalidSignature)

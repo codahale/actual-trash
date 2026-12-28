@@ -155,10 +155,9 @@ impl<'a> Tree<'a> {
 }
 
 /// Walk top-down from `root` to leaf `leaf_idx` in a compact tree of
-/// `total_leaves > 0` leaves. For each internal node covering `[base, base + leaves)`
-/// at preorder index `preorder_idx`, calls `read_node(base, leaves, preorder_idx)`,
-/// verifies `domain.node(salt, &children) == expected`, and returns the
-/// authenticated expected hash of leaf `leaf_idx`.
+/// `total_leaves > 0` leaves. Call `read_node(base, leaves)` for each internal
+/// node covering `[base, base + leaves)`, verify the pair against its expected
+/// hash, and return the authenticated expected hash of leaf `leaf_idx`.
 pub(crate) fn verify_path(
     domain: TreeDomain,
     salt: &[u8],
@@ -166,15 +165,14 @@ pub(crate) fn verify_path(
     root: Hash,
     leaf_idx: u64,
     mismatch: Error,
-    mut read_node: impl FnMut(u64, u64, u64) -> Result<[Hash; 2], Error>,
+    mut read_node: impl FnMut(u64, u64) -> Result<[Hash; 2], Error>,
 ) -> Result<Hash, Error> {
     debug_assert!(leaf_idx < total_leaves);
     let mut base = 0u64;
     let mut leaves = total_leaves;
-    let mut preorder = 0u64;
     let mut expected = root;
     while leaves > 1 {
-        let children = read_node(base, leaves, preorder)?;
+        let children = read_node(base, leaves)?;
         if !bool::from(domain.node(salt, &children).ct_eq(&expected)) {
             return Err(mismatch);
         }
@@ -182,12 +180,10 @@ pub(crate) fn verify_path(
         if leaf_idx < base + k {
             expected = children[0];
             leaves = k;
-            preorder += 1;
         } else {
             expected = children[1];
             base += k;
             leaves -= k;
-            preorder += k;
         }
     }
     Ok(expected)

@@ -7,37 +7,37 @@ use std::{
 use super::{Index, Opened, Verification, next_byte};
 use crate::{
     CHUNK_SIZE, Error, Identity,
-    digest::{self, Hash, NODE_SIZE, TreeDomain, node_count},
+    digest::{NODE_SIZE, TreeDomain, left_count, node_count},
     signature::index::read_field,
 };
 
 const S: u64 = CHUNK_SIZE as u64;
 
 impl<S, R: Read + Seek> Index<'_, S, R> {
-    fn path(&mut self, outboard: u64, i: u64, actual: Hash) -> Result<(), Error> {
-        let (total_leaves, root) = self.pending[0];
-        let mut cursor: Option<u64> = None;
-        let expected = digest::verify_path(
-            TreeDomain::DETACHED,
-            &self.salt,
-            total_leaves,
-            root,
-            i,
-            Error::InvalidSignature,
-            |_, _, preorder| {
-                let target = outboard + preorder * NODE_SIZE;
-                if cursor != Some(target) {
-                    self.input.seek(SeekFrom::Start(target))?;
-                }
-                let mut pair = [[0; 64]; 2];
-                read_field(&mut self.input, pair.as_flattened_mut())?;
-                cursor = Some(target + NODE_SIZE);
-                Ok(pair)
-            },
-        )?;
-        if expected != actual {
-            return Err(Error::InvalidSignature);
+    // Descend to the first requested subtree. Keep authenticated right siblings
+    // on the same stack used by streaming verification.
+    fn seek_leaf(&mut self, outboard: u64, mut skip: u64) -> Result<(), Error> {
+        let (mut leaves, mut hash) = self.pending.pop().ok_or(Error::InvalidSignature)?;
+        if leaves > 1 {
+            self.input.seek(SeekFrom::Start(outboard))?;
         }
+        while skip > 0 {
+            let [left, right] = self.children(hash)?;
+            let k = left_count(leaves);
+            if skip < k {
+                self.pending.push((leaves - k, right));
+                (leaves, hash) = (k, left);
+            } else {
+                // Skip k - 1 pairs unless the right child is the final leaf.
+                // The outboard is at most (2^44 - 1) * 128 bytes.
+                if k > 1 && leaves - k > 1 {
+                    self.input.seek_relative(((k - 1) * NODE_SIZE) as i64)?;
+                }
+                skip -= k;
+                (leaves, hash) = (leaves - k, right);
+            }
+        }
+        self.pending.push((leaves, hash));
         Ok(())
     }
 }
@@ -45,18 +45,17 @@ impl<S, R: Read + Seek> Index<'_, S, R> {
 fn copy_range<S, R: Read>(
     index: &mut Index<'_, S, R>,
     file: &mut impl Read,
-    size: u64,
     range: std::ops::Range<u64>,
     output: &mut impl Write,
-    mut check: impl FnMut(&mut Index<'_, S, R>, u64, Hash) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let size = index.length;
     let mut buffer = vec![0; size.min(S) as usize];
     (range.start / S..range.end.div_ceil(S)).try_for_each(|i| {
         let at = i * S;
         let bytes = &mut buffer[..(size - at).min(S) as usize];
         read_field(file, bytes)?;
         let hash = TreeDomain::DETACHED.leaf(&index.salt, i, bytes);
-        check(index, i, hash)?;
+        index.check_leaf(hash)?;
         let from = range.start.saturating_sub(at) as usize;
         let to = (range.end - at).min(S) as usize;
         output.write_all(&bytes[from..to])?;
@@ -74,6 +73,12 @@ fn copy_range<S, R: Read>(
 /// zero-length range (including at EOF) succeeds after checking the signature,
 /// file length, and index length without reading file data. `output` is flushed
 /// on success.
+///
+/// Within a call, authenticated subtree hashes are reused across adjacent
+/// leaves. Changes to index bytes already checked may go unnoticed. Each
+/// newly read node and file leaf is verified against the original signed tree
+/// before releasing bytes from that leaf. A later failure can follow a verified
+/// prefix. Success covers only the requested range and its paths.
 ///
 /// # Errors
 /// Returns [`Error::InvalidLength`] for an out-of-bounds range or a `file`
@@ -109,14 +114,8 @@ pub fn verify_range<S: Borrow<Identity>>(
     if len > 0 {
         let start = offset / S;
         file.seek(SeekFrom::Start(base + start * S))?;
-        copy_range(
-            &mut index,
-            &mut file,
-            size,
-            offset..offset + len,
-            &mut output,
-            |idx, i, hash| idx.path(outboard, i, hash),
-        )?;
+        index.seek_leaf(outboard, start)?;
+        copy_range(&mut index, &mut file, offset..offset + len, &mut output)?;
     }
     output.flush()?;
     Ok(Verification {
@@ -170,14 +169,7 @@ pub fn verify_stream<S: Borrow<Identity>>(
     };
     let size = index.length;
     if size > 0 {
-        copy_range(
-            &mut index,
-            &mut file,
-            size,
-            0..size,
-            &mut output,
-            |idx, _, hash| idx.check_leaf(hash),
-        )?;
+        copy_range(&mut index, &mut file, 0..size, &mut output)?;
     }
     if next_byte(&mut file)?.is_some() {
         return Err(Error::InvalidSignature);

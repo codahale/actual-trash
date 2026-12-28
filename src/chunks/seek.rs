@@ -85,7 +85,7 @@ impl SeekableState {
             self.body_root,
             i,
             Error::InvalidMessage,
-            |base, leaves, _| {
+            |base, leaves| {
                 let (off, node_idx) =
                     node_location(self.header_len, self.payload_len, base, leaves);
                 input.seek(SeekFrom::Start(self.base + off))?;
