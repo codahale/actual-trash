@@ -29,17 +29,25 @@ const _: () = {
     assert!(padme(MAX_RECIPIENTS as u64) == MAX_RECIPIENTS as u64);
 };
 
+const fn padme_mask(len: u64) -> u64 {
+    if len < 8 {
+        return 0;
+    }
+    let e = len.ilog2();
+    let b = e.ilog2() + 1;
+    (1u64 << (e - b)) - 1
+}
+
+const fn padme_floor(len: u64) -> u64 {
+    len & !padme_mask(len)
+}
+
 /// Padmé rounding function (§5.1): returns `len` for `len < 8`, and
 /// `ceil(len / 2^(e - b)) * 2^(e - b)` otherwise (`e = floor(log2 len)`,
 /// `b = floor(log2 e) + 1`). Inputs whose exact rounded value exceeds
 /// `u64::MAX` trigger a debug assertion and saturate in release builds.
 pub(crate) const fn padme(len: u64) -> u64 {
-    if len < 8 {
-        return len;
-    }
-    let e = len.ilog2();
-    let b = e.ilog2() + 1;
-    let mask = (1u64 << (e - b)) - 1;
+    let mask = padme_mask(len);
     match len.checked_add(mask) {
         Some(rounded) => rounded & !mask,
         None => {
@@ -132,30 +140,12 @@ pub(crate) const fn max_padded_recipients_for_frame(frame_len: u64) -> usize {
     if frame_len < MIN_MESSAGE_LEN {
         return 0;
     }
-    let mut raw = (frame_len - FIXED_OVERHEAD) / RECIPIENT_ENTRY_SIZE as u64;
-    if raw > MAX_RECIPIENTS as u64 {
-        raw = MAX_RECIPIENTS as u64;
+    // Padmé(M) fits iff M fits in the largest padded frame at or below frame_len.
+    let slots = (padme_floor(frame_len) - FIXED_OVERHEAD) / RECIPIENT_ENTRY_SIZE as u64;
+    if slots >= MAX_RECIPIENTS as u64 {
+        return MAX_RECIPIENTS;
     }
-    if raw < MIN_PADDED_RECIPIENTS as u64 {
-        return 0;
-    }
-    let e = raw.ilog2();
-    let b = e.ilog2() + 1;
-    let mask = (1u64 << (e - b)) - 1;
-    let mut s = (raw & !mask) as usize;
-    while s >= MIN_PADDED_RECIPIENTS
-        && min_frame_len((PREFIX + s * RECIPIENT_ENTRY_SIZE) as u64) > frame_len
-    {
-        let prev = (s - 1) as u64;
-        if prev < MIN_PADDED_RECIPIENTS as u64 {
-            return 0;
-        }
-        let e = prev.ilog2();
-        let b = e.ilog2() + 1;
-        let mask = (1u64 << (e - b)) - 1;
-        s = (prev & !mask) as usize;
-    }
-    if s < MIN_PADDED_RECIPIENTS { 0 } else { s }
+    padme_floor(slots) as usize
 }
 
 #[cfg(test)]
@@ -426,6 +416,7 @@ mod tests {
             MIN_MESSAGE_LEN,
             MIN_MESSAGE_LEN + 1,
             MAX_MESSAGE_LEN,
+            u64::MAX,
         ] {
             assert_eq!(
                 max_padded_recipients_for_frame(frame_len),
