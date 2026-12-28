@@ -22,8 +22,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "arbitrary_frames_and_signatures"
-path = "fuzz_targets/arbitrary_frames_and_signatures.rs"
+name = "fuzz_signature_parser"
+path = "fuzz_targets/fuzz_signature_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_message_parser"
+path = "fuzz_targets/fuzz_message_parser.rs"
 test = false
 doc = false
 bench = false

@@ -23,7 +23,8 @@ jobs:
         include:
           - {target: "damaged_messages", seconds: 180, max_len: 14, min_rate: 2}
           - {target: "damaged_signatures", seconds: 180, max_len: 10}
-          - {target: "arbitrary_frames_and_signatures", seconds: 120, max_len: 65536}
+          - {target: "fuzz_signature_parser", seconds: 120, max_len: 20480}
+          - {target: "fuzz_message_parser", seconds: 120, max_len: 32768}
     defaults:
       run:
         shell: bash
