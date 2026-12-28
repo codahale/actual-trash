@@ -369,6 +369,15 @@ fn verification_propagates_staging_failures() {
         Fail::new(Cursor::new(Vec::new()), Fault::Write(3)),
     );
     assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+
+    // A rejected flat signature must not flush the bytes already staged.
+    let mut staging = Fail::new(Vec::new(), Fault::Flush);
+    let wrong = b"different file".as_slice();
+    assert!(matches!(
+        verify_reader(senders, wrong, signature.as_slice(), &mut staging),
+        Err(Error::InvalidSignature)
+    ));
+    assert_eq!(staging.inner, wrong);
 }
 
 #[test]

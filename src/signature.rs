@@ -89,7 +89,7 @@ fn sign_file(
 ) -> Result<(Box<Flat>, u64, Hash), Error> {
     let mut salt = [0; 32];
     getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
-    let (length, root) = digest::build_detached(&salt, file, outboard)?;
+    let (length, root) = digest::build_detached(&salt, file, outboard, io::sink())?;
     let sig = sign_bytes(signer, &transcript(&salt, length, root), DETACHED_SIG_CTX)?;
     let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
     flat[0] = TAG_FLAT;

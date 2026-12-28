@@ -136,17 +136,6 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    pub(crate) fn update(
-        &mut self,
-        hashes: &[Hash],
-        mut on_node: impl FnMut(&[Hash; 2]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        for &hash in hashes {
-            self.push(hash, &mut on_node)?;
-        }
-        Ok(())
-    }
-
     /// Fold the remaining right-spine stack entries right-to-left and return
     /// the tree root (`domain.empty(salt)` when no leaves were pushed).
     pub(crate) fn root(
@@ -204,10 +193,12 @@ pub(crate) fn verify_path(
     Ok(expected)
 }
 
+/// Flush scratch for index emission. The caller flushes staging after verification.
 pub(crate) fn build_detached(
     salt: &Salt,
     file: impl Read,
     mut scratch: impl Write,
+    mut staging: impl Write,
 ) -> Result<(u64, Hash), Error> {
     let mut tree = Tree::new(TreeDomain::DETACHED, salt);
     let mut hashes = Vec::new();
@@ -217,7 +208,11 @@ pub(crate) fn build_detached(
     };
     let length = batch::batches(batch_size, file, |bytes| {
         detached_leaves(salt, tree.count, bytes, &mut hashes);
-        tree.update(&hashes, &mut write_node)
+        for &hash in &hashes {
+            tree.push(hash, &mut write_node)?;
+        }
+        staging.write_all(bytes)?;
+        Ok(())
     })?;
     let root = tree.root(&mut write_node)?;
     scratch.flush()?;

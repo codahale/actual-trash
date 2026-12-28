@@ -112,7 +112,7 @@ pub fn index_signature(
                 return Err(Error::InvalidSignature);
             }
             scratch.rewind()?;
-            let (length, root) = digest::build_detached(salt, file, &mut scratch)?;
+            let (length, root) = digest::build_detached(salt, file, &mut scratch, io::sink())?;
             verify_bytes(
                 &verifying_key,
                 &transcript(salt, length, root),
@@ -146,7 +146,7 @@ pub fn index_signature(
             scratch.rewind()?;
             // Probe EOF separately so the bound also works at u64::MAX.
             let (length, root) =
-                digest::build_detached(salt, file.by_ref().take(l_hdr), &mut scratch)?;
+                digest::build_detached(salt, file.by_ref().take(l_hdr), &mut scratch, io::sink())?;
             if length != l_hdr || root != root_hdr || next_byte(&mut file)?.is_some() {
                 return Err(Error::InvalidSignature);
             }
