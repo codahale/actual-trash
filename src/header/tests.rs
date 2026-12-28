@@ -1004,8 +1004,9 @@ fn large_offset_seekable_reads_and_corruption_rejection() {
     stream.overlays[1].1[0] ^= 1;
     state.read_chunk(&mut stream, 64, &mut out).unwrap();
 
-    // Corrupt the immediate parent node above chunk 64 (leaves 64..66) and verify chunk 64
-    // rejects while chunk 0 and chunk 4096 still succeed!
+    // Reading chunk 0 evicts the parent of chunk 64. Its replacement must
+    // authenticate under the cached ancestor before it can be used.
+    state.read_chunk(&mut stream, 0, &mut out).unwrap();
     let (n64_off, _) = node_location(header_len_val, payload_len, 64, 2);
     let n64_idx = stream
         .overlays

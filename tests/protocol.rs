@@ -310,11 +310,11 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
     assert_eq!(reader.read(&mut buf).unwrap(), 0);
     drop(reader);
     // Header + trailer on open (plus up to 1 lookahead entry when the match is past slot 0),
-    // plus chunk 1 (2 inline tree nodes + chunk header + ciphertext) and chunk 2 (1 inline tree
-    // node + chunk header + ciphertext). Chunk 0 was never read.
+    // plus both nodes on the path to chunk 1 and the headers and ciphertext
+    // of chunks 1 and 2. Chunk 2 reuses the root pair. Chunk 0 was never read.
     let base_reads = header_len(MIN_PADDED_RECIPIENTS)
         + TRAILER
-        + 3 * NODE
+        + 2 * NODE
         + CHUNK_HEADER
         + CHUNK
         + CHUNK_HEADER
@@ -708,8 +708,8 @@ fn reader_recovers_after_a_partial_chunk_read() {
         let (_, mut reader) = decrypt_reader(receivers, senders, input).unwrap();
         assert!(reader.fill_buf().unwrap() == &body[..CHUNK]);
         reader.consume(CHUNK);
-        // Chunk 1 reads 1 inline tree node (128 B) before chunk_hdr_1 (21 B) and ct_1.
-        arm(NODE + CHUNK_HEADER + 7);
+        // Chunk 1 reuses the root pair. Fail seven bytes into its ciphertext.
+        arm(CHUNK_HEADER + 7);
         assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(reader.stream_position().unwrap(), CHUNK as u64);
 

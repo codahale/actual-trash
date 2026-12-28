@@ -7,7 +7,7 @@ use super::{ChunkBuf, ChunkMeta, open_chunk_header, read_and_verify_trailer, rea
 use crate::{
     Error, Identities, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN,
     dem::{Dem, TreeCipher},
-    digest::{self, Hash, TreeDomain, leaf_count},
+    digest::{Hash, TreeDomain, leaf_count, left_count},
     header::Opened,
     io_util::read_exact,
     layout::{
@@ -25,6 +25,8 @@ pub(crate) struct SeekableState {
     header_len: u64,
     pub(crate) payload_len: u64,
     body_root: Hash,
+    // Authenticated child pairs along one path, keyed by postorder node index.
+    path: Vec<(u64, [Hash; 2])>,
 }
 
 impl SeekableState {
@@ -62,12 +64,51 @@ impl SeekableState {
                 header_len: opened.header_len,
                 payload_len: l_trailer,
                 body_root,
+                path: Vec::new(),
             },
         ))
     }
 
     pub(crate) fn chunk_len(&self, i: u64) -> Result<usize, Error> {
         chunk_size(self.payload_len, i)
+    }
+
+    fn expected_leaf(&mut self, input: &mut (impl Read + Seek), i: u64) -> Result<Hash, Error> {
+        let mut base = 0;
+        let mut leaves = leaf_count(self.payload_len);
+        let mut expected = self.body_root;
+        let mut depth = 0;
+        while leaves > 1 {
+            let (off, node) = node_location(self.header_len, self.payload_len, base, leaves);
+            if self
+                .path
+                .get(depth)
+                .is_none_or(|&(cached, _)| cached != node)
+            {
+                input.seek(SeekFrom::Start(self.base + off))?;
+                let mut pair = [[0; 64]; 2];
+                read_exact(input, pair.as_flattened_mut())?;
+                self.tree_cipher.apply_node(&self.dem, node, &mut pair);
+                if !bool::from(TreeDomain::BODY.node(&self.cm, &pair).ct_eq(&expected)) {
+                    return Err(Error::InvalidMessage);
+                }
+                self.path.truncate(depth);
+                self.path.push((node, pair));
+            }
+            let [left, right] = self.path[depth].1;
+            let k = left_count(leaves);
+            if i < base + k {
+                expected = left;
+                leaves = k;
+            } else {
+                expected = right;
+                base += k;
+                leaves -= k;
+            }
+            depth += 1;
+        }
+        self.path.truncate(depth);
+        Ok(expected)
     }
 
     pub(crate) fn read_chunk<R: Read + Seek>(
@@ -77,24 +118,7 @@ impl SeekableState {
         out: &mut ChunkBuf,
     ) -> Result<(), Error> {
         let expected_len = self.chunk_len(i)?;
-        let n_leaves = leaf_count(self.payload_len);
-        let expected_leaf = digest::verify_path(
-            TreeDomain::BODY,
-            &self.cm,
-            n_leaves,
-            self.body_root,
-            i,
-            Error::InvalidMessage,
-            |base, leaves| {
-                let (off, node_idx) =
-                    node_location(self.header_len, self.payload_len, base, leaves);
-                input.seek(SeekFrom::Start(self.base + off))?;
-                let mut pair = [[0u8; 64]; 2];
-                read_exact(input, pair.as_flattened_mut())?;
-                self.tree_cipher.apply_node(&self.dem, node_idx, &mut pair);
-                Ok(pair)
-            },
-        )?;
+        let expected_leaf = self.expected_leaf(input, i)?;
 
         let n = chunk_count(self.payload_len);
         let offset = self.base + chunk_offset(self.header_len, i);

@@ -229,11 +229,11 @@ pub fn decrypt<S: Borrow<Identity>>(
 /// offset from zero through [`Self::payload_len`], inclusive. Seeking
 /// outside that range returns [`io::ErrorKind::InvalidInput`].
 ///
-/// The reader caches one decrypted chunk of up to 1 MiB and the 64-byte
-/// authenticated body Merkle root. Each time it loads a chunk, it verifies the
-/// `O(log n)` inline tree path and chunk leaf hash against the signed body root
-/// before decrypting it, reporting authentication failures as
-/// [`io::ErrorKind::InvalidData`].
+/// The reader caches one decrypted chunk of up to 1 MiB and one `O(log n)`
+/// path of child hashes authenticated under the signed body root. Changes
+/// to cached data may go unnoticed until it is reloaded. The reader verifies
+/// every newly read node and chunk against its authenticated hash before
+/// releasing plaintext. Authentication failures return [`io::ErrorKind::InvalidData`].
 pub struct DecryptReader<R> {
     input: R,
     state: SeekableState,
@@ -405,14 +405,26 @@ mod tests {
             reader.fill_buf().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        // Restore chunk 1 and tamper with the inline root tree node instead.
+        // The authenticated root pair still verifies chunk 0 after the
+        // underlying node changes. A new reader must read the pair again.
         reader.input.get_mut()[ct1_pos] ^= 1;
         let (node_off, _) = crate::layout::node_location(h, CHUNK_SIZE as u64 + 1, 0, 2);
         reader.input.get_mut()[node_off as usize] ^= 1;
         reader.rewind().unwrap();
-        assert_eq!(
-            reader.fill_buf().unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        let chunk = reader.fill_buf().unwrap();
+        assert_eq!(chunk.len(), CHUNK_SIZE);
+        assert!(chunk.iter().all(|&b| b == 7));
+        let mut input = reader.into_inner();
+        input.rewind().unwrap();
+        let (_, mut reader) = decrypt_reader(&[(id, &dk)], &[id], input).unwrap();
+        // A failed authentication must not populate the path on retry.
+        for _ in 0..2 {
+            assert_eq!(
+                reader.fill_buf().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        reader.input.get_mut()[node_off as usize] ^= 1;
+        assert_eq!(reader.fill_buf().unwrap().len(), CHUNK_SIZE);
     }
 }

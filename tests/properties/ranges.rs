@@ -178,11 +178,10 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 let len = (ENC_END - start).min(CHUNK);
                 reader.fill_buf().unwrap();
                 reader.seek(SeekFrom::Start(start as u64)).unwrap();
-                // Reading `next_chunk` traverses its inline tree path (depth 2 for
-                // chunks 0 and 1, depth 1 for chunk 2) before reading the 21-byte
-                // chunk header and ciphertext. Fault anywhere in that read sequence.
-                let depth = if next_chunk < 2 { 2 } else { 1 };
-                let total_reads = depth * NODE + CHUNK_HEADER + len;
+                // All three chunks share the cached root pair. Only a move
+                // from chunk 2 back to the left subtree needs another node.
+                let nodes = usize::from(cached == 2);
+                let total_reads = nodes * NODE + CHUNK_HEADER + len;
                 arm(n % total_reads);
                 let mut byte = [0x55];
                 assert_eq!(
