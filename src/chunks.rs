@@ -1,6 +1,7 @@
 //! 1 MiB chunks interleaved with inline postorder Merkle tree nodes, RBG padding,
 //! and EOF `ML-DSA-87` trailer (§§5.3, 6).
 mod pipeline;
+pub(crate) mod reader;
 mod seek;
 mod stream;
 
@@ -184,6 +185,7 @@ pub(crate) struct ChunkBuf {
 }
 
 impl ChunkBuf {
+    #[cfg(test)]
     pub(crate) fn sensitive(bytes: Vec<u8>) -> Self {
         Self::new(bytes, true)
     }

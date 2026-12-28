@@ -1,8 +1,8 @@
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
 use actual_trash::{
-    Error, Identity, SigningKey87, sign, strip_index, verify, verify_range, verify_reader,
-    verify_stream,
+    Error, Identity, SigningKey87, VerifiedReader, sign, strip_index, verify, verify_range,
+    verify_reader, verify_stream,
 };
 
 mod support;
@@ -181,6 +181,10 @@ fn empty_reads_check_signature_and_length() {
         ] {
             assert_eq!(verify_stream(&keys, data, sig, io::sink()).is_ok(), ok);
             assert_eq!(
+                VerifiedReader::open(&keys, Cursor::new(data), Cursor::new(sig)).is_ok(),
+                ok
+            );
+            assert_eq!(
                 verify_range(
                     &keys,
                     Cursor::new(data),
@@ -310,6 +314,68 @@ fn range_offsets_are_relative_to_the_current_positions() {
 }
 
 #[test]
+fn verified_reader_opens_at_current_positions_and_checks_only_visited_paths() {
+    let (sk, _, signers, _) = keys();
+    let data = support::fixtures::payload(41, 6 * S + 37);
+    let mut sig = indexed(sk, &data[3..]);
+    let file = || {
+        let mut f = Cursor::new(&data);
+        f.set_position(3);
+        f
+    };
+    assert!(matches!(
+        VerifiedReader::open(&[] as &[Identity], file(), Cursor::new(&sig)),
+        Err(Error::InvalidSignature)
+    ));
+
+    // Corrupt the left subtree. The short rightmost leaf is still readable.
+    sig[OUTBOARD + NODE] ^= 1;
+    let mut index = Cursor::new([&[42; 7][..], &sig].concat());
+    index.set_position(7);
+    let (meta, mut reader) =
+        VerifiedReader::open(signers, file(), Scheduled::new(index, &[0, 97, 53])).unwrap();
+    assert_eq!(meta.file_len, data.len() as u64 - 3);
+    reader.seek(SeekFrom::End(-34)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), &data[6 * S + 3..]);
+    reader.rewind().unwrap();
+    let mut byte = [99];
+    assert_eq!(
+        reader.read(&mut byte).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(byte, [99]);
+    assert_eq!(reader.stream_position().unwrap(), 0);
+}
+
+#[test]
+fn verified_reader_reuses_one_leaf_and_its_path() {
+    let (sk, _, signers, _) = keys();
+    let file = support::fixtures::payload(13, 2 * S + 3);
+    let sig = indexed(sk, &file);
+    let (file_input, arm_file) = FailReadAfter::controlled(&file);
+    let (index, arm_index) = FailReadAfter::controlled(&sig);
+    let (_, mut reader) = VerifiedReader::open(signers, file_input, index).unwrap();
+    arm_file(0);
+    assert_eq!(reader.read(&mut []).unwrap(), 0);
+    assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
+    assert!(reader.fill_buf().unwrap() == &file[..S]);
+    arm_index(0);
+    arm_file(0);
+    reader.seek(SeekFrom::Start(S as u64 - 3)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), &file[S - 3..S]);
+    reader.consume(3);
+    // The sibling needs new file bytes but no additional path reads.
+    assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
+    assert!(reader.fill_buf().unwrap() == &file[S..2 * S]);
+    reader.seek(SeekFrom::End(-3)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), &file[2 * S..]);
+    // Returning to the left subtree must reload its evicted node.
+    reader.rewind().unwrap();
+    assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::Other);
+    assert!(reader.fill_buf().unwrap() == &file[..S]);
+}
+
+#[test]
 fn range_reads_each_required_pair_once() {
     struct Tracked {
         input: Cursor<Vec<u8>>,
@@ -365,26 +431,48 @@ fn range_reads_each_required_pair_once() {
     }
 }
 
+// Change a byte in the backing store immediately after a particular read.
+struct Changed(Cursor<Vec<u8>>, usize, usize);
+impl Seek for Changed {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+impl Read for Changed {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let start = self.0.position() as usize;
+        let n = self.0.read(bytes)?;
+        if start == self.1 && n > 0 {
+            self.0.get_mut()[self.2] ^= 1;
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn verified_reader_rechecks_changed_data_after_eviction() {
+    let (sk, _, signers, _) = keys();
+    let data = vec![17; S + 1];
+    let sig = indexed(sk, &data);
+    let file = Changed(Cursor::new(data), 0, 0);
+    let (_, mut reader) = VerifiedReader::open(signers, file, Cursor::new(sig)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap()[0], 17);
+    reader.seek(SeekFrom::End(-1)).unwrap();
+    reader.rewind().unwrap();
+    assert_eq!(reader.fill_buf().unwrap()[0], 17);
+    reader.seek(SeekFrom::End(-1)).unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), &[17]);
+    reader.rewind().unwrap();
+    assert_eq!(
+        reader.fill_buf().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    // The failed read flipped the backing byte back. Retry from the same position.
+    assert_eq!(reader.fill_buf().unwrap()[0], 17);
+}
+
 #[test]
 fn a_range_reuses_only_authenticated_hashes_within_one_call() {
-    // Change a byte in the backing store immediately after a particular read.
-    struct Changed(Cursor<Vec<u8>>, usize, usize);
-    impl Seek for Changed {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            self.0.seek(pos)
-        }
-    }
-    impl Read for Changed {
-        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            let start = self.0.position() as usize;
-            let n = self.0.read(bytes)?;
-            if start == self.1 && n > 0 {
-                self.0.get_mut()[self.2] ^= 1;
-            }
-            Ok(n)
-        }
-    }
-
     let key = SigningKey87::from_seed(&[1; 32]).unwrap();
     let signers = [Identity::from(key.verifying_key())];
     let data = vec![17; 3 * S + 1];

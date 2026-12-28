@@ -6,9 +6,12 @@ use std::{
 };
 
 use crate::{
-    CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, Identity, MAX_MESSAGE_LEN,
-    SigningKey87, VerifyingKey87,
-    chunks::{self, ChunkBuf, SeekableState},
+    DecapsulationKey1024, EncapsulationKey1024, Error, Identity, MAX_MESSAGE_LEN, SigningKey87,
+    VerifyingKey87,
+    chunks::{
+        self, SeekableState,
+        reader::{self, LeafBuffer},
+    },
     header,
     layout::{MIN_MESSAGE_LEN, max_padded_recipients_for_frame, padme},
 };
@@ -237,9 +240,7 @@ pub fn decrypt<S: Borrow<Identity>>(
 pub struct DecryptReader<R> {
     input: R,
     state: SeekableState,
-    position: u64,
-    cached: Option<u64>,
-    buffer: ChunkBuf,
+    buffer: LeafBuffer,
 }
 
 /// Open an encrypted message so you can read part of the original file in `O(log n)` tree lookups (§6.2.2).
@@ -280,9 +281,7 @@ pub fn decrypt_reader<R: Read + Seek, S: Borrow<Identity>>(
     let reader = DecryptReader {
         input,
         state,
-        position: 0,
-        cached: None,
-        buffer: ChunkBuf::sensitive(Vec::new()),
+        buffer: LeafBuffer::new(true),
     };
     Ok((matched, reader))
 }
@@ -291,9 +290,9 @@ impl<R: fmt::Debug> fmt::Debug for DecryptReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecryptReader")
             .field("input", &self.input)
-            .field("position", &self.position)
+            .field("position", &self.buffer.position)
             .field("payload_len", &self.state.payload_len)
-            .field("cached", &self.cached)
+            .field("cached", &self.buffer.cached)
             .finish()
     }
 }
@@ -317,54 +316,25 @@ impl<R> DecryptReader<R> {
 
 impl<R: Read + Seek> Read for DecryptReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let n = self.fill_buf()?.read(buf)?;
-        self.consume(n);
-        Ok(n)
+        reader::read_buffered(self, buf)
     }
 }
 
 impl<R: Read + Seek> BufRead for DecryptReader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if self.position >= self.payload_len() {
-            return Ok(&[]);
-        }
-        let index = self.position / CHUNK_SIZE as u64;
-        let len = self.state.chunk_len(index).unwrap();
-        if self.cached != Some(index) {
-            self.cached = None;
-            self.state
-                .read_chunk(&mut self.input, index, &mut self.buffer)
-                .map_err(|err| match err {
-                    Error::Io(e) => e,
-                    _ => io::Error::new(io::ErrorKind::InvalidData, Error::InvalidMessage),
-                })?;
-            self.cached = Some(index);
-        }
-        let offset = (self.position % CHUNK_SIZE as u64) as usize;
-        Ok(&self.buffer[offset..len])
+        self.buffer.fill(self.state.payload_len, |i, bytes| {
+            self.state.read_chunk(&mut self.input, i, bytes)
+        })
     }
 
     fn consume(&mut self, amt: usize) {
-        self.position = self
-            .position
-            .saturating_add(amt as u64)
-            .min(self.payload_len());
+        self.buffer.consume(amt, self.state.payload_len);
     }
 }
 
 impl<R: Read + Seek> Seek for DecryptReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.position = match pos {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::Current(n) => self.position.checked_add_signed(n),
-            SeekFrom::End(n) => self.payload_len().checked_add_signed(n),
-        }
-        .filter(|&position| position <= self.payload_len())
-        .ok_or(io::ErrorKind::InvalidInput)?;
-        Ok(self.position)
+        self.buffer.seek(pos, self.state.payload_len)
     }
 }
 
@@ -375,6 +345,7 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CHUNK_SIZE;
     use std::io::Cursor;
 
     #[test]

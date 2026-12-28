@@ -22,6 +22,7 @@
 //! | Create a flat or indexed detached signature | [`sign`], [`sign_indexed`] |
 //! | Verify a detached signature (whole file or staged) | [`verify`], [`verify_reader`] |
 //! | Stream or range-verify an indexed signature | [`verify_stream`], [`verify_range`] |
+//! | Seek through a file with an indexed signature | [`VerifiedReader::open`] |
 //! | Add or strip a detached signature index | [`index_signature`], [`strip_index`] |
 //!
 //! # Encrypt and decrypt
@@ -82,6 +83,7 @@
 //!
 //! An index also lets you verify 1 MiB leaves as they arrive with
 //! [`verify_stream`] or check part of a seekable file with [`verify_range`].
+//! For repeated reads through [`std::io::Read`] and [`std::io::Seek`], open a [`VerifiedReader`].
 //! Use [`index_signature`] and [`strip_index`] to convert between encodings
 //! without signing again.
 //!
@@ -126,7 +128,8 @@
 //! Merkle stack state. [`DecryptReader`] caches one verified chunk of up to
 //! 1 MiB and one authenticated tree path (at most 28 nodes). Detached signing
 //! and verification (including [`verify_range`]) batch up to eight 1 MiB leaves
-//! across Rayon workers. [`verify_stream`] buffers one 1 MiB leaf at a time.
+//! across Rayon workers. [`verify_stream`] and [`VerifiedReader`] buffer one
+//! 1 MiB leaf at a time. [`VerifiedReader`] also caches one tree path.
 #![forbid(unsafe_code)]
 
 mod boxed;
@@ -145,8 +148,8 @@ mod signcryption;
 pub use error::Error;
 pub use keys::Identity;
 pub use signature::{
-    FLAT_SIGNATURE_SIZE, Verification, index_signature, sign, sign_indexed, strip_index, verify,
-    verify_range, verify_reader, verify_stream,
+    FLAT_SIGNATURE_SIZE, Verification, VerifiedReader, index_signature, sign, sign_indexed,
+    strip_index, verify, verify_range, verify_reader, verify_stream,
 };
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,

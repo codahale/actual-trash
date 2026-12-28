@@ -19,8 +19,8 @@ pub enum Error {
     /// contains duplicate recipient targets `(id_R, ek_R)`.
     InvalidRecipients,
     /// The file size, encrypted message size, or byte range is out of bounds.
-    /// (Out-of-bounds seeks on [`crate::DecryptReader`] return
-    /// [`io::ErrorKind::InvalidInput`] instead.)
+    /// Out-of-bounds seeks on [`crate::DecryptReader`] and [`crate::VerifiedReader`]
+    /// return [`io::ErrorKind::InvalidInput`].
     InvalidLength,
     /// A detached signature or index is invalid, no acceptable signer identity
     /// matched, or the acceptable signer list was empty.

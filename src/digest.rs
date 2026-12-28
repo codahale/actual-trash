@@ -153,6 +153,58 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// One authenticated path through a compact tree. Both storage layouts
+/// identify a node by its preorder number here, regardless of its wire offset.
+pub(crate) struct TreePath {
+    root: Hash,
+    nodes: Vec<(u64, [Hash; 2])>,
+}
+
+impl TreePath {
+    pub(crate) fn new(root: Hash) -> Self {
+        Self {
+            root,
+            nodes: Vec::new(),
+        }
+    }
+
+    /// On a miss, load and authenticate the child pair against the expected hash.
+    pub(crate) fn expected_leaf(
+        &mut self,
+        length: u64,
+        i: u64,
+        mut children: impl FnMut(u64, u64, u64, Hash) -> Result<[Hash; 2], Error>,
+    ) -> Result<Hash, Error> {
+        let mut base = 0;
+        let mut leaves = leaf_count(length);
+        let mut expected = self.root;
+        let mut depth = 0;
+        let mut preorder = 0;
+        while leaves > 1 {
+            if self.nodes.get(depth).map(|p| p.0) != Some(preorder) {
+                let pair = children(base, leaves, preorder, expected)?;
+                self.nodes.truncate(depth);
+                self.nodes.push((preorder, pair));
+            }
+            let [left, right] = self.nodes[depth].1;
+            let k = left_count(leaves);
+            if i < base + k {
+                expected = left;
+                leaves = k;
+                preorder += 1;
+            } else {
+                expected = right;
+                base += k;
+                leaves -= k;
+                preorder += k;
+            }
+            depth += 1;
+        }
+        self.nodes.truncate(depth);
+        Ok(expected)
+    }
+}
+
 /// Flush scratch for index emission. The caller flushes staging after verification.
 pub(crate) fn build_detached(
     salt: &Salt,

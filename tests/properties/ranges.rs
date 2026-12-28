@@ -1,5 +1,5 @@
 use super::*;
-use actual_trash::verify_range;
+use actual_trash::{VerifiedReader, verify_range};
 
 const ENC_END: usize = 2 * CHUNK + 17;
 const ENC_EDGES: [usize; 12] = [
@@ -99,6 +99,7 @@ fn reader_op_strategy() -> impl Strategy<Value = ReaderOp> {
 struct ReaderFixture {
     body: Vec<u8>,
     frame: Vec<u8>,
+    signature: Vec<u8>,
 }
 
 fn reader_fixture() -> &'static ReaderFixture {
@@ -108,19 +109,45 @@ fn reader_fixture() -> &'static ReaderFixture {
         let mut frame = Vec::new();
         // Mandatory Padmé adds trailing padding that SeekableState must skip.
         encrypt(sk, recipients, body.as_slice(), &mut frame).unwrap();
-        ReaderFixture { body, frame }
+        ReaderFixture {
+            signature: indexed(sk, &body),
+            body,
+            frame,
+        }
     });
     &FIXTURE
 }
 
 fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
-    use ReaderOp::*;
     let (_, receivers, senders, _) = keys();
     let fixture = reader_fixture();
     let body = fixture.body.as_slice();
     let (source, arm) = FailReadAfter::controlled(&fixture.frame);
-    let (_, mut reader) = decrypt_reader(receivers, senders, source).unwrap();
-    let mut plain = Cursor::new(body);
+    let (_, reader) = decrypt_reader(receivers, senders, source).unwrap();
+    exercise_reader(ops, reader, |nodes, len, n| {
+        arm(n % (nodes + CHUNK_HEADER + len));
+    });
+
+    let (file, arm_file) = FailReadAfter::controlled(body);
+    let (sig, arm_sig) = FailReadAfter::controlled(&fixture.signature);
+    let (_, reader) = VerifiedReader::open(senders, file, sig).unwrap();
+    exercise_reader(ops, reader, |nodes, len, n| {
+        let at = n % (nodes + len);
+        if at < nodes {
+            arm_sig(at);
+        } else {
+            arm_file(at - nodes);
+        }
+    });
+}
+
+fn exercise_reader(
+    ops: &[(ReaderOp, usize, u8)],
+    mut reader: impl BufRead + Seek,
+    arm: impl Fn(usize, usize, usize),
+) {
+    use ReaderOp::*;
+    let mut plain = Cursor::new(reader_fixture().body.as_slice());
     let num_chunks = ENC_END.div_ceil(CHUNK);
 
     for &(op, n, target) in ops {
@@ -132,7 +159,7 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                     End => SeekFrom::End(-(n as i64)),
                     _ => SeekFrom::Current(n as i64 - CHUNK as i64),
                 };
-                // Cursor allows seeks past EOF. DecryptReader rejects them.
+                // Cursor allows seeks past EOF. Both authenticated readers reject them.
                 let previous = plain.position();
                 match plain.seek(from) {
                     Ok(pos) if pos <= ENC_END as u64 => {
@@ -181,8 +208,7 @@ fn check_reader_ops(ops: &[(ReaderOp, usize, u8)]) {
                 // All three chunks share the cached root pair. Only a move
                 // from chunk 2 back to the left subtree needs another node.
                 let nodes = usize::from(cached == 2);
-                let total_reads = nodes * NODE + CHUNK_HEADER + len;
-                arm(n % total_reads);
+                arm(nodes * NODE, len, n);
                 let mut byte = [0x55];
                 assert_eq!(
                     reader.read(&mut byte).unwrap_err().kind(),

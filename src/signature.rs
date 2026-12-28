@@ -13,7 +13,7 @@ use crate::{
 mod index;
 mod verify;
 pub use index::{index_signature, strip_index};
-pub use verify::{verify_range, verify_reader, verify_stream};
+pub use verify::{VerifiedReader, verify_range, verify_reader, verify_stream};
 
 pub(crate) const TAG_FLAT: u8 = 0;
 pub(crate) const TAG_INDEXED: u8 = 1;

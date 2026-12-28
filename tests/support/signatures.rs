@@ -1,8 +1,11 @@
 #![allow(dead_code)]
 
-use std::{io::Cursor, sync::LazyLock};
+use std::{
+    io::{self, Cursor, Read},
+    sync::LazyLock,
+};
 
-use actual_trash::{Error, verify, verify_range, verify_reader, verify_stream};
+use actual_trash::{Error, VerifiedReader, verify, verify_range, verify_reader, verify_stream};
 
 use super::{
     fixtures::{indexed, payload, test_keys},
@@ -208,4 +211,22 @@ pub fn check_sig_mutation(case: usize, mutation: SigMutation, at: usize) {
         out == base_file[..range_prefix],
         "range mismatch for case={case} mutation={mutation:?} at={at}"
     );
+
+    out.clear();
+    match VerifiedReader::open(senders, Cursor::new(file), Cursor::new(sig)) {
+        Ok((metadata, mut reader)) => {
+            assert!(std::ptr::eq(metadata.signer, &senders[0]));
+            assert_eq!(&metadata.verifying_key, sender_vk);
+            assert_eq!(metadata.file_len, len as u64);
+            let result = reader.read_to_end(&mut out);
+            if intact {
+                assert_eq!(result.unwrap(), len);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        Err(Error::InvalidSignature) => assert!(!intact),
+        Err(e) => panic!("unexpected open failure: {e}"),
+    }
+    assert!(out == base_file[..range_prefix]);
 }

@@ -1,6 +1,8 @@
 //! Detached signature verification (§7.3).
 mod range;
+mod reader;
 pub use range::{verify_range, verify_stream};
+pub use reader::VerifiedReader;
 
 use std::{
     borrow::Borrow,
@@ -25,6 +27,7 @@ struct Index<'a, S, R> {
     verifying_key: Box<VerifyingKey87>,
     salt: Salt,
     length: u64,
+    root: Hash,
     input: R,
     // Expected subtree hashes in reverse order of traversal.
     pending: Vec<(u64, Hash)>,
@@ -55,17 +58,14 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
                 let key = find_signer(signers, vk_bytes)?;
                 let verifying_key = Box::new(VerifyingKey87::from_bytes(vk_bytes));
                 let (length, root) = read_header(&mut input, &verifying_key, salt, sig)?;
-                let mut pending = Vec::new();
-                if length != 0 {
-                    pending.push((leaf_count(length), root));
-                }
                 Ok(Self::Indexed(Index {
                     key,
                     verifying_key,
                     salt: *salt,
                     length,
                     input,
-                    pending,
+                    root,
+                    pending: Vec::new(),
                 }))
             }
             _ => Err(Error::InvalidSignature),
@@ -73,23 +73,30 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
     }
 }
 
+fn read_children(input: &mut impl Read, salt: &Salt, expected: Hash) -> Result<[Hash; 2], Error> {
+    let mut pair = [[0; 64]; 2];
+    read_field(input, pair.as_flattened_mut())?;
+    if TreeDomain::DETACHED.node(salt, &pair) != expected {
+        return Err(Error::InvalidSignature);
+    }
+    Ok(pair)
+}
+
 impl<'a, S, R: Read> Index<'a, S, R> {
-    fn children(&mut self, expected: Hash) -> Result<[Hash; 2], Error> {
-        let mut pair = [[0; 64]; 2];
-        read_field(&mut self.input, pair.as_flattened_mut())?;
-        if TreeDomain::DETACHED.node(&self.salt, &pair) != expected {
-            return Err(Error::InvalidSignature);
-        }
-        Ok(pair)
+    fn into_parts(self) -> (Verification<'a, S>, R) {
+        (
+            Verification {
+                signer: self.key,
+                verifying_key: *self.verifying_key,
+                file_len: self.length,
+            },
+            self.input,
+        )
     }
 
     fn finish(self, output: &mut impl Write) -> Result<Verification<'a, S>, Error> {
         output.flush()?;
-        Ok(Verification {
-            signer: self.key,
-            verifying_key: *self.verifying_key,
-            file_len: self.length,
-        })
+        Ok(self.into_parts().0)
     }
 
     fn copy_all(
@@ -98,6 +105,9 @@ impl<'a, S, R: Read> Index<'a, S, R> {
         mut output: impl Write,
         streaming: bool,
     ) -> Result<Verification<'a, S>, Error> {
+        if self.length != 0 {
+            self.pending.push((leaf_count(self.length), self.root));
+        }
         // Streaming releases the final partial leaf before checking EOF.
         // Staging checks EOF before writing that leaf.
         let stage_tail = !streaming && !self.length.is_multiple_of(CHUNK_SIZE as u64);
@@ -161,7 +171,7 @@ impl<'a, S, R: Read> Index<'a, S, R> {
     fn check_leaf(&mut self, actual: Hash) -> Result<(), Error> {
         let (mut leaves, mut hash) = self.pending.pop().ok_or(Error::InvalidSignature)?;
         while leaves > 1 {
-            let [left, right] = self.children(hash)?;
+            let [left, right] = read_children(&mut self.input, &self.salt, hash)?;
             let k = left_count(leaves);
             self.pending.push((leaves - k, right));
             (leaves, hash) = (k, left);

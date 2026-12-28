@@ -4,10 +4,10 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
-use super::{Index, Opened, Verification, read_field};
+use super::{Index, Opened, Verification, read_children, read_field};
 use crate::{
     CHUNK_SIZE, Error, Identity,
-    digest::{NODE_SIZE, left_count, node_count},
+    digest::{NODE_SIZE, leaf_count, left_count, node_count},
 };
 
 const S: u64 = CHUNK_SIZE as u64;
@@ -16,12 +16,12 @@ impl<S, R: Read + Seek> Index<'_, S, R> {
     // Descend to the first requested subtree. Keep authenticated right siblings
     // on the same stack used by streaming verification.
     fn seek_leaf(&mut self, outboard: u64, mut skip: u64) -> Result<(), Error> {
-        let (mut leaves, mut hash) = self.pending.pop().ok_or(Error::InvalidSignature)?;
+        let (mut leaves, mut hash) = (leaf_count(self.length), self.root);
         if leaves > 1 {
             self.input.seek(SeekFrom::Start(outboard))?;
         }
         while skip > 0 {
-            let [left, right] = self.children(hash)?;
+            let [left, right] = read_children(&mut self.input, &self.salt, hash)?;
             let k = left_count(leaves);
             if skip < k {
                 self.pending.push((leaves - k, right));
@@ -39,6 +39,28 @@ impl<S, R: Read + Seek> Index<'_, S, R> {
         self.pending.push((leaves, hash));
         Ok(())
     }
+}
+
+pub(super) fn open_range<'a, S: Borrow<Identity>, R: Read + Seek>(
+    signers: &'a [S],
+    file: &mut (impl Read + Seek),
+    signature: R,
+) -> Result<(Index<'a, S, R>, u64, u64), Error> {
+    let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
+        return Err(Error::InvalidSignature);
+    };
+    let base = file.stream_position()?;
+    let size = file
+        .seek(SeekFrom::End(0))?
+        .checked_sub(base)
+        .ok_or(Error::InvalidLength)?;
+    let outboard = index.input.stream_position()?;
+    let end = index.input.seek(SeekFrom::End(0))?;
+    let pairs = node_count(size);
+    if index.length != size || end.checked_sub(outboard) != Some(pairs * NODE_SIZE) {
+        return Err(Error::InvalidSignature);
+    }
+    Ok((index, base, outboard))
 }
 
 /// Verify a byte range of a signed file using an indexed signature, write only
@@ -73,20 +95,8 @@ pub fn verify_range<S: Borrow<Identity>>(
     length: Option<u64>,
     mut output: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
-    let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
-        return Err(Error::InvalidSignature);
-    };
-    let base = file.stream_position()?;
-    let size = file
-        .seek(SeekFrom::End(0))?
-        .checked_sub(base)
-        .ok_or(Error::InvalidLength)?;
-    let outboard = index.input.stream_position()?;
-    let end = index.input.seek(SeekFrom::End(0))?;
-    let pairs = node_count(size);
-    if index.length != size || end.checked_sub(outboard) != Some(pairs * NODE_SIZE) {
-        return Err(Error::InvalidSignature);
-    }
+    let (mut index, base, outboard) = open_range(signers, &mut file, signature)?;
+    let size = index.length;
     let remaining = size.checked_sub(offset).ok_or(Error::InvalidLength)?;
     let len = length.unwrap_or(remaining);
     if len > remaining {
