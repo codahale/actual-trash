@@ -237,27 +237,29 @@ impl<'a> LogStore<'a> {
             .collect()
     }
 
+    // Borrow both records directly from SQLite until validation finishes.
+    fn with_publication<T>(&self, read: impl FnOnce(Publication<'_>) -> Result<T>) -> Result<T> {
+        let mut query = self
+            .db
+            .prepare("SELECT published, pending FROM head WHERE singleton = 1")?;
+        let mut rows = query.query([])?;
+        let row = rows.next()?.ok_or(Error::Corrupt)?;
+        let blob = |i: usize| {
+            row.get_ref(i)?
+                .as_blob_or_null()
+                .map_err(|_| Error::Corrupt)
+        };
+        read(Publication {
+            published: blob(0)?,
+            pending: blob(1)?,
+        })
+    }
+
     /// Reverify the publication records, including partial witness sets.
     pub fn publisher(&self) -> Result<Publisher<'a>> {
-        let (published, pending) = self.db.query_row(
-            "SELECT published, pending FROM head WHERE singleton = 1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, Option<Vec<u8>>>(0)?,
-                    r.get::<_, Option<Vec<u8>>>(1)?,
-                ))
-            },
-        )?;
-        Publisher::restore(
-            self.log,
-            self.policy.clone(),
-            Publication {
-                published: published.as_deref(),
-                pending: pending.as_deref(),
-            },
-        )
-        .map_err(|_| Error::Corrupt)
+        self.with_publication(|saved| {
+            Publisher::restore(self.log, self.policy.clone(), saved).map_err(|_| Error::Corrupt)
+        })
     }
 
     /// Freeze a committed prefix, then release the snapshot before signing.

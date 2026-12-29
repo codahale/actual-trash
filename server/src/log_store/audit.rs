@@ -3,10 +3,7 @@ use crate::{Error, Result, db};
 use actual_trash_keys::{
     Identity, State, VerifyingKey87,
     checkpoint::WitnessPolicy,
-    log::{
-        Publication,
-        audit::{self, Auditor, Report},
-    },
+    log::audit::{self, Auditor, Report},
     tlog::{MAX_TILE_LEVEL, TILE_WIDTH},
 };
 use rusqlite::{Connection, OpenFlags, Row, Rows};
@@ -36,7 +33,9 @@ pub fn audit_log(
     let head = store
         .frontier()
         .map_err(|e| Error::Audit(format!("head frontier ({e})")))?;
-    let mut audit = start(&store, retained)?;
+    let mut audit = store.with_publication(|saved| {
+        Auditor::new(store.log, store.policy.clone(), saved, retained).map_err(failure)
+    })?;
     check_tiles(&snapshot, &mut audit, head.size())?;
     check_identities(&snapshot, &audit)?;
     let report = audit.finish(&head).map_err(failure)?;
@@ -65,25 +64,6 @@ pub fn audit_log(
 
 fn failure(e: audit::Error) -> Error {
     Error::Audit(e.to_string())
-}
-
-fn start(store: &LogStore<'_>, retained: Option<&[u8]>) -> Result<Auditor> {
-    let mut query = store
-        .db
-        .prepare("SELECT published, pending FROM head WHERE singleton = 1")?;
-    let mut rows = query.query([])?;
-    let row = rows.next()?.ok_or(Error::Corrupt)?;
-    let saved = Publication {
-        published: row
-            .get_ref(0)?
-            .as_blob_or_null()
-            .map_err(|_| Error::Corrupt)?,
-        pending: row
-            .get_ref(1)?
-            .as_blob_or_null()
-            .map_err(|_| Error::Corrupt)?,
-    };
-    Auditor::new(store.log, store.policy.clone(), saved, retained).map_err(failure)
 }
 
 // One ordered cursor per level. Never concatenate slots, since even a
