@@ -21,6 +21,11 @@ pub struct LogStore<'a> {
     policy: WitnessPolicy<'a>,
 }
 
+pub(crate) struct PendingRound {
+    pub witnesses: Vec<Identity>,
+    pub request: Vec<u8>,
+}
+
 fn binding(log: &VerifyingKey87, policy: &WitnessPolicy<'_>) -> Result<Vec<u8>> {
     policy.check_log(log).map_err(|_| Error::Configuration)?;
     let mut bytes = Identity::from(log).as_bytes().to_vec();
@@ -58,33 +63,49 @@ impl<'a> LogStore<'a> {
         log: &'a VerifyingKey87,
         policy: WitnessPolicy<'a>,
     ) -> Result<Self> {
-        let db = db::open(path.as_ref(), "log", &binding(log, &policy)?)?;
-        let store = Self { db, log, policy };
-        {
-            let _snapshot = store.db.unchecked_transaction()?;
-            let head = store.frontier()?;
-            let publisher = store.publisher()?;
-            for body in [publisher.published(), publisher.pending()]
-                .into_iter()
-                .flatten()
-            {
-                let plan =
-                    ProofPlan::new(body.tree_size(), head.size()).map_err(|_| Error::Corrupt)?;
-                let tiles = store.proof_tiles(plan.tiles())?;
-                let proof = plan
-                    .build(|t| tiles.get(&t).map(Vec::as_slice))
-                    .map_err(|_| Error::Corrupt)?;
-                verify_consistency(
-                    body.tree_size(),
-                    head.size(),
-                    body.root(),
-                    &head.root(),
-                    &proof,
-                )
-                .map_err(|_| Error::Corrupt)?;
-            }
-        }
+        let store = Self::connect(path.as_ref(), log, policy)?;
+        store.checked_head()?;
         Ok(store)
+    }
+
+    // Publication operations authenticate the head inside their own snapshot.
+    pub(crate) fn connect(
+        path: &Path,
+        log: &'a VerifyingKey87,
+        policy: WitnessPolicy<'a>,
+    ) -> Result<Self> {
+        let db = db::open(path, "log", &binding(log, &policy)?)?;
+        Ok(Self { db, log, policy })
+    }
+
+    fn checked_head(&self) -> Result<(Frontier, Publisher<'a>)> {
+        let _snapshot = self.db.unchecked_transaction()?;
+        self.read_head()
+    }
+
+    // The caller holds a read transaction for the frontier and proof tiles.
+    fn read_head(&self) -> Result<(Frontier, Publisher<'a>)> {
+        let head = self.frontier()?;
+        let publisher = self.publisher()?;
+        for body in [publisher.published(), publisher.pending()]
+            .into_iter()
+            .flatten()
+        {
+            let plan = ProofPlan::new(body.tree_size(), head.size()).map_err(|_| Error::Corrupt)?;
+            let tiles = self.proof_tiles(plan.tiles())?;
+            let proof = plan
+                .build(|t| tiles.get(&t).map(Vec::as_slice))
+                .map_err(|_| Error::Corrupt)?;
+            verify_consistency(
+                body.tree_size(),
+                head.size(),
+                body.root(),
+                &head.root(),
+                &proof,
+            )
+            .map_err(|_| Error::Corrupt)?;
+        }
+        Ok((head, publisher))
     }
 
     pub fn frontier(&self) -> Result<Frontier> {
@@ -243,11 +264,33 @@ impl<'a> LogStore<'a> {
     /// Freeze a committed prefix, then release the snapshot before signing.
     /// Returns true for immediate publication under a zero threshold.
     pub fn begin(&mut self, sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>) -> Result<bool> {
-        let (mut publisher, head) = {
-            let _snapshot = self.db.unchecked_transaction()?;
-            (self.publisher()?, self.frontier()?)
-        };
-        let request = publisher.begin(&head)?;
+        let (head, mut publisher) = self.checked_head()?;
+        self.sign(&head, &mut publisher, sign)
+    }
+
+    /// Resume the durable round or sign the latest prefix. None means the
+    /// zero-threshold policy published the checkpoint immediately.
+    pub(crate) fn start_or_resume(
+        &mut self,
+        sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
+    ) -> Result<Option<PendingRound>> {
+        let (head, mut publisher) = self.checked_head()?;
+        if publisher.pending().is_none() && self.sign(&head, &mut publisher, sign)? {
+            return Ok(None);
+        }
+        Ok(Some(PendingRound {
+            witnesses: publisher.outstanding().collect(),
+            request: publisher.initial_request()?,
+        }))
+    }
+
+    fn sign(
+        &self,
+        head: &Frontier,
+        publisher: &mut Publisher<'a>,
+        sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
+    ) -> Result<bool> {
+        let request = publisher.begin(head)?;
         let signature = sign(request.message(), request.context()).ok_or(Error::Signing)?;
         db::persist(|saved| request.commit(&signature, |old, new| saved(self.save(old, new))))
     }
@@ -255,7 +298,7 @@ impl<'a> LogStore<'a> {
     /// Build a cosign request for a pending round, optionally retrying a 409.
     pub fn request(&self, id: Identity, stale: Option<&[u8]>) -> Result<Vec<u8>> {
         let _snapshot = self.db.unchecked_transaction()?;
-        let publisher = self.publisher()?;
+        let (_, publisher) = self.read_head()?;
         let plan = publisher.request_plan(id, stale)?;
         let tiles = self.proof_tiles(plan.tiles())?;
         Ok(plan.encode(|tile| tiles.get(&tile).map(Vec::as_slice))?)
@@ -263,7 +306,7 @@ impl<'a> LogStore<'a> {
 
     /// Persist a verified witness reply. Returns true on publication.
     pub fn accept(&mut self, id: Identity, signature: &[u8]) -> Result<bool> {
-        let mut publisher = self.publisher()?;
+        let (_, mut publisher) = self.checked_head()?;
         db::persist(|saved| publisher.accept(id, signature, |old, new| saved(self.save(old, new))))
     }
 

@@ -187,8 +187,12 @@ impl LogService {
         Ok(())
     }
 
-    pub(crate) fn open(&self) -> Result<LogStore<'_>> {
+    fn open(&self) -> Result<LogStore<'_>> {
         LogStore::open(&self.path, self.key.verifying_key(), self.policy()?)
+    }
+
+    pub(crate) fn publication_store(&self) -> Result<LogStore<'_>> {
+        LogStore::connect(&self.path, self.key.verifying_key(), self.policy()?)
     }
 
     pub fn router(self: &Arc<Self>) -> Result<Router> {

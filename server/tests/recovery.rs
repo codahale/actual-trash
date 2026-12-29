@@ -136,6 +136,15 @@ fn deployment_restarts() {
             );
             assert_eq!(publisher.outstanding().count(), 3 - slot);
             assert!(publisher.outstanding().any(|id| id == witness(i)));
+            let initial = publisher.initial_request().unwrap();
+            for id in publisher.outstanding() {
+                assert_eq!(
+                    initial,
+                    publisher
+                        .request(id, None, |_| panic!("unexpected proof"))
+                        .unwrap()
+                );
+            }
             match open_log(root).get("/checkpoint") {
                 Ok(bytes) => assert_eq!(Some(&bytes), previous.as_ref()),
                 Err(Error::Log(log::Error::NotFound)) => assert!(previous.is_none()),
@@ -447,6 +456,8 @@ fn inconsistent_records_fail_closed() {
     let fork = [&DATA.request(0, 2)[9..], &[0, 0]].concat();
     db.execute("UPDATE head SET pending = ?", [&fork]).unwrap();
     assert_eq!(log.publisher().unwrap().pending(), Some(DATA.bodies[2]));
+    assert!(matches!(log.request(witness(0), None), Err(Error::Corrupt)));
+    assert!(matches!(log.accept(witness(0), &[]), Err(Error::Corrupt)));
     assert!(matches!(
         LogStore::open(&path, &DATA.log, policy()),
         Err(Error::Corrupt)

@@ -161,6 +161,13 @@ impl<'key> Publisher<'key> {
         })
     }
 
+    /// The first request is identical for all [Self::outstanding] witnesses.
+    /// Only a retry needs the individual witness's previous tree size.
+    pub fn initial_request(&self) -> Result<Vec<u8>, Error> {
+        let pending = self.pending.as_ref().ok_or(Error::NoPendingRound)?;
+        Ok(CosignRequest::new(0, &[], pending.signed())?.encode())
+    }
+
     fn target(&self, id: Identity) -> Result<(&CheckpointBuilder, &VerifyingKey87), Error> {
         let pending = self.pending.as_ref().ok_or(Error::NoPendingRound)?;
         let key = self

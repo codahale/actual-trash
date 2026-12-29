@@ -61,7 +61,7 @@ impl LogService {
         f: impl FnOnce(&mut LogStore<'_>) -> crate::Result<T> + Send + 'static,
     ) -> crate::Result<T> {
         let log = self.clone();
-        spawn_blocking(move || f(&mut log.open()?))
+        spawn_blocking(move || f(&mut log.publication_store()?))
             .await
             .map_err(std::io::Error::other)?
     }
@@ -82,28 +82,20 @@ impl Publisher {
     /// One publication attempt, with one immediate proof retry per witness.
     pub async fn step(&mut self) -> https::Result<Outcome> {
         let signer = self.log.clone();
-        let (outcome, ids) = self
+        let round = match self
             .log
-            .update(move |store| {
-                if store.publisher()?.pending().is_none() {
-                    match store.begin(|msg, ctx| signer.key.sign(msg, ctx).ok()) {
-                        Ok(true) => return Ok((Outcome::Published, Vec::new())),
-                        Err(Error::Log(log::Error::NoGrowth)) => {
-                            return Ok((Outcome::NoGrowth, Vec::new()));
-                        }
-                        Ok(false) => (),
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok((Outcome::Pending, store.publisher()?.outstanding().collect()))
-            })
-            .await?;
-        if outcome != Outcome::Pending {
-            return Ok(outcome);
-        }
+            .update(move |store| store.start_or_resume(|msg, ctx| signer.key.sign(msg, ctx).ok()))
+            .await
+        {
+            Ok(Some(round)) => round,
+            Ok(None) => return Ok(Outcome::Published),
+            Err(Error::Log(log::Error::NoGrowth)) => return Ok(Outcome::NoGrowth),
+            Err(e) => return Err(e.into()),
+        };
         let tls = self.tls.as_ref().ok_or("missing witness trust anchors")?;
         let mut requests = JoinSet::new();
-        let mut ids = ids.into_iter();
+        let mut ids = round.witnesses.into_iter();
+        let initial = Bytes::from(round.request);
         loop {
             while requests.len() < 8 {
                 let Some(id) = ids.next() else { break };
@@ -116,8 +108,9 @@ impl Publisher {
                 }
                 let log = self.log.clone();
                 let tls = tls.clone();
+                let wire = initial.clone();
                 requests.spawn(async move {
-                    let reply = cosign(&log, id, &log.peers[&id].1, &tls).await;
+                    let reply = cosign(&log, id, &log.peers[&id].1, &tls, wire).await;
                     (id, reply)
                 });
             }
@@ -181,21 +174,25 @@ async fn cosign(
     id: Identity,
     peer: &Endpoint,
     tls: &TlsConnector,
+    mut wire: Bytes,
 ) -> https::Result<Attempt> {
-    let mut stale = None::<[u8; 8]>;
+    let mut retried = false;
     loop {
-        let wire = log
-            .update(move |store| store.request(id, stale.as_ref().map(|b| b.as_slice())))
-            .await?;
         let request = Request::post("/cosign")
             .header(CONTENT_TYPE, BINARY)
-            .body(Bytes::from(wire))?;
+            .body(wire)?;
         let response = peer.exchange(tls, request, 4627).await?;
         match WitnessReply::parse(response.status(), response.headers(), response.body()) {
             Some(WitnessReply::Signature(_)) => {
                 return Ok(Attempt::Signature(response.into_body()));
             }
-            Some(WitnessReply::Stale(size)) if stale.is_none() => stale = Some(size),
+            Some(WitnessReply::Stale(size)) if !retried => {
+                retried = true;
+                wire = log
+                    .update(move |store| store.request(id, Some(&size)))
+                    .await?
+                    .into();
+            }
             _ => {
                 if let Some(seconds) = response
                     .headers()
@@ -215,6 +212,18 @@ async fn cosign(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use verified_garbage::mldsa87::SigningKey87;
+
+    #[tokio::test]
+    async fn zero_threshold_publishes_once_without_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let log = Arc::new(LogService::new(dir.path().join("log"), key, vec![], 0, 0).unwrap());
+        log.initialize().unwrap();
+        let mut publisher = Publisher::new(log, None).unwrap();
+        assert_eq!(publisher.step().await.unwrap(), Outcome::Published);
+        assert_eq!(publisher.step().await.unwrap(), Outcome::NoGrowth);
+    }
 
     proptest! {
         #[test]
