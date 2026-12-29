@@ -2,14 +2,14 @@ use super::{
     Network,
     driver::{self, Change, Error, Result, Transport},
     key_events::{
-        client::{HISTORY, new_client, response, witness},
+        client::{HISTORY, new_client, response, sync, witness},
         vector::Vector,
     },
     scenarios::{Script, VECTOR, binary, line, missing, run, unwitnessed},
 };
 use actual_trash_keys::{
     Identity, checkpoint,
-    client::{self, Freshness, Reason},
+    client::{self, Freshness, Reason, WitnessWarning},
     tlog::{self, EventTile, HashTile},
 };
 use futures_util::FutureExt;
@@ -23,6 +23,63 @@ fn direct(bytes: Vec<u8>) -> Response<Bytes> {
     r.headers_mut()
         .insert("cache-control", "no-store".parse().unwrap());
     r
+}
+
+#[test]
+fn a_single_newer_witness_establishes_lag_despite_an_outage() {
+    for (size, expected) in [
+        (Some(3), Reason::WitnessLag),
+        (None, Reason::WitnessShortfall),
+        (Some(2), Reason::WitnessShortfall),
+    ] {
+        let mut client = new_client();
+        sync(&mut client, 2, 100, 509);
+        let checkpoints = RefCell::new(Vec::new());
+        let script = Script {
+            chunk: 173,
+            serve: |id, req: Request<Bytes>| {
+                if let Some(id) = id {
+                    if id == witness(0)
+                        && let Some(n) = size
+                    {
+                        return Ok(direct(response(&HISTORY.checkpoints[n], 0)));
+                    }
+                    return Err(Error::Transport("connection lost".into()));
+                }
+                match req.uri().path() {
+                    "/checkpoint" => {
+                        checkpoints.borrow_mut().push(line(&req));
+                        Ok(binary(HISTORY.checkpoints[2].clone()))
+                    }
+                    "/tile/0/0.p/3" => Ok(missing()),
+                    path => panic!("unexpected request {path}"),
+                }
+            },
+        };
+        let mut budget = u64::MAX;
+        let result = run(driver::freshen(
+            &script,
+            &mut client,
+            &mut budget,
+            || 101,
+            |_| true,
+        ))
+        .unwrap();
+        assert_eq!(result.freshness, Freshness::NotFresh(expected));
+        assert_eq!(client.snapshot().last_verified_sync_time, Some(100));
+        assert_eq!(client.snapshot().frontier.size(), 2);
+        let mut requests = vec!["GET /checkpoint"];
+        if size == Some(3) {
+            requests.push("GET /checkpoint no-cache");
+        }
+        assert_eq!(checkpoints.into_inner(), requests);
+        for i in 0..3 {
+            assert_eq!(
+                result.report.warnings.get(&witness(i)),
+                (i != 0 || size.is_none()).then_some(&WitnessWarning::Unavailable)
+            );
+        }
+    }
 }
 
 #[test]

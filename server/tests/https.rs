@@ -7,11 +7,11 @@ pub mod key_events;
 use actual_trash_client::{
     KeyUse, Messages, Mode,
     store::{ClientStore, Deployment, Error as StoreError, Publication},
-    sync::{Admission, Change, Error, Network},
+    sync::{Admission, Change, Error, Network, SyncReport},
 };
 use actual_trash_keys::{
     DecapsulationKey1024, Identity,
-    client::{Client, Freshness, Reason, Report, Sender},
+    client::{Client, Freshness, Reason, Report, Sender, WitnessWarning},
 };
 use actual_trash_server::{
     LogStore,
@@ -146,7 +146,10 @@ fn log_cmd(dir: &Path, witnesses: &[Process; 3]) -> Command {
 async fn exchange(process: &Process, request: Request<Bytes>) -> Response<Bytes> {
     let url: Endpoint = process.url.parse().unwrap();
     let tls = connector(&TLS.bytes_vec("ca")).unwrap();
-    url.exchange(&tls, request, 100_000).await.unwrap()
+    let target = format!("{} {}", request.method(), request.uri().path());
+    url.exchange(&tls, request, 100_000)
+        .await
+        .unwrap_or_else(|e| panic!("{target} failed: {e:?}"))
 }
 
 async fn get(process: &Process, path: &str) -> Response<Bytes> {
@@ -210,6 +213,15 @@ fn network(log: &Process, witnesses: &[Process; 3]) -> Network {
     .unwrap()
 }
 
+#[track_caller]
+fn assert_freshness(sync: &SyncReport, expected: Freshness) {
+    let warnings = [0, 1, 2].map(|i| sync.report.warnings.get(&witness(i)));
+    assert_eq!(
+        sync.freshness, expected,
+        "warnings for witnesses 0, 1, 2: {warnings:?}"
+    );
+}
+
 async fn freshen(client: &mut Client<'_>, net: &Network, n: u64) -> Report {
     let mut budget = u64::MAX;
     let result = net
@@ -227,7 +239,7 @@ async fn freshen(client: &mut Client<'_>, net: &Network, n: u64) -> Report {
         )
         .await
         .unwrap();
-    assert_eq!(result.freshness, Freshness::Verified);
+    assert_freshness(&result, Freshness::Verified);
     assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
     result.report
 }
@@ -303,10 +315,7 @@ async fn restart_partial_round_and_converge() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        deferred.freshness,
-        Freshness::NotFresh(Reason::BudgetDeferred)
-    );
+    assert_freshness(&deferred, Freshness::NotFresh(Reason::BudgetDeferred));
     assert!(alice.snapshot().checkpoint.is_none());
     assert!(alice.snapshot().own[&h.owner].pending.is_some());
     assert!(
@@ -355,8 +364,13 @@ async fn restart_partial_round_and_converge() {
         .freshen(&mut alice, &mut budget, || 101, |_| true)
         .await
         .unwrap();
-    assert_eq!(lag.freshness, Freshness::NotFresh(Reason::WitnessLag));
-    assert_eq!(lag.report.warnings.len(), 2);
+    assert_freshness(&lag, Freshness::NotFresh(Reason::WitnessLag));
+    assert_eq!(
+        lag.report.warnings,
+        [1, 2]
+            .map(|i| (witness(i), WitnessWarning::Unavailable))
+            .into()
+    );
     assert_eq!(alice.snapshot().last_verified_sync_time, Some(100));
     assert!(alice.snapshot().own[&h.owner].pending.is_some());
     drop(log);
@@ -611,10 +625,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     let mut store = reopen();
     let mut budget = 100;
     let deferred = store.freshen(&ca, &mut budget, || 99).await.unwrap();
-    assert_eq!(
-        deferred.freshness,
-        Freshness::NotFresh(Reason::BudgetDeferred)
-    );
+    assert_freshness(&deferred, Freshness::NotFresh(Reason::BudgetDeferred));
     drop(store);
     let mut store = reopen();
     let state = store.client().unwrap().snapshot();
@@ -628,7 +639,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
 
     budget = u64::MAX;
     let sync = store.freshen(&ca, &mut budget, || 100).await.unwrap();
-    assert_eq!(sync.freshness, Freshness::Verified);
+    assert_freshness(&sync, Freshness::Verified);
     assert!(sync.report.confirmed.contains(&h.owner));
     drop(store);
     let mut store = reopen();
@@ -647,10 +658,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     let mut expected = store.client().unwrap().snapshot().clone();
     budget = 100;
     let deferred = store.freshen(&ca, &mut budget, || 101).await.unwrap();
-    assert_eq!(
-        deferred.freshness,
-        Freshness::NotFresh(Reason::BudgetDeferred)
-    );
+    assert_freshness(&deferred, Freshness::NotFresh(Reason::BudgetDeferred));
     expected.freshness = Some(deferred.freshness);
     drop(store);
     let mut store = reopen();
@@ -750,13 +758,9 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     wait_for(&log, "/checkpoint", 3).await;
     drop(alice);
     let mut alice = ClientStore::open(root.join("alice"), config()).unwrap();
-    assert_eq!(
-        alice
-            .freshen(&ca, &mut budget, || 21)
-            .await
-            .unwrap()
-            .freshness,
-        Freshness::Verified
+    assert_freshness(
+        &alice.freshen(&ca, &mut budget, || 21).await.unwrap(),
+        Freshness::Verified,
     );
     let new = send(&alice);
     receive(&bob, &new, Some(KeyUse::Pending));
@@ -789,12 +793,9 @@ async fn two_local_identities_rotate_restart_and_revoke() {
         Admission::Admitted
     );
     wait_for(&log, "/checkpoint", 4).await;
-    assert_eq!(
-        bob.freshen(&ca, &mut budget, || 22)
-            .await
-            .unwrap()
-            .freshness,
-        Freshness::Verified
+    assert_freshness(
+        &bob.freshen(&ca, &mut budget, || 22).await.unwrap(),
+        Freshness::Verified,
     );
     let bob = reopen();
     assert!(bob.client().unwrap().is_revoked(a));
