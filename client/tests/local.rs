@@ -11,7 +11,7 @@ pub mod store;
 use actual_trash::DecapsulationKey1024;
 use actual_trash_client::{
     KeyUse, Mode, Signers,
-    store::{ClientStore, Error, Publication},
+    store::{ClientStore, Error, HardwareKey, Publication},
 };
 use actual_trash_keys::{Event, Identity, client, decode_revoke, leaf_hash};
 use key_events::KEYS;
@@ -257,7 +257,7 @@ fn nicknames_are_local_exact_and_generation_checked() {
 }
 
 #[test]
-fn migrate_external_keys_without_replacing_public_state() {
+fn attach_external_keys_without_replacing_public_state() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
     let mut old = store::create(&path);
@@ -267,39 +267,9 @@ fn migrate_external_keys_without_replacing_public_state() {
     old.import_revoke(&key_events::client::HISTORY.entries[7])
         .unwrap();
     let public = old.client().unwrap().snapshot().clone();
-    // Reconstruct a version 1 database using only its original public rows.
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP TABLE receivers; DROP TABLE contacts;
-        ALTER TABLE owners DROP COLUMN signing_seed;
-        ALTER TABLE owners DROP COLUMN retention;
-        PRAGMA user_version=1;",
-    )
-    .unwrap();
-    let mut bad = store::pins();
-    bad.log.1 = "https://replacement.test";
-    assert!(matches!(
-        ClientStore::open(&path, bad),
-        Err(Error::Configuration)
-    ));
-    db.execute_batch(
-        "CREATE TRIGGER interrupt BEFORE UPDATE OF generation ON head
-        BEGIN SELECT RAISE(ABORT,'test'); END;",
-    )
-    .unwrap();
-    assert!(matches!(
-        ClientStore::open(&path, store::pins()),
-        Err(Error::Sql(_))
-    ));
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    db.execute_batch("DROP TRIGGER interrupt;").unwrap();
+    drop(old);
     let open = || ClientStore::open(&path, store::pins()).unwrap();
     let mut store = open();
-    assert!(matches!(old.local(), Err(Error::Stale)));
     assert_eq!(store.client().unwrap().snapshot(), &public);
     assert_eq!(roles(&store), [0, 0]);
     assert!(matches!(
@@ -421,7 +391,96 @@ fn recover_private_keys_after_exit() {
 
 #[test]
 fn local_record_controls() {
-    for mode in 0..12 {
+    for mode in 0..20 {
         local::check_records(&[mode, 255, 0]);
     }
+}
+
+#[test]
+fn hardware_bindings_are_exclusive_and_preserve_history() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = store::create(&path);
+    store.authorize_publish(event(0)).unwrap();
+    store::advance(&mut store, 5, 20);
+    store.authorize_publish(event(1)).unwrap();
+    let snapshot = store.client().unwrap().snapshot().clone();
+    let vk = actual_trash::VerifyingKey87::from_bytes(&KEYS.bytes("vk"));
+    let token = HardwareKey::YubiKey {
+        serial: u32::MAX,
+        slot: 0x9c,
+    };
+    let enclave = HardwareKey::SecureEnclave(vec![1, 2, 3].into());
+    for key in [store::pins().log.0, store::pins().witnesses[0].0] {
+        assert!(matches!(
+            store.attach_hardware(key, &token),
+            Err(Error::OperatorKey)
+        ));
+    }
+    for invalid in [
+        HardwareKey::YubiKey {
+            serial: 0,
+            slot: 0x9c,
+        },
+        HardwareKey::YubiKey {
+            serial: 42,
+            slot: 0xf9,
+        },
+        HardwareKey::SecureEnclave(vec![].into()),
+        HardwareKey::SecureEnclave(vec![1; 65537].into()),
+    ] {
+        assert!(matches!(
+            store.attach_hardware(&vk, &invalid),
+            Err(Error::InvalidHardwareKey)
+        ));
+    }
+    for _ in 0..2 {
+        assert_eq!(store.attach_hardware(&vk, &token).unwrap(), owner());
+    }
+    assert!(matches!(
+        store.attach_hardware(&vk, &enclave),
+        Err(Error::SigningKeyConflict)
+    ));
+    assert!(matches!(
+        store.import_identity(&KEYS.bytes("mldsa_seed")),
+        Err(Error::SigningKeyConflict)
+    ));
+    drop(store);
+    let store = ClientStore::open(&path, store::pins()).unwrap();
+    assert_eq!(store.client().unwrap().snapshot(), &snapshot);
+    assert_eq!(
+        store.pending_publish(owner()).unwrap().as_deref(),
+        Some(event(1))
+    );
+    let local = store.local().unwrap();
+    let (key, binding) = local.hardware_signer(owner()).unwrap();
+    assert_eq!(key, &vk);
+    assert!(matches!(
+        binding,
+        HardwareKey::YubiKey {
+            serial: u32::MAX,
+            slot: 0x9c
+        }
+    ));
+    assert!(matches!(
+        local.signer(owner()),
+        Err(Error::MissingSigningKey)
+    ));
+
+    let other = dir.path().join("other");
+    let mut software = create(&other);
+    assert!(matches!(
+        software.attach_hardware(&vk, &token),
+        Err(Error::SigningKeyConflict)
+    ));
+    let enclave_vk = actual_trash::SigningKey87::from_seed(&[92; 32]).unwrap();
+    let id = software
+        .attach_hardware(enclave_vk.verifying_key(), &enclave)
+        .unwrap();
+    drop(software);
+    let store = reopen(&other);
+    let local = store.local().unwrap();
+    let (key, binding) = local.hardware_signer(id).unwrap();
+    assert_eq!(key, enclave_vk.verifying_key());
+    assert!(matches!(binding, HardwareKey::SecureEnclave(data) if data.as_slice() == [1, 2, 3]));
 }

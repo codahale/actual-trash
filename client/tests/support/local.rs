@@ -227,7 +227,7 @@ pub fn check_records(input: &[u8]) {
     let mask = data.last().copied().unwrap_or(1).max(1);
     sk[pos] ^= mask;
     dk[pos] ^= mask;
-    let mode = op % 12;
+    let mode = op % 20;
     let count = match mode {
         0 => db.execute("UPDATE owners SET signing_seed=?", [sk]),
         1 => db.execute("UPDATE receivers SET seed=?", [dk]),
@@ -255,13 +255,51 @@ pub fn check_records(input: &[u8]) {
             "UPDATE contacts SET nickname=?",
             [format!("name-{data:x?}")],
         ),
-        _ => Ok(1),
+        11 => Ok(1),
+        12 => db.execute(
+            "UPDATE owners SET signing_vk=zeroblob(2592), enclave_key=x'01'",
+            [],
+        ),
+        13 => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=zeroblob(2592),enclave_key=x'01'",
+            [],
+        ),
+        14 => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=?,enclave_key=x''",
+            [KEYS.bytes::<2592>("vk")],
+        ),
+        15 => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_slot=156",
+            [KEYS.bytes::<2592>("vk")],
+        ),
+        16 => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_serial=1,yubikey_slot=0",
+            [KEYS.bytes::<2592>("vk")],
+        ),
+        17 => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_serial=0,yubikey_slot=156",
+            [KEYS.bytes::<2592>("vk")],
+        ),
+        18 => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=?,enclave_key=?",
+            rusqlite::params![KEYS.bytes::<2592>("vk"), data],
+        ),
+        _ => db.execute(
+            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_serial=1,yubikey_slot=?",
+            rusqlite::params![KEYS.bytes::<2592>("vk"), mask],
+        ),
     }
     .unwrap();
     assert!(count > 0);
     drop(db);
     let result = ClientStore::open(&path, config());
-    if mode < 10 {
+    let valid = match mode {
+        10 | 11 => true,
+        18 => (1..=65536).contains(&data.len()),
+        19 => matches!(mask, 0x82..=0x95 | 0x9a | 0x9c..=0x9e),
+        _ => false,
+    };
+    if !valid {
         assert!(
             matches!(result, Err(Error::Corrupt)),
             "record mode {mode} {:?}",
@@ -270,6 +308,20 @@ pub fn check_records(input: &[u8]) {
     } else {
         let store = result.unwrap();
         assert_eq!(roles(&store), [2, 1]);
+        if mode >= 18 {
+            let local = store.local().unwrap();
+            let (vk, key) = local.hardware_signer(owner()).unwrap();
+            assert_eq!(Identity::from(vk), owner());
+            assert!(local.signer(owner()).is_err());
+            match key {
+                actual_trash_client::store::HardwareKey::YubiKey { serial, slot } => {
+                    assert_eq!((mode, *serial, *slot), (19, 1, mask))
+                }
+                actual_trash_client::store::HardwareKey::SecureEnclave(blob) => {
+                    assert_eq!((mode, blob.as_slice()), (18, data))
+                }
+            }
+        }
         let name = if mode == 10 {
             format!("name-{data:x?}")
         } else {

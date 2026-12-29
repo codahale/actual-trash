@@ -13,8 +13,9 @@
 //! keys from future views. It cannot securely erase SQLite buffers, old
 //! pages, snapshots, backups or keys held by existing readers.
 //!
-//! Opening a version 1 store upgrades it in place. External keys remain
-//! external until explicitly imported. Use [ClientStore::prepare_publish]
+//! Hardware identities store a public key and a device reference. Treat
+//! Secure Enclave representations as private, device-bound data. Opening
+//! a store never accesses hardware. Use [ClientStore::prepare_publish]
 //! for locally managed keys and [ClientStore::local] for offline operations.
 //!
 //! Preserve the WAL with the database and take consistent backups. Opening
@@ -54,7 +55,7 @@ mod db;
 mod local;
 mod restore;
 
-pub use local::{Local, Publication};
+pub use local::{HardwareKey, Local, Publication};
 
 use actual_trash_keys::{
     EncapsulationKey1024, Identity, Revocation, VerifyingKey87,
@@ -76,6 +77,8 @@ pub enum Error {
     Configuration,
     Corrupt,
     MissingSigningKey,
+    InvalidHardwareKey,
+    SigningKeyConflict,
     NoPendingPublication,
     OperatorKey,
     KeyMismatch,
@@ -101,6 +104,8 @@ impl fmt::Display for Error {
             Self::Schema => "unsupported client database schema",
             Self::Configuration => "invalid or mismatched pinned deployment",
             Self::Corrupt => "inconsistent client records",
+            Self::InvalidHardwareKey => "invalid hardware signing key reference",
+            Self::SigningKeyConflict => "identity already has a different signing key binding",
             Self::MissingSigningKey => "no local signing key for this identity",
             Self::NoPendingPublication => "no pending publication",
             Self::OperatorKey => "cannot import a pinned log or witness key as a user identity",

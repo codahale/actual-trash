@@ -61,7 +61,6 @@ impl Database {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
-        tx.execute_batch(include_str!("local.sql"))?;
         tx.execute("INSERT INTO head(singleton,binding) VALUES(1,?)", [binding])?;
         tx.commit().map_err(Error::CommitUnknown)?;
         Ok(Self {
@@ -87,10 +86,10 @@ impl Database {
         if version == 0 && application == 0 {
             return Err(Error::Uninitialized);
         }
-        if !matches!(version, 1 | 2) || application != 0x4154434c || journal != "wal" {
+        if version != 3 || application != 0x4154434c || journal != "wal" {
             return Err(Error::Schema);
         }
-        let (matches, mut generation): (bool, i64) = tx.query_row(
+        let (matches, generation): (bool, i64) = tx.query_row(
             "SELECT binding = ?, generation FROM head WHERE singleton = 1",
             [binding],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -101,16 +100,6 @@ impl Database {
         let snapshot = restore::snapshot(&tx, policy.threshold())?;
         let client =
             Client::restore(deployment.log.0, policy, snapshot).map_err(|_| Error::Corrupt)?;
-        if version == 1 {
-            // Validate deployment and snapshot before changing anything. Fence
-            // handles opened by older binaries in the same transaction.
-            generation = generation.checked_add(1).ok_or(Error::Corrupt)?;
-            tx.execute_batch(include_str!("local.sql"))?;
-            changed(tx.execute(
-                "UPDATE head SET generation=? WHERE singleton=1",
-                [generation],
-            )?)?;
-        }
         let records = local::load(&tx, &client)?;
         tx.commit().map_err(Error::CommitUnknown)?;
         Ok((

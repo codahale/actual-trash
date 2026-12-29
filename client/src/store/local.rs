@@ -12,6 +12,30 @@ use rusqlite::{Connection, Row, Transaction, params};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
+/// Local handle for a non-exportable ML-DSA-87 key. Never log its contents.
+pub enum HardwareKey {
+    /// Serial number and PIV slot. The verification key authenticates the binding.
+    YubiKey { serial: u32, slot: u8 },
+    /// Opaque CryptoKit data representation, usable only on its original device.
+    SecureEnclave(Zeroizing<Vec<u8>>),
+}
+
+impl HardwareKey {
+    fn valid(&self) -> bool {
+        match self {
+            Self::YubiKey { serial, slot } => {
+                *serial != 0 && matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e)
+            }
+            Self::SecureEnclave(data) => (1..=65536).contains(&data.len()),
+        }
+    }
+}
+
+enum Binding<'a> {
+    Software(&'a SigningKey87),
+    Hardware(&'a VerifyingKey87, &'a HardwareKey),
+}
+
 /// The next Publish either installs a fresh encryption key or has no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publication {
@@ -31,6 +55,7 @@ pub struct Local<'a> {
 pub(super) struct Records {
     contacts: BTreeMap<String, Identity>,
     signers: BTreeMap<Identity, Box<SigningKey87>>,
+    hardware: BTreeMap<Identity, (Box<VerifyingKey87>, HardwareKey)>,
     receivers: Vec<(Identity, Box<Receiver>)>,
 }
 
@@ -52,6 +77,14 @@ impl Local<'_> {
             .get(&id)
             .map(Box::as_ref)
             .ok_or(Error::MissingSigningKey)
+    }
+
+    /// Read the saved public key and device binding without contacting the device.
+    pub fn hardware_signer(&self, id: Identity) -> Option<(&VerifyingKey87, &HardwareKey)> {
+        self.records
+            .hardware
+            .get(&id)
+            .map(|(vk, key)| (vk.as_ref(), key))
     }
 
     /// Public counterparts of all locally available decryption keys.
@@ -89,7 +122,7 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(char::is_control)
 }
 
-fn seed<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; N]> {
+fn blob<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; N]> {
     row.get_ref(column)?
         .as_blob()
         .ok()
@@ -98,7 +131,7 @@ fn seed<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; 
 }
 
 fn signer(row: &Row<'_>, id: Identity) -> Result<Box<SigningKey87>> {
-    let sk = SigningKey87::from_seed(seed(row, 0)?).map_err(|_| Error::Corrupt)?;
+    let sk = SigningKey87::from_seed(blob(row, 0)?).map_err(|_| Error::Corrupt)?;
     if Identity::from(sk.verifying_key()) != id {
         return Err(Error::Corrupt);
     }
@@ -123,7 +156,32 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = Identity::from_bytes(row.get(1)?);
+        if is_operator(client, id) {
+            return Err(Error::Corrupt);
+        }
         signers.insert(id, signer(row, id)?);
+    }
+
+    let mut hardware = BTreeMap::new();
+    let mut stmt = db.prepare(
+        "SELECT id,signing_vk,yubikey_serial,yubikey_slot,enclave_key
+         FROM owners WHERE signing_vk IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = Identity::from_bytes(row.get(0)?);
+        let vk = Box::new(VerifyingKey87::from_bytes(blob(row, 1)?));
+        let key = match row.get::<_, Option<u32>>(2)? {
+            Some(serial) => HardwareKey::YubiKey {
+                serial,
+                slot: row.get(3)?,
+            },
+            None => HardwareKey::SecureEnclave(Zeroizing::new(row.get(4)?)),
+        };
+        if Identity::from(vk.as_ref()) != id || !key.valid() || is_operator(client, id) {
+            return Err(Error::Corrupt);
+        }
+        hardware.insert(id, (vk, key));
     }
 
     let invalid: bool = db.query_row(
@@ -142,10 +200,10 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
     while let Some(row) = rows.next()? {
         let id = Identity::from_bytes(row.get(0)?);
         let own = client.snapshot().own.get(&id).ok_or(Error::Corrupt)?;
-        let key = Receiver::from_seed(seed(row, 2)?).map_err(|_| Error::Corrupt)?;
+        let key = Receiver::from_seed(blob(row, 2)?).map_err(|_| Error::Corrupt)?;
         let ek = key.encapsulation_key();
         let retired = row.get::<_, Option<i64>>(3)?.is_some();
-        if ek.as_bytes() != seed(row, 1)?
+        if ek.as_bytes() != blob(row, 1)?
             || retired != (KeyUse::classify(own, ek) == KeyUse::Retired)
         {
             return Err(Error::Corrupt);
@@ -155,6 +213,7 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
     Ok(Records {
         contacts,
         signers,
+        hardware,
         receivers,
     })
 }
@@ -212,6 +271,10 @@ pub(super) fn update_receivers(
     Ok(())
 }
 
+fn is_operator(client: &Client<'_>, id: Identity) -> bool {
+    id == client.log_id() || client.policy().witness_ids().any(|key| key == id)
+}
+
 impl ClientStore<'_> {
     /// Load all locally held keys and pinned contacts from a single generation.
     /// No read transaction survives the call.
@@ -232,17 +295,48 @@ impl ClientStore<'_> {
     /// The caller is responsible for erasing the supplied seed.
     pub fn import_identity(&mut self, seed: &[u8; 32]) -> Result<Identity> {
         let key = SigningKey87::from_seed(seed).map_err(|_| Error::Cryptography)?;
-        let id = Identity::from(key.verifying_key());
-        if id == self.client.log_id() || self.client.policy().witness_ids().any(|key| key == id) {
+        self.bind_signer(Binding::Software(&key))
+    }
+
+    /// Attach a locally verified hardware key. The caller checks device origin
+    /// and possession. Repeating the exact binding preserves all public history.
+    pub fn attach_hardware(&mut self, vk: &VerifyingKey87, key: &HardwareKey) -> Result<Identity> {
+        if !key.valid() {
+            return Err(Error::InvalidHardwareKey);
+        }
+        self.bind_signer(Binding::Hardware(vk, key))
+    }
+
+    fn bind_signer(&mut self, binding: Binding<'_>) -> Result<Identity> {
+        let (vk, seed, serial, slot, enclave) = match binding {
+            Binding::Software(sk) => (sk.verifying_key(), Some(sk.seed()), None, None, None),
+            Binding::Hardware(vk, HardwareKey::YubiKey { serial, slot }) => {
+                (vk, None, Some(*serial), Some(*slot), None)
+            }
+            Binding::Hardware(vk, HardwareKey::SecureEnclave(data)) => {
+                (vk, None, None, None, Some(data.as_slice()))
+            }
+        };
+        let id = Identity::from(vk);
+        if is_operator(&self.client, id) {
             return Err(Error::OperatorKey);
         }
+        let public = seed.is_none().then(|| vk.as_bytes());
         self.db.write(|tx| {
-            changed(tx.execute(
-                "INSERT INTO owners(id,signing_seed) VALUES(?,?)
-                 ON CONFLICT(id) DO UPDATE SET signing_seed=excluded.signing_seed
-                 WHERE signing_seed IS NULL OR signing_seed=excluded.signing_seed",
-                params![id.as_bytes(), seed],
-            )?)
+            let changed = tx.execute(
+                "INSERT INTO owners(id,signing_seed,signing_vk,yubikey_serial,yubikey_slot,enclave_key)
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(id) DO UPDATE SET signing_seed=?2,signing_vk=?3,
+                   yubikey_serial=?4,yubikey_slot=?5,enclave_key=?6
+                 WHERE (signing_seed IS NULL AND signing_vk IS NULL)
+                    OR (signing_seed IS ?2 AND signing_vk IS ?3 AND yubikey_serial IS ?4
+                        AND yubikey_slot IS ?5 AND enclave_key IS ?6)",
+                params![id.as_bytes(), seed, public, serial, slot, enclave],
+            )?;
+            if changed == 0 {
+                return Err(Error::SigningKeyConflict);
+            }
+            Ok(())
         })?;
         self.client.register_own(id, None);
         Ok(id)
@@ -301,7 +395,7 @@ impl ClientStore<'_> {
     }
 
     /// Attach a previously external key to a matching active or pending
-    /// public key, including after migrating a version 1 database.
+    /// public key.
     pub fn import_receiver(&mut self, id: Identity, key: &Receiver) -> Result<()> {
         let own = self
             .client()?
