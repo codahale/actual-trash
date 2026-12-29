@@ -11,6 +11,8 @@ use actual_trash_client::{
 
 #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
 mod enclave;
+#[cfg(feature = "yubikey")]
+mod yubikey;
 
 type Signature = Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>;
 type DeviceResult<T> = std::result::Result<T, SignError>;
@@ -43,7 +45,9 @@ pub(crate) fn resolve(key: &StoredSigner, mode: Mode) -> Result<impl Signer + '_
             {
                 return Err(Error::local(ENCLAVE_UNAVAILABLE));
             }
-            HardwareKey::YubiKey { .. } => return Err(Error::local(YUBIKEY_UNAVAILABLE)),
+            HardwareKey::YubiKey { .. } if !cfg!(feature = "yubikey") => {
+                return Err(Error::local(YUBIKEY_UNAVAILABLE));
+            }
             _ => {}
         }
     }
@@ -71,6 +75,11 @@ impl Signer for Resolved<'_> {
             StoredSigner::Hardware(_, HardwareKey::SecureEnclave(_)) => {
                 Err(SignError::Signing(ENCLAVE_UNAVAILABLE))
             }
+            #[cfg(feature = "yubikey")]
+            StoredSigner::Hardware(vk, HardwareKey::YubiKey { serial, slot }) => {
+                yubikey::sign(vk, *serial, *slot, message, context)
+            }
+            #[cfg(not(feature = "yubikey"))]
             StoredSigner::Hardware(_, HardwareKey::YubiKey { .. }) => {
                 Err(SignError::Signing(YUBIKEY_UNAVAILABLE))
             }
@@ -103,6 +112,12 @@ pub(crate) fn attach(store: &mut ClientStore<'_>, mode: Mode, token: Token) -> R
     enroll(store, &token_key(token, false)?)
 }
 
+#[cfg(feature = "yubikey")]
+fn token_key(token: Token, generate: bool) -> Result<StoredSigner> {
+    yubikey::key(token, generate).map_err(|e| Error::local(e.to_string()))
+}
+
+#[cfg(not(feature = "yubikey"))]
 fn token_key(_token: Token, _generate: bool) -> Result<StoredSigner> {
     Err(Error::local(YUBIKEY_UNAVAILABLE))
 }

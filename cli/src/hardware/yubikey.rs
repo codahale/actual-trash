@@ -1,0 +1,214 @@
+//! USB PIV only. Never select the first available token or replace a key.
+use super::{
+    DeviceResult, HardwareKey, SignError::Signing, Signature, StoredSigner, Token, VerifyingKey87,
+};
+use yubikit::{
+    core::{Transport, Version},
+    keys::{MlDsaParameterSet, PublicKey},
+    piv::{
+        KeyType, ManagementKey, ManagementKeyType, PinPolicy, PivError, PivPin, PivSession, Slot,
+        TouchPolicy,
+    },
+    platform::pcsc::{self, PcscSmartCardConnection},
+    smartcard::{SmartCardConnection, SmartCardError, Sw},
+};
+use zeroize::Zeroizing;
+
+const ALGORITHM: KeyType = KeyType::MlDsa87;
+
+fn open(serial: u32) -> DeviceResult<PivSession<PcscSmartCardConnection>> {
+    let readers = pcsc::list_readers().map_err(|_| Signing("cannot list PC/SC readers"))?;
+    // Use exclusive connections directly. The SDK's open helper can fall
+    // back to shared access and stop other smart card agents.
+    let cards = readers
+        .iter()
+        .filter(|r| pcsc::is_reader_usb(r))
+        .filter_map(|r| PcscSmartCardConnection::new(r, true).ok());
+    select(cards, serial)
+}
+
+fn select<C: SmartCardConnection>(
+    cards: impl IntoIterator<Item = C>,
+    serial: u32,
+) -> DeviceResult<PivSession<C>> {
+    let mut selected = None;
+    for card in cards {
+        if card.transport() != Transport::Usb {
+            continue;
+        }
+        let Ok(mut session) = PivSession::new(card) else {
+            continue;
+        };
+        if session.get_serial().ok() != Some(serial) {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(Signing(
+                "multiple YubiKeys have the requested serial number",
+            ));
+        }
+        if session.version() < Version(6, 0, 0) {
+            return Err(Signing("YubiKey ML-DSA requires PIV firmware 6 or later"));
+        }
+        selected = Some(session);
+    }
+    selected.ok_or(Signing(
+        "requested USB YubiKey unavailable, busy or missing PIV",
+    ))
+}
+
+fn slot(id: u8) -> DeviceResult<Slot> {
+    Slot::key_slots()
+        .find(|s| *s as u8 == id)
+        .ok_or(Signing("invalid PIV key slot"))
+}
+
+fn public_key(key: &PublicKey) -> DeviceResult<Box<VerifyingKey87>> {
+    if let PublicKey::MlDsa(key) = key
+        && key.parameter_set == MlDsaParameterSet::MlDsa87
+        && let Ok(raw) = key.key.as_slice().try_into()
+    {
+        return Ok(Box::new(VerifyingKey87::from_bytes(raw)));
+    }
+    Err(Signing("invalid PIV ML-DSA-87 public key"))
+}
+
+fn read_key<C: SmartCardConnection>(
+    session: &mut PivSession<C>,
+    slot: Slot,
+) -> DeviceResult<Box<VerifyingKey87>> {
+    let meta = session
+        .get_slot_metadata(slot)
+        .map_err(|_| Signing("cannot read PIV slot metadata"))?;
+    if meta.key_type != ALGORITHM || !meta.generated {
+        return Err(Signing(
+            "PIV requires an ML-DSA-87 key generated on the device",
+        ));
+    }
+    if meta.pin_policy != PinPolicy::Always || meta.touch_policy != TouchPolicy::Always {
+        return Err(Signing("PIV requires PIN and touch policies set to always"));
+    }
+    public_key(&meta.public_key)
+}
+
+fn require_empty<C: SmartCardConnection>(
+    session: &mut PivSession<C>,
+    slot: Slot,
+) -> DeviceResult<()> {
+    match session.get_slot_metadata(slot) {
+        Err(PivError::Connection(SmartCardError::Apdu { sw, data }))
+            if sw == Sw::ReferenceDataNotFound as u16 && data.is_empty() =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(Signing("PIV slot occupied, refusing to overwrite a key")),
+        Err(_) => Err(Signing("cannot establish that the PIV slot is empty")),
+    }
+}
+
+fn prompt(label: &str) -> DeviceResult<Zeroizing<String>> {
+    rpassword::prompt_password(label)
+        .map(Zeroizing::new)
+        .map_err(|_| Signing("cannot read YubiKey credentials from the controlling terminal"))
+}
+
+fn management_key(kind: ManagementKeyType, hex: &str) -> DeviceResult<ManagementKey> {
+    if hex.len() != kind.key_len() * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Signing("invalid hexadecimal PIV management key"));
+    }
+    let mut bytes = Zeroizing::new(vec![0; kind.key_len()]);
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+            .map_err(|_| Signing("invalid hexadecimal PIV management key"))?;
+    }
+    ManagementKey::new(kind, &bytes).map_err(|_| Signing("invalid PIV management key"))
+}
+
+fn generate<C: SmartCardConnection>(
+    session: &mut PivSession<C>,
+    slot: Slot,
+    authenticate: impl FnOnce(&mut PivSession<C>) -> DeviceResult<()>,
+) -> DeviceResult<Box<VerifyingKey87>> {
+    require_empty(session, slot)?;
+    authenticate(session)?;
+    require_empty(session, slot)?;
+    let generated = session
+        .generate_key(slot, ALGORITHM, PinPolicy::Always, TouchPolicy::Always)
+        .map_err(|_| Signing("PIV key generation failed, check the slot before retrying"))?;
+    let vk = read_key(session, slot)?;
+    if public_key(&generated)? != vk {
+        return Err(Signing("PIV key changed during generation"));
+    }
+    Ok(vk)
+}
+
+pub(super) fn key(token: Token, create: bool) -> DeviceResult<StoredSigner> {
+    let serial = token.serial.get();
+    let slot = slot(token.slot)?;
+    let mut session = open(serial)?;
+    let vk = if create {
+        generate(&mut session, slot, |s| {
+            let kind = s.management_key_type();
+            let hex = prompt(&format!(
+                "YubiKey {serial} slot {:02x} PIV management key ({kind}, hex): ",
+                token.slot
+            ))?;
+            let key = management_key(kind, &hex)?;
+            s.authenticate(&key)
+                .map_err(|_| Signing("PIV management authentication failed"))
+        })?
+    } else {
+        read_key(&mut session, slot)?
+    };
+    Ok(StoredSigner::Hardware(
+        vk,
+        HardwareKey::YubiKey {
+            serial,
+            slot: token.slot,
+        },
+    ))
+}
+
+pub(super) fn sign(
+    vk: &VerifyingKey87,
+    serial: u32,
+    id: u8,
+    message: &[u8],
+    context: &[u8],
+) -> DeviceResult<Signature> {
+    let slot = slot(id)?;
+    let mut session = open(serial)?;
+    sign_on_card(&mut session, slot, vk, message, context, || {
+        let value = prompt(&format!("YubiKey {serial} slot {id:02x} PIV PIN: "))?;
+        let pin = PivPin::new(&value).map_err(|_| Signing("invalid PIV PIN length"))?;
+        eprintln!("Touch YubiKey {serial} to sign");
+        Ok(pin)
+    })
+}
+
+fn sign_on_card<C: SmartCardConnection>(
+    session: &mut PivSession<C>,
+    slot: Slot,
+    vk: &VerifyingKey87,
+    message: &[u8],
+    context: &[u8],
+    pin: impl FnOnce() -> DeviceResult<PivPin>,
+) -> DeviceResult<Signature> {
+    if read_key(session, slot)?.as_ref() != vk {
+        return Err(Signing("PIV key differs from the enrolled identity"));
+    }
+    session.verify_pin(&pin()?).map_err(|e| match e {
+        PivError::InvalidPin(0) => Signing("PIV PIN blocked"),
+        PivError::InvalidPin(_) => Signing("incorrect PIV PIN, no retry attempted"),
+        _ => Signing("PIV PIN verification failed"),
+    })?;
+    session
+        .sign_with_context(slot, ALGORITHM, message, context)
+        .map_err(|_| Signing("PIV signing failed or touch canceled"))?
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| Signing("invalid PIV signature length"))
+}
+
+#[cfg(test)]
+mod tests;
