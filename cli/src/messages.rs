@@ -2,6 +2,7 @@ use crate::{
     Error, Result,
     args::{Command, Range},
     files::{input, output, pipe, seekable},
+    hardware::{self, prompt},
 };
 use actual_trash_client::{KeyUse, Mode, Report, Signers, store::Local};
 use actual_trash_keys::client::{Freshness, Sender};
@@ -70,7 +71,9 @@ pub(crate) fn execute(
             if include_self {
                 ids.push(from);
             }
-            let key = crate::hardware::resolve(local.signer(from)?, mode)?;
+            let key = hardware::resolve(local.signer(from)?, mode, || {
+                prompt::encryption(from, &ids, &to)
+            })?;
             output(&io.output, false, |out| {
                 Ok(messages.encrypt(&key, &ids, input(&io.input)?, out)?.report)
             })?
@@ -100,7 +103,9 @@ pub(crate) fn execute(
             result.report
         }
         Command::Sign { from, indexed, io } => {
-            let key = crate::hardware::resolve(local.signer(from)?, mode)?;
+            let key = hardware::resolve(local.signer(from)?, mode, || {
+                prompt::signature(&io.input, indexed)
+            })?;
             output(&io.output, false, |out| {
                 let source = input(&io.input)?;
                 if indexed {

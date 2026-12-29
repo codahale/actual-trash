@@ -11,6 +11,25 @@ use cryptokit::secure_enclave::{
 };
 use zeroize::Zeroizing;
 
+fn failure(error: cryptokit::CryptoKitError, fallback: &'static str) -> SignError {
+    use cryptokit::CryptoKitError as Error;
+    SignError::Signing(match error {
+        Error::AuthenticationCanceled(_) => "Secure Enclave authentication canceled",
+        Error::AuthenticationInterrupted(_) => "Secure Enclave authentication interrupted",
+        Error::AuthenticationFailed(_) => "Secure Enclave authentication failed",
+        Error::SignatureFailed(_) => "Secure Enclave signing did not complete",
+        _ => fallback,
+    })
+}
+
+fn authentication(reason: &str) -> Result<Authentication, SignError> {
+    let mut auth = Authentication::new()
+        .map_err(|_| SignError::Signing("cannot initialize Secure Enclave authentication"))?;
+    auth.set_localized_reason(reason)
+        .map_err(|_| SignError::Signing("cannot set Secure Enclave authentication reason"))?;
+    Ok(auth)
+}
+
 fn public_key(key: &Key) -> Result<Box<VerifyingKey87>, SignError> {
     let public = key
         .public_key()
@@ -31,8 +50,12 @@ fn generate() -> Result<SecureEnclaveKey, Error> {
         Flags::PRIVATE_KEY_USAGE | Flags::USER_PRESENCE,
     )
     .map_err(|_| Error::Signing("cannot require Secure Enclave user presence"))?;
-    let key = Key::generate_with_options(Some(&access), None).map_err(|_| {
-        Error::Signing("cannot generate Secure Enclave ML-DSA-87 key (requires an unlocked Mac running macOS 26 or newer)")
+    let auth = authentication(SecureEnclaveKey::ENROLLMENT_REASON).map_err(sign_error)?;
+    let key = Key::generate_with_options(Some(&access), Some(&auth)).map_err(|error| {
+        sign_error(failure(
+            error,
+            "cannot generate Secure Enclave ML-DSA-87 key (requires an unlocked Mac running macOS 26 or newer)",
+        ))
     })?;
     let vk = public_key(&key).map_err(sign_error)?;
     let data = key
@@ -50,9 +73,25 @@ impl ClientStore<'_> {
     }
 }
 
-impl Signer for SecureEnclaveKey {
+impl SecureEnclaveKey {
+    /// Reason supplied to macOS for the proof of possession at enrollment.
+    pub const ENROLLMENT_REASON: &str = "create a new hardware signing identity";
+
+    /// Supply trusted display text for the macOS authentication prompt.
+    /// The reason never changes the signed bytes or ML-DSA context.
+    pub fn signer<'a>(&'a self, reason: &'a str) -> impl Signer + 'a {
+        EnclaveSigner { key: self, reason }
+    }
+}
+
+struct EnclaveSigner<'a> {
+    key: &'a SecureEnclaveKey,
+    reason: &'a str,
+}
+
+impl Signer for EnclaveSigner<'_> {
     fn verifying_key(&self) -> &VerifyingKey87 {
-        self.verifying_key()
+        self.key.verifying_key()
     }
 
     fn try_sign(
@@ -61,18 +100,17 @@ impl Signer for SecureEnclaveKey {
         context: &[u8],
     ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, SignError> {
         // Use a fresh authentication context for each private operation.
-        let auth = Authentication::new()
-            .map_err(|_| SignError::Signing("cannot initialize Secure Enclave authentication"))?;
+        let auth = authentication(self.reason)?;
         let key =
-            Key::from_data_representation_with_authentication_context(&self.data, Some(&auth))
-                .map_err(|_| SignError::Signing("cannot reopen Secure Enclave key on this Mac"))?;
-        if public_key(&key)? != self.vk {
+            Key::from_data_representation_with_authentication_context(&self.key.data, Some(&auth))
+                .map_err(|error| failure(error, "cannot reopen Secure Enclave key on this Mac"))?;
+        if public_key(&key)? != self.key.vk {
             return Err(SignError::Signing(
                 "Secure Enclave key differs from the enrolled identity",
             ));
         }
         key.sign_with_context(message, Some(context))
-            .map_err(|_| SignError::Signing("Secure Enclave signing failed or was canceled"))?
+            .map_err(|error| failure(error, "Secure Enclave signing failed"))?
             .into_boxed_slice()
             .try_into()
             .map_err(|_| SignError::Signing("invalid Secure Enclave signature length"))

@@ -8,6 +8,9 @@ use actual_trash_client::{
     Mode,
     store::{ClientStore, Error as StoreError, StoredSigner},
 };
+use std::io::{self, IsTerminal};
+
+pub(crate) mod prompt;
 
 #[cfg(feature = "yubikey")]
 mod yubikey;
@@ -34,7 +37,11 @@ fn interactive(mode: Mode) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn resolve(key: &StoredSigner, mode: Mode) -> Result<impl Signer + '_> {
+pub(crate) fn resolve(
+    key: &StoredSigner,
+    mode: Mode,
+    reason: impl FnOnce() -> String,
+) -> Result<impl Signer + '_> {
     if !matches!(key, StoredSigner::Software(_)) {
         interactive(mode)?;
     }
@@ -46,14 +53,31 @@ pub(crate) fn resolve(key: &StoredSigner, mode: Mode) -> Result<impl Signer + '_
     if matches!(key, StoredSigner::YubiKey { .. }) {
         return Err(Error::local(YUBIKEY_UNAVAILABLE));
     }
-    Ok(Resolved(key))
+    let reason = match key {
+        StoredSigner::SecureEnclave(key) => {
+            let id = Identity::from(key.verifying_key()).to_string();
+            format!("{} (key {})", reason(), &id[..12])
+        }
+        _ => String::new(),
+    };
+    Ok(Resolved { key, reason })
 }
 
-struct Resolved<'a>(&'a StoredSigner);
+struct Resolved<'a> {
+    key: &'a StoredSigner,
+    reason: String,
+}
+
+fn announce(reason: &str) {
+    // Don't add file or contact names to redirected diagnostics.
+    if io::stderr().is_terminal() {
+        eprintln!("Secure Enclave request: {reason}");
+    }
+}
 
 impl Signer for Resolved<'_> {
     fn verifying_key(&self) -> &VerifyingKey87 {
-        match self.0 {
+        match self.key {
             StoredSigner::Software(sk) => sk.verifying_key(),
             StoredSigner::YubiKey { vk, .. } => vk,
             StoredSigner::SecureEnclave(key) => key.verifying_key(),
@@ -61,10 +85,13 @@ impl Signer for Resolved<'_> {
     }
 
     fn try_sign(&self, message: &[u8], context: &[u8]) -> DeviceResult<Signature> {
-        match self.0 {
+        if !self.reason.is_empty() {
+            announce(&self.reason);
+        }
+        match self.key {
             StoredSigner::Software(sk) => sk.try_sign(message, context),
             #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
-            StoredSigner::SecureEnclave(key) => key.try_sign(message, context),
+            StoredSigner::SecureEnclave(key) => key.signer(&self.reason).try_sign(message, context),
             #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
             StoredSigner::SecureEnclave(_) => Err(SignError::Signing(ENCLAVE_UNAVAILABLE)),
             #[cfg(feature = "yubikey")]
@@ -91,7 +118,10 @@ pub(crate) fn generate(
     interactive(mode)?;
     match provider {
         #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
-        Provider::SecureEnclave => Ok(store.generate_secure_enclave()?),
+        Provider::SecureEnclave => {
+            announce(actual_trash_client::store::SecureEnclaveKey::ENROLLMENT_REASON);
+            Ok(store.generate_secure_enclave()?)
+        }
         #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
         Provider::SecureEnclave => Err(Error::local(ENCLAVE_UNAVAILABLE)),
         Provider::YubiKey(token) => enroll_token(store, token, true),
@@ -108,7 +138,7 @@ fn enroll_token(store: &mut ClientStore<'_>, token: Token, generate: bool) -> Re
     let serial = token.serial.get();
     let slot = token.slot;
     let key = yubikey::key(token, generate).map_err(|e| Error::local(e.to_string()))?;
-    let signer = Resolved(&key);
+    let signer = resolve(&key, Mode::Interactive, String::new)?;
     Ok(if generate {
         store.register_generated_yubikey(&signer, serial, slot)?
     } else {
@@ -131,7 +161,14 @@ mod tests {
     struct Device<'a> {
         key: &'a SigningKey87,
         calls: Cell<usize>,
-        fail: Cell<bool>,
+        reply: Cell<Reply>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Sign,
+        Invalid,
+        Refuse(&'static str),
     }
 
     impl Signer for Device<'_> {
@@ -141,10 +178,11 @@ mod tests {
 
         fn try_sign(&self, message: &[u8], context: &[u8]) -> DeviceResult<Signature> {
             self.calls.set(self.calls.get() + 1);
-            if self.fail.get() {
-                return Ok(Box::new([0; VerifyingKey87::SIGNATURE_SIZE]));
+            match self.reply.get() {
+                Reply::Sign => self.key.try_sign(message, context),
+                Reply::Invalid => Ok(Box::new([0; VerifyingKey87::SIGNATURE_SIZE])),
+                Reply::Refuse(reason) => Err(SignError::Signing(reason)),
             }
-            self.key.try_sign(message, context)
         }
     }
 
@@ -166,7 +204,7 @@ mod tests {
         let signer = Device {
             key: &key,
             calls: Cell::new(0),
-            fail: Cell::new(false),
+            reply: Cell::new(Reply::Sign),
         };
         let mut store = ClientStore::create(&path, pins.clone()).unwrap();
         let id = store
@@ -175,7 +213,14 @@ mod tests {
         drop(store);
         let mut store = ClientStore::open(&path, pins).unwrap();
         let stored = store.signer(id).unwrap();
-        assert_eq!(Resolved(&stored).verifying_key(), signer.verifying_key());
+        assert_eq!(
+            Resolved {
+                key: &stored,
+                reason: String::new()
+            }
+            .verifying_key(),
+            signer.verifying_key()
+        );
         let body = b"test message".as_slice();
         let local = store.local().unwrap();
         let view = local.messages(Mode::Interactive, 0, 0);
@@ -233,25 +278,25 @@ mod tests {
         let mut device = Device {
             key: &log,
             calls: Cell::new(0),
-            fail: Cell::new(true),
+            reply: Cell::new(Reply::Invalid),
         };
         assert!(store.attach_yubikey(&device, 123, 0x9c).is_err());
         assert_eq!(device.calls.get(), 0);
         device.key = &key;
         assert!(store.attach_yubikey(&device, 123, 0x9c).is_err());
         assert!(store.client().unwrap().snapshot().own.is_empty());
-        device.fail.set(false);
+        device.reply.set(Reply::Sign);
         let id = store.attach_yubikey(&device, 123, 0x9c).unwrap();
         assert_eq!(
             description(&store, id).unwrap(),
             "yubikey serial=123 slot=9c"
         );
-        assert!(resolve(&store.signer(id).unwrap(), Mode::Automated).is_err());
+        assert!(resolve(&store.signer(id).unwrap(), Mode::Automated, || panic!()).is_err());
         assert!(generate(&mut store, Mode::Automated, Provider::SecureEnclave).is_err());
         let cert = store.revoke_certificate(&device).unwrap();
         assert_eq!(cert.identity(), id);
         let raw = store.prepare_publish(&device, Publication::Rotate).unwrap();
-        device.fail.set(true);
+        device.reply.set(Reply::Invalid);
         assert!(store.revoke_certificate(&device).is_err());
         assert!(
             store
@@ -263,5 +308,72 @@ mod tests {
         assert_eq!(store.pending_publish(id).unwrap(), Some(raw));
         assert_eq!(store.local().unwrap().receiver_keys().count(), 1);
         assert_eq!(device.calls.get(), 6);
+    }
+
+    #[test]
+    fn refusal_preserves_outputs_and_pending_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let pins = Deployment {
+            log: (log.verifying_key(), "https://log.test"),
+            witnesses: vec![],
+            threshold: 0,
+            faults: 0,
+        };
+        let path = dir.path().join("db");
+        let mut store = ClientStore::create(&path, pins.clone()).unwrap();
+        let key = SigningKey87::from_seed(&[2; 32]).unwrap();
+        let canceled = "Secure Enclave authentication canceled";
+        let device = Device {
+            key: &key,
+            calls: Cell::new(0),
+            reply: Cell::new(Reply::Refuse(canceled)),
+        };
+        let error = store
+            .register_generated_yubikey(&device, 123, 0x9c)
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Signing(reason) if reason == canceled));
+        assert!(store.client().unwrap().snapshot().own.is_empty());
+        device.reply.set(Reply::Sign);
+        let id = store
+            .register_generated_yubikey(&device, 123, 0x9c)
+            .unwrap();
+        let pending = store.prepare_publish(&device, Publication::Rotate).unwrap();
+        let auth = store.client().unwrap().export_authorizations(id).unwrap();
+        let output = dir.path().join("signature");
+        for reason in [
+            canceled,
+            "Secure Enclave authentication interrupted",
+            "Secure Enclave authentication failed",
+            "Secure Enclave signing did not complete",
+        ] {
+            device.reply.set(Reply::Refuse(reason));
+            let local = store.local().unwrap();
+            let messages = local.messages(Mode::Interactive, 0, 0);
+            let Error(code, message) = crate::files::output(&output, false, |out| {
+                Ok(messages
+                    .sign_indexed(&device, b"input".as_slice(), out)?
+                    .report)
+            })
+            .unwrap_err();
+            assert_eq!(code, 1);
+            assert_eq!(message, reason);
+            assert!(!output.exists());
+            let Error(code, message) = store
+                .prepare_publish(&device, Publication::SigningOnly)
+                .unwrap_err()
+                .into();
+            assert_eq!(code, 1);
+            assert_eq!(message, reason);
+        }
+        assert_eq!(device.calls.get(), 11); // Enrollment twice, Publish, then two refusals each.
+        drop(store);
+        let store = ClientStore::open(path, pins).unwrap();
+        assert_eq!(store.pending_publish(id).unwrap(), Some(pending));
+        assert_eq!(
+            store.client().unwrap().export_authorizations(id).unwrap(),
+            auth
+        );
+        assert_eq!(store.local().unwrap().receiver_keys().count(), 1);
     }
 }

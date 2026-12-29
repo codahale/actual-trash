@@ -139,7 +139,9 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             let store = open()?;
             files::output(&output, false, |out| {
                 let key = store.signer(id)?;
-                let signer = hardware::resolve(&key, mode)?;
+                let signer = hardware::resolve(&key, mode, || {
+                    "create a certificate that can permanently revoke this identity".into()
+                })?;
                 let text = store.revoke_certificate(&signer)?.encode();
                 out.write_all(text.as_bytes())?;
                 Ok(())
@@ -356,12 +358,14 @@ fn prepare(
     initial: bool,
 ) -> Result<Identity> {
     let id = target.id;
-    if !target.replace_pending && store.pending_publish(id)?.is_some() {
+    let pending = store.pending_publish(id)?.is_some();
+    if pending && !target.replace_pending {
         return Err(Error::reject(
             "publication already pending, sync or retry before using --replace-pending",
         ));
     }
-    if store.client()?.snapshot().identities.contains_key(&id) == initial {
+    let previous = store.client()?.snapshot().identities.get(&id);
+    if previous.is_some() == initial {
         return Err(Error::reject(if initial {
             "identity already registered"
         } else {
@@ -369,7 +373,9 @@ fn prepare(
         }));
     }
     let key = store.signer(id)?;
-    let signer = hardware::resolve(&key, mode)?;
+    let signer = hardware::resolve(&key, mode, || {
+        hardware::prompt::publication(previous, choice, pending)
+    })?;
     store.prepare_publish(&signer, choice)?;
     Ok(id)
 }

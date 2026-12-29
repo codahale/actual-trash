@@ -363,6 +363,8 @@ impl ClientStore<'_> {
     }
 
     fn bind_signer(&mut self, binding: Binding<'_>, origin: Origin) -> Result<Identity> {
+        #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+        let enrollment;
         let (signer, seed, serial, slot, enclave): (&dyn Signer, _, _, _, Option<&[u8]>) =
             match binding {
                 Binding::Software(sk) => (sk, Some(sk.seed()), None, None, None),
@@ -374,7 +376,14 @@ impl ClientStore<'_> {
                 }
                 #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
                 Binding::SecureEnclave(key) => {
-                    (key, None, None, None, Some(key.data_representation()))
+                    enrollment = key.signer(SecureEnclaveKey::ENROLLMENT_REASON);
+                    (
+                        &enrollment,
+                        None,
+                        None,
+                        None,
+                        Some(key.data_representation()),
+                    )
                 }
             };
         let vk = signer.verifying_key();

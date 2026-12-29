@@ -1,5 +1,6 @@
 [workspace]
 members = ["cli", "client", "fuzz", "https", "identity", "keys", "server", "xtask"]
+exclude = ["vendor/cryptokit-rs"]
 default-members = [".", "cli", "client", "https", "identity", "keys", "server"]
 
 [workspace.package]
@@ -56,3 +57,6 @@ harness = false
 
 [profile.dev.package.verified-garbage]
 opt-level = 3
+
+[patch.crates-io]
+cryptokit-rs = { path = "vendor/cryptokit-rs" }
