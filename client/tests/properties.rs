@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "../../messages/tests/support/fail_read_after.rs"]
+#[path = "../../test-support/fail_read_after.rs"]
 mod fail_read_after;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;

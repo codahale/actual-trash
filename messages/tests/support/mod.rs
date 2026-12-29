@@ -1,3 +1,4 @@
+#[path = "../../../test-support/fail_read_after.rs"]
 pub mod fail_read_after;
 pub mod fault;
 pub mod fixtures;

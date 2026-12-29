@@ -2,7 +2,7 @@
 pub mod admission;
 #[path = "../../server/tests/support/audit.rs"]
 pub mod audit;
-#[path = "../../messages/tests/support/fail_read_after.rs"]
+#[path = "../../test-support/fail_read_after.rs"]
 pub mod fail_read_after;
 #[path = "../../messages/tests/support/fault.rs"]
 pub mod fault;
