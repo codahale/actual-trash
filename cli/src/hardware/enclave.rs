@@ -150,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires macOS 26+ and a Secure Enclave, forbids authentication UI"]
+    #[ignore = "requires an unlocked Mac running macOS 26+ with a Secure Enclave, forbids authentication UI"]
     fn enclave_requires_presence() {
         let StoredSigner::Hardware(_, HardwareKey::SecureEnclave(data)) = generate().unwrap()
         else {

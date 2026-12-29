@@ -1,6 +1,6 @@
 //! Parser checks only. Never open paths, contact servers or run parsed commands.
 use crate::{
-    args::{Cli, Command, Range},
+    args::{Attachment, Cli, Command, Identities, Provider, Range},
     config::Config,
 };
 use clap::Parser;
@@ -59,6 +59,41 @@ pub fn arguments(data: &[u8]) {
         }),
     };
     assert_eq!(text.parse::<Range>().ok(), expected);
+}
+
+/// Exercise complete token selectors even when mutations cannot reach a subcommand.
+pub fn token_selector(serial: u32, slot: Option<u8>, generate: bool) {
+    let op = if generate { "generate" } else { "attach" };
+    let number = serial.to_string();
+    let mut args = vec![
+        "actual-trash",
+        "identity",
+        op,
+        "yubikey",
+        "--serial",
+        &number,
+    ];
+    let hex = slot.map(|value| format!("{value:02X}"));
+    if let Some(value) = &hex {
+        args.extend(["--slot", value]);
+    }
+    let parsed = Cli::try_parse_from(args);
+    let expected = slot.unwrap_or(0x9c);
+    if serial == 0 || !matches!(expected, 0x82..=0x95 | 0x9a | 0x9c..=0x9e) {
+        assert!(parsed.is_err());
+        return;
+    }
+    let token = match parsed.unwrap().command {
+        Command::Identity(Identities::Generate {
+            hardware: Some(Provider::YubiKey(token)),
+        }) if generate => token,
+        Command::Identity(Identities::Attach {
+            key: Attachment::YubiKey(token),
+        }) if !generate => token,
+        _ => panic!("unexpected hardware selection"),
+    };
+    assert_eq!(token.serial.get(), serial);
+    assert_eq!(token.slot, expected);
 }
 
 pub fn config(data: &[u8]) {

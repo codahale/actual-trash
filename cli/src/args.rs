@@ -9,7 +9,7 @@ pub(crate) struct Cli {
     /// Local TOML profile. Paths inside it are relative to the profile.
     #[arg(long, global = true, default_value = "actual-trash.toml")]
     pub config: PathBuf,
-    /// Reject unchecked senders, hardware prompts and detailed message errors.
+    /// Reject unchecked senders and hardware signing. Hide message rejection details.
     #[arg(long, global = true)]
     pub automated: bool,
     #[command(subcommand)]
@@ -138,7 +138,7 @@ pub(crate) struct Files {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Identities {
-    /// Generate a new local signing identity and print its ID.
+    /// Generate a signing identity and print its ID. Defaults to software.
     Generate {
         #[command(subcommand)]
         hardware: Option<Provider>,
@@ -153,7 +153,7 @@ pub(crate) enum Identities {
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// List local identities, publication state and retention limits.
+    /// List identities, signing providers, publication state and retention limits.
     List,
     /// Back up authorized Publish hashes without exporting any secret keys.
     ExportAuthorizations {
@@ -167,9 +167,9 @@ pub(crate) enum Identities {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Provider {
-    /// Generate a key on this Mac with user presence required.
+    /// Require user presence on this Mac (experimental secure-enclave feature).
     SecureEnclave,
-    /// Generate a key in an empty PIV slot on a USB token.
+    /// Generate in an empty USB PIV slot (experimental yubikey feature).
     #[command(name = "yubikey")]
     YubiKey(Token),
 }

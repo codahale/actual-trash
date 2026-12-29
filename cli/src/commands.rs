@@ -38,7 +38,7 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         actual_trash_https::connector(&profile.roots()?)
             .map_err(|_| Error::usage("invalid PEM trust roots"))?;
         ClientStore::create(&config.database, profile.deployment())?;
-        eprintln!("warning: database and backups contain plaintext private keys");
+        eprintln!("warning: database and backups can contain plaintext private keys");
         return Ok(());
     }
     let mode = if args.automated {

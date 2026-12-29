@@ -98,10 +98,13 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
   `sync --budget N` overrides the optional per-invocation download budget.
   If updates are deferred, repeat with a sufficient budget. Check for
   `freshness=verified` and the expected confirmations.
-- `identity generate` prints the new ID. `identity import [FILE]` takes
-  exactly 32 raw signing seed bytes. Restoring a signing seed alone leaves
+- `identity generate` creates a software key and prints the new ID.
+  For device keys, see [Hardware signing](#hardware-signing).
+  `identity import [FILE]` takes exactly 32 raw signing seed bytes.
+  Restoring a signing seed alone leaves
   past decryption keys and audit records unrecovered. `identity list`
-  shows registration, pending publications, retention and alerts.
+  shows the signing provider, registration, pending publications,
+  retention and alerts without contacting any device.
 - `contact add NAME ID` pins an ID verified out of band. `contact list`
   shows recipient readiness. `contact remove NAME ID` requires an exact
   match. A name cannot silently change identities.
@@ -131,6 +134,90 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
   applies it to this store immediately. `revoke submit FILE` sends it to
   the log independently. Preserve the exact text with no trailing newline.
 
+## Hardware signing
+
+Hardware support is experimental and opt-in. It covers participant
+ML-DSA-87 signatures. All ML-KEM-1024 decryption keys remain in software,
+including those belonging to a hardware signing identity. The database
+schema applies to new stores. The CLI rejects incompatible stores and
+does not migrate them.
+
+Both providers sign the protocol message with its exact FIPS 204 context.
+The client verifies the result against the enrolled public key before
+accepting it. [Messages §3.1](../MESSAGES.md) and [Keys](../KEYS.md)
+require 32 fresh bytes of hedging randomness for every signature.
+The device APIs control this randomness. Verification and repeated
+signing tests cannot establish its source or freshness. Treat both
+providers as unqualified for that requirement pending vendor evidence.
+
+### Secure Enclave
+
+Use an unlocked Mac with a Secure Enclave, macOS 26 or newer, and
+Xcode or Command Line Tools with the corresponding Swift SDK.
+After initializing the profile, run
+
+```sh
+cargo build --locked --release -p actual-trash-cli --features secure-enclave
+id=$(actual-trash identity generate secure-enclave)
+actual-trash revoke export "$id" -o mac.revoke
+```
+
+The CLI requests user presence for each private operation, including
+the enrollment challenge. The store contains the public key and an
+opaque [CryptoKit key representation](https://developer.apple.com/documentation/cryptokit/secureenclave/mldsa87/privatekey).
+Protect that representation and back up the database. Recovery requires
+the original Secure Enclave and its usable device-bound data. A new Mac
+cannot recover the identity from a database copy.
+
+### YubiKey
+
+Use a USB YubiKey with PIV enabled, firmware 6 or later and ML-DSA-87
+support. This provider uses the beta [Yubico SDK](https://developers.yubico.com/yubikey-manager/Release_Notes.html)
+and has been tested with simulated PIV responses. Physical validation
+is pending. Linux builds need PC/SC development headers
+(`libpcsclite-dev` on Debian or Ubuntu) and a running PC/SC service
+for device access. Close other programs holding the card.
+
+```sh
+cargo build --locked --release -p actual-trash-cli --features yubikey
+id=$(actual-trash identity generate yubikey --serial 12345678 --slot 9c)
+actual-trash revoke export "$id" -o token.revoke
+```
+
+Replace the serial with the device's decimal serial. The slot defaults
+to `9c`. Generation requires an empty slot and prompts on the controlling
+terminal for the hexadecimal PIV management key. Each signature requires
+the PIV PIN and a touch. The CLI makes one PIN attempt. A wrong PIN can
+consume a device retry. The CLI never resets a token or overwrites a key.
+
+To use a key already generated on the token, including after generation
+succeeded but local enrollment failed, run
+
+```sh
+id=$(actual-trash identity attach yubikey --serial 12345678 --slot 9c)
+```
+
+Check the ID against your trusted record when recovering an identity.
+The CLI checks slot metadata for on-device generation, ML-DSA-87 and
+both PIN and touch policies set to `always`. It verifies possession with
+a fresh challenge. It relies on the connected device for the metadata
+and does not validate a manufacturer attestation chain.
+
+### Using and recovering a hardware identity
+
+Use `--features secure-enclave,yubikey` to include both providers on macOS.
+Select an identity as usual with `--from ID` for `sign` and `encrypt`, or
+by ID for `publish`, `rotate`, `retire` and `revoke export`. A missing or
+mismatched device fails the operation. There is no software fallback.
+`--automated` rejects device enrollment and signing before any prompt.
+Verification, authentication, decryption, sync, retry and submission of
+an existing revocation certificate work without either provider.
+
+Keep the offline revocation certificate safe from anyone who could
+submit it. Back up the authorization history after each publication
+attempt. If the key is lost permanently, use the certificate to revoke
+the old identity and distribute a new ID through a trusted channel.
+
 ## Backing up publication authorizations
 
 Keep a trusted offline copy of each identity's authorization history
@@ -143,8 +230,10 @@ It contains no private keys.
 actual-trash identity export-authorizations "$id" -o alice.auth
 ```
 
-For recovery, initialize a **new** profile pinned to the same log. Import
-the signing seed and its matching trusted backup before the first sync.
+For software recovery, initialize a **new** profile pinned to the same
+log. Import the signing seed and its matching trusted backup before the
+first sync. For YubiKey recovery, replace the seed import below with
+`identity attach yubikey` using the original serial and slot.
 
 ```sh
 actual-trash init
@@ -189,6 +278,23 @@ generic message rejection. It does not conceal timing or local I/O errors.
 Exit codes are 0 for success, 1 for local I/O or store errors, 2 for
 usage or configuration errors, 3 for rejected operations, and 4 for
 network failures or incomplete sync.
+
+## Testing hardware providers
+
+Run `cargo test --locked -p actual-trash-cli --features yubikey` to
+exercise the PIV protocol with simulated USB cards and no device access.
+On an unlocked supported Mac, run
+`cargo test --locked -p actual-trash-cli --features secure-enclave enclave_ -- --ignored --test-threads=1`.
+The tests use disposable keys and temporary databases. They sign without
+prompts using a test key and independently check that a production key
+denies signing when authentication UI is disabled.
+
+For a manual check, use a disposable profile and an empty test slot or a
+new Secure Enclave key. Generate an identity, export its certificate and
+sign a file. Cancel a second signing attempt and check that the requested
+output file was never created. Verify the first signature in a separate
+process without the provider. For a YubiKey, also unplug and reconnect
+the device and verify that attaching the same slot returns the same ID.
 
 ## Recipes
 

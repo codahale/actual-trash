@@ -42,6 +42,13 @@ jobs:
         run: cargo +stable build --locked -p actual-trash-server --bins
       - name: Build the standalone client CLI
         run: cargo +stable build --locked -p actual-trash-cli --bin actual-trash
+      - name: Test the YubiKey provider against simulated USB PIV responses
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcsclite-dev
+          cargo +stable clippy --locked -p actual-trash-cli --features yubikey --all-targets -- -D warnings
+          cargo +stable test --locked -p actual-trash-cli --features yubikey
       - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --features actual-trash-client/sync,actual-trash-client/store --lib --no-deps
         env:
           RUSTDOCFLAGS: '-D warnings'
