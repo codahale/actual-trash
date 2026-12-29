@@ -294,13 +294,25 @@ impl<'a> ClientStore<'a> {
         Ok(&self.client)
     }
 
-    /// Registration never replaces an existing owner's history.
+    fn check_recovery(&self, id: Identity) -> Result<()> {
+        let state = self.client()?.snapshot();
+        // The reduced identity map omits standalone-valid publications that
+        // failed a transition. Only owners tracked during replay have alerts.
+        if state.frontier.size() != 0 && !state.own.contains_key(&id) {
+            return Err(client::Error::AlreadyIngested.into());
+        }
+        Ok(())
+    }
+
+    /// Register an external owner before ingesting events. Repeating a
+    /// registration never replaces an existing owner's history.
     pub fn register_own(
         &mut self,
         id: Identity,
         active: Option<Box<EncapsulationKey1024>>,
     ) -> Result<()> {
-        if self.client()?.snapshot().own.contains_key(&id) {
+        self.check_recovery(id)?;
+        if self.client.snapshot().own.contains_key(&id) {
             return Ok(());
         }
         self.db.write(|tx| {

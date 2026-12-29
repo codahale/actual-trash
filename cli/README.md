@@ -198,6 +198,11 @@ id=$(actual-trash identity attach yubikey --serial 12345678 --slot 9c)
 ```
 
 Check the ID against your trusted record when recovering an identity.
+Import seeds and attach existing tokens before the first log event is
+ingested. After that point the store can only attach keys for owners
+already tracked during replay. You can still generate new identities.
+If token generation succeeded but enrollment failed in a synced profile,
+attach the key in a fresh profile and replay the log there.
 The CLI checks slot metadata for on-device generation, ML-DSA-87 and
 both PIN and touch policies set to `always`. It verifies possession with
 a fresh challenge. It relies on the connected device for the metadata

@@ -71,7 +71,9 @@ impl std::fmt::Display for Error {
             Self::CommitFailed => "client state commit failed",
             Self::UnknownOwner => "unknown local identity",
             Self::InvalidBackup => "invalid authorization backup or wrong log or identity",
-            Self::AlreadyIngested => "restore authorizations before ingesting any log events",
+            Self::AlreadyIngested => {
+                "restore identities and authorizations before ingesting any log events"
+            }
             Self::OwnStateMismatch => "local identity requires review",
             Self::Unchecked => "no verified initial sync",
             Self::WitnessLag => "a witness has a newer checkpoint",
@@ -227,6 +229,8 @@ impl<'key> Client<'key> {
     }
 
     /// Register an own identity without replacing its history if already known.
+    /// Register existing identities before ingesting any events. Afterward
+    /// only newly generated identities can safely start with no audit history.
     pub fn register_own(&mut self, id: Identity, active: Option<Box<EncapsulationKey1024>>) {
         self.state.own.entry(id).or_insert_with(|| OwnIdentity {
             active,

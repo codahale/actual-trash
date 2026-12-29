@@ -36,6 +36,11 @@ enum Binding<'a> {
     Hardware(&'a VerifyingKey87, &'a HardwareKey),
 }
 
+enum Origin {
+    Generated,
+    Existing,
+}
+
 /// Local signing material. Hardware references require an external [Signer].
 pub enum StoredSigner {
     Software(Box<SigningKey87>),
@@ -290,28 +295,37 @@ impl ClientStore<'_> {
 
     /// Create a signing identity locally. This does not publish an event.
     pub fn generate_identity(&mut self) -> Result<Identity> {
-        self.import_identity(&*fresh::<32>()?)
+        let key = SigningKey87::from_seed(&*fresh::<32>()?).map_err(|_| Error::Cryptography)?;
+        self.bind_signer(Binding::Software(&key), Origin::Generated)
     }
 
-    /// Import a signing seed without replacing public state or audit history.
+    /// Import a signing seed before replay, or for an already tracked owner.
     /// The caller is responsible for erasing the supplied seed.
     pub fn import_identity(&mut self, seed: &[u8; 32]) -> Result<Identity> {
         let key = SigningKey87::from_seed(seed).map_err(|_| Error::Cryptography)?;
-        self.bind_signer(Binding::Software(&key))
+        self.bind_signer(Binding::Software(&key), Origin::Existing)
     }
 
-    /// Attach a locally verified hardware key. The caller checks device origin
-    /// and possession. Repeating the exact binding preserves all public history.
+    /// Attach an existing hardware key before replay, or for an already tracked
+    /// owner. The caller checks device origin and possession.
     pub fn attach_hardware(&mut self, vk: &VerifyingKey87, key: &HardwareKey) -> Result<Identity> {
-        if !key.valid() {
-            return Err(Error::InvalidHardwareKey);
-        }
-        self.bind_signer(Binding::Hardware(vk, key))
+        self.bind_signer(Binding::Hardware(vk, key), Origin::Existing)
     }
 
-    fn bind_signer(&mut self, binding: Binding<'_>) -> Result<Identity> {
+    /// Only for a trusted provider that just generated and proved possession
+    /// of a fresh key. For any preexisting key use [Self::attach_hardware].
+    pub fn register_generated_hardware(
+        &mut self,
+        vk: &VerifyingKey87,
+        key: &HardwareKey,
+    ) -> Result<Identity> {
+        self.bind_signer(Binding::Hardware(vk, key), Origin::Generated)
+    }
+
+    fn bind_signer(&mut self, binding: Binding<'_>, origin: Origin) -> Result<Identity> {
         let (vk, seed, serial, slot, enclave) = match binding {
             Binding::Software(sk) => (sk.verifying_key(), Some(sk.seed()), None, None, None),
+            Binding::Hardware(_, key) if !key.valid() => return Err(Error::InvalidHardwareKey),
             Binding::Hardware(vk, HardwareKey::YubiKey { serial, slot }) => {
                 (vk, None, Some(*serial), Some(*slot), None)
             }
@@ -322,6 +336,18 @@ impl ClientStore<'_> {
         let id = Identity::from(vk);
         if is_operator(&self.client, id) {
             return Err(Error::OperatorKey);
+        }
+        match origin {
+            Origin::Existing => self.check_recovery(id)?,
+            Origin::Generated => {
+                let state = self.client()?.snapshot();
+                if state.own.contains_key(&id)
+                    || state.identities.contains_key(&id)
+                    || state.imported.contains(&id)
+                {
+                    return Err(Error::SigningKeyConflict);
+                }
+            }
         }
         let public = seed.is_none().then(|| vk.as_bytes());
         self.db.write(|tx| {

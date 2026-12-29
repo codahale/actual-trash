@@ -104,12 +104,15 @@ pub(crate) fn generate(
         Provider::SecureEnclave => return Err(Error::local(ENCLAVE_UNAVAILABLE)),
         Provider::YubiKey(token) => token_key(token, true)?,
     };
-    enroll(store, &key)
+    let (vk, handle) = prove(store, &key)?;
+    Ok(store.register_generated_hardware(vk, handle)?)
 }
 
 pub(crate) fn attach(store: &mut ClientStore<'_>, mode: Mode, token: Token) -> Result<Identity> {
     interactive(mode)?;
-    enroll(store, &token_key(token, false)?)
+    let key = token_key(token, false)?;
+    let (vk, handle) = prove(store, &key)?;
+    Ok(store.attach_hardware(vk, handle)?)
 }
 
 #[cfg(feature = "yubikey")]
@@ -122,14 +125,21 @@ fn token_key(_token: Token, _generate: bool) -> Result<StoredSigner> {
     Err(Error::local(YUBIKEY_UNAVAILABLE))
 }
 
-fn enroll(store: &mut ClientStore<'_>, key: &StoredSigner) -> Result<Identity> {
-    let StoredSigner::Hardware(_, handle) = key else {
+fn prove<'a>(
+    store: &ClientStore<'_>,
+    key: &'a StoredSigner,
+) -> Result<(&'a VerifyingKey87, &'a HardwareKey)> {
+    let StoredSigner::Hardware(vk, handle) = key else {
         return Err(Error::local("expected a hardware key"));
     };
-    bind(store, &Resolved(key), handle)
+    prove_possession(store, &Resolved(key))?;
+    Ok((vk, handle))
 }
 
-fn bind(store: &mut ClientStore<'_>, signer: &dyn Signer, key: &HardwareKey) -> Result<Identity> {
+fn prove_possession<'a>(
+    store: &ClientStore<'_>,
+    signer: &'a dyn Signer,
+) -> Result<&'a VerifyingKey87> {
     const CONTEXT: &[u8] = b"actual-trash-v1 local:enroll";
     let vk = signer.verifying_key();
     let id = Identity::from(vk);
@@ -144,7 +154,7 @@ fn bind(store: &mut ClientStore<'_>, signer: &dyn Signer, key: &HardwareKey) -> 
         .map_err(|e| Error::local(e.to_string()))?;
     vk.verify(&challenge, CONTEXT, &sig)
         .map_err(|_| Error::reject("device signature failed verification"))?;
-    Ok(store.attach_hardware(vk, key)?)
+    Ok(vk)
 }
 
 #[cfg(test)]
@@ -196,13 +206,14 @@ mod tests {
             calls: Cell::new(0),
             fail: Cell::new(true),
         };
-        assert!(bind(&mut store, &device, &handle).is_err());
+        assert!(prove_possession(&store, &device).is_err());
         assert_eq!(device.calls.get(), 0);
         device.key = &key;
-        assert!(bind(&mut store, &device, &handle).is_err());
+        assert!(prove_possession(&store, &device).is_err());
         assert!(store.client().unwrap().snapshot().own.is_empty());
         device.fail.set(false);
-        let id = bind(&mut store, &device, &handle).unwrap();
+        let vk = prove_possession(&store, &device).unwrap();
+        let id = store.attach_hardware(vk, &handle).unwrap();
         assert_eq!(
             description(&store, id).unwrap(),
             "yubikey serial=123 slot=9c"

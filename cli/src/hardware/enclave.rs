@@ -70,7 +70,7 @@ pub(super) fn sign(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hardware::{enroll, resolve};
+    use crate::hardware::{prove, resolve};
     use actual_trash::{DecapsulationKey1024, Identity, Signer, SigningKey87};
     use actual_trash_client::{
         Mode, Signers,
@@ -91,7 +91,8 @@ mod tests {
         };
         let mut store = ClientStore::create(&path, pins.clone()).unwrap();
         let key = stored(&Key::generate().unwrap()).unwrap();
-        let id = enroll(&mut store, &key).unwrap();
+        let (vk, handle) = prove(&store, &key).unwrap();
+        let id = store.register_generated_hardware(vk, handle).unwrap();
         drop(key);
         drop(store);
         let mut store = ClientStore::open(&path, pins).unwrap();

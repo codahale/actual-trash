@@ -432,6 +432,55 @@ fn local_record_controls() {
 }
 
 #[test]
+fn recovery_requires_tracking_from_the_first_event() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, store::pins()).unwrap();
+    store::advance(&mut store, 5, 20);
+    let before = store.client().unwrap().snapshot().clone();
+    let token = HardwareKey::YubiKey {
+        serial: 42,
+        slot: 0x9c,
+    };
+    let vk = actual_trash::VerifyingKey87::from_bytes(&KEYS.bytes("vk"));
+    for result in [
+        store.import_identity(&KEYS.bytes("mldsa_seed")),
+        store.attach_hardware(&vk, &token),
+        store.register_own(owner(), None).map(|_| owner()),
+        // Absence from the reduced map cannot rule out a signed invalid transition.
+        store.import_identity(&[97; 32]),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::Protocol(client::Error::AlreadyIngested))
+        ));
+    }
+    drop(store);
+    let mut store = ClientStore::open(&path, store::pins()).unwrap();
+    assert_eq!(store.client().unwrap().snapshot(), &before);
+    assert!(matches!(
+        store.signer(owner()),
+        Err(Error::MissingSigningKey)
+    ));
+    let id = store.generate_identity().unwrap();
+    assert!(store.signer(id).unwrap().software().is_ok());
+    assert!(matches!(
+        store.register_generated_hardware(&vk, &token),
+        Err(Error::SigningKeyConflict)
+    ));
+    let fresh = actual_trash::SigningKey87::from_seed(&[98; 32]).unwrap();
+    let id = store
+        .register_generated_hardware(fresh.verifying_key(), &token)
+        .unwrap();
+    assert_eq!(
+        store
+            .attach_hardware(fresh.verifying_key(), &token)
+            .unwrap(),
+        id
+    );
+}
+
+#[test]
 fn hardware_bindings_are_exclusive_and_preserve_history() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
