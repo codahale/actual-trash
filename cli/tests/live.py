@@ -1,10 +1,11 @@
 """Run the complete client recipe against disposable local HTTPS services."""
 
 import secrets
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -47,7 +48,8 @@ def exercise(stack, root, bins):
     # One admission window covers both processes. Kill them abruptly to
     # exercise crash recovery instead of graceful shutdown.
     limits = ("--window-seconds", "4294967295", "--max-publications", "5", "--max-per-identity", "3")
-    url, witnesses = services(stack, root, bins, children=[], limits=limits, crash=True)
+    children = []
+    url, witnesses = services(stack, root, bins, children=children, limits=limits, crash=True)
     for user in ("alice", "bob", "monitor"):
         write_profile(root, user, url, witnesses)
 
@@ -113,7 +115,15 @@ def exercise(stack, root, bins):
     run("bob", "rotate", bob)
     sync("alice", 3)
     new = send(b"after rotation")
-    # Stop all four servers without a graceful shutdown. Keep their original
+    # Report witness diagnostics even if the local commit then fails.
+    children[0].kill()
+    children[0].wait(timeout=10)
+    with closing(sqlite3.connect(root / "bob.db")) as db:
+        db.execute("CREATE TRIGGER fail_sync BEFORE UPDATE OF checkpoint ON head "
+                   "BEGIN SELECT RAISE(ABORT, 'failed sync'); END")
+        assert not run("bob", "sync", expect=(1,), diagnostic=b"warning: witness ")
+        db.execute("DROP TRIGGER fail_sync")
+    # Stop the remaining servers without a graceful shutdown. Keep their original
     # keys, addresses, databases and independent witness records.
     stack.close()
     assert services(stack, root, bins, (url, witnesses), children=[], limits=limits, crash=True) == (url, witnesses)

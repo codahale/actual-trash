@@ -98,7 +98,8 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
   `sync --budget N` overrides the optional per-invocation download budget.
   If updates are deferred, repeat with a sufficient budget.
   `freshness=witness-lag,budget-deferred` blocks encryption until a
-  completed sync resolves the lag, even across restarts. Check for
+  completed sync resolves the lag, even across restarts. Per-witness
+  warnings are reported even if a later step fails. Check for
   `freshness=verified` and the expected confirmations.
 - `identity generate` creates a software key and prints the new ID.
   For device keys, see [Hardware signing](#hardware-signing).

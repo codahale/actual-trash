@@ -290,6 +290,14 @@ fn certificate(path: &Path) -> Result<Revocation<'static>> {
         .ok_or_else(|| Error::reject("invalid revocation certificate"))
 }
 
+fn witness_warnings(
+    warnings: impl IntoIterator<Item = (Identity, actual_trash_keys::client::WitnessWarning)>,
+) {
+    for (id, warning) in warnings {
+        eprintln!("warning: witness {id} {warning:?}");
+    }
+}
+
 async fn online(
     store: &mut ClientStore<'_>,
     profile: &Profile,
@@ -309,7 +317,14 @@ async fn online(
     let id = match command {
         Command::Sync { budget } => {
             let mut remaining = budget.or(profile.config.budget_bytes).unwrap_or(u64::MAX);
-            let sync = store.freshen(&ca, &mut remaining, now).await?;
+            let sync = store
+                .freshen(&ca, &mut remaining, now)
+                .await
+                .map_err(|failure| {
+                    witness_warnings(failure.warnings);
+                    failure.error
+                })?;
+            witness_warnings(sync.report.warnings);
             let state = store.client()?.snapshot();
             writeln!(
                 out,
@@ -319,9 +334,6 @@ async fn online(
             )?;
             for id in sync.report.confirmed {
                 writeln!(out, "confirmed {id}")?;
-            }
-            for (id, warning) in sync.report.warnings {
-                eprintln!("warning: witness {id} {warning:?}");
             }
             for index in sync.report.invalid_entries {
                 eprintln!("warning: invalid log entry {index}");

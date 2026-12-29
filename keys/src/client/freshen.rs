@@ -88,6 +88,12 @@ impl<'a> CrossCheck<'a> {
         self.warnings.keys().copied()
     }
 
+    /// Diagnostic for a witness after [Self::observe]. An unqueried witness
+    /// counts as unavailable until its reply is processed.
+    pub fn warning(&self, id: Identity) -> Option<WitnessWarning> {
+        self.warnings.get(&id).copied()
+    }
+
     fn record(&mut self, body: CheckpointBody) -> Result<(), Error> {
         if let Some(previous) = self.bodies.insert(body.tree_size(), body)
             && previous != body

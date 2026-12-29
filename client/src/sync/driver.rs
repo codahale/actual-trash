@@ -3,7 +3,7 @@ use actual_trash_https::{BINARY, binary};
 use actual_trash_keys::{
     Identity, Revocation,
     checkpoint::WitnessedCheckpoint,
-    client::{self, Client, Freshness, Pending, Reply, Report, Update},
+    client::{self, Client, Freshness, Pending, Reply, Report, Update, WitnessWarning},
     log::Tile,
     tlog::MAX_TILE_ENTRY_SIZE,
     witness::RESPONSE_SIZE,
@@ -101,6 +101,39 @@ impl Error {
     }
 }
 
+/// A failed sync carries only diagnostics from completed witness queries.
+/// Staged event findings are discarded along with the uncommitted prefix.
+#[derive(Debug)]
+pub struct SyncFailure<E = Error> {
+    /// The original transport, protocol or storage error.
+    pub error: E,
+    /// Faults observed before the failure, keyed by pinned witness ID.
+    pub warnings: BTreeMap<Identity, WitnessWarning>,
+}
+
+impl<E> From<E> for SyncFailure<E> {
+    fn from(error: E) -> Self {
+        Self {
+            error,
+            warnings: BTreeMap::new(),
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for SyncFailure<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SyncFailure<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+pub type SyncResult<E = Error> = std::result::Result<SyncReport, SyncFailure<E>>;
+
 /// Neither outcome proves inclusion. Await independent freshening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
@@ -112,7 +145,7 @@ pub enum Admission {
 pub enum Change<'a> {
     /// Commit all deltas, including pending key promotions and audit records.
     Commit(&'a Update),
-    /// Persist only the budget warning, retaining the previous verified time.
+    /// Persist the deferral and any witness lag, retaining the previous verified time.
     Deferred(Freshness),
 }
 
@@ -293,6 +326,7 @@ async fn stream_tile(
 async fn checked_ingestion<'a>(
     io: &impl Transport,
     client: &'a mut Client<'_>,
+    warnings: &mut BTreeMap<Identity, WitnessWarning>,
 ) -> Result<client::Ingestion<'a>> {
     let path = format!("/checkpoint/{}", client.log_id());
     let mut round = client.begin(&checkpoint(io, false).await?)?;
@@ -308,6 +342,9 @@ async fn checked_ingestion<'a>(
             Err(_) => Reply::Unavailable,
         };
         round = round.observe(id, reply)?;
+        if let Some(warning) = round.warning(id) {
+            warnings.insert(id, warning);
+        }
     }
     let retry = if round.needs_retry() {
         // Allow an in-flight publication a short, bounded chance to finish.
@@ -343,40 +380,45 @@ pub async fn freshen(
     remaining: &mut u64,
     now: impl FnOnce() -> u64,
     persist: impl FnOnce(Change<'_>) -> bool,
-) -> Result<SyncReport> {
-    let mut ingest = checked_ingestion(io, client).await?;
-    let report = loop {
-        let Some(tile) = ingest.next_tile() else {
-            break ingest.commit(now(), |update| persist(Change::Commit(update)))?;
-        };
-        let path = Tile::Events(tile).path();
-        let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);
-        let complete = if *remaining == 0 {
-            Ok(false)
-        } else {
-            let mut request = get(&path, None);
-            let headers = request.headers_mut();
-            headers.insert(ACCEPT_ENCODING, "identity".parse().unwrap());
-            let offset = ingest.cached_prefix_len();
-            if offset != 0 {
-                headers.insert(RANGE, format!("bytes={offset}-").parse().unwrap());
+) -> SyncResult {
+    let mut warnings = BTreeMap::new();
+    let result = async {
+        let mut ingest = checked_ingestion(io, client, &mut warnings).await?;
+        let report = loop {
+            let Some(tile) = ingest.next_tile() else {
+                break ingest.commit(now(), |update| persist(Change::Commit(update)))?;
+            };
+            let path = Tile::Events(tile).path();
+            let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);
+            let complete = if *remaining == 0 {
+                Ok(false)
+            } else {
+                let mut request = get(&path, None);
+                let headers = request.headers_mut();
+                headers.insert(ACCEPT_ENCODING, "identity".parse().unwrap());
+                let offset = ingest.cached_prefix_len();
+                if offset != 0 {
+                    headers.insert(RANGE, format!("bytes={offset}-").parse().unwrap());
+                }
+                io.send(None, request, |r| {
+                    stream_tile(r, limit, remaining, &mut ingest)
+                })
+                .await
+            };
+            match complete {
+                Ok(true) => ingest = ingest.finish_tile()?,
+                Ok(false) => break ingest.defer(|status| persist(Change::Deferred(status)))?,
+                Err(e) if e.unavailable() => ingest = ingest.unavailable()?,
+                Err(e) => return Err(e),
             }
-            io.send(None, request, |r| {
-                stream_tile(r, limit, remaining, &mut ingest)
-            })
-            .await
         };
-        match complete {
-            Ok(true) => ingest = ingest.finish_tile()?,
-            Ok(false) => break ingest.defer(|status| persist(Change::Deferred(status)))?,
-            Err(e) if e.unavailable() => ingest = ingest.unavailable()?,
-            Err(e) => return Err(e),
-        }
-    };
-    Ok(SyncReport {
-        freshness: client.snapshot().freshness.expect("committed sync"),
-        report,
-    })
+        Ok(SyncReport {
+            freshness: client.snapshot().freshness.expect("committed sync"),
+            report,
+        })
+    }
+    .await;
+    result.map_err(|error| SyncFailure { error, warnings })
 }
 
 pub async fn publish(

@@ -466,14 +466,15 @@ impl ClientStore<'_> {
     }
 
     /// No SQLite transaction is held during HTTPS. Discard a stale sync
-    /// rather than overwriting a concurrent review or revocation.
+    /// rather than overwriting a concurrent review or revocation. A failure
+    /// includes the original storage or network error and observed witness warnings.
     pub async fn freshen(
         &mut self,
         roots: &[u8],
         remaining: &mut u64,
         now: impl FnOnce() -> u64,
-    ) -> Result<crate::sync::SyncReport> {
-        use crate::sync::Change;
+    ) -> crate::sync::SyncResult<Error> {
+        use crate::sync::{Change, SyncFailure};
         self.db.check()?;
         let network = self.network(roots)?;
         let mut commit = Commit::default();
@@ -485,7 +486,10 @@ impl ClientStore<'_> {
                 })
             })
             .await;
-        commit.finish(result)
+        result.map_err(|failure| SyncFailure {
+            error: commit.0.unwrap_or_else(|| Error::Sync(failure.error)),
+            warnings: failure.warnings,
+        })
     }
 
     fn submission_network(

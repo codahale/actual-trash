@@ -177,7 +177,10 @@ fn fetch_six(
             })
         },
     };
-    run(driver::freshen(&script, client, budget, || 20, |_| true))
+    run(driver::freshen(&script, client, budget, || 20, |_| true)).map_err(|failure| {
+        assert!(failure.warnings.is_empty());
+        failure.error
+    })
 }
 
 #[test]
@@ -496,7 +499,7 @@ fn signed_conflicts_abort_even_when_another_quorum_agrees() {
             |_| panic!(),
         ));
         assert!(
-            matches!(result, Err(Error::Protocol(e)) if e == expected),
+            matches!(&result, Err(failure) if matches!(failure.error, Error::Protocol(e) if e == expected) && failure.warnings.is_empty()),
             "{result:?}"
         );
         assert_eq!(client.snapshot(), &Default::default());

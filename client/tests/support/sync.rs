@@ -314,26 +314,28 @@ pub fn check_sync(input: [u8; 9]) {
         writes.get(),
         usize::from(!invalid || matches!(fault, 8 | 14))
     );
+    let warnings = match &result {
+        Ok(sync) => &sync.report.warnings,
+        Err(failure) => &failure.warnings,
+    };
+    let valid = count(0) + count(1);
+    if disabled || fault == 11 {
+        assert!(warnings.is_empty());
+    } else {
+        assert_eq!(warnings.len(), 3 - valid);
+        for (i, mode) in modes.iter().enumerate() {
+            assert_eq!(
+                warnings.get(&witness(i)) == Some(&WitnessWarning::Cached),
+                matches!(mode, 3 | 5)
+            );
+        }
+    }
     if invalid {
         assert!(result.is_err(), "{input:?}");
         assert_eq!(client.snapshot(), &old);
         return;
     }
-
     let result = result.unwrap();
-    let valid = count(0) + count(1);
-    assert_eq!(
-        result.report.warnings.len(),
-        if disabled { 0 } else { 3 - valid }
-    );
-    if !disabled {
-        for (i, mode) in modes.iter().enumerate() {
-            assert_eq!(
-                result.report.warnings.get(&witness(i)) == Some(&WitnessWarning::Cached),
-                matches!(mode, 3 | 5)
-            );
-        }
-    }
     let state = client.snapshot();
     if matches!(fault, 9 | 10) {
         let mut expected = old;

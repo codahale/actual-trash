@@ -34,7 +34,7 @@ use actual_trash_keys::{
 };
 #[cfg(feature = "store")]
 pub(crate) use driver::submit;
-pub use driver::{Admission, Change, Error, Result, SyncReport};
+pub use driver::{Admission, Change, Error, Result, SyncFailure, SyncReport, SyncResult};
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
@@ -101,9 +101,10 @@ impl Network {
     /// The caller supplies local time at commit and must durably apply the
     /// entire change before returning true. Cancellation drops staged updates.
     /// Inspect the returned freshness and warnings even on success.
+    /// [SyncFailure] preserves per-witness warnings if a later step fails.
     ///
     /// ```no_run
-    /// use actual_trash_client::sync::{Change, Network, Result, SyncReport};
+    /// use actual_trash_client::sync::{Change, Network, SyncResult};
     /// use actual_trash_keys::client::{Client, Freshness, Update};
     ///
     /// async fn refresh(
@@ -111,7 +112,7 @@ impl Network {
     ///     clock: impl FnOnce() -> u64,
     ///     save_update: impl FnOnce(&Update) -> bool,
     ///     save_status: impl FnOnce(Freshness) -> bool,
-    /// ) -> Result<SyncReport> {
+    /// ) -> SyncResult {
     ///     net.freshen(client, budget, clock, |change| match change {
     ///         Change::Commit(delta) => save_update(delta),
     ///         Change::Deferred(status) => save_status(status),
@@ -124,7 +125,7 @@ impl Network {
         remaining: &mut u64,
         now: impl FnOnce() -> u64,
         persist: impl FnOnce(Change<'_>) -> bool,
-    ) -> Result<SyncReport> {
+    ) -> SyncResult {
         self.check(client)?;
         driver::freshen(self, client, remaining, now, persist).await
     }
