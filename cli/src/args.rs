@@ -1,3 +1,4 @@
+use actual_trash_client::store::valid_piv_slot;
 use actual_trash_keys::Identity;
 use clap::{Args, Parser, Subcommand};
 use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
@@ -193,7 +194,8 @@ pub(crate) struct Token {
 pub(crate) fn slot(value: &str) -> Result<u8, &'static str> {
     if value.len() == 2
         && value.bytes().all(|b| b.is_ascii_hexdigit())
-        && let Ok(slot @ (0x82..=0x95 | 0x9a | 0x9c..=0x9e)) = u8::from_str_radix(value, 16)
+        && let Ok(slot) = u8::from_str_radix(value, 16)
+        && valid_piv_slot(slot)
     {
         return Ok(slot);
     }

@@ -56,7 +56,7 @@ mod db;
 mod local;
 mod restore;
 
-pub use local::{Local, Publication, SecureEnclaveKey, StoredSigner};
+pub use local::{Local, Publication, SecureEnclaveKey, StoredSigner, valid_piv_slot};
 
 use actual_trash_keys::{
     EncapsulationKey1024, Identity, Revocation, VerifyingKey87,

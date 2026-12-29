@@ -50,8 +50,13 @@ impl SecureEnclaveKey {
     }
 }
 
+/// Whether the store accepts this PIV key slot for a YubiKey signer.
+pub fn valid_piv_slot(slot: u8) -> bool {
+    matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e)
+}
+
 fn valid_token(serial: u32, slot: u8) -> bool {
-    serial != 0 && matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e)
+    serial != 0 && valid_piv_slot(slot)
 }
 
 enum Binding<'a> {
