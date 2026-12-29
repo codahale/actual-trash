@@ -176,9 +176,11 @@ cannot recover the identity from a database copy.
 The [vendored CryptoKit binding](../vendor/cryptokit-rs/LOCAL.md) supplies
 the operation description to the macOS authentication dialog. The CLI
 also prints it when stderr is a terminal. Check the operation and the first
-12 hex digits of the signing ID. Filenames and contact nicknames are
-quoted and shortened. Encryption lists up to two distinct recipients
-and otherwise shows a count. These labels are local hints. They cannot
+12 hex digits of the signing ID. The CLI quotes filenames and contact
+nicknames. Shortened filenames retain the final extension when it fits.
+Shortened nicknames are followed by the first 12 hex digits of the
+recipient ID. Encryption lists up to two distinct recipients and otherwise
+shows a count. These labels are local hints. They cannot
 authenticate the file contents or the recipients.
 
 Canceling the dialog exits 1 with `Secure Enclave authentication canceled`.

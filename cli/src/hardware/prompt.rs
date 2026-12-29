@@ -4,29 +4,55 @@ use actual_trash_client::store::Publication;
 use actual_trash_keys::{Identity, State};
 use std::{collections::BTreeSet, path::Path};
 
-// Quote user-controlled names and escape controls, including bidi overrides.
-// Bound the rendered length and keep the closing quote outside the limit.
-fn label(name: &str) -> String {
-    let mut text = String::from("\"");
+const LABEL_LIMIT: usize = 24;
+pub(super) const ID_PREFIX: usize = 12;
+
+// Escape controls, including bidi overrides. Never split an escape sequence.
+fn escaped(name: &str, limit: usize) -> (String, bool) {
+    let mut text = String::new();
     let mut length = 0;
     for c in name.chars() {
         let escaped = c.escape_debug();
         length += escaped.clone().count();
-        if length > 24 {
+        if length > limit {
             text.push('…');
-            break;
+            return (text, true);
         }
         text.extend(escaped);
     }
-    text.push('"');
-    text
+    (text, false)
+}
+
+fn filename(name: &str) -> String {
+    // Reserve space for the final extension if it fits alongside a stem.
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        let (ext, shortened) = escaped(ext, LABEL_LIMIT - 2);
+        if !shortened {
+            let (stem, _) = escaped(stem, LABEL_LIMIT - 1 - ext.chars().count());
+            return format!("\"{stem}.{ext}\"");
+        }
+    }
+    format!("\"{}\"", escaped(name, LABEL_LIMIT).0)
+}
+
+fn recipient(name: &str, id: Identity) -> String {
+    let (label, shortened) = escaped(name, LABEL_LIMIT);
+    if !shortened {
+        return format!("\"{label}\"");
+    }
+    // Keep the ID outside the quotes and within the same display budget.
+    let (prefix, _) = escaped(name, LABEL_LIMIT - 1 - ID_PREFIX);
+    format!("\"{prefix}\" {}", &id.to_string()[..ID_PREFIX])
 }
 
 pub(crate) fn signature(path: &Path, indexed: bool) -> String {
     let input = if pipe(path) {
         "standard input".to_owned()
     } else if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        label(name)
+        filename(name)
     } else {
         "the input file".to_owned()
     };
@@ -49,7 +75,7 @@ pub(crate) fn encryption(from: Identity, ids: &[Identity], names: &[String]) -> 
         let mut labels = Vec::new();
         for (id, name) in ids.iter().zip(names) {
             if distinct.remove(id) {
-                labels.push(label(name));
+                labels.push(recipient(name, *id));
             }
         }
         if own {
@@ -100,9 +126,12 @@ mod tests {
         );
         assert_eq!(signature(Path::new("-"), false), "sign standard input");
         assert_eq!(signature(Path::new(""), false), "sign the input file");
-        assert_eq!(label(""), "\"\"");
-        assert_eq!(label("A\n\x1b\u{202e}\""), r#""A\n\u{1b}\u{202e}\"""#);
-        assert_eq!(label(&"a".repeat(4096)), format!("\"{}…\"", "a".repeat(24)));
+        assert_eq!(filename(""), "\"\"");
+        assert_eq!(filename("A\n\x1b\u{202e}\""), r#""A\n\u{1b}\u{202e}\"""#);
+        assert_eq!(
+            filename(&"a".repeat(4096)),
+            format!("\"{}…\"", "a".repeat(24))
+        );
         #[cfg(unix)]
         {
             use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -111,6 +140,39 @@ mod tests {
                 "sign the input file"
             );
         }
+    }
+
+    #[test]
+    fn shortened_names_retain_the_extension_or_recipient_id() {
+        let stem = "a".repeat(24);
+        for ext in ["pdf", "exe"] {
+            let path = format!("private/{stem}.{ext}");
+            assert_eq!(
+                signature(Path::new(&path), false),
+                format!("sign \"{}….{ext}\"", "a".repeat(20))
+            );
+        }
+        assert_eq!(
+            filename(&format!("{stem}.\n")),
+            format!("\"{}….\\n\"", "a".repeat(21))
+        );
+        assert_eq!(
+            filename(&format!(".{stem}")),
+            format!("\".{}…\"", "a".repeat(23))
+        );
+        assert_eq!(
+            filename(&format!("a.{stem}")),
+            format!("\"a.{}…\"", "a".repeat(22))
+        );
+        assert_eq!(recipient(&stem, BOB), format!("\"{stem}\""));
+        let names = [
+            "Acme Research Department Internal".into(),
+            "Acme Research Department External".into(),
+        ];
+        assert_eq!(
+            encryption(ALICE, &[BOB, CAROL], &names),
+            r#"sign an encrypted message for "Acme Resear…" 020202020202 and "Acme Resear…" 030303030303"#
+        );
     }
 
     #[test]

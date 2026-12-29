@@ -60,7 +60,7 @@ pub(crate) fn resolve(
     let reason = match key {
         StoredSigner::SecureEnclave(key) => {
             let id = Identity::from(key.verifying_key()).to_string();
-            format!("{} (key {})", reason(), &id[..12])
+            format!("{} (key {})", reason(), &id[..prompt::ID_PREFIX])
         }
         _ => String::new(),
     };
