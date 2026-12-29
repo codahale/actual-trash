@@ -1,0 +1,16 @@
+[package]
+name = "actual-trash-keys"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+actual-trash-identity.workspace = true
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+verified-garbage.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+verified-garbage = { workspace = true, features = ["getrandom"] }

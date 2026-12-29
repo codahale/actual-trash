@@ -1,0 +1,85 @@
+//! Reference histories shared with the transition fuzzer.
+
+#[path = "../../../tests/support/vector.rs"]
+pub mod vector;
+
+use std::sync::LazyLock;
+
+use actual_trash_keys::{Error, Event, Identity, State};
+use vector::Vector;
+
+pub const EVENTS: Vector = Vector(include_str!("../../../vectors/key-events.txt"));
+pub const KEYS: Vector = Vector(include_str!("../../../vectors/keys.txt"));
+
+// An independent finite model of the fixture histories. A predecessor names
+// the last accepted event, not the last event attempted.
+const NAMES: [&str; 12] = [
+    "register",
+    "initial",
+    "enable",
+    "retire",
+    "rotate",
+    "retire_after_rotate",
+    "reuse",
+    "unchanged_key",
+    "unchanged_none",
+    "skipped",
+    "wrong_previous",
+    "revoke",
+];
+pub const REVOKE: usize = NAMES.len() - 1;
+pub static HISTORY: LazyLock<[Vec<u8>; NAMES.len()]> =
+    LazyLock::new(|| NAMES.map(|name| EVENTS.bytes_vec(name)));
+
+pub fn check_history(ops: &[u8]) {
+    let mut state = None;
+    let mut last = None;
+    for &op in ops {
+        let index = usize::from(op) % NAMES.len();
+        let name = NAMES[index];
+        let event = Event::parse(&HISTORY[index]).unwrap();
+        let allowed = match name {
+            "register" | "initial" => last.is_none(),
+            "enable" => last == Some("register"),
+            "rotate" | "retire" => last == Some("initial"),
+            "retire_after_rotate" | "reuse" => last == Some("rotate"),
+            "revoke" => last != Some("revoke"),
+            _ => false,
+        };
+        assert_eq!(
+            event.precheck(state.as_ref()).is_ok(),
+            allowed,
+            "{last:?} -> {name}"
+        );
+        let result = event.verify().unwrap().transition(state.as_ref());
+        if !allowed {
+            assert_eq!(result, Err(Error::Conflict), "{last:?} -> {name}");
+            continue;
+        }
+        let next = result.unwrap();
+        match &next {
+            State::Revoked => assert_eq!(name, "revoke"),
+            State::Active { seq, ek, leaf_hash } => {
+                let (expected_seq, key) = match name {
+                    "register" => (0, None),
+                    "initial" => (0, Some("ek_0")),
+                    "enable" => (1, Some("ek_0")),
+                    "retire" => (1, None),
+                    "rotate" => (1, Some("ek_1")),
+                    "retire_after_rotate" => (2, None),
+                    "reuse" => (2, Some("ek_0")),
+                    _ => unreachable!(),
+                };
+                assert_eq!(*seq, expected_seq);
+                assert_eq!(
+                    ek.as_ref().map(|k| *k.as_bytes()),
+                    key.map(|k| KEYS.bytes(k))
+                );
+                assert_eq!(*leaf_hash, EVENTS.bytes(&format!("{name}_leaf")));
+            }
+        }
+        assert_eq!(event.identity(), Identity::from_bytes(KEYS.bytes("id")));
+        state = Some(next);
+        last = Some(name);
+    }
+}

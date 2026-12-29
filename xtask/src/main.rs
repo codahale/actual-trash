@@ -174,7 +174,7 @@ fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
 
 fn doc() -> io::Result<()> {
     run(
-        cargo(&["doc", "--locked", "-p", "actual-trash", "--no-deps"])
+        cargo(&["doc", "--locked", "--workspace", "--lib", "--no-deps"])
             .env("RUSTDOCFLAGS", "-D warnings"),
     )
 }
@@ -187,8 +187,8 @@ fn execute(task: Task) -> io::Result<()> {
             iterations,
         } => {
             for extra in [
-                &["-p", "actual-trash", "--lib", "properties::"][..],
-                &["--test", "properties"][..],
+                &["--workspace", "--lib", "properties::"][..],
+                &["--workspace", "--test", "properties"][..],
             ] {
                 run(&mut property_command(extra, release, iterations))?;
             }
@@ -240,11 +240,15 @@ mod test {
 
     #[test]
     fn property_command_flags() {
-        let cmd = property_command(&["--test", "properties"], true, Some(128));
-        assert!(
-            cmd.get_args()
-                .eq(["test", "--locked", "--release", "--test", "properties"])
-        );
+        let cmd = property_command(&["--workspace", "--test", "properties"], true, Some(128));
+        assert!(cmd.get_args().eq([
+            "test",
+            "--locked",
+            "--release",
+            "--workspace",
+            "--test",
+            "properties"
+        ]));
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&(
             std::ffi::OsStr::new("PROPTEST_CASES"),

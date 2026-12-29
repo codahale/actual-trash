@@ -2,11 +2,12 @@
 
 All keys and randomness are public test data. The [generator](generate.py)
 uses Python and OpenSSL independently of the Rust implementation. All vectors
-follow [MESSAGES.md](../MESSAGES.md).
+follow [MESSAGES.md](../MESSAGES.md) and [KEYS.md](../KEYS.md).
 The Rust tests check these frames with all three public receiver APIs
 (`decrypt`, `authenticate`, and `decrypt_reader`).
 
-Fields are hexadecimal bytes in wire order. File byte `i` is `i % 251`,
+Fields are hexadecimal bytes in wire order except for `revoke_text`.
+File byte `i` is `i % 251`,
 starting at zero. Numeric suffixes in field names are decimal indices.
 
 ## Reproduction
@@ -45,6 +46,27 @@ holds the complete frame, including header, body, padding, and trailer.
   `u64(i) ‖ u64(|X|) ‖ X`. `flat` is 7,252 bytes (`u8(0) ‖ vk ‖ salt ‖ σ`),
   and `indexed` replaces the leading tag with `u8(1)` and appends `u64(L) ‖
   root ‖ outboard`. The signing context is `actual-trash-v1 sig:detached`.
+
+## Key events
+
+`key-events.txt` uses the identity and both encapsulation keys from `keys.txt`.
+Each event has its signing randomness (`_rnd`), pure ML-DSA signing transcript
+(`_message`), full wire bytes, and raw event leaf hash (`_leaf`). The two
+histories start with `register` (signing only) and `initial` (encryption
+enabled). `enable` follows `register`. Either `retire` or `rotate` follows
+`initial`, and `retire_after_rotate` follows `rotate`. To exercise the
+difference between log and client policy, `reuse` returns to the original
+key after `rotate`.
+
+The sidewalk revocation vector uses `mldsa_seed` from `keys.txt` to sign
+`revoke` independently of any publication history. `revoke_text` encodes
+the same 7,220 bytes as 9,627 characters of unpadded URL-safe Base64.
+
+`unchanged_key`, `unchanged_none`, `skipped`, and `wrong_previous` are valid
+standalone events that fail the state transition check.
+`nonzero_previous` and `invalid_key` have valid signatures over a nonzero
+initial predecessor and an out-of-range ML-KEM coefficient respectively.
+`wrong_context` signs the Revoke transcript under the Publish context.
 
 ## Subkeys
 

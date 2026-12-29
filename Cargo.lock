@@ -6,6 +6,7 @@ version = 4
 name = "actual-trash"
 version = "0.1.0"
 dependencies = [
+ "actual-trash-identity",
  "getrandom",
  "proptest",
  "rayon",
@@ -13,6 +14,23 @@ dependencies = [
  "tempfile",
  "verified-garbage",
  "zeroize",
+]
+
+[[package]]
+name = "actual-trash-identity"
+version = "0.1.0"
+dependencies = [
+ "verified-garbage",
+]
+
+[[package]]
+name = "actual-trash-keys"
+version = "0.1.0"
+dependencies = [
+ "actual-trash-identity",
+ "base64",
+ "proptest",
+ "verified-garbage",
 ]
 
 [[package]]
@@ -70,6 +88,12 @@ name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bitflags"

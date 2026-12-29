@@ -37,7 +37,7 @@ The specification spans three coupled parts of one layer:
 
 1. **Key events and state machine (§4).** Two self-contained binary identity events govern all public state:
    - `Publish` (tag `1`, `7,293` B without `ek` or `8,861` B with `ek`): embeds `vk` and sets `id = pkh_mldsa(vk)`'s active `ek` (either `Some(ek)` or `None`—the latter allowing signing-only registration or retiring encryption without revoking `id`) with a strictly incrementing per-identity sequence number `seq` (`0, 1, 2, …`) hash-chained via `prev_hash` (`0^64` at `seq = 0`, else `TLogLeaf(prev_ev)`).
-   - `Revoke` (tag `2`, `7,220` bytes): embeds `vk` and permanently revokes `id = pkh_mldsa(vk)` with no reason field, omitting `seq` and `prev_hash` so pre-generated revocation certificates stay valid indefinitely and anyone holding leaked key material can revoke `id` without broadcasting the secret key.
+   - `Revoke` (tag `2`, `7,220` bytes): embeds `vk` and permanently revokes `id = pkh_mldsa(vk)` with no reason field. Omitting `seq` and `prev_hash` keeps pre-generated revocation certificates valid indefinitely. Anyone with the identity's signing capability can issue a certificate without disclosing the secret key (§2.4).
 
    Identity states advance along a strictly monotonic two-tier ladder: `Absent → Active (seq = 0 → 1 → …) → Revoked` (with direct `Absent → Revoked` permitted for unregistered signing-only identities).
 
@@ -47,7 +47,7 @@ The specification spans three coupled parts of one layer:
 
 ### 1.2 Operations
 
-1. **Key lifecycle publication (§§4, 7.3):** Publish/rotate an active `ek` (`Publish`) or revoke an identity (`Revoke`, live, pre-generated, or derived from leaked key material) via `POST /submit/event`.
+1. **Key lifecycle publication (§§4, 7.3).** Use `POST /submit/event` to publish or rotate an active `ek` (`Publish`) or revoke an identity (`Revoke`). Live, pre-generated, and sidewalk revocations (§2.4) all use the same certificate format.
 2. **Asynchronous freshening (§§5–6, 7.2, 8.2):** Fetch `GET /checkpoint`, cross-check at least `n − k + f + 1` trusted witnesses through fresh, direct `GET /checkpoint/{log_id}` responses, and stream immutable `/tile/entries/...` directly onto the client's local `≤ 4 KB` `log_frontier`, validating and folding every event into `ID` while auditing each own-identity `Publish`.
 3. **Blind witness cosigning (§§6.2, 7.4):** Verify `log_sig` and the pushed RFC 9162 consistency proof from `old_size` to `new.tree_size`, durably commit the new checkpoint under CAS, and cosign it.
 4. **Offline [MESSAGES.md](MESSAGES.md) operations (§8.3):** Resolve recipient `(id_R, active_ek)` targets for encryption, enforce active signing-identity checks for encryption and detached signing, and enforce sender `id_S = pkh_mldsa(vk_S)` status checks during decryption and detached signature verification—completely offline for both known contacts and direct `id`-only detached-signature signers.

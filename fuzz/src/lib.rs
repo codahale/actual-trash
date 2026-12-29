@@ -4,6 +4,8 @@ pub mod fail_read_after;
 pub mod fault;
 #[path = "../../tests/support/fixtures.rs"]
 pub mod fixtures;
+#[path = "../../keys/tests/support/mod.rs"]
+pub mod key_events;
 #[path = "../../tests/support/keys.rs"]
 pub mod keys;
 #[path = "../../tests/support/layout.rs"]

@@ -1,7 +1,7 @@
 [workspace]
-members = ["xtask"]
+members = ["identity", "keys", "xtask"]
 exclude = ["fuzz"]
-default-members = ["."]
+default-members = [".", "identity", "keys"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,12 +11,13 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+actual-trash-identity = { path = "identity" }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 proptest = { version = "1", default-features = false, features = ["std"] }
 subtle = "2"
 tempfile = "3"
-verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
+verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76", default-features = false, features = ["std"] }
 zeroize = "1"
 
 [package]
@@ -31,10 +32,11 @@ publish.workspace = true
 fuzzing = []
 
 [dependencies]
+actual-trash-identity.workspace = true
 getrandom.workspace = true
 rayon = "1"
 subtle.workspace = true
-verified-garbage.workspace = true
+verified-garbage = { workspace = true, features = ["getrandom"] }
 zeroize.workspace = true
 
 [dev-dependencies]

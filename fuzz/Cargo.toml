@@ -11,12 +11,27 @@ cargo-fuzz = true
 
 [dependencies]
 actual-trash = { path = "..", features = ["fuzzing"] }
+actual-trash-keys = { path = "../keys" }
 libfuzzer-sys = "0.4"
 rayon = "1"
 verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
 
 [lib]
 path = "src/lib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_key_events"
+path = "fuzz_targets/fuzz_key_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_key_transitions"
+path = "fuzz_targets/fuzz_key_transitions.rs"
 test = false
 doc = false
 bench = false

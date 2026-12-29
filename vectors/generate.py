@@ -1,6 +1,7 @@
 """Reproduce the Actual Trash test vectors using only Python and OpenSSL."""
 
 import argparse
+import base64
 import ctypes as c
 import os
 import subprocess
@@ -209,6 +210,53 @@ def keys(vk):
         ek_1=ek_1,
         pkh_kem_1=pkh_kem(ek_1),
     )
+
+
+def key_events(material, private):
+    vk, identity = material["vk"], material["id"]
+    ek0, ek1 = material["ek_0"], material["ek_1"]
+    publish_ctx = LABEL + b"sig:key:publish"
+    revoke_ctx = LABEL + b"sig:key:revoke"
+    fields = {}
+
+    def signed(name, prefix, message, ctx):
+        rnd = h(b"key event " + name.encode("ascii"))[:32]
+        event = prefix + sign(private, ctx, message, rnd)
+        leaf = h(LABEL + b"hash:tlog:leaf" + event)
+        fields[name + "_rnd"] = rnd
+        fields[name + "_message"] = message
+        fields[name] = event
+        fields[name + "_leaf"] = leaf
+        return leaf
+
+    def publish(name, seq, previous, ek):
+        metadata = u64(seq) + previous + u8(int(ek is not None))
+        prefix = u8(1) + vk + metadata + (ek or b"")
+        message = identity + metadata + (pkh_kem(ek) if ek is not None else bytes(64))
+        assert len(message) == 201
+        return signed(name, prefix, message, publish_ctx)
+
+    register = publish("register", 0, bytes(64), None)
+    initial = publish("initial", 0, bytes(64), ek0)
+    publish("enable", 1, register, ek0)
+    publish("retire", 1, initial, None)
+    rotate = publish("rotate", 1, initial, ek1)
+    publish("retire_after_rotate", 2, rotate, None)
+    publish("reuse", 2, rotate, ek0)
+    # Standalone-valid, but invalid successors of their named predecessors.
+    publish("unchanged_key", 1, initial, ek0)
+    publish("unchanged_none", 1, register, None)
+    publish("skipped", 2, initial, ek1)
+    publish("wrong_previous", 1, bytes(64), ek1)
+    signed("revoke", u8(2) + vk, identity, revoke_ctx)
+    fields["revoke_text"] = base64.urlsafe_b64encode(fields["revoke"]).rstrip(b"=").decode("ascii")
+
+    # These have correct signatures over intentionally invalid fields.
+    publish("nonzero_previous", 0, initial, None)
+    bad_ek = Q.to_bytes(2, "little") + ek0[2:]
+    publish("invalid_key", 0, bytes(64), bad_ek)
+    signed("wrong_context", u8(2) + vk, identity, publish_ctx)
+    return fields
 
 
 def tree_leaf(domain, salt, i, chunk):
@@ -542,7 +590,9 @@ def generate(output):
             raise SystemExit(f"{name} differs from the reference")
 
     vk_s, private_s = mldsa_keypair(SENDER_MLDSA_SEED)
-    save("keys.txt", keys(vk_s))
+    material = keys(vk_s)
+    save("keys.txt", material)
+    save("key-events.txt", key_events(material, private_s))
     save("dem.txt", stream_vectors())
 
     ctx_detached = LABEL + b"sig:detached"
