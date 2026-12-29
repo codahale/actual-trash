@@ -2,7 +2,7 @@
 
 use super::{ClientStore, Error, Result, changed};
 use crate::{KeyUse, Messages, Mode};
-use actual_trash::SigningKey87;
+use actual_trash::{Signer, SigningKey87};
 use actual_trash_keys::{
     DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, Revocation,
     SigningRequest, VerifyingKey87,
@@ -36,6 +36,22 @@ enum Binding<'a> {
     Hardware(&'a VerifyingKey87, &'a HardwareKey),
 }
 
+/// Local signing material. Hardware references require an external [Signer].
+pub enum StoredSigner {
+    Software(Box<SigningKey87>),
+    Hardware(Box<VerifyingKey87>, HardwareKey),
+}
+
+impl StoredSigner {
+    /// Resolve a software key without consulting a device.
+    pub fn software(&self) -> Result<&SigningKey87> {
+        match self {
+            Self::Software(key) => Ok(key),
+            Self::Hardware(..) => Err(Error::MissingSigningKey),
+        }
+    }
+}
+
 /// The next Publish either installs a fresh encryption key or has no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publication {
@@ -54,8 +70,7 @@ pub struct Local<'a> {
 
 pub(super) struct Records {
     contacts: BTreeMap<String, Identity>,
-    signers: BTreeMap<Identity, Box<SigningKey87>>,
-    hardware: BTreeMap<Identity, (Box<VerifyingKey87>, HardwareKey)>,
+    signers: BTreeMap<Identity, StoredSigner>,
     receivers: Vec<(Identity, Box<Receiver>)>,
 }
 
@@ -70,21 +85,12 @@ impl Local<'_> {
         &self.records.contacts
     }
 
-    /// Borrow a stored software signing key for use with [Self::messages].
-    pub fn signer(&self, id: Identity) -> Result<&SigningKey87> {
+    /// Read the local signing material without contacting a device.
+    pub fn signer(&self, id: Identity) -> Result<&StoredSigner> {
         self.records
             .signers
             .get(&id)
-            .map(Box::as_ref)
             .ok_or(Error::MissingSigningKey)
-    }
-
-    /// Read the saved public key and device binding without contacting the device.
-    pub fn hardware_signer(&self, id: Identity) -> Option<(&VerifyingKey87, &HardwareKey)> {
-        self.records
-            .hardware
-            .get(&id)
-            .map(|(vk, key)| (vk.as_ref(), key))
     }
 
     /// Public counterparts of all locally available decryption keys.
@@ -130,12 +136,35 @@ fn blob<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; 
         .ok_or(Error::Corrupt)
 }
 
-fn signer(row: &Row<'_>, id: Identity) -> Result<Box<SigningKey87>> {
-    let sk = SigningKey87::from_seed(blob(row, 0)?).map_err(|_| Error::Corrupt)?;
-    if Identity::from(sk.verifying_key()) != id {
+const SIGNERS: &str = "SELECT id,signing_seed,signing_vk,yubikey_serial,yubikey_slot,enclave_key
+    FROM owners WHERE (signing_seed IS NOT NULL OR signing_vk IS NOT NULL)";
+
+fn signer(row: &Row<'_>, client: &Client<'_>) -> Result<(Identity, StoredSigner)> {
+    let id = Identity::from_bytes(row.get(0)?);
+    if is_operator(client, id) {
         return Err(Error::Corrupt);
     }
-    Ok(Box::new(sk))
+    let key = if row.get_ref(1)? != rusqlite::types::ValueRef::Null {
+        let sk = SigningKey87::from_seed(blob(row, 1)?).map_err(|_| Error::Corrupt)?;
+        if Identity::from(sk.verifying_key()) != id {
+            return Err(Error::Corrupt);
+        }
+        StoredSigner::Software(Box::new(sk))
+    } else {
+        let vk = Box::new(VerifyingKey87::from_bytes(blob(row, 2)?));
+        let key = match row.get::<_, Option<u32>>(3)? {
+            Some(serial) => HardwareKey::YubiKey {
+                serial,
+                slot: row.get(4)?,
+            },
+            None => HardwareKey::SecureEnclave(Zeroizing::new(row.get(5)?)),
+        };
+        if Identity::from(vk.as_ref()) != id || !key.valid() {
+            return Err(Error::Corrupt);
+        }
+        StoredSigner::Hardware(vk, key)
+    };
+    Ok((id, key))
 }
 
 pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
@@ -151,37 +180,11 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
     }
 
     let mut signers = BTreeMap::new();
-    let mut stmt =
-        db.prepare("SELECT signing_seed, id FROM owners WHERE signing_seed IS NOT NULL")?;
+    let mut stmt = db.prepare(SIGNERS)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let id = Identity::from_bytes(row.get(1)?);
-        if is_operator(client, id) {
-            return Err(Error::Corrupt);
-        }
-        signers.insert(id, signer(row, id)?);
-    }
-
-    let mut hardware = BTreeMap::new();
-    let mut stmt = db.prepare(
-        "SELECT id,signing_vk,yubikey_serial,yubikey_slot,enclave_key
-         FROM owners WHERE signing_vk IS NOT NULL",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id = Identity::from_bytes(row.get(0)?);
-        let vk = Box::new(VerifyingKey87::from_bytes(blob(row, 1)?));
-        let key = match row.get::<_, Option<u32>>(2)? {
-            Some(serial) => HardwareKey::YubiKey {
-                serial,
-                slot: row.get(3)?,
-            },
-            None => HardwareKey::SecureEnclave(Zeroizing::new(row.get(4)?)),
-        };
-        if Identity::from(vk.as_ref()) != id || !key.valid() || is_operator(client, id) {
-            return Err(Error::Corrupt);
-        }
-        hardware.insert(id, (vk, key));
+        let (id, key) = signer(row, client)?;
+        signers.insert(id, key);
     }
 
     let invalid: bool = db.query_row(
@@ -213,7 +216,6 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
     Ok(Records {
         contacts,
         signers,
-        hardware,
         receivers,
     })
 }
@@ -342,20 +344,28 @@ impl ClientStore<'_> {
         Ok(id)
     }
 
-    fn signing_key(&self, id: Identity) -> Result<Box<SigningKey87>> {
+    /// Load a single signing identity, releasing the transaction before signing.
+    pub fn signer(&self, id: Identity) -> Result<StoredSigner> {
         let tx = self.db.read()?;
-        let mut stmt =
-            tx.prepare("SELECT signing_seed FROM owners WHERE id=? AND signing_seed IS NOT NULL")?;
+        let mut stmt = tx.prepare(&format!("{SIGNERS} AND id=?"))?;
         let mut rows = stmt.query([id.as_bytes()])?;
-        signer(rows.next()?.ok_or(Error::MissingSigningKey)?, id)
+        Ok(signer(rows.next()?.ok_or(Error::MissingSigningKey)?, &self.client)?.1)
+    }
+
+    fn owner(&self, key: &dyn Signer) -> Result<Identity> {
+        let id = Identity::from(key.verifying_key());
+        if !self.client()?.snapshot().own.contains_key(&id) {
+            return Err(client::Error::UnknownOwner.into());
+        }
+        Ok(id)
     }
 
     /// Export a standalone signed Revoke for offline safekeeping. This does
     /// not revoke the identity locally or transmit the certificate.
-    pub fn revoke_certificate(&self, id: Identity) -> Result<Revocation<'static>> {
-        let key = self.signing_key(id)?;
+    pub fn revoke_certificate(&self, key: &dyn Signer) -> Result<Revocation<'static>> {
+        self.owner(key)?;
         let request = SigningRequest::revoke(key.verifying_key());
-        let signature = sign(&key, &request)?;
+        let signature = sign(key, &request)?;
         Ok(request
             .finish_revoke(&signature)
             .map_err(client::Error::from)?)
@@ -365,8 +375,8 @@ impl ClientStore<'_> {
     /// before returning bytes to the caller. Use [Self::pending_publish] for
     /// retries. A new preparation supersedes the prior pending event. Its
     /// key is then subject to the same retention limit as a retired key.
-    pub fn prepare_publish(&mut self, id: Identity, choice: Publication) -> Result<Vec<u8>> {
-        let key = self.signing_key(id)?;
+    pub fn prepare_publish(&mut self, key: &dyn Signer, choice: Publication) -> Result<Vec<u8>> {
+        let id = self.owner(key)?;
         if self.client.is_revoked(id) {
             return Err(client::Error::Revoked.into());
         }
@@ -382,7 +392,7 @@ impl ClientStore<'_> {
             receiver.as_ref(),
         )
         .map_err(client::Error::from)?;
-        let signature = sign(&key, &request)?;
+        let signature = sign(key, &request)?;
         let raw = request.finish(&signature).map_err(client::Error::from)?;
         self.authorize(&raw, receiver.as_ref())?;
         Ok(raw)
@@ -476,9 +486,13 @@ impl ClientStore<'_> {
 }
 
 fn sign(
-    key: &SigningKey87,
+    key: &dyn Signer,
     request: &SigningRequest<'_>,
-) -> Result<[u8; VerifyingKey87::SIGNATURE_SIZE]> {
-    key.sign(request.message(), request.context())
-        .map_err(|_| Error::Cryptography)
+) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>> {
+    key.try_sign(request.message(), request.context())
+        .map_err(|e| match e {
+            actual_trash::Error::Signing(reason) => Error::Signing(reason),
+            actual_trash::Error::Randomness => Error::Randomness,
+            _ => Error::Cryptography,
+        })
 }

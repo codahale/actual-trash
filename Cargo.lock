@@ -25,6 +25,7 @@ dependencies = [
  "actual-trash-https",
  "actual-trash-keys",
  "clap",
+ "getrandom",
  "proptest",
  "serde",
  "tempfile",

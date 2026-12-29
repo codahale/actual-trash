@@ -70,9 +70,9 @@ pub(crate) fn execute(
             if include_self {
                 ids.push(from);
             }
-            let key = local.signer(from)?;
+            let key = crate::hardware::resolve(local.signer(from)?, mode)?;
             output(&io.output, false, |out| {
-                Ok(messages.encrypt(key, &ids, input(&io.input)?, out)?.report)
+                Ok(messages.encrypt(&key, &ids, input(&io.input)?, out)?.report)
             })?
         }
         Command::Decrypt { range: None, io } => output(&io.output, false, |out| {
@@ -100,13 +100,13 @@ pub(crate) fn execute(
             result.report
         }
         Command::Sign { from, indexed, io } => {
-            let key = local.signer(from)?;
+            let key = crate::hardware::resolve(local.signer(from)?, mode)?;
             output(&io.output, false, |out| {
                 let source = input(&io.input)?;
                 if indexed {
-                    Ok(messages.sign_indexed(key, source, out)?.report)
+                    Ok(messages.sign_indexed(&key, source, out)?.report)
                 } else {
-                    let result = messages.sign(key, source)?;
+                    let result = messages.sign(&key, source)?;
                     out.write_all(result.value.as_slice())?;
                     Ok(result.report)
                 }

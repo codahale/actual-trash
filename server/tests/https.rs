@@ -674,14 +674,18 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     let mut bob = ClientStore::create(root.join("bob"), config()).unwrap();
     let a = alice.generate_identity().unwrap();
     let b = bob.generate_identity().unwrap();
-    let revoke = alice.revoke_certificate(a).unwrap();
+    let revoke = alice
+        .revoke_certificate(alice.signer(a).unwrap().software().unwrap())
+        .unwrap();
     alice.pin_contact("Bob", b).unwrap();
     bob.pin_contact("Alice", a).unwrap();
     for (client, id, choice) in [
         (&mut alice, a, Publication::SigningOnly),
         (&mut bob, b, Publication::Rotate),
     ] {
-        let raw = client.prepare_publish(id, choice).unwrap();
+        let raw = client
+            .prepare_publish(client.signer(id).unwrap().software().unwrap(), choice)
+            .unwrap();
         assert_eq!(
             client.publish(&ca, &raw).await.unwrap(),
             Admission::Admitted
@@ -698,7 +702,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
         let sent = local
             .messages(Mode::Interactive, 22, 30)
             .encrypt(
-                local.signer(a).unwrap(),
+                local.signer(a).unwrap().software().unwrap(),
                 &[local.contacts()["Bob"]],
                 b"hello".as_slice(),
                 &mut frame,
@@ -724,7 +728,12 @@ async fn two_local_identities_rotate_restart_and_revoke() {
         }
     };
     let old = send(&alice);
-    let rotation = bob.prepare_publish(b, Publication::Rotate).unwrap();
+    let rotation = bob
+        .prepare_publish(
+            bob.signer(b).unwrap().software().unwrap(),
+            Publication::Rotate,
+        )
+        .unwrap();
     drop(bob);
     let reopen = || ClientStore::open(root.join("bob"), config()).unwrap();
     let mut bob = reopen();

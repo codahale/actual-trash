@@ -1,8 +1,8 @@
 use crate::{
     Error, Result,
-    args::{Cli, Command, Contacts, Identities, PublicationTarget, Revocations},
+    args::{Attachment, Cli, Command, Contacts, Identities, PublicationTarget, Revocations},
     config::Profile,
-    files, messages, now,
+    files, hardware, messages, now,
 };
 use actual_trash_client::{
     Mode,
@@ -41,6 +41,11 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         eprintln!("warning: database and backups contain plaintext private keys");
         return Ok(());
     }
+    let mode = if args.automated {
+        Mode::Automated
+    } else {
+        Mode::Interactive
+    };
     let open = || ClientStore::open(&config.database, profile.deployment());
     match args.command {
         Command::Init => unreachable!(),
@@ -57,18 +62,30 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
                 messages::freshness(state.freshness),
                 state.is_stale(now(), config.stale_after_seconds)
             )?;
-            owners(&store, &mut stdout)?;
+            owners(&store, false, &mut stdout)?;
             alerts(&store, &mut io::stderr().lock())?;
         }
         Command::Identity(op) => {
             let mut store = open()?;
             match op {
-                Identities::Generate => writeln!(stdout, "{}", store.generate_identity()?)?,
+                Identities::Generate { hardware: provider } => {
+                    let id = match provider {
+                        Some(provider) => hardware::generate(&mut store, mode, provider)?,
+                        None => store.generate_identity()?,
+                    };
+                    writeln!(stdout, "{id}")?;
+                }
+                Identities::Attach {
+                    key: Attachment::YubiKey(token),
+                } => {
+                    let id = hardware::attach(&mut store, mode, token)?;
+                    writeln!(stdout, "{id}")?;
+                }
                 Identities::Import { input } => {
                     let seed = files::seed(&input)?;
                     writeln!(stdout, "{}", store.import_identity(&seed)?)?;
                 }
-                Identities::List => owners(&store, &mut stdout)?,
+                Identities::List => owners(&store, true, &mut stdout)?,
                 Identities::ExportAuthorizations { id, output } => {
                     let bytes = store
                         .client()?
@@ -121,7 +138,9 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         Command::Revoke(Revocations::Export { id, output }) => {
             let store = open()?;
             files::output(&output, false, |out| {
-                let text = store.revoke_certificate(id)?.encode();
+                let key = store.signer(id)?;
+                let signer = hardware::resolve(&key, mode)?;
+                let text = store.revoke_certificate(&signer)?.encode();
                 out.write_all(text.as_bytes())?;
                 Ok(())
             })?;
@@ -140,15 +159,10 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(online(&mut store, &profile, command, &mut stdout))?;
+            runtime.block_on(online(&mut store, &profile, command, mode, &mut stdout))?;
         }
         command => {
             drop(stdout);
-            let mode = if args.automated {
-                Mode::Automated
-            } else {
-                Mode::Interactive
-            };
             return ClientStore::with_local(&config.database, profile.deployment(), |local| {
                 messages::execute(local, command, mode, config.stale_after_seconds)
             })?;
@@ -186,7 +200,7 @@ fn check_policies(profiles: &[Profile], bound: usize, out: &mut impl Write) -> R
     Ok(())
 }
 
-fn owners(store: &ClientStore<'_>, out: &mut impl Write) -> Result<()> {
+fn owners(store: &ClientStore<'_>, details: bool, out: &mut impl Write) -> Result<()> {
     let client = store.client()?;
     for (id, own) in &client.snapshot().own {
         let state = if client.is_revoked(*id) {
@@ -199,13 +213,17 @@ fn owners(store: &ClientStore<'_>, out: &mut impl Write) -> Result<()> {
                 Some(State::Revoked) => "revoked",
             }
         };
-        writeln!(
+        write!(
             out,
             "{id} state={state} pending={} retention={} alerts={}",
             own.pending.is_some(),
             store.retention(*id)?,
             own.unreviewed.len()
         )?;
+        if details {
+            write!(out, " signer={}", hardware::description(store, *id)?)?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -249,6 +267,7 @@ async fn online(
     store: &mut ClientStore<'_>,
     profile: &Profile,
     command: Command,
+    mode: Mode,
     out: &mut impl Write,
 ) -> Result<()> {
     let ca = profile.roots()?;
@@ -311,10 +330,10 @@ async fn online(
             } else {
                 Publication::Rotate
             };
-            prepare(store, target, choice, true)?
+            prepare(store, mode, target, choice, true)?
         }
-        Command::Rotate(target) => prepare(store, target, Publication::Rotate, false)?,
-        Command::Retire(target) => prepare(store, target, Publication::SigningOnly, false)?,
+        Command::Rotate(target) => prepare(store, mode, target, Publication::Rotate, false)?,
+        Command::Retire(target) => prepare(store, mode, target, Publication::SigningOnly, false)?,
         Command::Retry { id } => id,
         _ => unreachable!("offline command"),
     };
@@ -331,6 +350,7 @@ async fn online(
 
 fn prepare(
     store: &mut ClientStore<'_>,
+    mode: Mode,
     target: PublicationTarget,
     choice: Publication,
     initial: bool,
@@ -348,7 +368,9 @@ fn prepare(
             "sync or publish this identity first"
         }));
     }
-    store.prepare_publish(id, choice)?;
+    let key = store.signer(id)?;
+    let signer = hardware::resolve(&key, mode)?;
+    store.prepare_publish(&signer, choice)?;
     Ok(id)
 }
 

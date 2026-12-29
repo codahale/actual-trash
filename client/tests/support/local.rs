@@ -4,7 +4,7 @@ use crate::{
     store::pins,
 };
 use actual_trash::{DecapsulationKey1024 as Receiver, Identity};
-use actual_trash_client::store::{ClientStore, Deployment, Error, Result};
+use actual_trash_client::store::{ClientStore, Deployment, Error, Result, StoredSigner};
 use rusqlite::Connection;
 use std::{fs, path::Path, sync::LazyLock};
 use tempfile::tempdir;
@@ -194,7 +194,14 @@ pub fn check_lifecycle(ops: &[u8]) {
         let local = store.local().unwrap();
         assert_eq!(local.contacts().get("peer").copied(), pinned.then(contact));
         assert_eq!(
-            Identity::from(local.signer(owner()).unwrap().verifying_key()),
+            Identity::from(
+                local
+                    .signer(owner())
+                    .unwrap()
+                    .software()
+                    .unwrap()
+                    .verifying_key()
+            ),
             owner()
         );
     }
@@ -310,9 +317,11 @@ pub fn check_records(input: &[u8]) {
         assert_eq!(roles(&store), [2, 1]);
         if mode >= 18 {
             let local = store.local().unwrap();
-            let (vk, key) = local.hardware_signer(owner()).unwrap();
-            assert_eq!(Identity::from(vk), owner());
-            assert!(local.signer(owner()).is_err());
+            let StoredSigner::Hardware(vk, key) = local.signer(owner()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(Identity::from(vk.as_ref()), owner());
+            assert!(local.signer(owner()).unwrap().software().is_err());
             match key {
                 actual_trash_client::store::HardwareKey::YubiKey { serial, slot } => {
                     assert_eq!((mode, *serial, *slot), (19, 1, mask))

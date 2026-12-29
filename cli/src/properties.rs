@@ -21,6 +21,15 @@ proptest! {
     }
 
     #[test]
+    fn token_selector(serial in any::<u32>(), slot in any::<u8>(), generate in any::<bool>()) {
+        let op = if generate { "generate" } else { "attach" };
+        let raw = format!("identity\0{op}\0yubikey\0--serial\0{serial}\0--slot\0{slot:02X}");
+        scenarios::arguments(raw.as_bytes());
+        let args = Cli::try_parse_from(std::iter::once("actual-trash").chain(raw.split('\0')));
+        prop_assert_eq!(args.is_ok(), serial != 0 && matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e));
+    }
+
+    #[test]
     fn ranges(offset in any::<u64>(), length in proptest::option::of(any::<u64>())) {
         let text = match length {
             Some(len) => format!("{offset}:{len}"),

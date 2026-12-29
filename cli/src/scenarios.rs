@@ -29,6 +29,15 @@ pub fn arguments(data: &[u8]) {
             _ => {}
         }
     }
+    let expected_slot = match text.as_bytes() {
+        [a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => {
+            let n = u8::from_str_radix(&text, 16).unwrap();
+            matches!(n, 0x82..=0x95 | 0x9a | 0x9c | 0x9d | 0x9e).then_some(n)
+        }
+        _ => None,
+    };
+    assert_eq!(crate::args::slot(&text).ok(), expected_slot);
+
     // Exercise the range grammar even if argv failed before reaching an option.
     let decimal = |s: &str| {
         if s.is_empty() {

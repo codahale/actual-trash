@@ -37,8 +37,9 @@
 //! let path = dir.path().join("client.db");
 //! let mut store = ClientStore::create(&path, pins.clone())?;
 //! let me = store.generate_identity()?;
-//! let certificate = store.revoke_certificate(me)?; // Keep this offline.
-//! let publish = store.prepare_publish(me, Publication::Rotate)?;
+//! let signer = store.signer(me)?;
+//! let certificate = store.revoke_certificate(signer.software()?)?; // Keep this offline.
+//! let publish = store.prepare_publish(signer.software()?, Publication::Rotate)?;
 //! drop(store);
 //!
 //! // Reuse the saved event for submission. Freshen separately to confirm it.
@@ -46,7 +47,7 @@
 //! assert_eq!(store.pending_publish(me)?, Some(publish));
 //! let local = store.local()?;
 //! let view = local.messages(Mode::Interactive, 10, 30);
-//! let signed = view.sign(local.signer(me)?, b"file".as_slice())?;
+//! let signed = view.sign(local.signer(me)?.software()?, b"file".as_slice())?;
 //! assert_eq!(signed.report.signer, me);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -55,7 +56,7 @@ mod db;
 mod local;
 mod restore;
 
-pub use local::{HardwareKey, Local, Publication};
+pub use local::{HardwareKey, Local, Publication, StoredSigner};
 
 use actual_trash_keys::{
     EncapsulationKey1024, Identity, Revocation, VerifyingKey87,
@@ -86,6 +87,7 @@ pub enum Error {
     ContactConflict,
     Randomness,
     Cryptography,
+    Signing(&'static str),
     Stale,
     /// The transaction outcome is unknown. Close and reopen the store.
     CommitUnknown(rusqlite::Error),
@@ -113,6 +115,7 @@ impl fmt::Display for Error {
             Self::InvalidNickname => "invalid contact nickname",
             Self::ContactConflict => "contact binding differs from the requested identity",
             Self::Randomness => "could not generate fresh key material",
+            Self::Signing(reason) => reason,
             Self::Cryptography => "key generation or signing failed",
             Self::Stale => "client state changed, reopen the store",
             Self::CommitUnknown(e) => return write!(f, "unconfirmed client commit ({e})"),

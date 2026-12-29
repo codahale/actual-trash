@@ -1,6 +1,6 @@
 use actual_trash_keys::Identity;
 use clap::{Args, Parser, Subcommand};
-use std::{path::PathBuf, str::FromStr};
+use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
 
 /// Manage Actual Trash identities and exchange authenticated files.
 #[derive(Parser, Debug)]
@@ -9,7 +9,7 @@ pub(crate) struct Cli {
     /// Local TOML profile. Paths inside it are relative to the profile.
     #[arg(long, global = true, default_value = "actual-trash.toml")]
     pub config: PathBuf,
-    /// Reject unchecked senders and use opaque message rejections.
+    /// Reject unchecked senders, hardware prompts and detailed message errors.
     #[arg(long, global = true)]
     pub automated: bool,
     #[command(subcommand)]
@@ -139,7 +139,15 @@ pub(crate) struct Files {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Identities {
     /// Generate a new local signing identity and print its ID.
-    Generate,
+    Generate {
+        #[command(subcommand)]
+        hardware: Option<Provider>,
+    },
+    /// Bind an existing signing key generated on a YubiKey.
+    Attach {
+        #[command(subcommand)]
+        key: Attachment,
+    },
     /// Read a raw 32-byte signing seed from a private file or stdin.
     Import {
         #[arg(default_value = "-")]
@@ -155,6 +163,41 @@ pub(crate) enum Identities {
     },
     /// Merge a trusted local backup before replaying the log from genesis.
     ImportAuthorizations { id: Identity, input: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Provider {
+    /// Generate a key on this Mac with user presence required.
+    SecureEnclave,
+    /// Generate a key in an empty PIV slot on a USB token.
+    #[command(name = "yubikey")]
+    YubiKey(Token),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Attachment {
+    #[command(name = "yubikey")]
+    YubiKey(Token),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Token {
+    /// Exact decimal USB token serial number.
+    #[arg(long)]
+    pub serial: NonZeroU32,
+    /// Two hexadecimal digits identifying a PIV key slot.
+    #[arg(long, default_value = "9c", value_parser = slot)]
+    pub slot: u8,
+}
+
+pub(crate) fn slot(value: &str) -> Result<u8, &'static str> {
+    if value.len() == 2
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(slot @ (0x82..=0x95 | 0x9a | 0x9c..=0x9e)) = u8::from_str_radix(value, 16)
+    {
+        return Ok(slot);
+    }
+    Err("expected a PIV slot (82-95, 9a, 9c, 9d or 9e)")
 }
 
 #[derive(Debug, Subcommand)]

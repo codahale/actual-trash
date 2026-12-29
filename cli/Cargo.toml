@@ -19,6 +19,7 @@ actual-trash-client = { path = "../client", features = ["store", "sync"] }
 actual-trash-https = { workspace = true, features = ["transport"] }
 actual-trash-keys = { path = "../keys" }
 clap.workspace = true
+getrandom.workspace = true
 serde = { version = "1", features = ["derive"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }

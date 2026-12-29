@@ -11,7 +11,7 @@ pub mod store;
 use actual_trash::DecapsulationKey1024;
 use actual_trash_client::{
     KeyUse, Mode, Signers,
-    store::{ClientStore, Error, HardwareKey, Publication},
+    store::{ClientStore, Error, HardwareKey, Publication, StoredSigner},
 };
 use actual_trash_keys::{Event, Identity, client, decode_revoke, leaf_hash};
 use key_events::KEYS;
@@ -58,7 +58,7 @@ fn reference_restarts_keep_only_selected_receivers() {
             let local = store.local().unwrap();
             // A remote sender may have seen this key before local confirmation.
             actual_trash::encrypt(
-                local.signer(owner()).unwrap(),
+                local.signer(owner()).unwrap().software().unwrap(),
                 &[(owner(), KEYS_LOCAL[i].encapsulation_key())],
                 b"delayed".as_slice(),
                 &mut *frame,
@@ -111,7 +111,10 @@ fn reference_restarts_keep_only_selected_receivers() {
     assert_eq!(local.contacts()[&name], contact());
     let messages = local.messages(Mode::Interactive, 12, 10);
     let sig = messages
-        .sign(local.signer(owner()).unwrap(), b"file".as_slice())
+        .sign(
+            local.signer(owner()).unwrap().software().unwrap(),
+            b"file".as_slice(),
+        )
         .unwrap();
     assert_eq!(
         messages
@@ -144,12 +147,18 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
     let a = store.generate_identity().unwrap();
     let b = store.generate_identity().unwrap();
     assert_ne!(a, b);
-    let cert = store.revoke_certificate(a).unwrap();
+    let first = store.signer(a).unwrap();
+    let second = store.signer(b).unwrap();
+    let cert = store.revoke_certificate(first.software().unwrap()).unwrap();
     let encoded = cert.encode();
     assert_eq!(cert.identity(), a);
     assert_eq!(decode_revoke(&encoded).unwrap(), cert);
-    let raw = store.prepare_publish(a, Publication::SigningOnly).unwrap();
-    let encrypted = store.prepare_publish(b, Publication::Rotate).unwrap();
+    let raw = store
+        .prepare_publish(first.software().unwrap(), Publication::SigningOnly)
+        .unwrap();
+    let encrypted = store
+        .prepare_publish(second.software().unwrap(), Publication::Rotate)
+        .unwrap();
     drop(store);
     let mut store = reopen(&path);
     assert!(!store.client().unwrap().is_revoked(a));
@@ -172,7 +181,7 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
     drop(store);
     let mut store = reopen(&path);
     assert!(matches!(
-        store.prepare_publish(a, Publication::Rotate),
+        store.prepare_publish(first.software().unwrap(), Publication::Rotate),
         Err(Error::Protocol(client::Error::Revoked))
     ));
     assert_eq!(store.pending_publish(a).unwrap(), Some(raw));
@@ -180,12 +189,18 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
     let messages = local.messages(Mode::Interactive, 0, 0);
     assert!(
         messages
-            .sign(local.signer(a).unwrap(), std::io::empty())
+            .sign(
+                local.signer(a).unwrap().software().unwrap(),
+                std::io::empty()
+            )
             .is_err()
     );
     assert!(
         messages
-            .sign(local.signer(b).unwrap(), std::io::empty())
+            .sign(
+                local.signer(b).unwrap().software().unwrap(),
+                std::io::empty()
+            )
             .is_ok()
     );
 }
@@ -207,7 +222,14 @@ fn offline_open_uses_one_generation_and_releases_the_read_transaction() {
         assert_eq!(busy, 0);
         assert_eq!(local.contacts()["alice"], contact());
         assert_eq!(
-            Identity::from(local.signer(owner()).unwrap().verifying_key()),
+            Identity::from(
+                local
+                    .signer(owner())
+                    .unwrap()
+                    .software()
+                    .unwrap()
+                    .verifying_key()
+            ),
             owner()
         );
         assert_eq!(local.receiver_keys().count(), 1);
@@ -244,7 +266,10 @@ fn nicknames_are_local_exact_and_generation_checked() {
     store.remove_contact("alice", contact()).unwrap();
     assert!(matches!(other.local(), Err(Error::Stale)));
     assert!(matches!(
-        other.prepare_publish(owner(), Publication::Rotate),
+        other.prepare_publish(
+            store.signer(owner()).unwrap().software().unwrap(),
+            Publication::Rotate
+        ),
         Err(Error::Stale)
     ));
     assert!(matches!(
@@ -273,7 +298,7 @@ fn attach_external_keys_without_replacing_public_state() {
     assert_eq!(store.client().unwrap().snapshot(), &public);
     assert_eq!(roles(&store), [0, 0]);
     assert!(matches!(
-        store.revoke_certificate(owner()),
+        store.signer(owner()),
         Err(Error::MissingSigningKey)
     ));
     store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
@@ -308,7 +333,10 @@ fn publication_and_pruning_are_atomic() {
     )
     .unwrap();
     assert!(matches!(
-        store.prepare_publish(owner(), Publication::Rotate),
+        store.prepare_publish(
+            store.signer(owner()).unwrap().software().unwrap(),
+            Publication::Rotate
+        ),
         Err(Error::Sql(_))
     ));
     assert!(
@@ -377,7 +405,14 @@ fn recover_private_keys_after_exit() {
     let local = store.local().unwrap();
     assert_eq!(local.contacts()["peer"], contact());
     assert_eq!(
-        Identity::from(local.signer(owner()).unwrap().verifying_key()),
+        Identity::from(
+            local
+                .signer(owner())
+                .unwrap()
+                .software()
+                .unwrap()
+                .verifying_key()
+        ),
         owner()
     );
     assert!(
@@ -453,8 +488,10 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
         Some(event(1))
     );
     let local = store.local().unwrap();
-    let (key, binding) = local.hardware_signer(owner()).unwrap();
-    assert_eq!(key, &vk);
+    let StoredSigner::Hardware(key, binding) = local.signer(owner()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(key.as_ref(), &vk);
     assert!(matches!(
         binding,
         HardwareKey::YubiKey {
@@ -463,7 +500,7 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
         }
     ));
     assert!(matches!(
-        local.signer(owner()),
+        local.signer(owner()).unwrap().software(),
         Err(Error::MissingSigningKey)
     ));
 
@@ -480,7 +517,56 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
     drop(software);
     let store = reopen(&other);
     let local = store.local().unwrap();
-    let (key, binding) = local.hardware_signer(id).unwrap();
-    assert_eq!(key, enclave_vk.verifying_key());
+    let StoredSigner::Hardware(key, binding) = local.signer(id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(key.as_ref(), enclave_vk.verifying_key());
     assert!(matches!(binding, HardwareKey::SecureEnclave(data) if data.as_slice() == [1, 2, 3]));
+}
+
+#[test]
+fn concurrent_change_during_signing_aborts_publication() {
+    use actual_trash::{Signer, SigningKey87, VerifyingKey87};
+
+    struct Device<'a>(&'a Path, SigningKey87);
+    impl Signer for Device<'_> {
+        fn verifying_key(&self) -> &VerifyingKey87 {
+            self.1.verifying_key()
+        }
+
+        fn try_sign(
+            &self,
+            message: &[u8],
+            context: &[u8],
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash::Error> {
+            reopen(self.0).pin_contact("changed", contact()).unwrap();
+            self.1.try_sign(message, context)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, config()).unwrap();
+    let device = Device(
+        &path,
+        SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap(),
+    );
+    store
+        .attach_hardware(
+            device.verifying_key(),
+            &HardwareKey::SecureEnclave(vec![1].into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        store.prepare_publish(&device, Publication::Rotate),
+        Err(Error::Stale)
+    ));
+    let store = reopen(&path);
+    assert!(store.pending_publish(owner()).unwrap().is_none());
+    assert_eq!(store.local().unwrap().receiver_keys().count(), 0);
+    assert!(
+        store.client().unwrap().snapshot().own[&owner()]
+            .authorized
+            .is_empty()
+    );
 }

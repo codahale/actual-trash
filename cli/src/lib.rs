@@ -5,6 +5,7 @@ mod args;
 mod commands;
 mod config;
 mod files;
+mod hardware;
 mod messages;
 #[cfg(test)]
 mod properties;
@@ -55,6 +56,7 @@ impl From<StoreError> for Error {
             | StoreError::NoPendingPublication
             | StoreError::ContactConflict
             | StoreError::KeyMismatch
+            | StoreError::SigningKeyConflict
             | StoreError::OperatorKey => Self::reject(e.to_string()),
             _ => Self::local(e.to_string()),
         }
@@ -65,6 +67,7 @@ impl From<MessageError> for Error {
     fn from(e: MessageError) -> Self {
         match e {
             MessageError::Message(actual_trash::Error::Io(e)) => Self::from(e),
+            MessageError::Message(actual_trash::Error::Signing(reason)) => Self::local(reason),
             MessageError::Revoked(id) => {
                 Self::reject(format!("authenticated signer {id} is revoked"))
             }
