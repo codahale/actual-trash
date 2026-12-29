@@ -883,6 +883,27 @@ def client_recovery_vectors(events, client):
     return fields
 
 
+def local_vectors(material, events, client, checkpoints):
+    # Independent log with witnessing disabled. Both keys are retained
+    # until the caller explicitly reduces the limit after retirement.
+    entries = [events[name] for name in ("initial", "rotate", "retire_after_rotate")]
+    leaves = [h(LABEL + b"hash:tlog:leaf" + ev) for ev in entries]
+    fields = dict(owner=material["id"], nickname="Joël".encode(), contact=client["peer_id"],
+                  authorized=b"".join(leaves), pruned=bytes([0, 3]))
+    log_vk, log = mldsa_keypair(checkpoints["log_seed"])
+    root = leaves[0]
+    for n, (before, after) in enumerate([((1, 0), (2, 0)), ((2, 1), (3, 2)),
+                                        ((3, 2), (3, 3))], 1):
+        if n > 1:
+            root = h(LABEL + b"hash:tlog:node" + root + leaves[n - 1])
+        body = pkh_mldsa(log_vk) + u64(n) + root
+        signature = sign(log, LABEL + b"sig:log:checkpoint", body, h(b"local" + u64(n))[:32])
+        fields[f"checkpoint_{n}"] = body + signature + u16(0)
+        fields[f"before_{n}"] = bytes(before)
+        fields[f"after_{n}"] = bytes(after)
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -911,6 +932,7 @@ def generate(output):
     save("https.txt", https_vectors(log, checkpoints))
     save("client-sync.txt", sync_vectors(events, client, checkpoints))
     save("client-recovery.txt", client_recovery_vectors(events, client))
+    save("client-local.txt", local_vectors(material, events, client, checkpoints))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

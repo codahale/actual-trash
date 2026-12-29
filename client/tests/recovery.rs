@@ -241,7 +241,7 @@ fn initialization_schema_and_local_pins() {
     }
     Connection::open(&path)
         .unwrap()
-        .execute_batch("PRAGMA user_version=2")
+        .execute_batch("PRAGMA user_version=3")
         .unwrap();
     assert!(matches!(
         ClientStore::open(&path, pins()),

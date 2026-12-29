@@ -1,0 +1,280 @@
+//! Shared offline key histories for recovery tests, properties and fuzzing.
+use crate::{
+    key_events::{HISTORY, KEYS, client::stream, log::Log, vector::Vector},
+    store::pins,
+};
+use actual_trash::{DecapsulationKey1024 as Receiver, Identity};
+use actual_trash_client::store::{ClientStore, Deployment, Error, Result};
+use rusqlite::Connection;
+use std::{fs, path::Path, sync::LazyLock};
+use tempfile::tempdir;
+
+pub const LOCAL: Vector = Vector(include_str!("../../../vectors/client-local.txt"));
+
+pub static KEYS_LOCAL: LazyLock<[Receiver; 2]> = LazyLock::new(|| {
+    [0, 1].map(|i| Receiver::from_seed(&KEYS.bytes(&format!("kem_seed_{i}"))).unwrap())
+});
+
+pub fn owner() -> Identity {
+    Identity::from_bytes(LOCAL.bytes("owner"))
+}
+
+pub fn contact() -> Identity {
+    Identity::from_bytes(LOCAL.bytes("contact"))
+}
+
+pub fn config() -> Deployment<'static> {
+    Deployment {
+        threshold: 0,
+        ..pins()
+    }
+}
+
+pub fn create(path: &Path) -> ClientStore<'static> {
+    let mut store = ClientStore::create(path, config()).unwrap();
+    assert_eq!(
+        store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap(),
+        owner()
+    );
+    store
+}
+
+pub fn reopen(path: &Path) -> ClientStore<'static> {
+    ClientStore::open(path, config()).unwrap()
+}
+
+pub fn event(index: usize) -> &'static [u8] {
+    &HISTORY[[1, 4, 5][index]]
+}
+
+pub fn prepare(store: &mut ClientStore<'_>, index: usize) -> Result<()> {
+    if index == 2 {
+        store.authorize_publish(event(index))
+    } else {
+        store.authorize_with_key(event(index), &KEYS_LOCAL[index])
+    }
+}
+
+pub fn confirm(store: &mut ClientStore<'_>, index: usize) -> Result<()> {
+    let mut log = Log::default();
+    for i in 0..=index {
+        log.append(event(i));
+    }
+    let cp = LOCAL.bytes_vec(&format!("checkpoint_{}", index + 1));
+    let report = store.ingest(&cp, 10, |round| {
+        stream(round.checks(None)?.verify(|_| None)?, &log, 669)
+    })?;
+    assert!(report.confirmed.contains(&owner()));
+    assert!(report.own_alerts.is_empty());
+    Ok(())
+}
+
+pub fn roles(store: &ClientStore<'_>) -> [u8; 2] {
+    let own = &store.client().unwrap().snapshot().own[&owner()];
+    let mut roles = [0; 2];
+    for (id, ek) in store.local().unwrap().receiver_keys() {
+        assert_eq!(id, owner());
+        let i = KEYS_LOCAL
+            .iter()
+            .position(|k| k.encapsulation_key() == ek)
+            .unwrap();
+        assert_eq!(roles[i], 0);
+        roles[i] = if own.active.as_deref() == Some(ek) {
+            2
+        } else if own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek) {
+            1
+        } else {
+            3
+        };
+    }
+    roles
+}
+
+/// Compare the exact live and retired key sets, pending wire bytes and
+/// contact pins with an independent three-event model after every step.
+pub fn check_lifecycle(ops: &[u8]) {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    let mut next = 0;
+    let mut pending = None;
+    let mut retired = Vec::new();
+    let mut limit = 2;
+    let mut pinned = false;
+    for (step, op) in ops.iter().copied().enumerate() {
+        let action = op % 16;
+        match action {
+            0..=3 | 13 if next < 3 => {
+                prepare(&mut store, next).unwrap();
+                pending = Some(event(next));
+                retired.retain(|&i| i != next);
+                if action == 2 || action == 3 {
+                    confirm(&mut store, next).unwrap();
+                    if next > 0 {
+                        retired.push(next - 1);
+                    }
+                    next += 1;
+                    pending = None;
+                } else if action == 13 {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.execute_batch(
+                        "CREATE TRIGGER interrupt BEFORE UPDATE OF checkpoint ON head
+                        BEGIN SELECT RAISE(ABORT, 'test'); END;",
+                    )
+                    .unwrap();
+                    assert!(matches!(confirm(&mut store, next), Err(Error::Sql(_))));
+                    conn.execute_batch("DROP TRIGGER interrupt").unwrap();
+                }
+            }
+            4..=6 => {
+                limit = action - 4;
+                store.set_retention(owner(), limit).unwrap();
+            }
+            7 => {
+                assert_eq!(store.prune_retired(owner()).unwrap(), retired.len());
+                retired.clear();
+            }
+            8 => {
+                store.pin_contact("peer", contact()).unwrap();
+                pinned = true;
+            }
+            9 => {
+                assert_eq!(store.remove_contact("peer", contact()).is_ok(), pinned);
+                pinned = false;
+            }
+            10 if pinned => assert!(matches!(
+                store.pin_contact("peer", owner()),
+                Err(Error::ContactConflict)
+            )),
+            11 if next < 2 => {
+                assert!(matches!(
+                    store.authorize_with_key(event(next), &KEYS_LOCAL[1 - next]),
+                    Err(Error::KeyMismatch)
+                ));
+            }
+            12 => assert_eq!(
+                store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap(),
+                owner()
+            ),
+            14 if next < 2 => {
+                // Signing-only alternative to an initial or rotated key.
+                let raw = HISTORY[[0, 3][next]].as_slice();
+                store.authorize_publish(raw).unwrap();
+                if pending == Some(event(next)) {
+                    retired.push(next);
+                }
+                pending = Some(raw);
+            }
+            _ => {}
+        }
+        if retired.len() > limit as usize {
+            retired.drain(..retired.len() - limit as usize);
+        }
+        if op & 128 != 0 || step + 1 == ops.len() {
+            drop(store);
+            store = reopen(&path);
+        }
+        let mut expected = [0; 2];
+        for &i in &retired {
+            expected[i] = 3;
+        }
+        if (1..=2).contains(&next) {
+            expected[next - 1] = 2;
+        }
+        if next < 2 && pending == Some(event(next)) {
+            expected[next] = 1;
+        }
+        assert_eq!(store.retention(owner()).unwrap(), limit);
+        assert_eq!(store.pending_publish(owner()).unwrap().as_deref(), pending);
+        assert_eq!(
+            store.client().unwrap().snapshot().frontier.size(),
+            next as u64
+        );
+        assert_eq!(roles(&store), expected);
+        let local = store.local().unwrap();
+        assert_eq!(local.contacts().get("peer").copied(), pinned.then(contact));
+        assert_eq!(
+            Identity::from(local.signer(owner()).unwrap().verifying_key()),
+            owner()
+        );
+    }
+}
+
+static TEMPLATE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    store.pin_contact("peer", contact()).unwrap();
+    prepare(&mut store, 0).unwrap();
+    confirm(&mut store, 0).unwrap();
+    prepare(&mut store, 1).unwrap();
+    drop(store);
+    fs::read(path).unwrap()
+});
+
+/// Exercise SQLite row decoding without feeding arbitrary SQL or database pages.
+pub fn check_records(input: &[u8]) {
+    let (&op, data) = input.split_first().unwrap_or((&0, &[]));
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    fs::write(&path, &*TEMPLATE).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA ignore_check_constraints=ON; PRAGMA foreign_keys=OFF")
+        .unwrap();
+    let mut sk: [u8; 32] = KEYS.bytes("mldsa_seed");
+    let mut dk: [u8; 64] = KEYS.bytes("kem_seed_0");
+    let pos = usize::from(data.first().copied().unwrap_or(0)) % 32;
+    let mask = data.last().copied().unwrap_or(1).max(1);
+    sk[pos] ^= mask;
+    dk[pos] ^= mask;
+    let mode = op % 12;
+    let count = match mode {
+        0 => db.execute("UPDATE owners SET signing_seed=?", [sk]),
+        1 => db.execute("UPDATE receivers SET seed=?", [dk]),
+        2 => db.execute("UPDATE receivers SET seed=?", [data]),
+        3 => db.execute(
+            "UPDATE owners SET signing_seed=?",
+            [&data[..data.len().min(31)]],
+        ),
+        4 => db.execute(
+            "UPDATE receivers SET retired=1 WHERE ek=(SELECT active FROM owners)",
+            [],
+        ),
+        5 => db.execute("UPDATE receivers SET owner=zeroblob(64)", []),
+        6 => db.execute("UPDATE owners SET retention=256", []),
+        7 => db.execute(
+            "UPDATE contacts SET nickname=CAST(? AS TEXT) || char(0)",
+            [data],
+        ),
+        8 => db.execute("UPDATE contacts SET id=?", [&data[..data.len().min(63)]]),
+        9 => db.execute(
+            "UPDATE receivers SET ek=? WHERE ek=(SELECT active FROM owners)",
+            [data],
+        ),
+        10 => db.execute(
+            "UPDATE contacts SET nickname=?",
+            [format!("name-{data:x?}")],
+        ),
+        _ => Ok(1),
+    }
+    .unwrap();
+    assert!(count > 0);
+    drop(db);
+    let result = ClientStore::open(&path, config());
+    if mode < 10 {
+        assert!(
+            matches!(result, Err(Error::Corrupt)),
+            "record mode {mode} {:?}",
+            result.err()
+        );
+    } else {
+        let store = result.unwrap();
+        assert_eq!(roles(&store), [2, 1]);
+        let name = if mode == 10 {
+            format!("name-{data:x?}")
+        } else {
+            "peer".into()
+        };
+        assert_eq!(store.local().unwrap().contacts()[&name], contact());
+    }
+}

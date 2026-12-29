@@ -36,8 +36,8 @@ jobs:
       - run: cargo +stable check --locked -p actual-trash-client --lib
       - run: cargo +stable check --locked -p actual-trash-client --features sync --lib
       - run: cargo +stable check --locked -p actual-trash-client --features store,sync --lib
-      - name: Test client recovery without HTTPS
-        run: cargo +stable test --locked -p actual-trash-client --features store --test recovery
+      - name: Test client recovery and local key management without HTTPS
+        run: cargo +stable test --locked -p actual-trash-client --features store --test recovery --test local
       - run: cargo +stable check --locked -p actual-trash-server --lib --bins
       - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --features actual-trash-client/sync,actual-trash-client/store --lib --no-deps
         env:

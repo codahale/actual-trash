@@ -6,6 +6,7 @@ pub mod key_events;
 
 use actual_trash_client::{
     KeyUse, Messages, Mode,
+    store::{ClientStore, Deployment, Error as StoreError, Publication},
     sync::{Admission, Change, Error, Network},
 };
 use actual_trash_keys::{
@@ -519,12 +520,7 @@ async fn exact_cosign_wire_and_cached_response() {
     ));
 }
 
-#[tokio::test]
-async fn durable_client_reopens_between_admission_and_confirmation() {
-    use actual_trash_client::store::{ClientStore, Deployment, Error as StoreError};
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+async fn start_cluster(root: &Path) -> (Process, [Process; 3]) {
     files(root);
     for i in 0..3 {
         assert!(witness_cmd(root, i).arg("init").status().unwrap().success());
@@ -542,8 +538,11 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
         &["--ca", "ca", "--interval-seconds", "1"],
     );
     wait_for(&log, "/checkpoint", 0).await;
+    (log, witnesses)
+}
 
-    let deployment = Deployment {
+fn pins<'a>(log: &'a Process, witnesses: &'a [Process; 3]) -> Deployment<'a> {
+    Deployment {
         log: (&DATA.log, &log.url),
         witnesses: DATA
             .keys
@@ -552,7 +551,15 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
             .collect(),
         threshold: 2,
         faults: 0,
-    };
+    }
+}
+
+#[tokio::test]
+async fn durable_client_reopens_between_admission_and_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (log, witnesses) = start_cluster(root).await;
+    let deployment = pins(&log, &witnesses);
     let path = root.join("client.db");
     let reopen = || ClientStore::open(&path, deployment.clone()).unwrap();
     let ca = TLS.bytes_vec("ca");
@@ -636,4 +643,121 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     assert!(sync.report.own_alerts.contains(&h.owner));
     drop(store);
     assert!(reopen().client().unwrap().is_revoked(h.owner));
+}
+
+#[tokio::test]
+async fn two_local_identities_rotate_restart_and_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (log, witnesses) = start_cluster(root).await;
+    let config = || pins(&log, &witnesses);
+    let ca = TLS.bytes_vec("ca");
+    let mut budget = u64::MAX;
+    let mut alice = ClientStore::create(root.join("alice"), config()).unwrap();
+    let mut bob = ClientStore::create(root.join("bob"), config()).unwrap();
+    let a = alice.generate_identity().unwrap();
+    let b = bob.generate_identity().unwrap();
+    let revoke = alice.revoke_certificate(a).unwrap();
+    alice.pin_contact("Bob", b).unwrap();
+    bob.pin_contact("Alice", a).unwrap();
+    for (client, id, choice) in [
+        (&mut alice, a, Publication::SigningOnly),
+        (&mut bob, b, Publication::Rotate),
+    ] {
+        let raw = client.prepare_publish(id, choice).unwrap();
+        assert_eq!(
+            client.publish(&ca, &raw).await.unwrap(),
+            Admission::Admitted
+        );
+    }
+    wait_for(&log, "/checkpoint", 2).await;
+    for (client, id) in [(&mut alice, a), (&mut bob, b)] {
+        let sync = client.freshen(&ca, &mut budget, || 20).await.unwrap();
+        assert!(sync.report.confirmed.contains(&id));
+    }
+    let send = |store: &ClientStore<'_>| {
+        let local = store.local().unwrap();
+        let mut frame = Vec::new();
+        let sent = local
+            .messages(Mode::Interactive, 22, 30)
+            .encrypt(
+                local.signer(a).unwrap(),
+                &[local.contacts()["Bob"]],
+                b"hello".as_slice(),
+                &mut frame,
+            )
+            .unwrap();
+        assert_eq!(sent.report.signer, a);
+        frame
+    };
+    let receive = |store: &ClientStore<'_>, frame: &[u8], usage: Option<KeyUse>| {
+        let local = store.local().unwrap();
+        let mut output = Vec::new();
+        let outcome = local
+            .messages(Mode::Automated, 22, 30)
+            .decrypt(frame, &mut output);
+        if let Some(usage) = usage {
+            let report = outcome.unwrap().report;
+            assert_eq!(report.signer, local.contacts()["Alice"]);
+            assert_eq!(report.receiver, Some((b, usage)));
+            assert_eq!(output, b"hello");
+        } else {
+            assert!(matches!(outcome, Err(actual_trash_client::Error::Rejected)));
+            assert!(output.is_empty());
+        }
+    };
+    let old = send(&alice);
+    let rotation = bob.prepare_publish(b, Publication::Rotate).unwrap();
+    drop(bob);
+    let reopen = || ClientStore::open(root.join("bob"), config()).unwrap();
+    let mut bob = reopen();
+    let pending = bob.pending_publish(b).unwrap().unwrap();
+    assert_eq!(pending, rotation);
+    assert_eq!(
+        bob.publish(&ca, &pending).await.unwrap(),
+        Admission::Admitted
+    );
+    wait_for(&log, "/checkpoint", 3).await;
+    drop(alice);
+    let mut alice = ClientStore::open(root.join("alice"), config()).unwrap();
+    assert_eq!(
+        alice
+            .freshen(&ca, &mut budget, || 21)
+            .await
+            .unwrap()
+            .freshness,
+        Freshness::Verified
+    );
+    let new = send(&alice);
+    receive(&bob, &new, Some(KeyUse::Pending));
+    receive(&bob, &old, Some(KeyUse::Active));
+    assert!(
+        bob.freshen(&ca, &mut budget, || 21)
+            .await
+            .unwrap()
+            .report
+            .confirmed
+            .contains(&b)
+    );
+    drop(bob);
+    let mut bob = reopen();
+    receive(&bob, &old, Some(KeyUse::Retired));
+    receive(&bob, &new, Some(KeyUse::Active));
+    assert_eq!(bob.prune_retired(b).unwrap(), 1);
+    receive(&reopen(), &old, None);
+    assert_eq!(
+        alice.network(&ca).unwrap().revoke(&revoke).await.unwrap(),
+        Admission::Admitted
+    );
+    wait_for(&log, "/checkpoint", 4).await;
+    assert_eq!(
+        bob.freshen(&ca, &mut budget, || 22)
+            .await
+            .unwrap()
+            .freshness,
+        Freshness::Verified
+    );
+    let bob = reopen();
+    assert!(bob.client().unwrap().is_revoked(a));
+    receive(&bob, &new, None);
 }

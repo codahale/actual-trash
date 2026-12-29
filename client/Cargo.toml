@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-store = ["dep:rusqlite"]
+store = ["dep:getrandom", "dep:rusqlite", "dep:zeroize"]
 sync = ["dep:actual-trash-https", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:tokio"]
 fuzzing = ["sync"]
 
@@ -16,11 +16,13 @@ actual-trash = { path = ".." }
 actual-trash-https = { workspace = true, optional = true }
 actual-trash-keys = { path = "../keys" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
+getrandom = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time"], optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

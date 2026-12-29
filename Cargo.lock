@@ -24,6 +24,7 @@ dependencies = [
  "actual-trash-https",
  "actual-trash-keys",
  "futures-util",
+ "getrandom",
  "http-body-util",
  "hyper",
  "proptest",
@@ -31,6 +32,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "verified-garbage",
+ "zeroize",
 ]
 
 [[package]]

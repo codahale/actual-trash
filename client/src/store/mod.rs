@@ -1,4 +1,4 @@
-//! Durable public key state and local audit records for KEYS.md §8.
+//! Durable client keys, contacts and audit records for KEYS.md §8.
 //!
 //! Use one database in a private, trusted local directory. Create it once,
 //! then reopen it with the locally pinned [Deployment]. A [ClientStore]
@@ -7,18 +7,54 @@
 //! and inspect the recovered state before retrying a publication.
 //! SQLite calls, including commits in the async sync methods, are synchronous.
 //!
-//! The database contains sensitive metadata, including which identities are
-//! yours, in plaintext. It holds no private keys or contact names. Keep the
-//! corresponding decryption keys durable **before** authorizing a Publish.
-//! Key retention, secure deletion and the local clock belong to the application.
+//! **Temporary plaintext storage during development.** The database, WAL and backups can
+//! contain signing seeds, decryption seeds and private contacts. Protect the
+//! whole directory. New databases use mode 0600 on Unix. Pruning removes
+//! keys from future views. It cannot securely erase SQLite buffers, old
+//! pages, snapshots, backups or keys held by existing readers.
+//!
+//! Opening a version 1 store upgrades it in place. External keys remain
+//! external until explicitly imported. Use [ClientStore::prepare_publish]
+//! for locally managed keys and [ClientStore::local] for offline operations.
 //!
 //! Preserve the WAL with the database and take consistent backups. Opening
 //! authenticates the checkpoint and verifies the frontier. It trusts the
 //! local reduced map and audit history. Restoring an older complete backup
 //! can erase revocations, authorization history and alerts undetectably.
+//!
+//! ```
+//! use actual_trash_client::{Mode, store::{ClientStore, Deployment, Publication}};
+//! use actual_trash::SigningKey87;
+//!
+//! // Disposable test deployment. Production pins come from local configuration.
+//! let dir = tempfile::tempdir()?;
+//! let log = SigningKey87::from_seed(&[3; 32]).unwrap();
+//! let pins = Deployment {
+//!     log: (log.verifying_key(), "https://log.test"),
+//!     witnesses: vec![], threshold: 0, faults: 0,
+//! };
+//! let path = dir.path().join("client.db");
+//! let mut store = ClientStore::create(&path, pins.clone())?;
+//! let me = store.generate_identity()?;
+//! let certificate = store.revoke_certificate(me)?; // Keep this offline.
+//! let publish = store.prepare_publish(me, Publication::Rotate)?;
+//! drop(store);
+//!
+//! // Reuse the saved event for submission. Freshen separately to confirm it.
+//! let store = ClientStore::open(&path, pins)?;
+//! assert_eq!(store.pending_publish(me)?, Some(publish));
+//! let local = store.local()?;
+//! let view = local.messages(Mode::Interactive, 10, 30);
+//! let signed = view.sign(local.signer(me)?, b"file".as_slice())?;
+//! assert_eq!(signed.report.signer, me);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod db;
+mod local;
 mod restore;
+
+pub use local::{Local, Publication};
 
 use actual_trash_keys::{
     EncapsulationKey1024, Identity, VerifyingKey87,
@@ -39,6 +75,12 @@ pub enum Error {
     Schema,
     Configuration,
     Corrupt,
+    MissingSigningKey,
+    KeyMismatch,
+    InvalidNickname,
+    ContactConflict,
+    Randomness,
+    Cryptography,
     Stale,
     /// The transaction outcome is unknown. Close and reopen the store.
     CommitUnknown(rusqlite::Error),
@@ -57,6 +99,12 @@ impl fmt::Display for Error {
             Self::Schema => "unsupported client database schema",
             Self::Configuration => "invalid or mismatched pinned deployment",
             Self::Corrupt => "inconsistent client records",
+            Self::MissingSigningKey => "no local signing key for this identity",
+            Self::KeyMismatch => "decryption key does not match the local publication",
+            Self::InvalidNickname => "invalid contact nickname",
+            Self::ContactConflict => "contact binding differs from the requested identity",
+            Self::Randomness => "could not generate fresh key material",
+            Self::Cryptography => "key generation or signing failed",
             Self::Stale => "client state changed, reopen the store",
             Self::CommitUnknown(e) => return write!(f, "unconfirmed client commit ({e})"),
             Self::Io(e) => return e.fmt(f),
@@ -92,6 +140,7 @@ impl From<rusqlite::Error> for Error {
         use rusqlite::{Error as Sql, ErrorCode};
         match e {
             Sql::QueryReturnedNoRows
+            | Sql::Utf8Error(..)
             | Sql::InvalidColumnType(..)
             | Sql::FromSqlConversionFailure(..) => Self::Corrupt,
             Sql::SqliteFailure(ref err, _)
@@ -180,10 +229,12 @@ impl<'a> ClientStore<'a> {
     /// Read a consistent snapshot and verify it against the supplied pins.
     pub fn open(path: impl AsRef<Path>, deployment: Deployment<'a>) -> Result<Self> {
         let policy = deployment.policy()?;
-        let (db, snapshot) =
-            Database::open(path.as_ref(), &deployment.binding()?, policy.threshold())?;
-        let client =
-            Client::restore(deployment.log.0, policy, snapshot).map_err(|_| Error::Corrupt)?;
+        let (db, client) = Database::open(
+            path.as_ref(),
+            &deployment.binding()?,
+            deployment.log.0,
+            policy,
+        )?;
         Ok(Self {
             db,
             client,
@@ -220,11 +271,21 @@ impl<'a> ClientStore<'a> {
 
     /// Persist the signed bytes and append the exact leaf to the owner's audit
     /// history. Superseding a pending publication retains its authorization.
+    /// For external storage, durably save the decryption key first. To store
+    /// it locally in the same transaction use [Self::authorize_with_key].
     pub fn authorize_publish(&mut self, raw: &[u8]) -> Result<()> {
+        self.authorize(raw, None)
+    }
+
+    fn authorize(
+        &mut self,
+        raw: &[u8],
+        key: Option<&actual_trash_keys::DecapsulationKey1024>,
+    ) -> Result<()> {
         self.db.check()?;
         let mut saved = Ok(());
         let result = self.client.authorize_publish(raw, |id, pending| {
-            saved = self.db.authorize(id, pending, raw);
+            saved = self.db.authorize(id, pending, raw, key);
             saved.is_ok()
         });
         saved?;
@@ -364,7 +425,7 @@ impl ClientStore<'_> {
         let mut saved = Ok(());
         let result = network
             .publish(&mut self.client, raw, |id, pending| {
-                saved = self.db.authorize(id, pending, raw);
+                saved = self.db.authorize(id, pending, raw, None);
                 saved.is_ok()
             })
             .await;

@@ -338,6 +338,10 @@ fn matching_final_key_still_requires_review_of_each_rotation() {
 }
 
 #[cfg(feature = "store")]
+#[path = "support/local.rs"]
+pub mod local;
+
+#[cfg(feature = "store")]
 #[path = "support/store.rs"]
 pub mod store;
 
@@ -353,5 +357,15 @@ proptest! {
     #[test]
     fn stored_recovery(ops in prop::collection::vec(any::<u8>(), 1..=12)) {
         store::check_recovery(&ops);
+    }
+
+    #[test]
+    fn local_records(data in prop::collection::vec(any::<u8>(), 1..=256)) {
+        local::check_records(&data);
+    }
+
+    #[test]
+    fn local_lifecycle(ops in prop::collection::vec(any::<u8>(), 1..=12)) {
+        local::check_lifecycle(&ops);
     }
 }

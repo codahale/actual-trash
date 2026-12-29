@@ -12,6 +12,8 @@ pub mod key_events;
 pub mod keys;
 #[path = "../../tests/support/layout.rs"]
 pub mod layout;
+#[path = "../../client/tests/support/local.rs"]
+pub mod local;
 #[path = "../../tests/support/messages.rs"]
 pub mod messages;
 #[path = "../../client/tests/support/offline.rs"]

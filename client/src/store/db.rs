@@ -1,7 +1,8 @@
-use super::{Error, Result, restore};
+use super::{Error, Result, local, restore};
 use actual_trash_keys::{
-    Identity, State,
-    client::{Freshness, Pending, Reason, Report, Snapshot, Update},
+    DecapsulationKey1024, Identity, State, VerifyingKey87,
+    checkpoint::WitnessPolicy,
+    client::{Client, Freshness, Pending, Reason, Report, Update},
 };
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::{fs::OpenOptions, io, path::Path, time::Duration};
@@ -17,6 +18,7 @@ fn connect(path: &Path) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA trusted_schema = OFF;
          PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;
          PRAGMA synchronous = FULL;
          PRAGMA fullfsync = ON;",
     )?;
@@ -60,6 +62,7 @@ impl Database {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute_batch(include_str!("local.sql"))?;
         tx.execute("INSERT INTO head(singleton,binding) VALUES(1,?)", [binding])?;
         tx.commit().map_err(Error::CommitUnknown)?;
         Ok(Self {
@@ -68,7 +71,12 @@ impl Database {
         })
     }
 
-    pub fn open(path: &Path, binding: &[u8], threshold: usize) -> Result<(Self, Snapshot)> {
+    pub fn open<'a>(
+        path: &Path,
+        binding: &[u8],
+        log: &'a VerifyingKey87,
+        policy: WitnessPolicy<'a>,
+    ) -> Result<(Self, Client<'a>)> {
         if !path.try_exists().map_err(Error::Io)? {
             return Err(Error::Uninitialized);
         }
@@ -80,10 +88,10 @@ impl Database {
         if version == 0 && application == 0 {
             return Err(Error::Uninitialized);
         }
-        if version != 1 || application != 0x4154434c || journal != "wal" {
+        if !matches!(version, 1 | 2) || application != 0x4154434c || journal != "wal" {
             return Err(Error::Schema);
         }
-        let (matches, generation): (bool, i64) = tx.query_row(
+        let (matches, mut generation): (bool, i64) = tx.query_row(
             "SELECT binding = ?, generation FROM head WHERE singleton = 1",
             [binding],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -91,14 +99,26 @@ impl Database {
         if !matches {
             return Err(Error::Configuration);
         }
-        let snapshot = restore::snapshot(&tx, threshold)?;
-        tx.commit()?;
+        let snapshot = restore::snapshot(&tx, policy.threshold())?;
+        let client = Client::restore(log, policy, snapshot).map_err(|_| Error::Corrupt)?;
+        if version == 1 {
+            // Validate deployment and snapshot before changing anything. Fence
+            // handles opened by older binaries in the same transaction.
+            generation = generation.checked_add(1).ok_or(Error::Corrupt)?;
+            tx.execute_batch(include_str!("local.sql"))?;
+            changed(tx.execute(
+                "UPDATE head SET generation=? WHERE singleton=1",
+                [generation],
+            )?)?;
+        }
+        local::load(&tx, &client)?;
+        tx.commit().map_err(Error::CommitUnknown)?;
         Ok((
             Self {
                 conn,
                 generation: Some(generation),
             },
-            snapshot,
+            client,
         ))
     }
 
@@ -143,8 +163,20 @@ impl Database {
         Ok(value)
     }
 
-    pub fn authorize(&mut self, id: Identity, pending: &Pending, raw: &[u8]) -> Result<()> {
+    pub fn authorize(
+        &mut self,
+        id: Identity,
+        pending: &Pending,
+        raw: &[u8],
+        key: Option<&DecapsulationKey1024>,
+    ) -> Result<()> {
         self.write(|tx| {
+            if let Some(key) = key {
+                if pending.ek.as_deref() != Some(key.encapsulation_key()) {
+                    return Err(Error::KeyMismatch);
+                }
+                local::save_receiver(tx, id, key)?;
+            }
             tx.execute(
                 "INSERT INTO authorized VALUES(?,?) ON CONFLICT DO NOTHING",
                 params![id.as_bytes(), pending.leaf_hash],
@@ -153,7 +185,8 @@ impl Database {
                 "UPDATE owners SET pending = ? WHERE id = ? AND EXISTS
                  (SELECT 1 FROM authorized WHERE owner = owners.id AND leaf = ?)",
                 params![raw, id.as_bytes(), pending.leaf_hash],
-            )?)
+            )?)?;
+            local::update_receivers(tx, id, pending.ek.as_deref())
         })
     }
 
@@ -192,6 +225,7 @@ impl Database {
                          WHERE id = ? AND pending IS NOT NULL",
                         params![own.active.as_ref().map(|k| k.as_bytes()), id.as_bytes()],
                     )?)?;
+                    local::update_receivers(tx, *id, None)?;
                 }
                 for (index, leaf) in own.unreviewed.range(old_size..) {
                     changed(tx.execute(

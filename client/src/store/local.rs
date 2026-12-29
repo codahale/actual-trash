@@ -1,0 +1,368 @@
+//! Private client records. Never expose SQLite seed buffers as owned Vecs.
+
+use super::{ClientStore, Error, Result, changed};
+use crate::{Messages, Mode};
+use actual_trash::SigningKey87;
+use actual_trash_keys::{
+    DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, SigningRequest,
+    client::{self, Client, OwnIdentity},
+};
+use rusqlite::{Connection, Row, Transaction, params};
+use std::collections::BTreeMap;
+use zeroize::Zeroizing;
+
+/// The next Publish either installs a fresh encryption key or has no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    /// First encryption key, re-enablement or rotation.
+    Rotate,
+    /// Initial signing-only registration or retirement of encryption.
+    SigningOnly,
+}
+
+/// A short-lived offline snapshot. Drop it before refreshing or pruning.
+/// Expanded signing and decryption keys are zeroized on drop by their provider.
+pub struct Local<'a> {
+    client: &'a Client<'a>,
+    contacts: BTreeMap<String, Identity>,
+    signers: BTreeMap<Identity, Box<SigningKey87>>,
+    receivers: Vec<(Identity, Box<Receiver>)>,
+}
+
+impl Local<'_> {
+    /// Exact, case-sensitive local pins. Multiple nicknames can refer to one identity.
+    pub fn contacts(&self) -> &BTreeMap<String, Identity> {
+        &self.contacts
+    }
+
+    /// Borrow a stored software signing key for use with [Self::messages].
+    pub fn signer(&self, id: Identity) -> Result<&SigningKey87> {
+        self.signers
+            .get(&id)
+            .map(Box::as_ref)
+            .ok_or(Error::MissingSigningKey)
+    }
+
+    /// Public counterparts of all locally available decryption keys.
+    pub fn receiver_keys(&self) -> impl Iterator<Item = (Identity, &Key)> {
+        self.receivers
+            .iter()
+            .map(|(id, dk)| (*id, dk.encapsulation_key()))
+    }
+
+    /// Resolve all contacts and locally available receiver keys offline.
+    /// Time units follow [Messages::new].
+    pub fn messages(&self, mode: Mode, now: u64, threshold: u64) -> Messages<'_> {
+        Messages::new(
+            self.client,
+            self.contacts.values().copied(),
+            self.receivers.iter().map(|(id, dk)| (*id, dk.as_ref())),
+            mode,
+            now,
+            threshold,
+        )
+    }
+}
+
+fn fresh<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
+    let mut seed = Zeroizing::new([0; N]);
+    getrandom::fill(seed.as_mut()).map_err(|_| Error::Randomness)?;
+    Ok(seed)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.contains(char::is_control)
+}
+
+fn current(own: &OwnIdentity, ek: &Key) -> bool {
+    own.active.as_deref() == Some(ek)
+        || own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek)
+}
+
+fn seed<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; N]> {
+    row.get_ref(column)?
+        .as_blob()
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(Error::Corrupt)
+}
+
+fn signer(row: &Row<'_>, id: Identity) -> Result<Box<SigningKey87>> {
+    let sk = SigningKey87::from_seed(seed(row, 0)?).map_err(|_| Error::Corrupt)?;
+    if Identity::from(sk.verifying_key()) != id {
+        return Err(Error::Corrupt);
+    }
+    Ok(Box::new(sk))
+}
+
+pub(super) fn load<'a>(db: &Connection, client: &'a Client<'a>) -> Result<Local<'a>> {
+    let mut contacts = BTreeMap::new();
+    let mut stmt = db.prepare("SELECT nickname, id FROM contacts")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if !valid_name(&name) {
+            return Err(Error::Corrupt);
+        }
+        contacts.insert(name, Identity::from_bytes(row.get(1)?));
+    }
+
+    let mut signers = BTreeMap::new();
+    let mut stmt =
+        db.prepare("SELECT signing_seed, id FROM owners WHERE signing_seed IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = Identity::from_bytes(row.get(1)?);
+        signers.insert(id, signer(row, id)?);
+    }
+
+    let invalid: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM owners WHERE retention <
+             (SELECT count(*) FROM receivers WHERE owner=owners.id AND retired IS NOT NULL))
+         OR EXISTS(SELECT 1 FROM receivers WHERE retired > (SELECT generation FROM head))",
+        [],
+        |r| r.get(0),
+    )?;
+    if invalid {
+        return Err(Error::Corrupt);
+    }
+    let mut receivers = Vec::new();
+    let mut stmt = db.prepare("SELECT owner, ek, seed, retired FROM receivers")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = Identity::from_bytes(row.get(0)?);
+        let own = client.snapshot().own.get(&id).ok_or(Error::Corrupt)?;
+        let key = Receiver::from_seed(seed(row, 2)?).map_err(|_| Error::Corrupt)?;
+        let ek = key.encapsulation_key();
+        if ek.as_bytes() != seed(row, 1)?
+            || current(own, ek) != row.get::<_, Option<i64>>(3)?.is_none()
+        {
+            return Err(Error::Corrupt);
+        }
+        receivers.push((id, Box::new(key)));
+    }
+    Ok(Local {
+        client,
+        contacts,
+        signers,
+        receivers,
+    })
+}
+
+pub(super) fn save_receiver(tx: &Transaction<'_>, id: Identity, key: &Receiver) -> Result<()> {
+    // The same public key can have a different ML-KEM rejection seed.
+    // Never replace an already stored seed on a retry.
+    if tx.execute(
+        "INSERT INTO receivers(owner,ek,seed) VALUES(?,?,?)
+         ON CONFLICT(owner,ek) DO UPDATE SET retired=NULL WHERE seed=excluded.seed",
+        params![
+            id.as_bytes(),
+            key.encapsulation_key().as_bytes(),
+            key.seed()
+        ],
+    )? != 1
+    {
+        return Err(Error::KeyMismatch);
+    }
+    Ok(())
+}
+
+fn prune(tx: &Transaction<'_>, id: Identity, keep: u8) -> Result<usize> {
+    Ok(tx.execute(
+        "DELETE FROM receivers WHERE owner=?1 AND retired IN
+           (SELECT retired FROM receivers WHERE owner=?1 AND retired IS NOT NULL
+            ORDER BY retired DESC LIMIT -1 OFFSET ?2)",
+        params![id.as_bytes(), keep],
+    )?)
+}
+
+fn limit(db: &Connection, id: Identity) -> Result<u8> {
+    Ok(db.query_row(
+        "SELECT retention FROM owners WHERE id=?",
+        [id.as_bytes()],
+        |r| r.get(0),
+    )?)
+}
+
+// Run after changing either the active or the pending key. A superseded
+// pending publication may have reached senders even without local confirmation.
+pub(super) fn update_receivers(
+    tx: &Transaction<'_>,
+    id: Identity,
+    pending: Option<&Key>,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE receivers SET retired=CASE
+           WHEN ek IS (SELECT active FROM owners WHERE id=?1) OR ek IS ?2 THEN NULL
+           ELSE coalesce(retired, (SELECT generation FROM head)) END
+         WHERE owner=?1",
+        params![id.as_bytes(), pending.map(Key::as_bytes)],
+    )?;
+    prune(tx, id, limit(tx, id)?)?;
+    Ok(())
+}
+
+impl ClientStore<'_> {
+    /// Load all locally held keys and pinned contacts from a single generation.
+    /// No read transaction survives the call.
+    pub fn local(&self) -> Result<Local<'_>> {
+        let tx = self.db.read()?;
+        load(&tx, &self.client)
+    }
+
+    /// Create a signing identity locally. This does not publish an event.
+    pub fn generate_identity(&mut self) -> Result<Identity> {
+        self.import_identity(&*fresh::<32>()?)
+    }
+
+    /// Import a signing seed without replacing public state or audit history.
+    /// The caller is responsible for erasing the supplied seed.
+    pub fn import_identity(&mut self, seed: &[u8; 32]) -> Result<Identity> {
+        let key = SigningKey87::from_seed(seed).map_err(|_| Error::Cryptography)?;
+        let id = Identity::from(key.verifying_key());
+        self.db.write(|tx| {
+            changed(tx.execute(
+                "INSERT INTO owners(id,signing_seed) VALUES(?,?)
+                 ON CONFLICT(id) DO UPDATE SET signing_seed=excluded.signing_seed
+                 WHERE signing_seed IS NULL OR signing_seed=excluded.signing_seed",
+                params![id.as_bytes(), seed],
+            )?)
+        })?;
+        self.client.register_own(id, None);
+        Ok(id)
+    }
+
+    fn signing_key(&self, id: Identity) -> Result<Box<SigningKey87>> {
+        let tx = self.db.read()?;
+        let mut stmt =
+            tx.prepare("SELECT signing_seed FROM owners WHERE id=? AND signing_seed IS NOT NULL")?;
+        let mut rows = stmt.query([id.as_bytes()])?;
+        signer(rows.next()?.ok_or(Error::MissingSigningKey)?, id)
+    }
+
+    /// Export a standalone signed Revoke for offline safekeeping. This does
+    /// not revoke the identity locally or transmit the certificate.
+    pub fn revoke_certificate(&self, id: Identity) -> Result<Vec<u8>> {
+        let key = self.signing_key(id)?;
+        sign(&key, SigningRequest::revoke(key.verifying_key()))
+    }
+
+    /// Sign and persist a Publish, including its new receiver seed if any,
+    /// before returning bytes to the caller. Use [Self::pending_publish] for
+    /// retries. A new preparation supersedes the prior pending event. Its
+    /// key is then subject to the same retention limit as a retired key.
+    pub fn prepare_publish(&mut self, id: Identity, choice: Publication) -> Result<Vec<u8>> {
+        let key = self.signing_key(id)?;
+        if self.client.is_revoked(id) {
+            return Err(client::Error::Revoked.into());
+        }
+        let receiver = match choice {
+            Publication::Rotate => {
+                Some(Receiver::from_seed(&*fresh::<64>()?).map_err(|_| Error::Cryptography)?)
+            }
+            Publication::SigningOnly => None,
+        };
+        let request = SigningRequest::publish(
+            key.verifying_key(),
+            self.client.snapshot().identities.get(&id),
+            receiver.as_ref(),
+        )
+        .map_err(client::Error::from)?;
+        let raw = sign(&key, request)?;
+        self.authorize(&raw, receiver.as_ref())?;
+        Ok(raw)
+    }
+
+    /// Authorize an externally signed Publish and save its matching
+    /// decryption key atomically. Keep the signed bytes local until success.
+    pub fn authorize_with_key(&mut self, raw: &[u8], key: &Receiver) -> Result<()> {
+        self.authorize(raw, Some(key))
+    }
+
+    /// Attach a previously external key to a matching active or pending
+    /// public key, including after migrating a version 1 database.
+    pub fn import_receiver(&mut self, id: Identity, key: &Receiver) -> Result<()> {
+        let own = self
+            .client()?
+            .snapshot()
+            .own
+            .get(&id)
+            .ok_or(client::Error::UnknownOwner)?;
+        if !current(own, key.encapsulation_key()) {
+            return Err(Error::KeyMismatch);
+        }
+        self.db.write(|tx| save_receiver(tx, id, key))
+    }
+
+    /// Maximum number of retired keys retained for this identity. Defaults to two.
+    pub fn retention(&self, id: Identity) -> Result<u8> {
+        let tx = self.db.read()?;
+        if !self.client.snapshot().own.contains_key(&id) {
+            return Err(client::Error::UnknownOwner.into());
+        }
+        limit(&tx, id)
+    }
+
+    /// Lowering the limit immediately prunes the oldest retired keys.
+    pub fn set_retention(&mut self, id: Identity, keep: u8) -> Result<usize> {
+        if !self.client()?.snapshot().own.contains_key(&id) {
+            return Err(client::Error::UnknownOwner.into());
+        }
+        self.db.write(|tx| {
+            changed(tx.execute(
+                "UPDATE owners SET retention=? WHERE id=?",
+                params![keep, id.as_bytes()],
+            )?)?;
+            prune(tx, id, keep)
+        })
+    }
+
+    /// Discard all retired keys without changing the future retention limit.
+    pub fn prune_retired(&mut self, id: Identity) -> Result<usize> {
+        if !self.client()?.snapshot().own.contains_key(&id) {
+            return Err(client::Error::UnknownOwner.into());
+        }
+        self.db.write(|tx| prune(tx, id, 0))
+    }
+
+    /// Pin an out-of-band identity. A nickname cannot silently change owners.
+    /// Names are exact, nonempty UTF-8 with no control characters or
+    /// leading or trailing whitespace.
+    pub fn pin_contact(&mut self, name: &str, id: Identity) -> Result<()> {
+        if !valid_name(name) {
+            return Err(Error::InvalidNickname);
+        }
+        self.db.write(|tx| {
+            if tx.execute(
+                "INSERT INTO contacts VALUES(?,?) ON CONFLICT(nickname)
+                DO UPDATE SET id=excluded.id WHERE id=excluded.id",
+                params![name, id.as_bytes()],
+            )? != 1
+            {
+                return Err(Error::ContactConflict);
+            }
+            Ok(())
+        })
+    }
+
+    /// Remove only the binding the caller has reviewed.
+    pub fn remove_contact(&mut self, name: &str, id: Identity) -> Result<()> {
+        self.db.write(|tx| {
+            if tx.execute(
+                "DELETE FROM contacts WHERE nickname=? AND id=?",
+                params![name, id.as_bytes()],
+            )? != 1
+            {
+                return Err(Error::ContactConflict);
+            }
+            Ok(())
+        })
+    }
+}
+
+fn sign(key: &SigningKey87, request: SigningRequest<'_>) -> Result<Vec<u8>> {
+    let signature = key
+        .sign(request.message(), request.context())
+        .map_err(|_| Error::Cryptography)?;
+    Ok(request.finish(&signature).map_err(client::Error::from)?)
+}

@@ -178,6 +178,16 @@ and the locally active public encryption key. `alerts_N` concatenates
 big-endian u64 indices and leaf hashes of unreviewed publications. The
 unauthorized reuse at index 6 never replaces the locally active key.
 
+`client-local.txt` covers private key recovery with witnessing disabled.
+The three signed checkpoints cover `initial`, `rotate` and
+`retire_after_rotate` from `key-events.txt`. The owner imports the signing
+seed and two receiver seeds from `keys.txt` and pins the peer using the
+UTF-8 nickname. `authorized` concatenates all three leaf hashes in order.
+Each `before_N` and `after_N` records the roles of keys 0 and 1 on reopening
+before and after confirmation. A byte of 0 means absent, 1 pending,
+2 active and 3 retired. `pruned` follows a reduction to one retained key.
+These seeds are public test inputs.
+
 ## Offline Messages policy
 
 `client-messages.txt` contains a complete encrypted `message` and 17-byte
