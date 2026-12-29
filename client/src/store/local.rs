@@ -23,21 +23,31 @@ pub enum Publication {
 /// A short-lived offline snapshot. Drop it before refreshing or pruning.
 /// Expanded signing and decryption keys are zeroized on drop by their provider.
 pub struct Local<'a> {
-    client: &'a Client<'a>,
+    pub(super) client: &'a Client<'a>,
+    pub(super) records: Records,
+}
+
+pub(super) struct Records {
     contacts: BTreeMap<String, Identity>,
     signers: BTreeMap<Identity, Box<SigningKey87>>,
     receivers: Vec<(Identity, Box<Receiver>)>,
 }
 
 impl Local<'_> {
+    /// Public state from the same generation as the local keys and contacts.
+    pub fn client(&self) -> &Client<'_> {
+        self.client
+    }
+
     /// Exact, case-sensitive local pins. Multiple nicknames can refer to one identity.
     pub fn contacts(&self) -> &BTreeMap<String, Identity> {
-        &self.contacts
+        &self.records.contacts
     }
 
     /// Borrow a stored software signing key for use with [Self::messages].
     pub fn signer(&self, id: Identity) -> Result<&SigningKey87> {
-        self.signers
+        self.records
+            .signers
             .get(&id)
             .map(Box::as_ref)
             .ok_or(Error::MissingSigningKey)
@@ -45,7 +55,8 @@ impl Local<'_> {
 
     /// Public counterparts of all locally available decryption keys.
     pub fn receiver_keys(&self) -> impl Iterator<Item = (Identity, &Key)> {
-        self.receivers
+        self.records
+            .receivers
             .iter()
             .map(|(id, dk)| (*id, dk.encapsulation_key()))
     }
@@ -55,8 +66,11 @@ impl Local<'_> {
     pub fn messages(&self, mode: Mode, now: u64, threshold: u64) -> Messages<'_> {
         Messages::new(
             self.client,
-            self.contacts.values().copied(),
-            self.receivers.iter().map(|(id, dk)| (*id, dk.as_ref())),
+            self.contacts().values().copied(),
+            self.records
+                .receivers
+                .iter()
+                .map(|(id, dk)| (*id, dk.as_ref())),
             mode,
             now,
             threshold,
@@ -95,7 +109,7 @@ fn signer(row: &Row<'_>, id: Identity) -> Result<Box<SigningKey87>> {
     Ok(Box::new(sk))
 }
 
-pub(super) fn load<'a>(db: &Connection, client: &'a Client<'a>) -> Result<Local<'a>> {
+pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
     let mut contacts = BTreeMap::new();
     let mut stmt = db.prepare("SELECT nickname, id FROM contacts")?;
     let mut rows = stmt.query([])?;
@@ -141,8 +155,7 @@ pub(super) fn load<'a>(db: &Connection, client: &'a Client<'a>) -> Result<Local<
         }
         receivers.push((id, Box::new(key)));
     }
-    Ok(Local {
-        client,
+    Ok(Records {
         contacts,
         signers,
         receivers,
@@ -207,7 +220,10 @@ impl ClientStore<'_> {
     /// No read transaction survives the call.
     pub fn local(&self) -> Result<Local<'_>> {
         let tx = self.db.read()?;
-        load(&tx, &self.client)
+        Ok(Local {
+            client: &self.client,
+            records: load(&tx, &self.client)?,
+        })
     }
 
     /// Create a signing identity locally. This does not publish an event.

@@ -41,10 +41,11 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         eprintln!("warning: database and backups contain plaintext private keys");
         return Ok(());
     }
-    let mut store = ClientStore::open(&config.database, profile.deployment())?;
+    let open = || ClientStore::open(&config.database, profile.deployment());
     match args.command {
         Command::Init => unreachable!(),
         Command::Status => {
+            let store = open()?;
             let state = store.client()?.snapshot();
             let last = state
                 .last_verified_sync_time
@@ -59,51 +60,56 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             owners(&store, &mut stdout)?;
             alerts(&store, &mut io::stderr().lock())?;
         }
-        Command::Identity(op) => match op {
-            Identities::Generate => writeln!(stdout, "{}", store.generate_identity()?)?,
-            Identities::Import { input } => {
-                let seed = files::seed(&input)?;
-                writeln!(stdout, "{}", store.import_identity(&seed)?)?;
-            }
-            Identities::List => owners(&store, &mut stdout)?,
-            Identities::ExportAuthorizations { id, output } => {
-                let bytes = store
-                    .client()?
-                    .export_authorizations(id)
-                    .map_err(|e| Error::reject(e.to_string()))?;
-                files::output(&output, false, |out| Ok(out.write_all(&bytes)?))?;
-            }
-            Identities::ImportAuthorizations { id, input } => {
-                let bytes = std::fs::read(input)?;
-                let added = store.import_authorizations(id, &bytes)?;
-                writeln!(stdout, "added={added}")?;
-            }
-        },
-        Command::Contact(op) => match op {
-            Contacts::Add { name, id } => store.pin_contact(&name, id)?,
-            Contacts::Remove { name, id } => store.remove_contact(&name, id)?,
-            Contacts::List => {
-                let local = store.local()?;
-                let client = store.client()?;
-                for (name, id) in local.contacts() {
-                    let status = match client.contact(*id) {
-                        Contact::Ready(_) => "ready",
-                        Contact::NoEncryptionKey => "no-encryption-key",
-                        Contact::Unchecked => "unchecked",
-                        Contact::Revoked => "revoked",
-                    };
-                    writeln!(stdout, "{name}\t{id}\t{status}")?;
+        Command::Identity(op) => {
+            let mut store = open()?;
+            match op {
+                Identities::Generate => writeln!(stdout, "{}", store.generate_identity()?)?,
+                Identities::Import { input } => {
+                    let seed = files::seed(&input)?;
+                    writeln!(stdout, "{}", store.import_identity(&seed)?)?;
+                }
+                Identities::List => owners(&store, &mut stdout)?,
+                Identities::ExportAuthorizations { id, output } => {
+                    let bytes = store
+                        .client()?
+                        .export_authorizations(id)
+                        .map_err(|e| Error::reject(e.to_string()))?;
+                    files::output(&output, false, |out| Ok(out.write_all(&bytes)?))?;
+                }
+                Identities::ImportAuthorizations { id, input } => {
+                    let bytes = std::fs::read(input)?;
+                    let added = store.import_authorizations(id, &bytes)?;
+                    writeln!(stdout, "added={added}")?;
                 }
             }
+        }
+        Command::Contact(op) => match op {
+            Contacts::Add { name, id } => open()?.pin_contact(&name, id)?,
+            Contacts::Remove { name, id } => open()?.remove_contact(&name, id)?,
+            Contacts::List => {
+                return ClientStore::with_local(&config.database, profile.deployment(), |local| {
+                    for (name, id) in local.contacts() {
+                        let status = match local.client().contact(*id) {
+                            Contact::Ready(_) => "ready",
+                            Contact::NoEncryptionKey => "no-encryption-key",
+                            Contact::Unchecked => "unchecked",
+                            Contact::Revoked => "revoked",
+                        };
+                        writeln!(stdout, "{name}\t{id}\t{status}")?;
+                    }
+                    Ok(())
+                })?;
+            }
         },
-        Command::Alerts => alerts(&store, &mut stdout)?,
+        Command::Alerts => alerts(&open()?, &mut stdout)?,
         Command::Review { id, index } => {
-            let leaf = store
+            let leaf = open()?
                 .review(id, index)?
                 .ok_or_else(|| Error::reject("no matching alert"))?;
             writeln!(stdout, "reviewed {id} index={index} leaf={}", hex(&leaf))?;
         }
         Command::Retention { id, keep } => {
+            let mut store = open()?;
             if let Some(n) = keep {
                 let removed = store.set_retention(id, n)?;
                 writeln!(stdout, "retention={n} pruned={removed}")?;
@@ -111,8 +117,9 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
                 writeln!(stdout, "retention={}", store.retention(id)?)?;
             }
         }
-        Command::Prune { id } => writeln!(stdout, "pruned={}", store.prune_retired(id)?)?,
+        Command::Prune { id } => writeln!(stdout, "pruned={}", open()?.prune_retired(id)?)?,
         Command::Revoke(Revocations::Export { id, output }) => {
+            let store = open()?;
             files::output(&output, false, |out| {
                 let raw = store.revoke_certificate(id)?;
                 let text = encode_revoke(&raw).map_err(|e| Error::local(e.to_string()))?;
@@ -121,7 +128,7 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             })?;
         }
         Command::Revoke(Revocations::Import { input }) => {
-            let id = store.import_revoke(&certificate(&input)?)?;
+            let id = open()?.import_revoke(&certificate(&input)?)?;
             writeln!(stdout, "revoked locally {id}")?;
         }
         command @ (Command::Sync { .. }
@@ -130,6 +137,7 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         | Command::Retry { .. }
         | Command::Retire(_)
         | Command::Revoke(Revocations::Submit { .. })) => {
+            let mut store = open()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -142,7 +150,9 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             } else {
                 Mode::Interactive
             };
-            messages::execute(&store.local()?, command, mode, config.stale_after_seconds)?;
+            return ClientStore::with_local(&config.database, profile.deployment(), |local| {
+                messages::execute(local, command, mode, config.stale_after_seconds)
+            })?;
         }
     }
     Ok(())

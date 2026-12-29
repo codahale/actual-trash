@@ -254,19 +254,29 @@ impl<'a> ClientStore<'a> {
 
     /// Read a consistent snapshot and verify it against the supplied pins.
     pub fn open(path: impl AsRef<Path>, deployment: Deployment<'a>) -> Result<Self> {
-        let policy = deployment.policy()?;
-        let (db, client) = Database::open(
-            path.as_ref(),
-            &deployment.binding()?,
-            deployment.log.0,
-            policy,
-        )?;
+        let (db, client, _) = Database::open(path.as_ref(), &deployment)?;
         Ok(Self {
             db,
             client,
             #[cfg(feature = "sync")]
             deployment,
         })
+    }
+
+    /// Run one offline operation using the keys and contacts validated at open.
+    /// No transaction is held during the callback. Drop the keys on return.
+    pub fn with_local<T>(
+        path: impl AsRef<Path>,
+        deployment: Deployment<'a>,
+        run: impl FnOnce(&Local<'_>) -> T,
+    ) -> Result<T> {
+        let (db, client, records) = Database::open(path.as_ref(), &deployment)?;
+        db.check()?;
+        drop(db);
+        Ok(run(&Local {
+            client: &client,
+            records,
+        }))
     }
 
     /// Read a snapshot for offline Messages operations. Detect concurrent

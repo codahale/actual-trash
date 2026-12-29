@@ -183,6 +183,33 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
 }
 
 #[test]
+fn offline_open_uses_one_generation_and_releases_the_read_transaction() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("local");
+    let mut writer = create(&path);
+    writer.pin_contact("alice", contact()).unwrap();
+    prepare(&mut writer, 0).unwrap();
+    ClientStore::with_local(&path, config(), |local| {
+        writer.remove_contact("alice", contact()).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let busy: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(local.contacts()["alice"], contact());
+        assert_eq!(
+            Identity::from(local.signer(owner()).unwrap().verifying_key()),
+            owner()
+        );
+        assert_eq!(local.receiver_keys().count(), 1);
+        assert!(local.client().snapshot().own[&owner()].pending.is_some());
+    })
+    .unwrap();
+    assert!(writer.local().unwrap().contacts().is_empty());
+}
+
+#[test]
 fn nicknames_are_local_exact_and_generation_checked() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("local");

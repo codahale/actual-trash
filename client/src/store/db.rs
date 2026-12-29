@@ -1,7 +1,6 @@
-use super::{Error, Result, local, restore};
+use super::{Deployment, Error, Result, local, restore};
 use actual_trash_keys::{
-    DecapsulationKey1024, Identity, State, VerifyingKey87,
-    checkpoint::WitnessPolicy,
+    DecapsulationKey1024, Identity, State,
     client::{Client, Freshness, Pending, Reason, Update},
 };
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
@@ -73,10 +72,10 @@ impl Database {
 
     pub fn open<'a>(
         path: &Path,
-        binding: &[u8],
-        log: &'a VerifyingKey87,
-        policy: WitnessPolicy<'a>,
-    ) -> Result<(Self, Client<'a>)> {
+        deployment: &Deployment<'a>,
+    ) -> Result<(Self, Client<'a>, local::Records)> {
+        let policy = deployment.policy()?;
+        let binding = deployment.binding()?;
         if !path.try_exists().map_err(Error::Io)? {
             return Err(Error::Uninitialized);
         }
@@ -100,7 +99,8 @@ impl Database {
             return Err(Error::Configuration);
         }
         let snapshot = restore::snapshot(&tx, policy.threshold())?;
-        let client = Client::restore(log, policy, snapshot).map_err(|_| Error::Corrupt)?;
+        let client =
+            Client::restore(deployment.log.0, policy, snapshot).map_err(|_| Error::Corrupt)?;
         if version == 1 {
             // Validate deployment and snapshot before changing anything. Fence
             // handles opened by older binaries in the same transaction.
@@ -111,7 +111,7 @@ impl Database {
                 [generation],
             )?)?;
         }
-        local::load(&tx, &client)?;
+        let records = local::load(&tx, &client)?;
         tx.commit().map_err(Error::CommitUnknown)?;
         Ok((
             Self {
@@ -119,6 +119,7 @@ impl Database {
                 generation: Some(generation),
             },
             client,
+            records,
         ))
     }
 
