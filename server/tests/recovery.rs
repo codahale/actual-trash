@@ -380,6 +380,15 @@ fn witness_checks_both_writes_and_never_returns_an_unsaved_signature() {
 fn initialization_binds_role_keys_policy_and_schema() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("log");
+    assert!(matches!(
+        LogStore::create(&path, &DATA.keys[0], policy()),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        WitnessStore::create(&path, &DATA.log, &DATA.log),
+        Err(Error::Configuration)
+    ));
+    assert!(!path.exists());
     assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
     assert!(!path.exists());
     LogStore::create(&path, &DATA.log, policy()).unwrap();

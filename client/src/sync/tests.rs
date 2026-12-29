@@ -269,11 +269,15 @@ fn mismatched_origin_configuration_fails_before_authorization() {
         Network::new((client.log_id(), endpoint()), [peer(), peer()], &ca),
         Err(Error::Configuration)
     ));
+    assert!(matches!(
+        Network::new((witness(0), endpoint()), [peer()], &ca),
+        Err(Error::Configuration)
+    ));
     let net = Network::new((client.log_id(), endpoint()), [peer()], &ca).unwrap();
     let result = run(net.publish(&mut client, &HISTORY.entries[0], |_, _| panic!()));
     assert!(matches!(result, Err(Error::Configuration)));
     let wrong = Network::new(
-        (witness(0), endpoint()),
+        (Identity::from_bytes([0; 64]), endpoint()),
         (0..3).map(|i| (witness(i), endpoint())),
         &ca,
     )

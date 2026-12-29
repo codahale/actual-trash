@@ -6,6 +6,8 @@ mod http;
 pub mod key_events;
 #[path = "../../tests/support/proptest.rs"]
 mod proptest_config;
+#[path = "support/provision.rs"]
+mod provision;
 #[path = "support/storage.rs"]
 mod storage;
 
@@ -43,6 +45,43 @@ fn reopen_at_every_boundary() {
 
 proptest! {
     #![proptest_config(proptest_config::proptest_config(16, file!()))]
+
+    #[test]
+    fn deployment_pins(
+        threshold in 0..=9u8, faults in 0..=5u8,
+        labels in prop::collection::vec(0..=12u8, 0..=8),
+    ) {
+        provision::check_deployment(threshold, faults, &labels);
+    }
+
+    #[test]
+    fn operator_key_files(
+        len in prop_oneof![0..40usize, 2590..2596usize],
+        seed in any::<[u8; 32]>(), mutation in any::<[u8; 3]>(),
+    ) {
+        let file: Vec<_> = seed.into_iter().cycle().take(len).collect();
+        provision::check_files(0, &file);
+        provision::check_files(1, &file);
+        provision::check_files(1, &seed);
+        provision::check_files(2, &mutation);
+    }
+
+    #[test]
+    fn keygen_never_replaces_existing_output(
+        old in prop::collection::vec(any::<u8>(), 0..=128), generate in any::<bool>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("seed"), provision::FIXTURE.bytes::<32>("seed")).unwrap();
+        std::fs::write(root.join("occupied"), &old).unwrap();
+        let args: &[&str] = if generate { &["generate", "occupied"] } else { &["public", "seed", "occupied"] };
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_actual-trash-keygen"))
+            .current_dir(root).args(args).output().unwrap();
+        prop_assert_eq!(result.status.code(), Some(1));
+        prop_assert!(result.stdout.is_empty());
+        prop_assert_eq!(std::fs::read(root.join("occupied")).unwrap(), old);
+        prop_assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    }
 
     #[test]
     fn http_framing(mode in any::<u8>(), data in prop::collection::vec(any::<u8>(), 0..200)) {

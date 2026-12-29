@@ -2,15 +2,20 @@
 
 These experimental services implement [KEYS.md §§6–7](../KEYS.md#7-network-protocol).
 Build both with `cargo build --release -p actual-trash-server --bins`.
-The examples assume `target/release` is on your PATH.
+The examples assume `target/release` is on your PATH. Follow the
+[deployment guide](DEPLOYMENT.md) to start with an empty directory.
 See the [client CLI guide](../cli/README.md) for client profiles and a
 local exercise with one log and three witnesses.
 
 Each process takes a raw 32-byte ML-DSA-87 signing seed. Peers are pinned
 by raw 2,592-byte ML-DSA-87 verifying keys. Protect the seed files and the
 separate PEM TLS private keys with operating system access controls.
-Use a different signer for each role. The executables read local files
-and do not manage key generation, hardware signing or encrypted key storage.
+Use a different signer for each role. `actual-trash-keygen generate log.seed`
+creates a plaintext seed and `actual-trash-keygen public log.seed log.vk`
+exports its public key. Both print the same 128-digit hexadecimal fingerprint
+as `actual-trash-keygen fingerprint log.vk`. Every output path must be new.
+Supply the optional `--signing-vk` to either service to check its own signer
+against a trusted copy of the public key before initialization or startup.
 
 ## Witness
 

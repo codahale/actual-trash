@@ -125,6 +125,35 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
 }
 
 #[test]
+fn deployment_keys_cannot_double_as_user_identities() {
+    let dir = fixture();
+    let root = dir.path();
+    let profile = root.join("profile/profile.toml");
+    let config = CONFIG.replace("threshold=0", "threshold=1")
+        + "[[witnesses]]\nurl='https://witness.test'\nkey='witness.vk'\n";
+    fs::write(&profile, config).unwrap();
+    let witness = root.join("profile/witness.vk");
+    fs::write(&witness, VECTORS.bytes_vec("log_vk")).unwrap();
+    cli(root, &["init"], &[], 2);
+    assert!(!root.join("profile/client.db").exists());
+
+    fs::write(&witness, VECTORS.bytes_vec("w0_vk")).unwrap();
+    cli(root, &["init"], &[], 0);
+    for key in ["log_seed", "w0_seed"] {
+        let result = cli(root, &["identity", "import"], &VECTORS.bytes_vec(key), 3);
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("pinned log or witness key")
+        );
+    }
+    assert!(cli(root, &["identity", "list"], &[], 0).stdout.is_empty());
+    fs::write(&witness, VECTORS.bytes_vec("w1_vk")).unwrap();
+    cli(root, &["status"], &[], 2);
+}
+
+#[test]
 fn seed_and_certificate_pipes_are_exact() {
     let dir = fixture();
     let root = dir.path();

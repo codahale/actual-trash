@@ -8,9 +8,8 @@ use std::{future::pending, path::PathBuf, sync::Arc};
 /// Operate an Actual Trash blind witness.
 #[derive(Parser)]
 struct Args {
-    /// Path to the raw 32-byte ML-DSA-87 signing seed.
-    #[arg(long)]
-    signing_seed: PathBuf,
+    #[command(flatten)]
+    signer: common::Signer,
     /// Existing directory for independent signing records. Never roll it back with the databases.
     #[arg(long)]
     checkpoint_dir: PathBuf,
@@ -41,7 +40,7 @@ async fn main() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let witness = Arc::new(WitnessService::new(
-        common::signing_key(&args.signing_seed)?,
+        args.signer.load()?,
         logs,
         args.checkpoint_dir,
     )?);

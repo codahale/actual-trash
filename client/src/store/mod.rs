@@ -76,6 +76,7 @@ pub enum Error {
     Configuration,
     Corrupt,
     MissingSigningKey,
+    OperatorKey,
     KeyMismatch,
     InvalidNickname,
     ContactConflict,
@@ -100,6 +101,7 @@ impl fmt::Display for Error {
             Self::Configuration => "invalid or mismatched pinned deployment",
             Self::Corrupt => "inconsistent client records",
             Self::MissingSigningKey => "no local signing key for this identity",
+            Self::OperatorKey => "cannot import a pinned log or witness key as a user identity",
             Self::KeyMismatch => "decryption key does not match the local publication",
             Self::InvalidNickname => "invalid contact nickname",
             Self::ContactConflict => "contact binding differs from the requested identity",
@@ -169,12 +171,16 @@ pub struct Deployment<'a> {
 
 impl<'a> Deployment<'a> {
     fn policy(&self) -> Result<WitnessPolicy<'a>> {
-        WitnessPolicy::new(
+        let policy = WitnessPolicy::new(
             self.witnesses.iter().map(|p| p.0),
             self.threshold,
             self.faults,
         )
-        .map_err(|_| Error::Configuration)
+        .map_err(|_| Error::Configuration)?;
+        policy
+            .check_log(self.log.0)
+            .map_err(|_| Error::Configuration)?;
+        Ok(policy)
     }
 
     fn binding(&self) -> Result<Vec<u8>> {

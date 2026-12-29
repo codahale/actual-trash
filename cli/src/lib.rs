@@ -51,9 +51,10 @@ impl From<StoreError> for Error {
         match e {
             StoreError::Configuration | StoreError::InvalidNickname => Self::usage(e.to_string()),
             StoreError::Sync(_) => Self::online(e.to_string()),
-            StoreError::Protocol(_) | StoreError::ContactConflict | StoreError::KeyMismatch => {
-                Self::reject(e.to_string())
-            }
+            StoreError::Protocol(_)
+            | StoreError::ContactConflict
+            | StoreError::KeyMismatch
+            | StoreError::OperatorKey => Self::reject(e.to_string()),
             _ => Self::local(e.to_string()),
         }
     }

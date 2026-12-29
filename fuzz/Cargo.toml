@@ -30,6 +30,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_operator_keys"
+path = "fuzz_targets/fuzz_operator_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_deployment"
+path = "fuzz_targets/fuzz_deployment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_cli_args"
 path = "fuzz_targets/fuzz_cli_args.rs"
 test = false

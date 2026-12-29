@@ -11,10 +11,12 @@ actual-trash-https.workspace = true
 actual-trash-keys = { path = "../keys" }
 axum = { version = "0.8", default-features = false, features = ["original-uri"] }
 clap.workspace = true
+getrandom.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["service"] }
 rusqlite.workspace = true
 rustls-verified-garbage.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync"] }
 tokio-rustls.workspace = true
 verified-garbage = { workspace = true, features = ["getrandom"] }
@@ -24,5 +26,4 @@ zeroize.workspace = true
 actual-trash-client = { path = "../client", features = ["store", "sync"] }
 tokio = { workspace = true, features = ["io-util"] }
 proptest.workspace = true
-tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

@@ -14,9 +14,8 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 struct Args {
     #[arg(long)]
     db: PathBuf,
-    /// Path to the raw 32-byte ML-DSA-87 signing seed.
-    #[arg(long)]
-    signing_seed: PathBuf,
+    #[command(flatten)]
+    signer: common::Signer,
     /// Repeat for each pinned witness.
     #[arg(long, value_name = "KEY_FILE=HTTPS_BASE_URL")]
     witness: Vec<String>,
@@ -58,7 +57,7 @@ async fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let log = Arc::new(LogService::new(
         args.db,
-        common::signing_key(&args.signing_seed)?,
+        args.signer.load()?,
         peers,
         args.threshold,
         args.faults,

@@ -125,8 +125,11 @@ network failures or incomplete sync.
 
 For a self-contained run, execute `python3 -B cli/tests/live.py` from the
 workspace root. It builds the binaries, starts a temporary HTTPS log and
-three witnesses on loopback, and exercises the lifecycle using public test
-fixtures. Never reuse fixture secrets for a deployment.
+three witnesses on loopback, and tests recovery after a restart. It creates
+fresh protocol keys and uses public test credentials for TLS only.
+The [deployment guide](../server/DEPLOYMENT.md) uses your own TLS credentials.
+Keep user signing seeds separate from the pinned log and witness keys.
+The client refuses to import those operator keys as user identities.
 
 For a running deployment, prepare `alice.toml` and `bob.toml` with the
 same pins and different database paths. Run in a private directory.

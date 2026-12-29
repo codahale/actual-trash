@@ -52,7 +52,7 @@ enum Task {
         #[arg(long, value_name = "PATH")]
         lcov: Option<PathBuf>,
     },
-    /// Check formatting, Clippy, docs, weekly-fuzz tests, debug/release tests and the live CLI.
+    /// Check formatting, Clippy, docs, weekly-fuzz tests, debug/release tests and live provisioning.
     Ci,
 }
 

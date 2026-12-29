@@ -60,7 +60,7 @@ impl Network {
     ) -> Result<Self> {
         let mut peers = BTreeMap::new();
         for (id, endpoint) in witnesses {
-            if peers.insert(id, endpoint).is_some() {
+            if id == log.0 || peers.insert(id, endpoint).is_some() {
                 return Err(Error::Configuration);
             }
         }

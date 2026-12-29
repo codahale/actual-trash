@@ -1,23 +1,38 @@
 use actual_trash_keys::VerifyingKey87;
-use actual_trash_server::https::{self, Result};
+use actual_trash_server::{
+    https::{self, Result},
+    provision,
+};
 use axum::Router;
 use clap::Args;
 use std::{
-    fs,
+    fs::{self, File},
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use tokio::{net::TcpListener, signal};
 use verified_garbage::mldsa87::SigningKey87;
 use zeroize::Zeroizing;
 
-pub fn signing_key(file: &Path) -> Result<SigningKey87> {
-    let secret = Zeroizing::new(fs::read(file)?);
-    let seed = secret
-        .as_slice()
-        .try_into()
-        .map_err(|_| "expected a raw 32-byte ML-DSA-87 seed")?;
-    SigningKey87::from_seed(seed).map_err(|_| "invalid ML-DSA-87 seed".into())
+#[derive(Args)]
+pub struct Signer {
+    /// Path to the raw 32-byte ML-DSA-87 signing seed.
+    #[arg(long)]
+    signing_seed: PathBuf,
+    /// Require the seed to match this pinned raw verification key.
+    #[arg(long)]
+    signing_vk: Option<PathBuf>,
+}
+
+impl Signer {
+    pub fn load(&self) -> Result<SigningKey87> {
+        let pin = self
+            .signing_vk
+            .as_ref()
+            .map(|path| provision::verifying_key(File::open(path)?))
+            .transpose()?;
+        provision::signing_key(File::open(&self.signing_seed)?, pin.as_ref())
+    }
 }
 
 pub fn binding(value: &str) -> Result<(VerifyingKey87, &str)> {
@@ -25,12 +40,7 @@ pub fn binding(value: &str) -> Result<(VerifyingKey87, &str)> {
         .split_once('=')
         .filter(|(_, dest)| !dest.is_empty())
         .ok_or("expected verifying-key-file=destination")?;
-    let data = fs::read(path)?;
-    let key = data
-        .as_slice()
-        .try_into()
-        .map_err(|_| "expected a raw 2592-byte ML-DSA-87 verifying key")?;
-    Ok((VerifyingKey87::from_bytes(key), destination))
+    Ok((provision::verifying_key(File::open(path)?)?, destination))
 }
 
 #[derive(Args)]

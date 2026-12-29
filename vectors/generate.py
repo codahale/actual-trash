@@ -904,6 +904,14 @@ def local_vectors(material, events, client, checkpoints):
     return fields
 
 
+def provisioning_vectors():
+    seed = h(b"operator provisioning test")[:32]
+    vk, _ = mldsa_keypair(seed)
+    changed = vk[:-1] + bytes([vk[-1] ^ 1])
+    return dict(seed=seed, vk=vk, fingerprint=pkh_mldsa(vk),
+                changed_fingerprint=pkh_mldsa(changed))
+
+
 def cli_vectors(material, client):
     # Independent process transcript. All invocations share one cold profile.
     owner = material["id"].hex()
@@ -954,6 +962,7 @@ def generate(output):
     save("tlog.txt", tlog)
     checkpoints = checkpoint_vectors(tlog)
     save("checkpoints.txt", checkpoints)
+    save("provisioning.txt", provisioning_vectors())
     client = client_vectors(events, checkpoints)
     save("client.txt", client)
     log = log_vectors(events, client, checkpoints)

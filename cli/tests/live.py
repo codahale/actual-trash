@@ -9,6 +9,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,9 +39,10 @@ def stop(process):
     process.wait()
 
 
-def serve(stack, root, command, *args):
+def serve(stack, root, command, *args, previous=None):
+    address = urlsplit(previous).netloc if previous else "127.0.0.1:0"
     process = subprocess.Popen(
-        [*command, "serve", "--listen", "127.0.0.1:0", "--tls-cert", "chain",
+        [*command, "serve", "--listen", address, "--tls-cert", "chain",
          "--tls-key", "key", "--base-path", "/keys", *args],
         cwd=root, stderr=subprocess.PIPE, text=True,
     )
@@ -63,36 +65,53 @@ def serve(stack, root, command, *args):
     return url
 
 
-def services(stack, root, bins):
+def provision(root, bins):
+    # The only static credentials are the test HTTPS certificate and key.
     tls = fixtures("https.txt")
     for field in ("ca", "chain", "key"):
         (root / field).write_bytes(bytes.fromhex(tls[field]))
-    keys = fixtures("checkpoints.txt")
-    for who in ("log", "w0", "w1", "w2"):
-        for kind in ("seed", "vk"):
-            name = f"{who}_{kind}"
-            (root / name).write_bytes(bytes.fromhex(keys[name]))
-    log = [bins["actual-trash-log"], "--signing-seed", "log_seed", "--db", "log.db", "--threshold", "2"]
+
+    def keygen(*args):
+        return subprocess.check_output([bins["actual-trash-keygen"], *args], cwd=root, timeout=15)
+
+    ids = set()
+    for who in ("log", "w0", "w1", "w2", "alice"):
+        seed, vk = f"{who}.seed", f"{who}.vk"
+        fingerprint = keygen("generate", seed)
+        assert keygen("public", seed, vk) == fingerprint
+        assert keygen("fingerprint", vk) == fingerprint
+        assert fingerprint not in ids
+        ids.add(fingerprint)
+
+
+def services(stack, root, bins, previous=None):
+    log = [bins["actual-trash-log"], "--signing-seed", "log.seed", "--signing-vk", "log.vk",
+           "--db", "log.db", "--threshold", "2"]
     witnesses = []
     for i in range(3):
-        (root / f"records-{i}").mkdir()
         cmd = [bins["actual-trash-witness"], "--checkpoint-dir", f"records-{i}",
-               "--signing-seed", f"w{i}_seed", "--log", f"log_vk=w{i}.db"]
-        subprocess.run([*cmd, "init"], cwd=root, check=True)
-        url = serve(stack, root, cmd)
+               "--signing-seed", f"w{i}.seed", "--signing-vk", f"w{i}.vk", "--log", f"log.vk=w{i}.db"]
+        if previous is None:
+            (root / f"records-{i}").mkdir()
+            subprocess.run([*cmd, "init"], cwd=root, check=True, timeout=15)
+        url = serve(stack, root, cmd, previous=previous[1][i] if previous else None)
         witnesses.append(url)
-        log.extend(["--witness", f"w{i}_vk={url}"])
-    subprocess.run([*log, "init"], cwd=root, check=True)
-    url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1")
+        log.extend(["--witness", f"w{i}.vk={url}"])
+    if previous is None:
+        subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
+    url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1",
+                previous=previous[0] if previous else None)
     return url, witnesses
 
 
-def exercise(root, cli, url, witnesses):
+def exercise(stack, root, bins):
+    cli = bins["actual-trash"]
+    url, witnesses = services(stack, root, bins)
     for user in ("alice", "bob", "monitor"):
         profile = (f"database='{user}.db'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
-                   f"[log]\nkey='log_vk'\nurl='{url}'\n")
+                   f"[log]\nkey='log.vk'\nurl='{url}'\n")
         for i, witness in enumerate(witnesses):
-            profile += f"[[witnesses]]\nkey='w{i}_vk'\nurl='{witness}'\n"
+            profile += f"[[witnesses]]\nkey='w{i}.vk'\nurl='{witness}'\n"
         (root / f"{user}.toml").write_text(profile, encoding="utf-8")
 
     def run(user, *args, data=b"", expect=(0,), diagnostic=None):
@@ -118,10 +137,9 @@ def exercise(root, cli, url, witnesses):
     for user in ("alice", "bob", "monitor"):
         run(user, "init")
     sync("alice", 0)
-    seed = bytes.fromhex(fixtures("keys.txt")["mldsa_seed"])
-    alice = run("alice", "identity", "import", data=seed).decode().strip()
+    alice = run("alice", "identity", "import", "alice.seed").decode().strip()
     bob = run("bob", "identity", "generate").decode().strip()
-    run("monitor", "identity", "import", data=seed)
+    run("monitor", "identity", "import", "alice.seed")
     run("alice", "contact", "add", "Bob", bob)
     run("bob", "contact", "add", "Alice", alice)
     run("alice", "revoke", "export", alice, "-o", "alice.cert")
@@ -147,6 +165,11 @@ def exercise(root, cli, url, witnesses):
     run("bob", "rotate", bob)
     sync("alice", 3)
     new = send(b"after rotation")
+    # Stop all four servers without a graceful shutdown. Keep their original
+    # keys, addresses, databases and independent witness records.
+    stack.close()
+    assert services(stack, root, bins, (url, witnesses)) == (url, witnesses)
+    assert b"pending=true" in run("bob", "status")
     assert run("bob", "decrypt", data=new, diagnostic=b"key=Pending") == b"after rotation"
     assert b"confirmed " in sync("bob", 3)
     assert run("bob", "decrypt", data=old, diagnostic=b"warning: message encrypted to a retired key") == b"delayed"
@@ -176,5 +199,6 @@ if __name__ == "__main__":
     binaries = build()
     with TemporaryDirectory() as directory, ExitStack() as cleanup:
         work = Path(directory)
-        exercise(work, binaries["actual-trash"], *services(cleanup, work, binaries))
-    print("CLI HTTPS lifecycle passed")
+        provision(work, binaries)
+        exercise(cleanup, work, binaries)
+    print("Provisioning, HTTPS lifecycle and restart passed")

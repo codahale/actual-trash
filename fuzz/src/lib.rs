@@ -18,6 +18,8 @@ pub mod local;
 pub mod messages;
 #[path = "../../client/tests/support/offline.rs"]
 pub mod offline;
+#[path = "../../server/tests/support/provision.rs"]
+pub mod provision;
 #[path = "../../tests/support/scheduled.rs"]
 pub mod scheduled;
 #[path = "../../tests/support/signatures.rs"]

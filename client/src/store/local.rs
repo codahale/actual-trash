@@ -220,6 +220,9 @@ impl ClientStore<'_> {
     pub fn import_identity(&mut self, seed: &[u8; 32]) -> Result<Identity> {
         let key = SigningKey87::from_seed(seed).map_err(|_| Error::Cryptography)?;
         let id = Identity::from(key.verifying_key());
+        if id == self.client.log_id() || self.client.policy().witness_ids().any(|key| key == id) {
+            return Err(Error::OperatorKey);
+        }
         self.db.write(|tx| {
             changed(tx.execute(
                 "INSERT INTO owners(id,signing_seed) VALUES(?,?)

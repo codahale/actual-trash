@@ -121,7 +121,8 @@ impl LogService {
         threshold: usize,
         faults: usize,
     ) -> Result<Self> {
-        WitnessPolicy::new(witnesses.iter().map(|(vk, _)| vk), threshold, faults)?;
+        WitnessPolicy::new(witnesses.iter().map(|(vk, _)| vk), threshold, faults)?
+            .check_log(key.verifying_key())?;
         let peers = witnesses
             .into_iter()
             .map(|(vk, endpoint)| (Identity::from(&vk), (vk, endpoint)))
@@ -206,6 +207,9 @@ impl WitnessService {
     ) -> https::Result<Self> {
         let mut by_id = BTreeMap::new();
         for (log, path) in logs {
+            if log.as_bytes() == key.verifying_key().as_bytes() {
+                return Err(checkpoint::Error::RoleConflict.into());
+            }
             if by_id.insert(Identity::from(&log), (log, path)).is_some() {
                 return Err("duplicate witness log".into());
             }

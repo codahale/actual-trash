@@ -33,6 +33,8 @@ jobs:
           - {target: "fuzz_checkpoint_publication", seconds: 120, max_len: 16}
           - {target: "fuzz_log_storage", seconds: 120, max_len: 12}
           - {target: "fuzz_witness_recovery", seconds: 120, max_len: 10}
+          - {target: "fuzz_operator_keys", seconds: 120, max_len: 2594}
+          - {target: "fuzz_deployment", seconds: 120, max_len: 18}
           - {target: "fuzz_http_requests", seconds: 120, max_len: 9216}
           - {target: "fuzz_witness_replies", seconds: 120, max_len: 4700}
           - {target: "fuzz_sync_transcripts", seconds: 120, max_len: 9}

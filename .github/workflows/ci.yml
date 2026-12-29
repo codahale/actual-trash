@@ -38,7 +38,8 @@ jobs:
       - run: cargo +stable check --locked -p actual-trash-client --features store,sync --lib
       - name: Test client recovery and local key management without HTTPS
         run: cargo +stable test --locked -p actual-trash-client --features store --test recovery --test local
-      - run: cargo +stable check --locked -p actual-trash-server --lib --bins
+      - name: Build the operator key generator, log and witness
+        run: cargo +stable build --locked -p actual-trash-server --bins
       - name: Build the standalone client CLI
         run: cargo +stable build --locked -p actual-trash-cli --bin actual-trash
       - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --features actual-trash-client/sync,actual-trash-client/store --lib --no-deps
@@ -48,8 +49,8 @@ jobs:
         run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz
         env:
           RAYON_NUM_THREADS: '1'
-      - name: Run the CLI against an HTTPS log and three witnesses
-        if: matrix.runner == 'ubuntu-24.04'
+      - name: Provision fresh keys, exercise the CLI and restart all four HTTPS services
+        if: runner.os == 'Linux'
         run: python3 -B cli/tests/live.py
       - if: matrix.runner == 'ubuntu-24.04'
         run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz --release

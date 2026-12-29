@@ -22,6 +22,7 @@
 mod db;
 pub mod https;
 mod log_store;
+pub mod provision;
 pub mod publication;
 mod record;
 mod service;

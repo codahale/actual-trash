@@ -30,6 +30,7 @@ pub enum Error {
     InvalidLogSignature,
     InvalidWitnessSignature,
     DuplicateWitness,
+    RoleConflict,
     TooManyWitnesses,
     InvalidPolicy,
     InsufficientWitnesses,
@@ -51,6 +52,7 @@ impl std::fmt::Display for Error {
             Self::InvalidLogSignature => "invalid log signature",
             Self::InvalidWitnessSignature => "invalid witness signature",
             Self::DuplicateWitness => "duplicate witness",
+            Self::RoleConflict => "log and witness must use different signing keys",
             Self::TooManyWitnesses => "too many witness entries",
             Self::InvalidPolicy => "invalid witness threshold or compromise bound",
             Self::InsufficientWitnesses => "witness threshold unmet",
@@ -256,6 +258,14 @@ impl<'a> WitnessPolicy<'a> {
     /// Distinct configured identities in canonical order.
     pub fn witness_ids(&self) -> impl Iterator<Item = Identity> + '_ {
         self.trusted.keys().copied()
+    }
+
+    /// Check the local deployment before provisioning a log or client store.
+    pub fn check_log(&self, log: &VerifyingKey87) -> Result<(), Error> {
+        if self.trusted.contains_key(&Identity::from(log)) {
+            return Err(Error::RoleConflict);
+        }
+        Ok(())
     }
 
     /// Required cosignatures, or zero for an explicit opt-out.

@@ -84,6 +84,12 @@ subtrees.
 
 ## Checkpoints and witnesses
 
+`provisioning.txt` gives a public test seed, its raw OpenSSL ML-DSA-87
+verification key and the operator fingerprint `pkh_mldsa(vk)`. The
+`changed_fingerprint` field uses the same key with the low bit of the
+last byte flipped. The provisioning binary prints these fingerprints
+as lowercase hexadecimal followed by a newline.
+
 `checkpoints.txt` uses the first three entries of `tlog.txt`. The log and
 three witnesses (`w0`, `w1`, `w2`) each have a separate public test seed and
 verification key. `body_N` is the 136-byte checkpoint body, `log_N` its log

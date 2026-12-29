@@ -42,6 +42,9 @@ impl<'a> WitnessStore<'a> {
         key: &'a VerifyingKey87,
         create: bool,
     ) -> Result<Self> {
+        if log.as_bytes() == key.as_bytes() {
+            return Err(Error::Configuration);
+        }
         let binding = [
             *Identity::from(log).as_bytes(),
             *Identity::from(key).as_bytes(),

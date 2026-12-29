@@ -15,14 +15,15 @@ pub struct LogStore<'a> {
     policy: WitnessPolicy<'a>,
 }
 
-fn binding(log: &VerifyingKey87, policy: &WitnessPolicy<'_>) -> Vec<u8> {
+fn binding(log: &VerifyingKey87, policy: &WitnessPolicy<'_>) -> Result<Vec<u8>> {
+    policy.check_log(log).map_err(|_| Error::Configuration)?;
     let mut bytes = Identity::from(log).as_bytes().to_vec();
     bytes.extend_from_slice(&(policy.threshold() as u64).to_be_bytes());
     bytes.extend_from_slice(&(policy.required_responses() as u64).to_be_bytes());
     for id in policy.witness_ids() {
         bytes.extend_from_slice(id.as_bytes());
     }
-    bytes
+    Ok(bytes)
 }
 
 impl<'a> LogStore<'a> {
@@ -32,7 +33,7 @@ impl<'a> LogStore<'a> {
         log: &'a VerifyingKey87,
         policy: WitnessPolicy<'a>,
     ) -> Result<Self> {
-        let db = db::create(path.as_ref(), "log", &binding(log, &policy), |tx| {
+        let db = db::create(path.as_ref(), "log", &binding(log, &policy)?, |tx| {
             tx.execute_batch(include_str!("log.sql"))?;
             tx.execute(
                 "INSERT INTO head VALUES(1, ?, ?, ?, NULL, NULL)",
@@ -50,7 +51,7 @@ impl<'a> LogStore<'a> {
         log: &'a VerifyingKey87,
         policy: WitnessPolicy<'a>,
     ) -> Result<Self> {
-        let db = db::open(path.as_ref(), "log", &binding(log, &policy))?;
+        let db = db::open(path.as_ref(), "log", &binding(log, &policy)?)?;
         let store = Self { db, log, policy };
         {
             let _snapshot = store.db.unchecked_transaction()?;

@@ -111,6 +111,7 @@ dependencies = [
  "actual-trash-keys",
  "axum",
  "clap",
+ "getrandom",
  "hyper",
  "hyper-util",
  "proptest",
