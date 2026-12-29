@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 mod common;
 
-use actual_trash_server::{WitnessService, https::Result};
+use actual_trash_server::{WitnessService, provision::Result};
 use clap::{Parser, Subcommand};
 use std::{future::pending, path::PathBuf, sync::Arc};
 

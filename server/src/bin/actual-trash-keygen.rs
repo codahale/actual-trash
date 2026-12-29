@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use actual_trash_keys::Identity;
-use actual_trash_server::{https::Result, provision};
+use actual_trash_server::provision;
 use clap::Parser;
 use std::{
     fs::File,
@@ -34,7 +34,7 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> provision::Result<()> {
     let id = match Command::parse() {
         Command::Generate { seed } => {
             let mut bytes = Zeroizing::new([0; 32]);

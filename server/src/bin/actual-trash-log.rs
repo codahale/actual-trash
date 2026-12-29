@@ -7,8 +7,8 @@ use actual_trash_keys::{
 };
 use actual_trash_server::{
     LogService, audit_log,
-    https::{Result, SubmissionToken, connector},
-    provision,
+    https::{SubmissionToken, connector},
+    provision::{self, Result},
     publication::Publisher,
 };
 use clap::{Parser, Subcommand};

@@ -1,11 +1,13 @@
-//! Bounded readers for raw operator key files. These formats are shared by
-//! the provisioning tool, log and witness executables.
+//! Operator provisioning and bounded readers for raw key files shared by
+//! the key generator, log and witness executables.
 
-use crate::https::Result;
 use actual_trash_keys::VerifyingKey87;
 use std::io::{ErrorKind, Read};
 use verified_garbage::mldsa87::SigningKey87;
 use zeroize::Zeroizing;
+
+/// Operator commands can fail on key files, configuration or storage.
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn exact(mut input: impl Read, buf: &mut [u8], message: &'static str) -> Result<()> {
     match input.read_exact(buf) {

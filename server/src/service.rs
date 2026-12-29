@@ -4,6 +4,7 @@ use crate::{
     Error, LogStore, Result, WitnessStore,
     admission::{self, Admission},
     https::{self, Endpoint},
+    provision,
 };
 use actual_trash_keys::{
     Event, Identity, VerifyingKey87,
@@ -315,7 +316,7 @@ impl WitnessService {
         key: SigningKey87,
         logs: Vec<(VerifyingKey87, PathBuf)>,
         records: PathBuf,
-    ) -> https::Result<Self> {
+    ) -> provision::Result<Self> {
         let mut by_id = BTreeMap::new();
         for (log, path) in logs {
             if log.as_bytes() == key.verifying_key().as_bytes() {
@@ -336,7 +337,7 @@ impl WitnessService {
     }
 
     /// First provisioning only. Never reinitialize a previously used key pair.
-    pub fn initialize(&self) -> https::Result<()> {
+    pub fn initialize(&self) -> provision::Result<()> {
         if self.logs.len() != 1 {
             return Err("initialize one log at a time".into());
         }

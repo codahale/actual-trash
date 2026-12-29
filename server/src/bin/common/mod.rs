@@ -1,8 +1,5 @@
 use actual_trash_keys::VerifyingKey87;
-use actual_trash_server::{
-    https::{self, Result},
-    provision,
-};
+use actual_trash_server::{https, provision};
 use axum::Router;
 use clap::Args;
 use std::{
@@ -14,14 +11,14 @@ use tokio::{net::TcpListener, signal};
 use verified_garbage::mldsa87::SigningKey87;
 use zeroize::Zeroizing;
 
-pub fn signer(seed: &Path, pin: Option<&Path>) -> Result<SigningKey87> {
+pub fn signer(seed: &Path, pin: Option<&Path>) -> provision::Result<SigningKey87> {
     let pin = pin
         .map(|path| provision::verifying_key(File::open(path)?))
         .transpose()?;
     provision::signing_key(File::open(seed)?, pin.as_ref())
 }
 
-pub fn binding(value: &str) -> Result<(VerifyingKey87, &str)> {
+pub fn binding(value: &str) -> provision::Result<(VerifyingKey87, &str)> {
     let (path, destination) = value
         .split_once('=')
         .filter(|(_, dest)| !dest.is_empty())
@@ -45,7 +42,7 @@ pub struct Listen {
 }
 
 impl Listen {
-    pub async fn run(self, router: Router, worker: impl Future<Output = ()>) -> Result<()> {
+    pub async fn run(self, router: Router, worker: impl Future<Output = ()>) -> https::Result<()> {
         let tls = https::acceptor(
             &fs::read(self.tls_cert)?,
             &Zeroizing::new(fs::read(self.tls_key)?),
