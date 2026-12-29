@@ -1,0 +1,210 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{Error, Freshness, OwnIdentity, Reason, Snapshot, WitnessWarning, freshen::Candidate};
+use crate::{
+    Event, Identity, State,
+    checkpoint::CheckpointBody,
+    tlog::{EventDecoder, EventTile, Frontier, TILE_WIDTH, leaf_hash},
+};
+
+/// Atomically replace the checkpoint, frontier and metadata and upsert only
+/// the changed identity and own-key records. Retain imported revocations.
+pub struct Update {
+    pub checkpoint: Vec<u8>,
+    pub frontier: Frontier,
+    pub identities: BTreeMap<Identity, State>,
+    pub own: BTreeMap<Identity, OwnIdentity>,
+    pub freshness: Freshness,
+    pub last_verified_sync_time: Option<u64>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub warnings: BTreeMap<Identity, WitnessWarning>,
+    /// Zero-based indices of malformed events and invalid transitions.
+    pub invalid_entries: Vec<u64>,
+    /// Owners with revocations, unexpected keys or unreviewed publications.
+    pub own_alerts: BTreeSet<Identity>,
+    /// Promote these pending keys, retaining old secret keys per local policy.
+    pub confirmed: BTreeSet<Identity>,
+}
+
+impl Update {
+    fn entry(&mut self, old: &Snapshot, raw: &[u8]) -> Result<(), crate::Error> {
+        let index = self.frontier.size();
+        let hash = leaf_hash(raw);
+        // The decoder is bounded by the exact tile width for the target size.
+        self.frontier.append(hash).unwrap();
+        let event = Event::parse(raw)?;
+        let id = event.identity();
+        let previous = self.identities.get(&id).or_else(|| old.identities.get(&id));
+        let owner = old.own.get(&id).filter(|_| !event.is_revoke());
+        if owner.is_none() {
+            event.precheck(previous)?;
+        }
+        let verified = event.verify()?;
+        if let Some(own) = owner
+            && !own.authorized.contains(&hash)
+        {
+            self.own
+                .entry(id)
+                .or_insert_with(|| own.clone())
+                .unreviewed
+                .insert(index, hash);
+        }
+        let state = verified.transition(previous)?;
+        self.identities.insert(id, state);
+        Ok(())
+    }
+
+    fn audit(&mut self, old: &Snapshot, report: &mut Report) {
+        for (&id, own) in &old.own {
+            let state = self.identities.get(&id).or_else(|| old.identities.get(&id));
+            if own.confirms(state) {
+                let changed = self.own.entry(id).or_insert_with(|| own.clone());
+                changed.active = changed.pending.take().unwrap().ek;
+                report.confirmed.insert(id);
+            }
+            if old.imported.contains(&id) || !self.own.get(&id).unwrap_or(own).matches(state) {
+                report.own_alerts.insert(id);
+            }
+        }
+    }
+}
+
+/// Staged event replay. Feed each [Self::next_tile] in arbitrary fragments
+/// and call [Self::finish_tile] at its exact end. Only [Self::commit] exposes
+/// the staged changes, after authenticating the entire prefix.
+pub struct Ingestion<'a> {
+    state: &'a mut Snapshot,
+    target: CheckpointBody,
+    fallback: Option<Candidate>,
+    tile: Option<EventTile>,
+    decoder: Option<EventDecoder>,
+    update: Update,
+    report: Report,
+}
+
+impl<'a> Ingestion<'a> {
+    pub(super) fn new(
+        state: &'a mut Snapshot,
+        target: Candidate,
+        fallback: Option<Candidate>,
+        freshness: Freshness,
+        warnings: BTreeMap<Identity, WitnessWarning>,
+    ) -> Self {
+        let update = Update {
+            checkpoint: target.bytes,
+            frontier: state.frontier.clone(),
+            identities: BTreeMap::new(),
+            own: BTreeMap::new(),
+            freshness,
+            last_verified_sync_time: state.last_verified_sync_time,
+        };
+        let tile = next(state.frontier.size(), target.body.tree_size());
+        Self {
+            state,
+            target: target.body,
+            fallback,
+            tile,
+            decoder: None,
+            update,
+            report: Report {
+                warnings,
+                ..Report::default()
+            },
+        }
+    }
+
+    pub fn next_tile(&self) -> Option<EventTile> {
+        self.tile
+    }
+
+    pub fn feed(&mut self, fragment: &[u8]) -> Result<(), Error> {
+        let tile = self.tile.ok_or(Error::Incomplete)?;
+        if self.decoder.is_none() {
+            self.decoder = Some(tile.resume(&self.update.frontier)?);
+        }
+        self.decoder.as_mut().unwrap().feed(fragment, |raw| {
+            let index = self.update.frontier.size();
+            if self.update.entry(self.state, raw).is_err() {
+                self.report.invalid_entries.push(index);
+            }
+        })?;
+        Ok(())
+    }
+
+    pub fn finish_tile(mut self) -> Result<Self, Error> {
+        self.decoder.take().ok_or(Error::Incomplete)?.finish()?;
+        self.tile = next(self.update.frontier.size(), self.target.tree_size());
+        Ok(self)
+    }
+
+    /// If an assembled checkpoint is ahead of available events, discard the
+    /// entire staged prefix and start again at the original log checkpoint.
+    /// Never fall back on malformed, truncated or inconsistent data.
+    pub fn unavailable(self) -> Result<Self, Error> {
+        if self.decoder.is_some() || self.tile.is_none() {
+            return Err(Error::Incomplete);
+        }
+        let target = self.fallback.ok_or(Error::Unavailable)?;
+        Ok(Self::new(
+            self.state,
+            target,
+            None,
+            Freshness::NotFresh(Reason::WitnessLag),
+            self.report.warnings,
+        ))
+    }
+
+    /// Persist only the budget warning. The prior checkpoint, map, alerts
+    /// and verified sync time remain unchanged.
+    pub fn defer(self, persist: impl FnOnce(Freshness) -> bool) -> Result<(), Error> {
+        if self.tile.is_none() {
+            return Err(Error::Incomplete);
+        }
+        let status = Freshness::NotFresh(Reason::BudgetDeferred);
+        if !persist(status) {
+            return Err(Error::CommitFailed);
+        }
+        self.state.freshness = Some(status);
+        Ok(())
+    }
+
+    /// Supply the current local time. Persist the update in one transaction,
+    /// including the key promotions in the report, before returning true.
+    pub fn commit(
+        mut self,
+        now: u64,
+        persist: impl FnOnce(&Update, &Report) -> bool,
+    ) -> Result<Report, Error> {
+        if self.tile.is_some() || self.update.frontier.size() != self.target.tree_size() {
+            return Err(Error::Incomplete);
+        }
+        if self.update.frontier.root() != *self.target.root() {
+            return Err(Error::RootMismatch);
+        }
+        self.update.audit(self.state, &mut self.report);
+        if self.update.freshness == Freshness::Verified {
+            self.update.last_verified_sync_time = Some(now);
+        }
+        if !persist(&self.update, &self.report) {
+            return Err(Error::CommitFailed);
+        }
+        self.state.checkpoint = Some(self.update.checkpoint);
+        self.state.frontier = self.update.frontier;
+        self.state.identities.extend(self.update.identities);
+        self.state.own.extend(self.update.own);
+        self.state.freshness = Some(self.update.freshness);
+        self.state.last_verified_sync_time = self.update.last_verified_sync_time;
+        Ok(self.report)
+    }
+}
+
+fn next(size: u64, target: u64) -> Option<EventTile> {
+    if size == target {
+        None
+    } else {
+        EventTile::for_size(target, size / TILE_WIDTH as u64)
+    }
+}

@@ -679,6 +679,61 @@ def checkpoint_vectors(tlog):
     return fields
 
 
+def client_vectors(events, checkpoints):
+    # A second identity with an independent encryption key.
+    vk, private = mldsa_keypair(h(b"client peer")[:32])
+    identity = pkh_mldsa(vk)
+    ek, _ = kem_keypair(h(b"client peer kem"))
+    metadata = u64(0) + bytes(64) + u8(1)
+    publish = u8(1) + vk + metadata + ek + sign(
+        private, LABEL + b"sig:key:publish", identity + metadata + pkh_kem(ek),
+        h(b"peer publish")[:32],
+    )
+    revoke = u8(2) + vk + sign(
+        private, LABEL + b"sig:key:revoke", identity, h(b"peer revoke")[:32],
+    )
+    fields = dict(peer_id=identity, peer_publish=publish, peer_revoke=revoke)
+    entries = [
+        events["initial"], publish, events["initial"], events["wrong_previous"],
+        b"\xff", events["rotate"], events["reuse"], revoke, events["revoke"],
+    ]
+    leaves = [h(LABEL + b"hash:tlog:leaf" + raw) for raw in entries]
+
+    def root(nodes):
+        if not nodes:
+            return h(LABEL + b"hash:tlog:empty")
+        if len(nodes) == 1:
+            return nodes[0]
+        mid = 1 << ((len(nodes) - 1).bit_length() - 1)
+        return h(LABEL + b"hash:tlog:node" + root(nodes[:mid]) + root(nodes[mid:]))
+
+    def key(name):
+        vk, private = mldsa_keypair(checkpoints[name + "_seed"])
+        return pkh_mldsa(vk), private
+
+    log_id, log = key("log")
+    witnesses = [key(f"w{i}") for i in range(3)]
+
+    def checkpoint(name, nodes):
+        body = log_id + u64(len(nodes)) + root(nodes)
+        rnd = h(b"client checkpoint " + name.encode("ascii"))
+        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd[:32])
+        fields["checkpoint_" + name] = signed + u16(3) + b"".join(
+            wid + sign(sk, LABEL + b"sig:log:witness", body, h(rnd + wid)[:32])
+            for wid, sk in witnesses
+        )
+
+    for size in range(len(entries) + 1):
+        checkpoint(str(size), leaves[:size])
+    checkpoint("fork", [leaves[1], leaves[0]] + leaves[2:5])
+    # Expected reduction for this history. Only the initial Publish is authorized.
+    fields["active_own_leaves"] = leaves[0] + leaves[5] + leaves[6]
+    fields["active_peer_leaf"] = leaves[1]
+    fields["invalid_indices"] = u64(2) + u64(3) + u64(4)
+    fields["unreviewed"] = b"".join(u64(i) + leaves[i] for i in (3, 5, 6))
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -693,10 +748,13 @@ def generate(output):
     vk_s, private_s = mldsa_keypair(SENDER_MLDSA_SEED)
     material = keys(vk_s)
     save("keys.txt", material)
-    save("key-events.txt", key_events(material, private_s))
+    events = key_events(material, private_s)
+    save("key-events.txt", events)
     tlog = tlog_vectors()
     save("tlog.txt", tlog)
-    save("checkpoints.txt", checkpoint_vectors(tlog))
+    checkpoints = checkpoint_vectors(tlog)
+    save("checkpoints.txt", checkpoints)
+    save("client.txt", client_vectors(events, checkpoints))
     save("dem.txt", stream_vectors())
 
     ctx_detached = LABEL + b"sig:detached"

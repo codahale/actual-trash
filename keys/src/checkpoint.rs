@@ -234,6 +234,14 @@ pub struct WitnessPolicy<'a> {
 }
 
 impl<'a> WitnessPolicy<'a> {
+    pub(crate) fn trusted(&self) -> &BTreeMap<Identity, &'a VerifyingKey87> {
+        &self.trusted
+    }
+
+    pub(crate) fn threshold(&self) -> usize {
+        self.k
+    }
+
     pub fn new(
         keys: impl IntoIterator<Item = &'a VerifyingKey87>,
         k: usize,

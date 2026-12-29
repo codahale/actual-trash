@@ -3,6 +3,10 @@
 mod checkpoint;
 #[path = "support/checkpoints.rs"]
 pub mod checkpoints;
+#[path = "vectors/client.rs"]
+mod client;
+#[path = "support/client.rs"]
+pub mod client_support;
 #[path = "support/log.rs"]
 pub mod log;
 #[path = "vectors/tlog.rs"]

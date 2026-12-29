@@ -1,6 +1,8 @@
 //! Reference histories shared with the transition fuzzer.
 
 pub mod checkpoints;
+pub mod client;
+pub mod log;
 #[path = "../../../tests/support/vector.rs"]
 pub mod vector;
 

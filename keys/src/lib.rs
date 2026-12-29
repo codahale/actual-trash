@@ -1,4 +1,4 @@
-//! Actual Trash key events, identity state, transparency log, and witnesses (KEYS.md §§3–6).
+//! Actual Trash key events, transparency log, witnesses, and offline client (KEYS.md §§3–8).
 //!
 //! This experimental crate performs no I/O. The caller supplies storage, fresh
 //! key material, and a hedged ML-DSA signer. To ingest an event, parse its
@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoint;
+pub mod client;
 mod event;
 mod state;
 pub mod tlog;

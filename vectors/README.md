@@ -96,6 +96,22 @@ give a conflicting signed checkpoint at size 3.
 `w0_3` is the raw cosign reply. `response` is the same witness's 9,390-byte
 signed checkpoint response for direct cross-checks.
 
+## Client freshening
+
+`client.txt` uses the log and witnesses from `checkpoints.txt`. Entries in
+order are `initial`, `peer_publish`, `initial` again, `wrong_previous`, a
+single byte `ff`, `rotate`, `reuse`, `peer_revoke`, and `revoke`. The peer
+events and `peer_id` are in this fixture. The other events are from
+`key-events.txt`. Each `checkpoint_N` signs the first N entries with all
+three witnesses. `checkpoint_fork` swaps the first two entries at size 5.
+
+With only `initial` authorized, `active_own_leaves` lists the three accepted
+Publish hashes in order, and `active_peer_leaf` is the peer's sole Publish
+hash. The last two events revoke the peer and then the owner.
+`invalid_indices` concatenates zero-based big-endian u64 indices.
+`unreviewed` concatenates (u64 index, 64-byte leaf hash) records, including
+the conflicting but independently valid `wrong_previous` publication.
+
 ## Subkeys
 
 - `dem.txt` records the 32-byte stream key `k`, chunk header and body keys with

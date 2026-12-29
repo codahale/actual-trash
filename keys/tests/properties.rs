@@ -2,8 +2,9 @@
 
 #[path = "properties/checkpoint.rs"]
 mod checkpoint;
-#[path = "support/log.rs"]
-pub mod log;
+#[path = "properties/client.rs"]
+mod client;
+pub use support::log;
 #[path = "../../tests/support/proptest.rs"]
 mod proptest_config;
 mod support;
