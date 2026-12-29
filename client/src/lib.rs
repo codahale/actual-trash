@@ -41,10 +41,10 @@ pub mod store;
 #[cfg(feature = "sync")]
 pub mod sync;
 
-use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, OwnIdentity, Sender};
+pub use actual_trash_keys::client::KeyUse;
+use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, Sender};
 use actual_trash_messages::{
-    DecapsulationKey1024, DecryptReader, EncapsulationKey1024, Identities, Identity, PinnedSigner,
-    Signer,
+    DecapsulationKey1024, DecryptReader, Identities, Identity, PinnedSigner, Signer,
 };
 pub use signatures::Signers;
 use std::{
@@ -60,25 +60,6 @@ use std::{
 pub enum Mode {
     Interactive,
     Automated,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyUse {
-    Active,
-    Pending,
-    Retired,
-}
-
-impl KeyUse {
-    fn classify(own: &OwnIdentity, ek: &EncapsulationKey1024) -> Self {
-        if own.active.as_deref() == Some(ek) {
-            Self::Active
-        } else if own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek) {
-            Self::Pending
-        } else {
-            Self::Retired
-        }
-    }
 }
 
 /// Local diagnostics for the authenticated signer and, on decryption, receiver.
@@ -264,7 +245,7 @@ impl<'a> Messages<'a> {
         let mut report = self.accept(Identity::from(&ids.sender))?;
         let (id, ek) = ids.recipient;
         let own = &self.client.snapshot().own[&id];
-        report.receiver = Some((id, KeyUse::classify(own, &ek)));
+        report.receiver = Some((id, own.key_use(&ek)));
         Ok(report)
     }
 

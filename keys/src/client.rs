@@ -112,6 +112,14 @@ pub struct Pending {
     pub ek: Option<Box<EncapsulationKey1024>>,
 }
 
+/// How a locally held receiver key relates to an owner's current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUse {
+    Active,
+    Pending,
+    Retired,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnIdentity {
     pub active: Option<Box<EncapsulationKey1024>>,
@@ -122,6 +130,18 @@ pub struct OwnIdentity {
 }
 
 impl OwnIdentity {
+    /// Classify a receiver key. A key matching neither the active nor the
+    /// pending key counts as retired, even if it was never published.
+    pub fn key_use(&self, ek: &EncapsulationKey1024) -> KeyUse {
+        if self.active.as_deref() == Some(ek) {
+            KeyUse::Active
+        } else if self.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek) {
+            KeyUse::Pending
+        } else {
+            KeyUse::Retired
+        }
+    }
+
     fn confirms(&self, state: Option<&State>) -> bool {
         matches!((&self.pending, state),
             (Some(p), Some(State::Active { ek, leaf_hash, .. }))

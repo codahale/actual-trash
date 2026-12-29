@@ -245,9 +245,7 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
         let key = Receiver::from_seed(blob(row, 2)?).map_err(|_| Error::Corrupt)?;
         let ek = key.encapsulation_key();
         let retired = row.get::<_, Option<i64>>(3)?.is_some();
-        if ek.as_bytes() != blob(row, 1)?
-            || retired != (KeyUse::classify(own, ek) == KeyUse::Retired)
-        {
+        if ek.as_bytes() != blob(row, 1)? || retired != (own.key_use(ek) == KeyUse::Retired) {
             return Err(Error::Corrupt);
         }
         receivers.push((id, Box::new(key)));
@@ -502,7 +500,7 @@ impl ClientStore<'_> {
             .own
             .get(&id)
             .ok_or(client::Error::UnknownOwner)?;
-        if KeyUse::classify(own, key.encapsulation_key()) == KeyUse::Retired {
+        if own.key_use(key.encapsulation_key()) == KeyUse::Retired {
             return Err(Error::KeyMismatch);
         }
         self.db.write(|tx| save_receiver(tx, id, key))
