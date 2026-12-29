@@ -4,7 +4,7 @@ use std::{
     io::{self, BufRead, Read, Seek, SeekFrom},
 };
 
-use super::{Verification, range::open_range, read_children, read_field};
+use super::{OpenedSignature, Verification, read_children, read_field};
 use crate::{
     CHUNK_SIZE, Error, Identity,
     chunks::reader::{LeafBuffer, read_buffered},
@@ -65,14 +65,24 @@ impl<F: Read + Seek, I: Read + Seek> VerifiedReader<F, I> {
     /// for a file starting past EOF, and [`Error::Io`] on I/O failure.
     pub fn open<S: Borrow<Identity>>(
         signers: &[S],
-        mut file: F,
+        file: F,
         signature: I,
     ) -> Result<(Verification<'_, S>, Self), Error> {
-        let (index, base, outboard) = open_range(signers, &mut file, signature)?;
+        OpenedSignature::open(signers, signature)?.into_reader(file)
+    }
+}
+
+impl<'a, S, I: Read + Seek> OpenedSignature<'a, S, I> {
+    /// Open a seekable indexed file as in [VerifiedReader::open].
+    pub fn into_reader<F: Read + Seek>(
+        self,
+        mut file: F,
+    ) -> Result<(Verification<'a, S>, VerifiedReader<F, I>), Error> {
+        let (index, base, outboard) = self.open_range(&mut file)?;
         let path = TreePath::new(index.root);
         let salt = index.salt;
         let (metadata, signature) = index.into_parts();
-        let reader = Self {
+        let reader = VerifiedReader {
             file,
             signature,
             base,

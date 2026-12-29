@@ -1,0 +1,16 @@
+[package]
+name = "actual-trash-client"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+actual-trash = { path = ".." }
+actual-trash-keys = { path = "../keys" }
+tempfile.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+verified-garbage.workspace = true

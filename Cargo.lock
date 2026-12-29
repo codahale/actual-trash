@@ -17,6 +17,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "actual-trash-client"
+version = "0.1.0"
+dependencies = [
+ "actual-trash",
+ "actual-trash-keys",
+ "proptest",
+ "tempfile",
+ "verified-garbage",
+]
+
+[[package]]
 name = "actual-trash-identity"
 version = "0.1.0"
 dependencies = [

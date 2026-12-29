@@ -12,6 +12,8 @@ pub mod keys;
 pub mod layout;
 #[path = "../../tests/support/messages.rs"]
 pub mod messages;
+#[path = "../../client/tests/support/offline.rs"]
+pub mod offline;
 #[path = "../../tests/support/scheduled.rs"]
 pub mod scheduled;
 #[path = "../../tests/support/signatures.rs"]

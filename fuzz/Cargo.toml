@@ -11,6 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 actual-trash = { path = "..", features = ["fuzzing"] }
+actual-trash-client = { path = "../client" }
 actual-trash-keys = { path = "../keys" }
 libfuzzer-sys = "0.4"
 rayon = "1"
@@ -74,6 +75,20 @@ bench = false
 [[bin]]
 name = "fuzz_client_state"
 path = "fuzz_targets/fuzz_client_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_client_messages"
+path = "fuzz_targets/fuzz_client_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_client_signatures"
+path = "fuzz_targets/fuzz_client_signatures.rs"
 test = false
 doc = false
 bench = false

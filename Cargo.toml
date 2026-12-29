@@ -1,7 +1,7 @@
 [workspace]
-members = ["identity", "keys", "xtask"]
+members = ["client", "identity", "keys", "xtask"]
 exclude = ["fuzz"]
-default-members = [".", "identity", "keys"]
+default-members = [".", "client", "identity", "keys"]
 
 [workspace.package]
 version = "0.1.0"

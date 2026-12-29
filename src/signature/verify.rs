@@ -39,8 +39,18 @@ enum Opened<'a, S, R> {
     Indexed(Index<'a, S, R>),
 }
 
-impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
-    fn read(signers: &'a [S], mut input: R) -> Result<Self, Error> {
+/// A detached signature opened once against a set of acceptable identities.
+///
+/// An indexed header authenticates the signer before any file bytes are read.
+/// Check [Self::authenticated_signer] before choosing to release streamed or
+/// ranged bytes. The file and outboard paths still require verification.
+/// A flat signature can authenticate its signer only at EOF.
+pub struct OpenedSignature<'a, S, R>(Opened<'a, S, R>);
+
+impl<'a, S: Borrow<Identity>, R: Read> OpenedSignature<'a, S, R> {
+    /// Parse a flat signature or authenticate an indexed header. Retain the
+    /// original signature reader for subsequent index verification.
+    pub fn open(signers: &'a [S], mut input: R) -> Result<Self, Error> {
         if signers.is_empty() {
             return Err(Error::InvalidSignature);
         }
@@ -53,13 +63,13 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
                 if next_byte(&mut input)?.is_some() {
                     return Err(Error::InvalidSignature);
                 }
-                Ok(Self::Flat { key, flat })
+                Ok(Self(Opened::Flat { key, flat }))
             }
             TAG_INDEXED => {
                 let key = find_signer(signers, vk_bytes)?;
                 let verifying_key = Box::new(VerifyingKey87::from_bytes(vk_bytes));
                 let (length, root) = read_header(&mut input, &verifying_key, salt, sig)?;
-                Ok(Self::Indexed(Index {
+                Ok(Self(Opened::Indexed(Index {
                     key,
                     verifying_key,
                     salt: *salt,
@@ -67,9 +77,18 @@ impl<'a, S: Borrow<Identity>, R: Read> Opened<'a, S, R> {
                     input,
                     root,
                     pending: Vec::new(),
-                }))
+                })))
             }
             _ => Err(Error::InvalidSignature),
+        }
+    }
+
+    /// The matching signer after indexed header authentication, or `None`
+    /// for a flat signature. Never exposes an unauthenticated signing key.
+    pub fn authenticated_signer(&self) -> Option<&'a S> {
+        match &self.0 {
+            Opened::Flat { .. } => None,
+            Opened::Indexed(index) => Some(index.key),
         }
     }
 }
@@ -216,31 +235,42 @@ impl<'a, S, R: Read> Index<'a, S, R> {
 /// bytes.
 pub fn verify_reader<S: Borrow<Identity>>(
     signers: &[S],
-    mut file: impl Read,
+    file: impl Read,
     signature: impl Read,
-    mut staging: impl Write,
+    staging: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
-    let opened = Opened::read(signers, signature)?;
-    match opened {
-        Opened::Flat { key, flat } => {
-            let (_, vk_bytes, salt, sig) = split(&flat);
-            let (length, root) =
-                digest::build_detached(salt, &mut file, &mut io::sink(), &mut staging)?;
-            let verifying_key = VerifyingKey87::from_bytes(vk_bytes);
-            verify_bytes(
-                &verifying_key,
-                &transcript(salt, length, root),
-                DETACHED_SIG_CTX,
-                sig,
-            )?;
-            staging.flush()?;
-            Ok(Verification {
-                signer: key,
-                verifying_key,
-                file_len: length,
-            })
+    OpenedSignature::open(signers, signature)?.verify_reader(file, staging)
+}
+
+impl<'a, S, R: Read> OpenedSignature<'a, S, R> {
+    /// Verify the whole file as in [crate::verify_reader]. Keep the staging
+    /// destination private until this succeeds.
+    pub fn verify_reader(
+        self,
+        mut file: impl Read,
+        mut staging: impl Write,
+    ) -> Result<Verification<'a, S>, Error> {
+        match self.0 {
+            Opened::Flat { key, flat } => {
+                let (_, vk_bytes, salt, sig) = split(&flat);
+                let (length, root) =
+                    digest::build_detached(salt, &mut file, &mut io::sink(), &mut staging)?;
+                let verifying_key = VerifyingKey87::from_bytes(vk_bytes);
+                verify_bytes(
+                    &verifying_key,
+                    &transcript(salt, length, root),
+                    DETACHED_SIG_CTX,
+                    sig,
+                )?;
+                staging.flush()?;
+                Ok(Verification {
+                    signer: key,
+                    verifying_key,
+                    file_len: length,
+                })
+            }
+            Opened::Indexed(index) => index.copy_all(file, staging, false),
         }
-        Opened::Indexed(index) => index.copy_all(file, staging, false),
     }
 }
 

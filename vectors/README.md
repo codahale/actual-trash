@@ -112,6 +112,21 @@ hash. The last two events revoke the peer and then the owner.
 `unreviewed` concatenates (u64 index, 64-byte leaf hash) records, including
 the conflicting but independently valid `wrong_previous` publication.
 
+## Offline Messages policy
+
+`client-messages.txt` contains a complete encrypted `message` and 17-byte
+`plaintext`. The `sender` is the owner from `keys.txt`. The `receiver` is
+the peer from `client.txt`, with the secret key derived from `peer_kem_seed`.
+The peer occupies slot 1 of eight. The same sender signs the empty and
+two-leaf files in `sign-0.txt` and `sign-1048577.txt`.
+
+Each decision has one byte for cold start, then one per verified checkpoint
+from size 0 through 9. The sender authorizes only `initial` and never clears
+alerts. `sender_status` uses 00 for unchecked, 01 for valid, and 02 for
+revoked. `can_sign` and `can_encrypt_peer` use 01 for allowed and 00 for
+refused. The conflicting publication at index 3 blocks outgoing operations
+even while the sender's earlier signatures still verify.
+
 ## Subkeys
 
 - `dem.txt` records the 32-byte stream key `k`, chunk header and body keys with

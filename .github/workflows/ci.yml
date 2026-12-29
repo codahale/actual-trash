@@ -34,6 +34,7 @@ jobs:
       - run: cargo +stable fmt --manifest-path fuzz/Cargo.toml --all --check
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable check --locked -p actual-trash-keys --lib
+      - run: cargo +stable check --locked -p actual-trash-client --lib
       - run: cargo +stable doc --locked --workspace --lib --no-deps
         env:
           RUSTDOCFLAGS: '-D warnings'

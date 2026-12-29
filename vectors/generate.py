@@ -754,7 +754,20 @@ def generate(output):
     save("tlog.txt", tlog)
     checkpoints = checkpoint_vectors(tlog)
     save("checkpoints.txt", checkpoints)
-    save("client.txt", client_vectors(events, checkpoints))
+    client = client_vectors(events, checkpoints)
+    save("client.txt", client)
+    seed = h(b"client peer kem")
+    peer = (client["peer_id"], seed, *kem_keypair(seed))
+    _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)
+    # Cold start, then each witnessed prefix 0..9. The owner authorizes only
+    # the initial Publish. Entry 3 needs review even though it conflicts.
+    save("client-messages.txt", dict(
+        peer_kem_seed=seed, sender=material["id"], receiver=client["peer_id"],
+        plaintext=contents(17), message=frame,
+        sender_status=bytes([0] + [1] * 9 + [2]),
+        can_sign=bytes([1] * 5 + [0] * 6),
+        can_encrypt_peer=bytes([0] * 3 + [1] * 2 + [0] * 6),
+    ))
     save("dem.txt", stream_vectors())
 
     ctx_detached = LABEL + b"sig:detached"

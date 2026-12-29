@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
-use super::{Index, Opened, Verification, read_children, read_field};
+use super::{Index, Opened, OpenedSignature, Verification, read_children, read_field};
 use crate::{
     CHUNK_SIZE, Error, Identity,
     digest::{NODE_SIZE, leaf_count, left_count, node_count},
@@ -41,26 +41,27 @@ impl<S, R: Read + Seek> Index<'_, S, R> {
     }
 }
 
-pub(super) fn open_range<'a, S: Borrow<Identity>, R: Read + Seek>(
-    signers: &'a [S],
-    file: &mut (impl Read + Seek),
-    signature: R,
-) -> Result<(Index<'a, S, R>, u64, u64), Error> {
-    let Opened::Indexed(mut index) = Opened::read(signers, signature)? else {
-        return Err(Error::InvalidSignature);
-    };
-    let base = file.stream_position()?;
-    let size = file
-        .seek(SeekFrom::End(0))?
-        .checked_sub(base)
-        .ok_or(Error::InvalidLength)?;
-    let outboard = index.input.stream_position()?;
-    let end = index.input.seek(SeekFrom::End(0))?;
-    let pairs = node_count(size);
-    if index.length != size || end.checked_sub(outboard) != Some(pairs * NODE_SIZE) {
-        return Err(Error::InvalidSignature);
+impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {
+    pub(super) fn open_range(
+        self,
+        file: &mut (impl Read + Seek),
+    ) -> Result<(Index<'a, S, R>, u64, u64), Error> {
+        let Opened::Indexed(mut index) = self.0 else {
+            return Err(Error::InvalidSignature);
+        };
+        let base = file.stream_position()?;
+        let size = file
+            .seek(SeekFrom::End(0))?
+            .checked_sub(base)
+            .ok_or(Error::InvalidLength)?;
+        let outboard = index.input.stream_position()?;
+        let end = index.input.seek(SeekFrom::End(0))?;
+        let pairs = node_count(size);
+        if index.length != size || end.checked_sub(outboard) != Some(pairs * NODE_SIZE) {
+            return Err(Error::InvalidSignature);
+        }
+        Ok((index, base, outboard))
     }
-    Ok((index, base, outboard))
 }
 
 /// Verify a byte range of a signed file using an indexed signature, write only
@@ -89,28 +90,41 @@ pub(super) fn open_range<'a, S: Borrow<Identity>, R: Read + Seek>(
 /// [`super::verify_reader`].
 pub fn verify_range<S: Borrow<Identity>>(
     signers: &[S],
-    mut file: impl Read + Seek,
+    file: impl Read + Seek,
     signature: impl Read + Seek,
     offset: u64,
     length: Option<u64>,
-    mut output: impl Write,
+    output: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
-    let (mut index, base, outboard) = open_range(signers, &mut file, signature)?;
-    let size = index.length;
-    let remaining = size.checked_sub(offset).ok_or(Error::InvalidLength)?;
-    let len = length.unwrap_or(remaining);
-    if len > remaining {
-        return Err(Error::InvalidLength);
+    OpenedSignature::open(signers, signature)?.verify_range(file, offset, length, output)
+}
+
+impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {
+    /// Verify and copy an indexed range as in [crate::verify_range].
+    pub fn verify_range(
+        self,
+        mut file: impl Read + Seek,
+        offset: u64,
+        length: Option<u64>,
+        mut output: impl Write,
+    ) -> Result<Verification<'a, S>, Error> {
+        let (mut index, base, outboard) = self.open_range(&mut file)?;
+        let size = index.length;
+        let remaining = size.checked_sub(offset).ok_or(Error::InvalidLength)?;
+        let len = length.unwrap_or(remaining);
+        if len > remaining {
+            return Err(Error::InvalidLength);
+        }
+        if len > 0 {
+            let start = offset / S;
+            file.seek(SeekFrom::Start(base + start * S))?;
+            index.seek_leaf(outboard, start)?;
+            index.copy_leaves(offset..offset + len, false, &mut output, |leaf| {
+                read_field(&mut file, leaf)
+            })?;
+        }
+        index.finish(&mut output)
     }
-    if len > 0 {
-        let start = offset / S;
-        file.seek(SeekFrom::Start(base + start * S))?;
-        index.seek_leaf(outboard, start)?;
-        index.copy_leaves(offset..offset + len, false, &mut output, |leaf| {
-            read_field(&mut file, leaf)
-        })?;
-    }
-    index.finish(&mut output)
 }
 
 /// Verify an indexed signature, copy authenticated 1 MiB leaves to `output` as
@@ -152,8 +166,20 @@ pub fn verify_stream<S: Borrow<Identity>>(
     signature: impl Read,
     output: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
-    let Opened::Indexed(index) = Opened::read(signers, signature)? else {
-        return Err(Error::InvalidSignature);
-    };
-    index.copy_all(file, output, true)
+    OpenedSignature::open(signers, signature)?.verify_stream(file, output)
+}
+
+impl<'a, S, R: Read> OpenedSignature<'a, S, R> {
+    /// Stream an indexed file as in [crate::verify_stream]. A later failure
+    /// can follow output of an authenticated prefix.
+    pub fn verify_stream(
+        self,
+        file: impl Read,
+        output: impl Write,
+    ) -> Result<Verification<'a, S>, Error> {
+        let Opened::Indexed(index) = self.0 else {
+            return Err(Error::InvalidSignature);
+        };
+        index.copy_all(file, output, true)
+    }
 }

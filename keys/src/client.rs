@@ -231,7 +231,7 @@ impl<'key> Client<'key> {
         if event.is_revoke() {
             return Err(crate::Error::Malformed.into());
         }
-        if self.revoked(id) {
+        if self.is_revoked(id) {
             return Err(Error::Revoked);
         }
         let own = self.state.own.get_mut(&id).ok_or(Error::UnknownOwner)?;
@@ -265,14 +265,16 @@ impl<'key> Client<'key> {
         Ok(id)
     }
 
-    fn revoked(&self, id: Identity) -> bool {
+    /// Check both imported and logged revocations when building an automated
+    /// receiver's acceptable sender set, independently of sync freshness.
+    pub fn is_revoked(&self, id: Identity) -> bool {
         self.state.imported.contains(&id)
             || matches!(self.state.identities.get(&id), Some(State::Revoked))
     }
 
     /// Resolve any pinned identity, including a detached signer absent from the log.
     pub fn resolve_sender(&self, id: Identity) -> Sender {
-        if self.revoked(id) {
+        if self.is_revoked(id) {
             Sender::Revoked
         } else if self.state.checkpoint.is_none()
             || (self.policy.threshold() != 0 && self.state.last_verified_sync_time.is_none())
@@ -296,7 +298,7 @@ impl<'key> Client<'key> {
 
     /// Also the eligibility rule for detached signing (§8.3).
     pub fn own_state_matches(&self, id: Identity) -> bool {
-        !self.revoked(id)
+        !self.is_revoked(id)
             && self
                 .state
                 .own

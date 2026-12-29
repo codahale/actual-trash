@@ -31,6 +31,8 @@ jobs:
           - {target: "fuzz_cosign", seconds: 120, max_len: 9216}
           - {target: "fuzz_freshening", seconds: 120, max_len: 9}
           - {target: "fuzz_client_state", seconds: 120, max_len: 18}
+          - {target: "fuzz_client_messages", seconds: 120, max_len: 9}
+          - {target: "fuzz_client_signatures", seconds: 120, max_len: 9}
           - {target: "fuzz_signature_parser", seconds: 120, max_len: 20480}
           - {target: "fuzz_message_parser", seconds: 120, max_len: 32768}
           - {target: "fuzz_seekable_readers", seconds: 120, max_len: 512}

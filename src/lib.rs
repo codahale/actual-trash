@@ -21,6 +21,7 @@
 //! | Seek and read part of an encrypted message | [`decrypt_reader`], [`DecryptReader`] |
 //! | Create a flat or indexed detached signature | [`sign`], [`sign_indexed`] |
 //! | Verify a detached signature (whole file or staged) | [`verify`], [`verify_reader`] |
+//! | Check an indexed signer before reading file data | [`OpenedSignature`] |
 //! | Stream or range-verify an indexed signature | [`verify_stream`], [`verify_range`] |
 //! | Seek through a file with an indexed signature | [`VerifiedReader::open`] |
 //! | Add or strip a detached signature index | [`index_signature`], [`strip_index`] |
@@ -150,8 +151,8 @@ mod signcryption;
 pub use error::Error;
 pub use keys::Identity;
 pub use signature::{
-    FLAT_SIGNATURE_SIZE, Verification, VerifiedReader, index_signature, sign, sign_indexed,
-    strip_index, verify, verify_range, verify_reader, verify_stream,
+    FLAT_SIGNATURE_SIZE, OpenedSignature, Verification, VerifiedReader, index_signature, sign,
+    sign_indexed, strip_index, verify, verify_range, verify_reader, verify_stream,
 };
 pub use signcryption::{
     Authentication, DecryptReader, Identities, authenticate, decrypt, decrypt_reader, encrypt,
