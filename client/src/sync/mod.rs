@@ -103,16 +103,16 @@ impl Network {
     ///
     /// ```no_run
     /// use actual_trash_client::sync::{Change, Network, Result, SyncReport};
-    /// use actual_trash_keys::client::{Client, Freshness, Report, Update};
+    /// use actual_trash_keys::client::{Client, Freshness, Update};
     ///
     /// async fn refresh(
     ///     net: &Network, client: &mut Client<'_>, budget: &mut u64,
     ///     clock: impl FnOnce() -> u64,
-    ///     save_update: impl FnOnce(&Update, &Report) -> bool,
+    ///     save_update: impl FnOnce(&Update) -> bool,
     ///     save_status: impl FnOnce(Freshness) -> bool,
     /// ) -> Result<SyncReport> {
     ///     net.freshen(client, budget, clock, |change| match change {
-    ///         Change::Commit(delta, report) => save_update(delta, report),
+    ///         Change::Commit(delta) => save_update(delta),
     ///         Change::Deferred(status) => save_status(status),
     ///     }).await
     /// }

@@ -107,7 +107,7 @@ pub enum Admission {
 /// A single atomic write requested by freshening.
 pub enum Change<'a> {
     /// Commit all deltas, including pending key promotions and audit records.
-    Commit(&'a Update, &'a Report),
+    Commit(&'a Update),
     /// Persist only the budget warning, retaining the previous verified time.
     Deferred(Freshness),
 }
@@ -316,9 +316,7 @@ pub async fn freshen(
             Err(e) => return Err(e),
         }
     }
-    let report = ingest.commit(now(), |update, report| {
-        persist(Change::Commit(update, report))
-    })?;
+    let report = ingest.commit(now(), |update| persist(Change::Commit(update)))?;
     Ok(SyncReport {
         freshness: client.snapshot().freshness.expect("committed sync"),
         report,

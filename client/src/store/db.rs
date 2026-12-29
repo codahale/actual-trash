@@ -2,7 +2,7 @@ use super::{Error, Result, local, restore};
 use actual_trash_keys::{
     DecapsulationKey1024, Identity, State, VerifyingKey87,
     checkpoint::WitnessPolicy,
-    client::{Client, Freshness, Pending, Reason, Report, Update},
+    client::{Client, Freshness, Pending, Reason, Update},
 };
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::{fs::OpenOptions, io, path::Path, time::Duration};
@@ -200,7 +200,7 @@ impl Database {
         })
     }
 
-    pub fn apply(&mut self, old_size: u64, update: &Update, report: &Report) -> Result<()> {
+    pub fn apply(&mut self, update: &Update) -> Result<()> {
         self.write(|tx| {
             let mut put = tx.prepare(
                 "INSERT INTO identities VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -219,15 +219,15 @@ impl Database {
                 changed(put.execute(params![id.as_bytes(), seq, ek, leaf])?)?;
             }
             for (id, own) in &update.own {
-                if report.confirmed.contains(id) {
+                if let Some(promotion) = &own.promotion {
                     changed(tx.execute(
                         "UPDATE owners SET active = ?, pending = NULL
                          WHERE id = ? AND pending IS NOT NULL",
-                        params![own.active.as_ref().map(|k| k.as_bytes()), id.as_bytes()],
+                        params![promotion.ek.as_ref().map(|k| k.as_bytes()), id.as_bytes()],
                     )?)?;
                     local::update_receivers(tx, *id, None)?;
                 }
-                for (index, leaf) in own.unreviewed.range(old_size..) {
+                for (index, leaf) in &own.alerts {
                     changed(tx.execute(
                         "INSERT INTO alerts VALUES(?,?,?)",
                         params![index.to_be_bytes(), id.as_bytes(), leaf],

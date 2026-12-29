@@ -406,12 +406,10 @@ impl<'a> ClientStore<'a> {
             CrossCheck<'b>,
         ) -> std::result::Result<Ingestion<'b>, client::Error>,
     ) -> Result<Report> {
-        let old_size = self.client()?.snapshot().frontier.size();
+        self.db.check()?;
         let ingestion = prepare(self.client.begin(checkpoint)?)?;
         let mut commit = Commit::default();
-        let result = ingestion.commit(now, |update, report| {
-            commit.save(self.db.apply(old_size, update, report))
-        });
+        let result = ingestion.commit(now, |update| commit.save(self.db.apply(update)));
         commit.finish(result)
     }
 }
@@ -446,13 +444,13 @@ impl ClientStore<'_> {
         now: impl FnOnce() -> u64,
     ) -> Result<crate::sync::SyncReport> {
         use crate::sync::Change;
-        let old_size = self.client()?.snapshot().frontier.size();
+        self.db.check()?;
         let network = self.network(roots)?;
         let mut commit = Commit::default();
         let result = network
             .freshen(&mut self.client, remaining, now, |change| {
                 commit.save(match change {
-                    Change::Commit(update, report) => self.db.apply(old_size, update, report),
+                    Change::Commit(update) => self.db.apply(update),
                     Change::Deferred(status) => self.db.defer(status),
                 })
             })

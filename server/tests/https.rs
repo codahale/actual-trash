@@ -218,7 +218,7 @@ async fn freshen(client: &mut Client<'_>, net: &Network, n: u64) -> Report {
             &mut budget,
             || 100,
             |change| {
-                let Change::Commit(update, _) = change else {
+                let Change::Commit(update) = change else {
                     panic!("unexpected deferral")
                 };
                 assert_eq!(update.frontier.size(), n);

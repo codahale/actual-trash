@@ -56,11 +56,7 @@ fn freshen(client: &mut Client<'_>, root: &Path, n: usize) {
     for chunk in bytes.chunks(127) {
         ingest.feed(chunk).unwrap();
     }
-    let report = ingest
-        .finish_tile()
-        .unwrap()
-        .commit(100, |_, _| true)
-        .unwrap();
+    let report = ingest.finish_tile().unwrap().commit(100, |_| true).unwrap();
     assert!(report.invalid_entries.is_empty());
     assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
     assert_eq!(client.snapshot().checkpoint.as_ref(), Some(&cp));

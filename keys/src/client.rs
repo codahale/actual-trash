@@ -22,7 +22,7 @@ use crate::{
 };
 
 pub use freshen::{Checks, CrossCheck, Reply, WitnessWarning};
-pub use ingest::{Ingestion, Report, Update};
+pub use ingest::{Ingestion, OwnerUpdate, Report, Update};
 
 /// A completed freshening, including outcomes that do not advance the clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -51,6 +51,47 @@ proptest! {
 }
 
 #[test]
+fn owner_updates_include_only_new_changes() {
+    let h = &*HISTORY;
+    let mut client = new_client();
+    client.register_own(h.owner, None);
+    client
+        .authorize_publish(&h.entries[0], |_, _| true)
+        .unwrap();
+    let pending = client.snapshot().own[&h.owner].pending.clone();
+    for (size, indices) in [(5, &[3][..]), (7, &[5, 6][..]), (7, &[][..])] {
+        let checks = client
+            .begin(&h.checkpoints[size])
+            .unwrap()
+            .checks(None)
+            .unwrap();
+        let ingest = stream(checks.verify(|_| None).unwrap(), &h.log, 1024).unwrap();
+        let report = ingest
+            .commit(10, |update| {
+                if indices.is_empty() {
+                    assert!(update.own.is_empty());
+                } else {
+                    let change = &update.own[&h.owner];
+                    assert_eq!(
+                        change.promotion.as_ref(),
+                        if size == 5 { pending.as_ref() } else { None }
+                    );
+                    assert!(change.alerts.keys().copied().eq(indices.iter().copied()));
+                }
+                true
+            })
+            .unwrap();
+        assert!(report.own_alerts.contains(&h.owner));
+        assert_eq!(report.confirmed.contains(&h.owner), size == 5);
+    }
+    let own = &client.snapshot().own[&h.owner];
+    assert!(own.pending.is_none());
+    assert_eq!(own.active, pending.unwrap().ek);
+    assert!(own.unreviewed.keys().copied().eq([3, 5, 6]));
+    assert_eq!(own.authorized.len(), 1);
+}
+
+#[test]
 fn exact_confirmation_and_persistent_alerts() {
     let h = &*HISTORY;
     let mut client = new_client();
@@ -156,7 +197,7 @@ fn cold_boot_and_opt_out() {
             97,
         )
         .unwrap()
-        .commit(5, |_, _| true)
+        .commit(5, |_| true)
         .unwrap();
         assert_eq!(report.warnings.len(), 2);
         assert_eq!(
@@ -176,7 +217,7 @@ fn cold_boot_and_opt_out() {
     let ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
     stream(ingest, &h.log, 1024)
         .unwrap()
-        .commit(42, |_, _| true)
+        .commit(42, |_| true)
         .unwrap();
     assert_eq!(
         client.snapshot().freshness,
@@ -246,7 +287,7 @@ fn lag_and_unavailable_tiles() {
     let ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
     stream(ingest, &h.log, 103)
         .unwrap()
-        .commit(20, |_, _| true)
+        .commit(20, |_| true)
         .unwrap();
     assert_eq!(client.snapshot().last_verified_sync_time, Some(10));
     assert_eq!(
@@ -262,7 +303,7 @@ fn lag_and_unavailable_tiles() {
     let ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
     stream(ingest, &h.log, 233)
         .unwrap()
-        .commit(30, |_, _| true)
+        .commit(30, |_| true)
         .unwrap();
     assert_eq!(client.snapshot().frontier.size(), 8);
     assert_eq!(client.resolve_sender(h.peer), Sender::Revoked);
@@ -296,7 +337,7 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
         ingest.feed(&tile[..tile.len() - 1]).unwrap();
         match mode {
             0 => drop(ingest),
-            1 => assert_eq!(ingest.commit(12, |_, _| panic!()), Err(Error::Incomplete)),
+            1 => assert_eq!(ingest.commit(12, |_| panic!()), Err(Error::Incomplete)),
             2 => assert_eq!(ingest.defer(|_| false), Err(Error::CommitFailed)),
             _ => assert!(matches!(
                 ingest.finish_tile(),
@@ -448,7 +489,7 @@ fn live_witness_and_multi_tile_resume() {
         let ingest = checks.verify(|tile| log.hash_tile(tile)).unwrap();
         let report = stream(ingest, &log, 3)
             .unwrap()
-            .commit(size, |update, _| {
+            .commit(size, |update| {
                 assert_eq!(update.identities.len(), 1);
                 assert_eq!(update.checkpoint, builder.as_bytes());
                 true

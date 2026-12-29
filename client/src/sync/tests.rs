@@ -64,7 +64,7 @@ fn stale_cache_heals_or_falls_back_to_original_checkpoint() {
             &mut budget,
             || 47,
             |change| {
-                let Change::Commit(update, _) = change else {
+                let Change::Commit(update) = change else {
                     panic!()
                 };
                 assert_eq!(update.frontier.size(), if fallback { 2 } else { 6 });
@@ -131,7 +131,7 @@ fn budget_boundary_after_a_full_tile() {
                         assert!(defer);
                         assert_eq!(status, Freshness::NotFresh(Reason::BudgetDeferred));
                     }
-                    Change::Commit(update, _) => {
+                    Change::Commit(update) => {
                         assert!(!defer);
                         assert_eq!(update.identities.len(), 1);
                     }

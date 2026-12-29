@@ -93,7 +93,7 @@ fn freshen(
         }
         ingest = ingest.finish_tile().unwrap();
     }
-    let report = ingest.commit(100, |_, _| true).unwrap();
+    let report = ingest.commit(100, |_| true).unwrap();
     assert!(report.invalid_entries.is_empty());
     assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
     assert_eq!(client.snapshot().checkpoint.as_deref(), Some(cp));

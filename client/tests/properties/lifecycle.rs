@@ -32,7 +32,7 @@ fn advance(client: &mut Client<'_>, log: &mut Log, event: &str) {
         .unwrap();
     let report = stream(ingest, log, 601)
         .unwrap()
-        .commit(10, |_, _| true)
+        .commit(10, |_| true)
         .unwrap();
     assert!(report.confirmed.contains(&HISTORY.owner));
 }
@@ -126,7 +126,7 @@ fn observe(client: &mut Client<'_>, ahead: bool) {
         .unwrap();
     stream(ingest, &h.log, 401)
         .unwrap()
-        .commit(90, |_, _| true)
+        .commit(90, |_| true)
         .unwrap();
 }
 

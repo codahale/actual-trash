@@ -87,7 +87,7 @@ pub fn check_recovery(ops: &[u8]) {
                 } else {
                     let expected = replay(model.begin(cp).unwrap(), n, replies)
                         .unwrap()
-                        .commit(now, |_, _| true)
+                        .commit(now, |_| true)
                         .unwrap();
                     let actual = store.ingest(cp, now, |r| replay(r, n, replies)).unwrap();
                     assert_eq!(actual, expected);

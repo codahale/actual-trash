@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Error, Freshness, OwnIdentity, Reason, Snapshot, WitnessWarning, freshen::Candidate};
+use super::{Error, Freshness, Pending, Reason, Snapshot, WitnessWarning, freshen::Candidate};
 use crate::{
     Event, Identity, State,
     checkpoint::CheckpointBody,
-    tlog::{EventDecoder, EventTile, Frontier, TILE_WIDTH, leaf_hash},
+    tlog::{EventDecoder, EventTile, Frontier, Hash, TILE_WIDTH, leaf_hash},
 };
 
 /// Atomically replace the checkpoint, frontier and metadata and upsert only
@@ -13,9 +13,19 @@ pub struct Update {
     pub checkpoint: Vec<u8>,
     pub frontier: Frontier,
     pub identities: BTreeMap<Identity, State>,
-    pub own: BTreeMap<Identity, OwnIdentity>,
+    pub own: BTreeMap<Identity, OwnerUpdate>,
     pub freshness: Freshness,
     pub last_verified_sync_time: Option<u64>,
+}
+
+/// Changes to an existing owner. Preserve authorizations and earlier alerts.
+#[derive(Default)]
+pub struct OwnerUpdate {
+    /// Make this pending publication active and clear pending, even when
+    /// its encryption key is absent.
+    pub promotion: Option<Pending>,
+    /// Newly observed, unauthorized publications by log index.
+    pub alerts: BTreeMap<u64, Hash>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -25,7 +35,7 @@ pub struct Report {
     pub invalid_entries: Vec<u64>,
     /// Owners with revocations, unexpected keys or unreviewed publications.
     pub own_alerts: BTreeSet<Identity>,
-    /// Promote these pending keys, retaining old secret keys per local policy.
+    /// Owners whose exact pending publication was confirmed.
     pub confirmed: BTreeSet<Identity>,
 }
 
@@ -46,11 +56,7 @@ impl Update {
         if let Some(own) = owner
             && !own.authorized.contains(&hash)
         {
-            self.own
-                .entry(id)
-                .or_insert_with(|| own.clone())
-                .unreviewed
-                .insert(index, hash);
+            self.own.entry(id).or_default().alerts.insert(index, hash);
         }
         let state = verified.transition(previous)?;
         self.identities.insert(id, state);
@@ -61,11 +67,16 @@ impl Update {
         for (&id, own) in &old.own {
             let state = self.identities.get(&id).or_else(|| old.identities.get(&id));
             if own.confirms(state) {
-                let changed = self.own.entry(id).or_insert_with(|| own.clone());
-                changed.active = changed.pending.take().unwrap().ek;
+                self.own.entry(id).or_default().promotion = own.pending.clone();
                 report.confirmed.insert(id);
             }
-            if old.imported.contains(&id) || !self.own.get(&id).unwrap_or(own).matches(state) {
+            if old.imported.contains(&id)
+                || !own.matches(state)
+                || self
+                    .own
+                    .get(&id)
+                    .is_some_and(|change| !change.alerts.is_empty())
+            {
                 report.own_alerts.insert(id);
             }
         }
@@ -176,12 +187,12 @@ impl<'a> Ingestion<'a> {
         Ok(())
     }
 
-    /// Supply the current local time. Persist the update in one transaction,
-    /// including the key promotions in the report, before returning true.
+    /// Supply the current local time. Persist the entire update in one
+    /// transaction before returning true. Retain old secrets per local policy.
     pub fn commit(
         mut self,
         now: u64,
-        persist: impl FnOnce(&Update, &Report) -> bool,
+        persist: impl FnOnce(&Update) -> bool,
     ) -> Result<Report, Error> {
         if self.tile.is_some() || self.update.frontier.size() != self.target.tree_size() {
             return Err(Error::Incomplete);
@@ -193,13 +204,20 @@ impl<'a> Ingestion<'a> {
         if self.update.freshness == Freshness::Verified {
             self.update.last_verified_sync_time = Some(now);
         }
-        if !persist(&self.update, &self.report) {
+        if !persist(&self.update) {
             return Err(Error::CommitFailed);
         }
         self.state.checkpoint = Some(self.update.checkpoint);
         self.state.frontier = self.update.frontier;
         self.state.identities.extend(self.update.identities);
-        self.state.own.extend(self.update.own);
+        for (id, change) in self.update.own {
+            let own = self.state.own.get_mut(&id).expect("registered owner");
+            if let Some(promotion) = change.promotion {
+                own.active = promotion.ek;
+                own.pending = None;
+            }
+            own.unreviewed.extend(change.alerts);
+        }
         self.state.freshness = Some(self.update.freshness);
         self.state.last_verified_sync_time = self.update.last_verified_sync_time;
         Ok(self.report)

@@ -88,7 +88,7 @@ pub fn sync(client: &mut Client<'_>, size: usize, now: u64, chunk: usize) -> Rep
     let ingest = checks.verify(|_| panic!("unnecessary hash tile")).unwrap();
     stream(ingest, &HISTORY.log, chunk)
         .unwrap()
-        .commit(now, |_, _| true)
+        .commit(now, |_| true)
         .unwrap()
 }
 
@@ -142,11 +142,11 @@ pub fn check_freshening(log: u8, replies: [u8; 3], retry: u8, fault: u8, chunk: 
     }
     let ingest = stream(ingest, &h.log, chunk).unwrap();
     if fault & 4 != 0 {
-        assert_eq!(ingest.commit(12, |_, _| false), Err(Error::CommitFailed));
+        assert_eq!(ingest.commit(12, |_| false), Err(Error::CommitFailed));
         assert_eq!(client.snapshot(), &Default::default());
         return;
     }
-    let report = ingest.commit(12, |_, _| true).unwrap();
+    let report = ingest.commit(12, |_| true).unwrap();
     let status = if sizes.iter().any(|&n| n > target) {
         Freshness::NotFresh(Reason::WitnessLag)
     } else if sizes.len() < 2 {
@@ -321,7 +321,7 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
             .try_for_each(|part| ingest.feed(part))
             .and_then(|_| ingest.finish_tile())
             .and_then(|sync| {
-                sync.commit(2, |_, _| {
+                sync.commit(2, |_| {
                     assert!(mode >= 4, "damaged data reached commit");
                     false
                 })
