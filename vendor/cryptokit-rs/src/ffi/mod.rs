@@ -20,6 +20,9 @@ pub mod status {
     pub const KEY_FAILED: i32 = -7;
     pub const SIGNATURE_FAILED: i32 = -8;
     pub const AGREEMENT_FAILED: i32 = -9;
+    pub const AUTHENTICATION_CANCELED: i32 = -10;
+    pub const AUTHENTICATION_INTERRUPTED: i32 = -11;
+    pub const AUTHENTICATION_FAILED: i32 = -12;
     pub const UNKNOWN: i32 = -99;
 }
 
@@ -931,6 +934,12 @@ extern "C" {
         duration: f64,
         error_out: *mut *mut c_char,
     ) -> i32;
+    pub fn ck_authentication_context_set_localized_reason(
+        handle: *mut c_void,
+        reason_bytes: *const u8,
+        reason_len: usize,
+        error_out: *mut *mut c_char,
+    ) -> i32;
     pub fn ck_authentication_context_set_localized_fallback_title(
         handle: *mut c_void,
         title_bytes: *const u8,
@@ -1040,6 +1049,13 @@ extern "C" {
         authentication_context: *mut c_void,
         error_out: *mut *mut c_char,
     ) -> *mut c_void;
+    pub fn ck_secure_enclave_mldsa_private_key_generate_with_options_status(
+        algorithm: i32,
+        access_control: *mut c_void,
+        authentication_context: *mut c_void,
+        handle: *mut *mut c_void,
+        error_out: *mut *mut c_char,
+    ) -> i32;
     pub fn ck_secure_enclave_mldsa_private_key_from_data_representation(
         algorithm: i32,
         data_bytes: *const u8,
@@ -1053,6 +1069,14 @@ extern "C" {
         authentication_context: *mut c_void,
         error_out: *mut *mut c_char,
     ) -> *mut c_void;
+    pub fn ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status(
+        algorithm: i32,
+        data_bytes: *const u8,
+        data_len: usize,
+        authentication_context: *mut c_void,
+        handle: *mut *mut c_void,
+        error_out: *mut *mut c_char,
+    ) -> i32;
     pub fn ck_secure_enclave_mldsa_private_key_release(algorithm: i32, handle: *mut c_void);
     pub fn ck_secure_enclave_mldsa_private_key_public_key(
         algorithm: i32,

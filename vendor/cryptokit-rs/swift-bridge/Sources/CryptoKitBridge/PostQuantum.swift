@@ -1038,9 +1038,28 @@ public func ck_secure_enclave_mldsa_private_key_generate_with_options(
     _ authenticationContext: UnsafeMutableRawPointer?,
     _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
+    var handle: UnsafeMutableRawPointer?
+    _ = ck_secure_enclave_mldsa_private_key_generate_with_options_status(
+        algorithm, accessControl, authenticationContext, &handle, errorOut
+    )
+    return handle
+}
+
+@_cdecl("ck_secure_enclave_mldsa_private_key_generate_with_options_status")
+public func ck_secure_enclave_mldsa_private_key_generate_with_options_status(
+    _ algorithm: Int32,
+    _ accessControl: UnsafeMutableRawPointer?,
+    _ authenticationContext: UnsafeMutableRawPointer?,
+    _ handle: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard let handle else {
+        return ckInvalidArgument(errorOut, "missing output handle")
+    }
+    handle.pointee = nil
     guard #available(macOS 26.0, *) else {
         ckWriteError(errorOut, "Secure Enclave post-quantum APIs require macOS 26.0 or newer")
-        return nil
+        return CK_KEY_FAILED
     }
 
     do {
@@ -1052,13 +1071,10 @@ public func ck_secure_enclave_mldsa_private_key_generate_with_options(
             accessControlHandle: accessControl,
             authenticationContextHandle: authenticationContext
         )
-        return Unmanaged.passRetained(holder).toOpaque()
-    } catch let error as CKBridgeError {
-        ckWriteError(errorOut, error.localizedDescription)
-        return nil
+        handle.pointee = Unmanaged.passRetained(holder).toOpaque()
+        return CK_OK
     } catch {
-        ckWriteError(errorOut, error.localizedDescription)
-        return nil
+        return ckFail(ckAuthenticationStatus(error, fallback: CK_KEY_FAILED), error, errorOut)
     }
 }
 
@@ -1098,9 +1114,29 @@ public func ck_secure_enclave_mldsa_private_key_from_data_representation_with_co
     _ authenticationContext: UnsafeMutableRawPointer?,
     _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
 ) -> UnsafeMutableRawPointer? {
+    var handle: UnsafeMutableRawPointer?
+    _ = ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status(
+        algorithm, dataBytes, dataLen, authenticationContext, &handle, errorOut
+    )
+    return handle
+}
+
+@_cdecl("ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status")
+public func ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status(
+    _ algorithm: Int32,
+    _ dataBytes: UnsafePointer<UInt8>?,
+    _ dataLen: UInt,
+    _ authenticationContext: UnsafeMutableRawPointer?,
+    _ handle: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    guard let handle else {
+        return ckInvalidArgument(errorOut, "missing output handle")
+    }
+    handle.pointee = nil
     guard #available(macOS 26.0, *) else {
         ckWriteError(errorOut, "Secure Enclave post-quantum APIs require macOS 26.0 or newer")
-        return nil
+        return CK_KEY_FAILED
     }
 
     do {
@@ -1113,13 +1149,10 @@ public func ck_secure_enclave_mldsa_private_key_from_data_representation_with_co
             dataRepresentation: dataRepresentation,
             authenticationContextHandle: authenticationContext
         )
-        return Unmanaged.passRetained(holder).toOpaque()
-    } catch let error as CKBridgeError {
-        ckWriteError(errorOut, error.localizedDescription)
-        return nil
+        handle.pointee = Unmanaged.passRetained(holder).toOpaque()
+        return CK_OK
     } catch {
-        ckWriteError(errorOut, error.localizedDescription)
-        return nil
+        return ckFail(ckAuthenticationStatus(error, fallback: CK_KEY_FAILED), error, errorOut)
     }
 }
 
@@ -1216,7 +1249,7 @@ public func ck_secure_enclave_mldsa_private_key_sign(
     } catch let error as CKBridgeError {
         return ckFail(CK_INVALID_ARGUMENT, error, errorOut)
     } catch {
-        return ckFail(CK_SIGNATURE_FAILED, error, errorOut)
+        return ckFail(ckAuthenticationStatus(error, fallback: CK_SIGNATURE_FAILED), error, errorOut)
     }
 }
 

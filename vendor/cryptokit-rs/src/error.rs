@@ -33,6 +33,12 @@ pub enum CryptoKitError {
     SignatureFailed(String),
     /// Key agreement failed.
     AgreementFailed(String),
+    /// The user canceled authentication.
+    AuthenticationCanceled(String),
+    /// The system or app interrupted authentication.
+    AuthenticationInterrupted(String),
+    /// Authentication failed.
+    AuthenticationFailed(String),
     /// Catch-all for unmapped Swift-side errors.
     Unknown { code: i32, message: String },
 }
@@ -51,6 +57,9 @@ impl CryptoKitError {
             Self::KeyOperationFailed(_) => ffi::status::KEY_FAILED,
             Self::SignatureFailed(_) => ffi::status::SIGNATURE_FAILED,
             Self::AgreementFailed(_) => ffi::status::AGREEMENT_FAILED,
+            Self::AuthenticationCanceled(_) => ffi::status::AUTHENTICATION_CANCELED,
+            Self::AuthenticationInterrupted(_) => ffi::status::AUTHENTICATION_INTERRUPTED,
+            Self::AuthenticationFailed(_) => ffi::status::AUTHENTICATION_FAILED,
             Self::Unknown { code, .. } => *code,
         }
     }
@@ -68,6 +77,9 @@ impl CryptoKitError {
             | Self::KeyOperationFailed(message)
             | Self::SignatureFailed(message)
             | Self::AgreementFailed(message)
+            | Self::AuthenticationCanceled(message)
+            | Self::AuthenticationInterrupted(message)
+            | Self::AuthenticationFailed(message)
             | Self::Unknown { message, .. } => message,
         }
     }
@@ -139,6 +151,11 @@ pub const fn from_status_message(status: i32, message: String) -> CryptoKitError
         ffi::status::KEY_FAILED => CryptoKitError::KeyOperationFailed(message),
         ffi::status::SIGNATURE_FAILED => CryptoKitError::SignatureFailed(message),
         ffi::status::AGREEMENT_FAILED => CryptoKitError::AgreementFailed(message),
+        ffi::status::AUTHENTICATION_CANCELED => CryptoKitError::AuthenticationCanceled(message),
+        ffi::status::AUTHENTICATION_INTERRUPTED => {
+            CryptoKitError::AuthenticationInterrupted(message)
+        }
+        ffi::status::AUTHENTICATION_FAILED => CryptoKitError::AuthenticationFailed(message),
         code => CryptoKitError::Unknown { code, message },
     }
 }

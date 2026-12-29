@@ -130,6 +130,23 @@ impl SecureEnclaveAuthenticationContext {
         Ok(self)
     }
 
+    /// Set the default reason shown when requesting authentication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reason is empty or the bridge rejects it.
+    pub fn set_localized_reason(&mut self, reason: &str) -> Result<&mut Self> {
+        bridge_status(|error_out| unsafe {
+            ffi::ck_authentication_context_set_localized_reason(
+                self.handle.as_ptr(),
+                reason.as_ptr(),
+                reason.len(),
+                error_out,
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Set or clear the localized fallback title.
     ///
     /// # Errors
@@ -476,11 +493,12 @@ macro_rules! secure_enclave_mldsa_key {
                 authentication_context: Option<&SecureEnclaveAuthenticationContext>,
             ) -> Result<Self> {
                 let access_control = access_control_handle(access_control)?;
-                let handle = bridge_secure_enclave_handle(|error_out| unsafe {
-                    ffi::ck_secure_enclave_mldsa_private_key_generate_with_options(
+                let handle = bridge_handle(|handle, error_out| unsafe {
+                    ffi::ck_secure_enclave_mldsa_private_key_generate_with_options_status(
                         $algorithm.as_ffi(),
                         access_control,
                         authentication_context_handle(authentication_context),
+                        handle,
                         error_out,
                     )
                 })?;
@@ -508,12 +526,13 @@ macro_rules! secure_enclave_mldsa_key {
                 data_representation: &[u8],
                 authentication_context: Option<&SecureEnclaveAuthenticationContext>,
             ) -> Result<Self> {
-                let handle = bridge_secure_enclave_handle(|error_out| unsafe {
-                    ffi::ck_secure_enclave_mldsa_private_key_from_data_representation_with_context(
+                let handle = bridge_handle(|handle, error_out| unsafe {
+                    ffi::ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status(
                         $algorithm.as_ffi(),
                         data_representation.as_ptr(),
                         data_representation.len(),
                         authentication_context_handle(authentication_context),
+                        handle,
                         error_out,
                     )
                 })?;

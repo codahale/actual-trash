@@ -14,6 +14,9 @@ let CK_HKDF_FAILED: Int32 = -6
 let CK_KEY_FAILED: Int32 = -7
 let CK_SIGNATURE_FAILED: Int32 = -8
 let CK_AGREEMENT_FAILED: Int32 = -9
+let CK_AUTHENTICATION_CANCELED: Int32 = -10
+let CK_AUTHENTICATION_INTERRUPTED: Int32 = -11
+let CK_AUTHENTICATION_FAILED: Int32 = -12
 let CK_UNKNOWN: Int32 = -99
 
 let CK_HASH_SHA256: Int32 = 1
@@ -216,6 +219,34 @@ func ckCopyOptionalData(
     return ckCopyData(data, outBytes, outLen, errorOut)
 }
 
+// Prefer a specific LocalAuthentication cause over a generic Security wrapper.
+// Never interpret translated error text or a numeric code outside its domain.
+func ckAuthenticationStatus(_ error: Error, fallback: Int32) -> Int32 {
+    var cause: NSError? = error as NSError
+    var status = fallback
+    for _ in 0..<8 {
+        guard let current = cause else { break }
+        if current.domain == LAError.errorDomain {
+            switch current.code {
+            case LAError.userCancel.rawValue: return CK_AUTHENTICATION_CANCELED
+            case LAError.systemCancel.rawValue, LAError.appCancel.rawValue:
+                return CK_AUTHENTICATION_INTERRUPTED
+            case LAError.authenticationFailed.rawValue: return CK_AUTHENTICATION_FAILED
+            default: return fallback
+            }
+        }
+        if current.domain == NSOSStatusErrorDomain {
+            switch current.code {
+            case Int(errSecUserCanceled): status = CK_AUTHENTICATION_CANCELED
+            case Int(errSecAuthFailed): status = CK_AUTHENTICATION_FAILED
+            default: break
+            }
+        }
+        cause = current.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return status
+}
+
 final class CKAuthenticationContextHolder {
     let context: LAContext
 
@@ -312,6 +343,30 @@ public func ck_authentication_context_set_touch_id_reuse_duration(
         return ckFail(CK_INVALID_ARGUMENT, error, errorOut)
     } catch {
         return ckFail(CK_KEY_FAILED, error, errorOut)
+    }
+}
+
+@_cdecl("ck_authentication_context_set_localized_reason")
+public func ck_authentication_context_set_localized_reason(
+    _ handle: UnsafeMutableRawPointer?,
+    _ reasonBytes: UnsafePointer<UInt8>?,
+    _ reasonLen: UInt,
+    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    do {
+        guard let context = try ckAuthenticationContext(handle),
+              let reason = try ckOptionalBridgeString(reasonBytes, reasonLen),
+              !reason.isEmpty else {
+            return ckInvalidArgument(errorOut, "missing authentication context or reason")
+        }
+        context.localizedReason = reason
+        guard context.localizedReason == reason else {
+            ckWriteError(errorOut, "authentication context did not retain the reason")
+            return CK_KEY_FAILED
+        }
+        return CK_OK
+    } catch {
+        return ckFail(CK_INVALID_ARGUMENT, error, errorOut)
     }
 }
 
