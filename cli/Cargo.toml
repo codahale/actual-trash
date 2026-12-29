@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 fuzzing = []
-secure-enclave = ["dep:cryptokit"]
+secure-enclave = ["actual-trash-client/secure-enclave"]
 yubikey = ["dep:asn1", "dep:rpassword", "dep:yubikit"]
 
 [dependencies]
@@ -22,7 +22,6 @@ actual-trash-https = { workspace = true, features = ["transport"] }
 actual-trash-keys = { path = "../keys" }
 asn1 = { version = "0.25", optional = true, default-features = false }
 clap.workspace = true
-getrandom.workspace = true
 rpassword = { version = "7", optional = true }
 serde = { version = "1", features = ["derive"] }
 tempfile.workspace = true
@@ -31,9 +30,7 @@ toml = { version = "1", default-features = false, features = ["std", "serde", "p
 yubikit = { version = "=1.0.0-beta.1", optional = true, default-features = false, features = ["pcsc"] }
 zeroize.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-cryptokit = { package = "cryptokit-rs", version = "=0.4.1", optional = true }
-
 [dev-dependencies]
 proptest.workspace = true
+rusqlite.workspace = true
 verified-garbage.workspace = true

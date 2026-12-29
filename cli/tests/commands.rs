@@ -467,22 +467,32 @@ fn trusted_authorization_files_are_bound_to_owner_and_never_overwritten() {
     assert_eq!(fs::read(root.join("saved")).unwrap(), bytes);
 }
 
+// Only tests inject raw records into a disposable database. The store's
+// public API must never enroll an arbitrary CryptoKit representation.
+fn enclave_fixture(path: &Path, vk: &actual_trash::VerifyingKey87, data: &[u8]) -> Identity {
+    let id = Identity::from(vk);
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute(
+        "INSERT INTO owners(id, signing_vk, enclave_key) VALUES (?, ?, ?)",
+        rusqlite::params![id.as_bytes(), vk.as_bytes(), data],
+    )
+    .unwrap();
+    id
+}
+
 #[test]
 fn hardware_identities_without_an_interactive_device() {
     use actual_trash::{SigningKey87, sign};
-    use actual_trash_client::store::{HardwareKey, Publication};
+    use actual_trash_client::store::Publication;
 
-    for (handle, description, enabled) in [
+    for (token, description, enabled) in [
         (
-            HardwareKey::YubiKey {
-                serial: 1234,
-                slot: 0x9c,
-            },
+            true,
             "yubikey serial=1234 slot=9c",
             cfg!(feature = "yubikey"),
         ),
         (
-            HardwareKey::SecureEnclave(b"private test reference".to_vec().into()),
+            false,
             "secure-enclave",
             cfg!(all(target_os = "macos", feature = "secure-enclave")),
         ),
@@ -492,12 +502,20 @@ fn hardware_identities_without_an_interactive_device() {
         let path = root.join("profile/client.db");
         let mut store = ClientStore::create(&path, deployment()).unwrap();
         let signing = SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
-        let id = store
-            .attach_hardware(signing.verifying_key(), &handle)
-            .unwrap();
+        let id = if token {
+            store.attach_yubikey(&signing, 1234, 0x9c).unwrap()
+        } else {
+            drop(store);
+            let id = enclave_fixture(&path, signing.verifying_key(), b"private test reference");
+            store = ClientStore::open(&path, deployment()).unwrap();
+            id
+        };
         let pending = store
             .prepare_publish(&signing, Publication::Rotate)
             .unwrap();
+        let event = Event::parse(&pending).unwrap();
+        assert_eq!(event.identity(), id);
+        assert!(event.verify().unwrap().encapsulation_key().is_some());
         drop(store);
 
         let text = id.to_string();
@@ -557,53 +575,4 @@ fn hardware_identities_without_an_interactive_device() {
         assert_eq!(store.pending_publish(id).unwrap(), Some(pending));
         assert_eq!(store.local().unwrap().receiver_keys().count(), 1);
     }
-}
-
-#[cfg(all(target_os = "macos", feature = "secure-enclave"))]
-#[test]
-#[ignore = "requires macOS 26+ with a Secure Enclave, uses a disposable key without prompting"]
-fn enclave_cli_across_processes() {
-    use actual_trash::VerifyingKey87;
-    use actual_trash_client::store::HardwareKey;
-    use cryptokit::secure_enclave::SecureEnclaveMldsa87PrivateKey;
-    use zeroize::Zeroizing;
-
-    let dir = fixture();
-    let root = dir.path();
-    let path = root.join("profile/client.db");
-    let id = {
-        let key = SecureEnclaveMldsa87PrivateKey::generate().unwrap();
-        let public = key.public_key().unwrap();
-        let vk = VerifyingKey87::from_bytes(public.raw_representation().try_into().unwrap());
-        let data = Zeroizing::new(key.data_representation().unwrap());
-        let mut store = ClientStore::create(&path, deployment()).unwrap();
-        store
-            .attach_hardware(&vk, &HardwareKey::SecureEnclave(data))
-            .unwrap()
-    };
-    let text = id.to_string();
-    let file = b"hello";
-    cli(
-        root,
-        &["sign", "--indexed", "--from", &text, "-o", "sig"],
-        file,
-        0,
-    );
-    assert_eq!(
-        cli(root, &["verify", "--signature", "sig"], file, 0).stdout,
-        b"5\n"
-    );
-    let cert = cli(root, &["revoke", "export", &text], &[], 0);
-    assert_eq!(
-        decode_revoke(std::str::from_utf8(&cert.stdout).unwrap())
-            .unwrap()
-            .identity(),
-        id
-    );
-    cli(root, &["publish", &text], &[], 4);
-    let store = ClientStore::open(path, deployment()).unwrap();
-    let bytes = store.pending_publish(id).unwrap().unwrap();
-    let event = Event::parse(&bytes).unwrap();
-    assert_eq!(event.identity(), id);
-    assert!(event.verify().unwrap().encapsulation_key().is_some());
 }

@@ -1,5 +1,8 @@
 //! Private client records. Never expose SQLite seed buffers as owned Vecs.
 
+#[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+mod enclave;
+
 use super::{ClientStore, Error, Result, changed};
 use crate::{KeyUse, Messages, Mode};
 use actual_trash::{Signer, SigningKey87};
@@ -12,28 +15,50 @@ use rusqlite::{Connection, Row, Transaction, params};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-/// Local handle for a non-exportable ML-DSA-87 key. Never log its contents.
-pub enum HardwareKey {
-    /// Serial number and PIV slot. The verification key authenticates the binding.
-    YubiKey { serial: u32, slot: u8 },
-    /// Opaque CryptoKit data representation, usable only on its original device.
-    SecureEnclave(Zeroizing<Vec<u8>>),
+/// A device-bound key from trusted local storage. The store provisions keys
+/// with user presence required. Restoring a database trusts its provenance.
+/// CryptoKit's ML-DSA API exposes no access policy on a reopened key.
+///
+/// Callers cannot construct a key from an arbitrary CryptoKit representation.
+///
+/// ```compile_fail,E0451
+/// use actual_trash::VerifyingKey87;
+/// use actual_trash_client::store::SecureEnclaveKey;
+/// fn import(vk: Box<VerifyingKey87>, data: Vec<u8>) -> SecureEnclaveKey {
+///     SecureEnclaveKey { vk, data: data.into() }
+/// }
+/// ```
+pub struct SecureEnclaveKey {
+    vk: Box<VerifyingKey87>,
+    data: Zeroizing<Vec<u8>>,
 }
 
-impl HardwareKey {
-    fn valid(&self) -> bool {
-        match self {
-            Self::YubiKey { serial, slot } => {
-                *serial != 0 && matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e)
-            }
-            Self::SecureEnclave(data) => (1..=65536).contains(&data.len()),
-        }
+impl SecureEnclaveKey {
+    fn from_trusted(vk: Box<VerifyingKey87>, data: Zeroizing<Vec<u8>>) -> Option<Self> {
+        (1..=65536)
+            .contains(&data.len())
+            .then_some(Self { vk, data })
     }
+
+    pub fn verifying_key(&self) -> &VerifyingKey87 {
+        &self.vk
+    }
+
+    /// The private, device-bound representation. Never log these bytes.
+    pub fn data_representation(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+fn valid_token(serial: u32, slot: u8) -> bool {
+    serial != 0 && matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e)
 }
 
 enum Binding<'a> {
     Software(&'a SigningKey87),
-    Hardware(&'a VerifyingKey87, &'a HardwareKey),
+    YubiKey(&'a dyn Signer, u32, u8),
+    #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+    SecureEnclave(&'a SecureEnclaveKey),
 }
 
 enum Origin {
@@ -41,10 +66,15 @@ enum Origin {
     Existing,
 }
 
-/// Local signing material. Hardware references require an external [Signer].
+/// Local signing material. Loading a reference never contacts hardware.
 pub enum StoredSigner {
     Software(Box<SigningKey87>),
-    Hardware(Box<VerifyingKey87>, HardwareKey),
+    YubiKey {
+        vk: Box<VerifyingKey87>,
+        serial: u32,
+        slot: u8,
+    },
+    SecureEnclave(SecureEnclaveKey),
 }
 
 impl StoredSigner {
@@ -52,7 +82,7 @@ impl StoredSigner {
     pub fn software(&self) -> Result<&SigningKey87> {
         match self {
             Self::Software(key) => Ok(key),
-            Self::Hardware(..) => Err(Error::MissingSigningKey),
+            _ => Err(Error::MissingSigningKey),
         }
     }
 }
@@ -157,17 +187,21 @@ fn signer(row: &Row<'_>, client: &Client<'_>) -> Result<(Identity, StoredSigner)
         StoredSigner::Software(Box::new(sk))
     } else {
         let vk = Box::new(VerifyingKey87::from_bytes(blob(row, 2)?));
-        let key = match row.get::<_, Option<u32>>(3)? {
-            Some(serial) => HardwareKey::YubiKey {
-                serial,
-                slot: row.get(4)?,
-            },
-            None => HardwareKey::SecureEnclave(Zeroizing::new(row.get(5)?)),
-        };
-        if Identity::from(vk.as_ref()) != id || !key.valid() {
+        if Identity::from(vk.as_ref()) != id {
             return Err(Error::Corrupt);
         }
-        StoredSigner::Hardware(vk, key)
+        if let Some(serial) = row.get::<_, Option<u32>>(3)? {
+            let slot = row.get(4)?;
+            if !valid_token(serial, slot) {
+                return Err(Error::Corrupt);
+            }
+            StoredSigner::YubiKey { vk, serial, slot }
+        } else {
+            let data = Zeroizing::new(row.get::<_, Vec<u8>>(5)?);
+            StoredSigner::SecureEnclave(
+                SecureEnclaveKey::from_trusted(vk, data).ok_or(Error::Corrupt)?,
+            )
+        }
     };
     Ok((id, key))
 }
@@ -306,33 +340,44 @@ impl ClientStore<'_> {
         self.bind_signer(Binding::Software(&key), Origin::Existing)
     }
 
-    /// Attach an existing hardware key before replay, or for an already tracked
-    /// owner. The caller checks device origin and possession.
-    pub fn attach_hardware(&mut self, vk: &VerifyingKey87, key: &HardwareKey) -> Result<Identity> {
-        self.bind_signer(Binding::Hardware(vk, key), Origin::Existing)
+    /// Attach an existing token before replay, or for an already tracked owner.
+    /// The caller checks the PIV key origin and policies.
+    pub fn attach_yubikey(
+        &mut self,
+        signer: &dyn Signer,
+        serial: u32,
+        slot: u8,
+    ) -> Result<Identity> {
+        self.bind_signer(Binding::YubiKey(signer, serial, slot), Origin::Existing)
     }
 
-    /// Only for a trusted provider that just generated and proved possession
-    /// of a fresh key. For any preexisting key use [Self::attach_hardware].
-    pub fn register_generated_hardware(
+    /// Only for a trusted provider that just generated a fresh PIV key.
+    /// For any preexisting key use [Self::attach_yubikey].
+    pub fn register_generated_yubikey(
         &mut self,
-        vk: &VerifyingKey87,
-        key: &HardwareKey,
+        signer: &dyn Signer,
+        serial: u32,
+        slot: u8,
     ) -> Result<Identity> {
-        self.bind_signer(Binding::Hardware(vk, key), Origin::Generated)
+        self.bind_signer(Binding::YubiKey(signer, serial, slot), Origin::Generated)
     }
 
     fn bind_signer(&mut self, binding: Binding<'_>, origin: Origin) -> Result<Identity> {
-        let (vk, seed, serial, slot, enclave) = match binding {
-            Binding::Software(sk) => (sk.verifying_key(), Some(sk.seed()), None, None, None),
-            Binding::Hardware(_, key) if !key.valid() => return Err(Error::InvalidHardwareKey),
-            Binding::Hardware(vk, HardwareKey::YubiKey { serial, slot }) => {
-                (vk, None, Some(*serial), Some(*slot), None)
-            }
-            Binding::Hardware(vk, HardwareKey::SecureEnclave(data)) => {
-                (vk, None, None, None, Some(data.as_slice()))
-            }
-        };
+        let (signer, seed, serial, slot, enclave): (&dyn Signer, _, _, _, Option<&[u8]>) =
+            match binding {
+                Binding::Software(sk) => (sk, Some(sk.seed()), None, None, None),
+                Binding::YubiKey(signer, serial, slot) => {
+                    if !valid_token(serial, slot) {
+                        return Err(Error::InvalidHardwareKey);
+                    }
+                    (signer, None, Some(serial), Some(slot), None)
+                }
+                #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+                Binding::SecureEnclave(key) => {
+                    (key, None, None, None, Some(key.data_representation()))
+                }
+            };
+        let vk = signer.verifying_key();
         let id = Identity::from(vk);
         if is_operator(&self.client, id) {
             return Err(Error::OperatorKey);
@@ -348,6 +393,13 @@ impl ClientStore<'_> {
                     return Err(Error::SigningKeyConflict);
                 }
             }
+        }
+        if seed.is_none() {
+            const CONTEXT: &[u8] = b"actual-trash-v1 local:enroll";
+            let challenge = fresh::<32>()?;
+            let signature = signer.try_sign(&*challenge, CONTEXT).map_err(sign_error)?;
+            vk.verify(&*challenge, CONTEXT, &signature)
+                .map_err(|_| Error::Signing("device signature failed verification"))?;
         }
         let public = seed.is_none().then(|| vk.as_bytes());
         self.db.write(|tx| {
@@ -518,9 +570,13 @@ fn sign(
     request: &SigningRequest<'_>,
 ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>> {
     key.try_sign(request.message(), request.context())
-        .map_err(|e| match e {
-            actual_trash::Error::Signing(reason) => Error::Signing(reason),
-            actual_trash::Error::Randomness => Error::Randomness,
-            _ => Error::Cryptography,
-        })
+        .map_err(sign_error)
+}
+
+fn sign_error(e: actual_trash::Error) -> Error {
+    match e {
+        actual_trash::Error::Signing(reason) => Error::Signing(reason),
+        actual_trash::Error::Randomness => Error::Randomness,
+        _ => Error::Cryptography,
+    }
 }

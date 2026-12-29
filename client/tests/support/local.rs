@@ -317,19 +317,19 @@ pub fn check_records(input: &[u8]) {
         assert_eq!(roles(&store), [2, 1]);
         if mode >= 18 {
             let local = store.local().unwrap();
-            let StoredSigner::Hardware(vk, key) = local.signer(owner()).unwrap() else {
-                panic!()
-            };
-            assert_eq!(Identity::from(vk.as_ref()), owner());
             assert!(local.signer(owner()).unwrap().software().is_err());
-            match key {
-                actual_trash_client::store::HardwareKey::YubiKey { serial, slot } => {
-                    assert_eq!((mode, *serial, *slot), (19, 1, mask))
+            let vk = match local.signer(owner()).unwrap() {
+                StoredSigner::YubiKey { vk, serial, slot } => {
+                    assert_eq!((mode, *serial, *slot), (19, 1, mask));
+                    vk.as_ref()
                 }
-                actual_trash_client::store::HardwareKey::SecureEnclave(blob) => {
-                    assert_eq!((mode, blob.as_slice()), (18, data))
+                StoredSigner::SecureEnclave(key) => {
+                    assert_eq!((mode, key.data_representation()), (18, data));
+                    key.verifying_key()
                 }
-            }
+                StoredSigner::Software(_) => panic!(),
+            };
+            assert_eq!(Identity::from(vk), owner());
         }
         let name = if mode == 10 {
             format!("name-{data:x?}")

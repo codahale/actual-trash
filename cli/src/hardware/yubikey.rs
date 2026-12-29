@@ -1,7 +1,5 @@
 //! USB PIV only. Never select the first available token or replace a key.
-use super::{
-    DeviceResult, HardwareKey, SignError::Signing, Signature, StoredSigner, Token, VerifyingKey87,
-};
+use super::{DeviceResult, SignError::Signing, Signature, StoredSigner, Token, VerifyingKey87};
 use yubikit::{
     core::{Transport, Version},
     keys::{MlDsaParameterSet, PublicKey},
@@ -195,13 +193,11 @@ pub(super) fn key(token: Token, create: bool) -> DeviceResult<StoredSigner> {
     } else {
         read_key(&mut session, slot)?
     };
-    Ok(StoredSigner::Hardware(
+    Ok(StoredSigner::YubiKey {
         vk,
-        HardwareKey::YubiKey {
-            serial,
-            slot: token.slot,
-        },
-    ))
+        serial,
+        slot: token.slot,
+    })
 }
 
 const INVALID_PIN: &str = "PIV PIN must contain 6 to 8 characters in at most 8 UTF-8 bytes";

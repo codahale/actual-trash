@@ -22,6 +22,10 @@ two ready contacts. The demo sends binary data from Alice to Bob, checks
 authentication and decryption, then verifies an indexed detached signature.
 All three commands work with the services stopped.
 
+For an interactive test of hardware signing on an unlocked Mac, follow
+[Secure Enclave QA](SECURE-ENCLAVE.md) in a separate disposable directory.
+Normal tests and CI never run that procedure.
+
 ## What runs
 
 The launcher builds the debug binaries and provisions an HTTPS log and

@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
+secure-enclave = ["store", "dep:cryptokit"]
 store = ["dep:actual-trash-https", "dep:getrandom", "dep:rusqlite", "dep:zeroize"]
 sync = ["actual-trash-https/transport", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:tokio"]
 fuzzing = ["sync"]
@@ -24,7 +25,16 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["time"], optional = true }
 zeroize = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+cryptokit = { package = "cryptokit-rs", version = "=0.4.1", optional = true }
+
 [dev-dependencies]
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 verified-garbage.workspace = true
+
+[[example]]
+name = "secure-enclave-qa"
+path = "../qa/secure_enclave.rs"
+required-features = ["secure-enclave"]
+test = false

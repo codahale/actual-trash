@@ -11,7 +11,7 @@ pub mod store;
 use actual_trash::DecapsulationKey1024;
 use actual_trash_client::{
     KeyUse, Mode, Signers,
-    store::{ClientStore, Error, HardwareKey, Publication, StoredSigner},
+    store::{ClientStore, Error, Publication, StoredSigner},
 };
 use actual_trash_keys::{Event, Identity, client, decode_revoke, leaf_hash};
 use key_events::KEYS;
@@ -438,14 +438,10 @@ fn recovery_requires_tracking_from_the_first_event() {
     let mut store = ClientStore::create(&path, store::pins()).unwrap();
     store::advance(&mut store, 5, 20);
     let before = store.client().unwrap().snapshot().clone();
-    let token = HardwareKey::YubiKey {
-        serial: 42,
-        slot: 0x9c,
-    };
-    let vk = actual_trash::VerifyingKey87::from_bytes(&KEYS.bytes("vk"));
+    let key = actual_trash::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
     for result in [
         store.import_identity(&KEYS.bytes("mldsa_seed")),
-        store.attach_hardware(&vk, &token),
+        store.attach_yubikey(&key, 42, 0x9c),
         store.register_own(owner(), None).map(|_| owner()),
         // Absence from the reduced map cannot rule out a signed invalid transition.
         store.import_identity(&[97; 32]),
@@ -465,19 +461,12 @@ fn recovery_requires_tracking_from_the_first_event() {
     let id = store.generate_identity().unwrap();
     assert!(store.signer(id).unwrap().software().is_ok());
     assert!(matches!(
-        store.register_generated_hardware(&vk, &token),
+        store.register_generated_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
     ));
     let fresh = actual_trash::SigningKey87::from_seed(&[98; 32]).unwrap();
-    let id = store
-        .register_generated_hardware(fresh.verifying_key(), &token)
-        .unwrap();
-    assert_eq!(
-        store
-            .attach_hardware(fresh.verifying_key(), &token)
-            .unwrap(),
-        id
-    );
+    let id = store.register_generated_yubikey(&fresh, 42, 0x9c).unwrap();
+    assert_eq!(store.attach_yubikey(&fresh, 42, 0x9c).unwrap(), id);
 }
 
 #[test]
@@ -489,40 +478,27 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
     store::advance(&mut store, 5, 20);
     store.authorize_publish(event(1)).unwrap();
     let snapshot = store.client().unwrap().snapshot().clone();
-    let vk = actual_trash::VerifyingKey87::from_bytes(&KEYS.bytes("vk"));
-    let token = HardwareKey::YubiKey {
-        serial: u32::MAX,
-        slot: 0x9c,
-    };
-    let enclave = HardwareKey::SecureEnclave(vec![1, 2, 3].into());
-    for key in [store::pins().log.0, store::pins().witnesses[0].0] {
+    let key = actual_trash::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+    for name in ["log_seed", "w0_seed"] {
+        let operator =
+            actual_trash::SigningKey87::from_seed(&key_events::checkpoints::VECTORS.bytes(name))
+                .unwrap();
         assert!(matches!(
-            store.attach_hardware(key, &token),
+            store.attach_yubikey(&operator, u32::MAX, 0x9c),
             Err(Error::OperatorKey)
         ));
     }
-    for invalid in [
-        HardwareKey::YubiKey {
-            serial: 0,
-            slot: 0x9c,
-        },
-        HardwareKey::YubiKey {
-            serial: 42,
-            slot: 0xf9,
-        },
-        HardwareKey::SecureEnclave(vec![].into()),
-        HardwareKey::SecureEnclave(vec![1; 65537].into()),
-    ] {
+    for (serial, slot) in [(0, 0x9c), (42, 0xf9)] {
         assert!(matches!(
-            store.attach_hardware(&vk, &invalid),
+            store.attach_yubikey(&key, serial, slot),
             Err(Error::InvalidHardwareKey)
         ));
     }
     for _ in 0..2 {
-        assert_eq!(store.attach_hardware(&vk, &token).unwrap(), owner());
+        assert_eq!(store.attach_yubikey(&key, u32::MAX, 0x9c).unwrap(), owner());
     }
     assert!(matches!(
-        store.attach_hardware(&vk, &enclave),
+        store.attach_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
     ));
     assert!(matches!(
@@ -537,17 +513,11 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
         Some(event(1))
     );
     let local = store.local().unwrap();
-    let StoredSigner::Hardware(key, binding) = local.signer(owner()).unwrap() else {
+    let StoredSigner::YubiKey { vk, serial, slot } = local.signer(owner()).unwrap() else {
         panic!()
     };
-    assert_eq!(key.as_ref(), &vk);
-    assert!(matches!(
-        binding,
-        HardwareKey::YubiKey {
-            serial: u32::MAX,
-            slot: 0x9c
-        }
-    ));
+    assert_eq!(vk.as_ref(), key.verifying_key());
+    assert_eq!((*serial, *slot), (u32::MAX, 0x9c));
     assert!(matches!(
         local.signer(owner()).unwrap().software(),
         Err(Error::MissingSigningKey)
@@ -556,21 +526,39 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
     let other = dir.path().join("other");
     let mut software = create(&other);
     assert!(matches!(
-        software.attach_hardware(&vk, &token),
+        software.attach_yubikey(&key, u32::MAX, 0x9c),
         Err(Error::SigningKeyConflict)
     ));
-    let enclave_vk = actual_trash::SigningKey87::from_seed(&[92; 32]).unwrap();
-    let id = software
-        .attach_hardware(enclave_vk.verifying_key(), &enclave)
-        .unwrap();
+    // Simulate a trusted restored database. Opaque handles cannot be
+    // supplied through the public provisioning API.
     drop(software);
-    let store = reopen(&other);
+    let db = Connection::open(&other).unwrap();
+    for data in [vec![], vec![1u8; 65537]] {
+        assert!(
+            db.execute(
+                "UPDATE owners SET signing_seed=NULL, signing_vk=?, enclave_key=?",
+                rusqlite::params![key.verifying_key().as_bytes(), data]
+            )
+            .is_err()
+        );
+    }
+    db.execute(
+        "UPDATE owners SET signing_seed=NULL, signing_vk=?, enclave_key=x'010203'",
+        [key.verifying_key().as_bytes()],
+    )
+    .unwrap();
+    drop(db);
+    let mut store = reopen(&other);
+    assert!(matches!(
+        store.attach_yubikey(&key, 42, 0x9c),
+        Err(Error::SigningKeyConflict)
+    ));
     let local = store.local().unwrap();
-    let StoredSigner::Hardware(key, binding) = local.signer(id).unwrap() else {
+    let StoredSigner::SecureEnclave(enclave) = local.signer(owner()).unwrap() else {
         panic!()
     };
-    assert_eq!(key.as_ref(), enclave_vk.verifying_key());
-    assert!(matches!(binding, HardwareKey::SecureEnclave(data) if data.as_slice() == [1, 2, 3]));
+    assert_eq!(enclave.verifying_key(), key.verifying_key());
+    assert_eq!(enclave.data_representation(), [1, 2, 3]);
 }
 
 #[test]
@@ -666,12 +654,15 @@ fn concurrent_change_during_signing_aborts_publication() {
         &path,
         SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap(),
     );
-    store
-        .attach_hardware(
-            device.verifying_key(),
-            &HardwareKey::SecureEnclave(vec![1].into()),
-        )
-        .unwrap();
+    // Enrollment also signs and must leave no binding if a concurrent
+    // update wins before its commit.
+    assert!(matches!(
+        store.attach_yubikey(&device, 42, 0x9c),
+        Err(Error::Stale)
+    ));
+    let mut store = reopen(&path);
+    assert!(store.client().unwrap().snapshot().own.is_empty());
+    store.attach_yubikey(&device.1, 42, 0x9c).unwrap();
     assert!(matches!(
         store.prepare_publish(&device, Publication::Rotate),
         Err(Error::Stale)

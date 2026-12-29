@@ -162,10 +162,14 @@ id=$(actual-trash identity generate secure-enclave)
 actual-trash revoke export "$id" -o mac.revoke
 ```
 
-The CLI requests user presence for each private operation, including
-the enrollment challenge. The store contains the public key and an
+The client store generates the key with user presence required for each
+private operation, including the enrollment challenge. Its public API
+does not accept externally generated Secure Enclave keys. The store
+contains the public key and an
 opaque [CryptoKit key representation](https://developer.apple.com/documentation/cryptokit/secureenclave/mldsa87/privatekey).
-Protect that representation and back up the database. Recovery requires
+Protect that representation and back up the database. Restore only trusted
+backups. CryptoKit's ML-DSA API exposes no way to inspect the original
+access policy when reopening a key. Recovery requires
 the original Secure Enclave and its usable device-bound data. A new Mac
 cannot recover the identity from a database copy.
 
@@ -289,20 +293,17 @@ network failures or incomplete sync.
 
 ## Testing hardware providers
 
-Run `cargo test --locked -p actual-trash-cli --features yubikey` to
-exercise the PIV protocol with simulated USB cards and no device access.
-On an unlocked supported Mac, run
-`cargo test --locked -p actual-trash-cli --features secure-enclave enclave_ -- --ignored --test-threads=1`.
-The tests use disposable keys and temporary databases. They sign without
-prompts using a test key and independently check that a production key
-denies signing when authentication UI is disabled.
+Unit, property and fuzz tests use simulated signers and disposable store
+records. They require no hardware or unlocked session. Run
+`cargo test --locked -p actual-trash-cli --features yubikey` to exercise
+the PIV protocol with simulated USB cards.
 
-For a manual check, use a disposable profile and an empty test slot or a
-new Secure Enclave key. Generate an identity, export its certificate and
-sign a file. Cancel a second signing attempt and check that the requested
-output file was never created. Verify the first signature in a separate
-process without the provider. For a YubiKey, also unplug and reconnect
-the device and verify that attaching the same slot returns the same ID.
+Run [Secure Enclave QA](../qa/SECURE-ENCLAVE.md) manually on an unlocked Mac.
+For physical YubiKey QA, use a disposable profile and an empty test slot.
+Generate an identity, export its certificate, sign a file, then unplug and
+reconnect the device. Attaching the same slot must return the same ID.
+Cancel a second signing attempt and check that no output file appears.
+Verify the first signature in a separate process without the provider.
 
 ## Recipes
 
