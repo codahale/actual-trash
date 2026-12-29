@@ -6,5 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+getrandom = ["verified-garbage/getrandom"]
+
 [dependencies]
 verified-garbage.workspace = true

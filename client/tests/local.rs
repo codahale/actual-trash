@@ -564,7 +564,7 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
 
 #[test]
 fn signer_cannot_switch_keys_after_owner_checks() {
-    use actual_trash_messages::{Signer, SigningKey87, VerifyingKey87};
+    use actual_trash_identity::{SignError, Signer, SigningKey87, VerifyingKey87};
     use std::cell::Cell;
 
     struct Device {
@@ -586,8 +586,7 @@ fn signer_cannot_switch_keys_after_owner_checks() {
             &self,
             message: &[u8],
             context: &[u8],
-        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash_messages::Error>
-        {
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, SignError> {
             self.other.try_sign(message, context)
         }
     }
@@ -631,7 +630,7 @@ fn signer_cannot_switch_keys_after_owner_checks() {
 
 #[test]
 fn concurrent_change_during_signing_aborts_publication() {
-    use actual_trash_messages::{Signer, SigningKey87, VerifyingKey87};
+    use actual_trash_identity::{SignError, Signer, SigningKey87, VerifyingKey87};
 
     struct Device<'a>(&'a Path, SigningKey87);
     impl Signer for Device<'_> {
@@ -643,8 +642,7 @@ fn concurrent_change_during_signing_aborts_publication() {
             &self,
             message: &[u8],
             context: &[u8],
-        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash_messages::Error>
-        {
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, SignError> {
             reopen(self.0).pin_contact("changed", contact()).unwrap();
             self.1.try_sign(message, context)
         }

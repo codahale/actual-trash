@@ -5,12 +5,12 @@ mod enclave;
 
 use super::{ClientStore, Error, Result, changed};
 use crate::{KeyUse, Messages, Mode};
+use actual_trash_identity::{SignError, Signer, SigningKey87};
 use actual_trash_keys::{
     DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, Revocation,
     SigningRequest, VerifyingKey87,
     client::{self, Client},
 };
-use actual_trash_messages::{Signer, SigningKey87};
 use rusqlite::{Connection, Row, Transaction, params};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -582,10 +582,10 @@ fn sign(
         .map_err(sign_error)
 }
 
-fn sign_error(e: actual_trash_messages::Error) -> Error {
+fn sign_error(e: SignError) -> Error {
     match e {
-        actual_trash_messages::Error::Signing(reason) => Error::Signing(reason),
-        actual_trash_messages::Error::Randomness => Error::Randomness,
-        _ => Error::Cryptography,
+        SignError::Signing(reason) => Error::Signing(reason),
+        SignError::Randomness => Error::Randomness,
+        SignError::Cryptography => Error::Cryptography,
     }
 }

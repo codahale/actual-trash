@@ -1,10 +1,15 @@
-//! Identity and public key hashes shared by Actual Trash Messages and Keys.
+//! Identities, public key hashes and signers shared by Actual Trash Messages and Keys.
+//!
+//! The `getrandom` feature implements [Signer] for [SigningKey87] using
+//! operating system randomness. The Messages crate enables it.
 #![forbid(unsafe_code)]
 
 use std::{fmt, str::FromStr};
-use verified_garbage::{
-    hashes::sha512::Sha512, mldsa87::VerifyingKey87, mlkem1024::EncapsulationKey1024,
-};
+mod signer;
+
+pub use signer::{PinnedSigner, SignError, Signer};
+pub use verified_garbage::mldsa87::{SigningKey87, VerifyingKey87};
+use verified_garbage::{hashes::sha512::Sha512, mlkem1024::EncapsulationKey1024};
 
 const MLDSA_HASH_LABEL: &[u8] = b"actual-trash hash:mldsa-key";
 const KEM_HASH_LABEL: &[u8] = b"actual-trash hash:kem-key";

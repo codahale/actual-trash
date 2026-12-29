@@ -18,6 +18,7 @@ yubikey = ["dep:asn1", "dep:rpassword", "dep:yubikit"]
 [dependencies]
 actual-trash-client = { path = "../client", features = ["store", "sync"] }
 actual-trash-https = { workspace = true, features = ["transport"] }
+actual-trash-identity.workspace = true
 actual-trash-keys = { path = "../keys" }
 actual-trash-messages.workspace = true
 asn1 = { version = "0.25", optional = true, default-features = false }

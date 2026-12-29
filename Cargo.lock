@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "actual-trash-client",
  "actual-trash-https",
+ "actual-trash-identity",
  "actual-trash-keys",
  "actual-trash-messages",
  "asn1",
@@ -29,6 +30,7 @@ name = "actual-trash-client"
 version = "0.1.0"
 dependencies = [
  "actual-trash-https",
+ "actual-trash-identity",
  "actual-trash-keys",
  "actual-trash-messages",
  "cryptokit-rs",

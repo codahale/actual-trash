@@ -234,7 +234,7 @@ pub fn check_sig_mutation_with(
 pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
     use super::fixtures::{receiver_pairs, recipient_pairs};
     use actual_trash_messages::{
-        Signer, VerifyingKey87, authenticate, encrypt, sign, sign_indexed,
+        SignError, Signer, VerifyingKey87, authenticate, encrypt, sign, sign_indexed,
     };
     use std::cell::Cell;
 
@@ -256,7 +256,7 @@ pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
             &self,
             message: &[u8],
             context: &[u8],
-        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, Error> {
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, SignError> {
             assert!(!self.called.replace(true));
             if self.encrypted {
                 assert_eq!(context, b"actual-trash-v1 sig:message");
@@ -268,7 +268,7 @@ pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
             let keys = &test_keys().signing;
             match self.fault {
                 0 => keys[0].try_sign(message, context),
-                1 => Err(Error::Signing("cancelled")),
+                1 => Err(SignError::Signing("cancelled")),
                 2 => keys[1].try_sign(message, context),
                 3 => keys[0].try_sign(message, b""),
                 _ => Ok(Box::new([0; VerifyingKey87::SIGNATURE_SIZE])),

@@ -1,6 +1,6 @@
 //! Drive the real SDK over scripted USB card replies. No reader or TTY access.
 use super::*;
-use actual_trash_messages::{Signer, SigningKey87};
+use actual_trash_identity::{Signer, SigningKey87};
 use proptest::prelude::*;
 use std::collections::VecDeque;
 use yubikit::core::Connection;

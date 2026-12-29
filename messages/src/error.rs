@@ -1,4 +1,5 @@
 //! Error types for signature and message operations.
+use crate::SignError;
 use std::{fmt, io};
 
 /// Errors returned by signature and message operations.
@@ -61,6 +62,16 @@ impl std::error::Error for Error {
         match self {
             Self::Io(err) => Some(err),
             _ => None,
+        }
+    }
+}
+
+impl From<SignError> for Error {
+    fn from(e: SignError) -> Self {
+        match e {
+            SignError::Signing(reason) => Self::Signing(reason),
+            SignError::Randomness => Self::Randomness,
+            SignError::Cryptography => Self::Cryptography,
         }
     }
 }

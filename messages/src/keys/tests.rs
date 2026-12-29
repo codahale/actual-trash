@@ -1,7 +1,7 @@
 use verified_garbage::{mldsa87::SigningKey87, mlkem1024::DecapsulationKey1024};
 
-use super::{Identity, pkh_kem};
-use crate::vectors::KEYS;
+use super::pkh_kem;
+use crate::{Identity, vectors::KEYS};
 
 #[test]
 fn key_vectors() {

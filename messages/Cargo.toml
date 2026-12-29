@@ -10,7 +10,7 @@ publish.workspace = true
 fuzzing = []
 
 [dependencies]
-actual-trash-identity.workspace = true
+actual-trash-identity = { workspace = true, features = ["getrandom"] }
 getrandom.workspace = true
 rayon = "1"
 subtle.workspace = true

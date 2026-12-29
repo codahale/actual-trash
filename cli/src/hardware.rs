@@ -7,7 +7,7 @@ use actual_trash_client::{
     Mode,
     store::{ClientStore, Error as StoreError, StoredSigner},
 };
-use actual_trash_messages::{Error as SignError, Identity, Signer, SigningKey87, VerifyingKey87};
+use actual_trash_identity::{Identity, SignError, Signer, SigningKey87, VerifyingKey87};
 
 pub(crate) mod prompt;
 
