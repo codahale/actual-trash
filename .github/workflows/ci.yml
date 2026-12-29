@@ -49,7 +49,7 @@ jobs:
         run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz
         env:
           RAYON_NUM_THREADS: '1'
-      - name: Provision fresh keys, exercise the CLI and restart all four HTTPS services
+      - name: Exercise fresh provisioning, restart, admission limits and priority revocation over HTTPS
         if: runner.os == 'Linux'
         run: python3 -B cli/tests/live.py
       - if: matrix.runner == 'ubuntu-24.04'

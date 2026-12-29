@@ -2,7 +2,10 @@ use crate::{Error, Result, db};
 use actual_trash_keys::{
     EncapsulationKey1024, Event, Identity, State, VerifyingKey87,
     checkpoint::{Signature, WitnessPolicy},
-    log::{self, Append, Publication, Publisher, Read, Submission, Tile},
+    log::{
+        self, Append, Publication, Publisher, Read, Submission, Tile,
+        admission::{Class, Limits},
+    },
     tlog::{Frontier, Hash, HashTile, ProofPlan, verify_consistency},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -35,6 +38,7 @@ impl<'a> LogStore<'a> {
     ) -> Result<Self> {
         let db = db::create(path.as_ref(), "log", &binding(log, &policy)?, |tx| {
             tx.execute_batch(include_str!("log.sql"))?;
+            tx.execute_batch(include_str!("admission.sql"))?;
             tx.execute(
                 "INSERT INTO head VALUES(1, ?, ?, ?, NULL, NULL)",
                 params![0u64.to_be_bytes(), &[] as &[u8], Frontier::default().root()],
@@ -136,12 +140,28 @@ impl<'a> LogStore<'a> {
 
     /// Recheck the transition against the latest state under the append lock.
     pub fn commit(&mut self, submission: Submission<'_>) -> Result<()> {
+        self.commit_limited(submission, Limits::default(), || 0)
+    }
+
+    /// Reclassify and charge a verified submission only after the transition
+    /// succeeds under the append lock. Read the clock while holding that lock.
+    pub fn commit_limited(
+        &mut self,
+        submission: Submission<'_>,
+        limits: Limits,
+        now: impl FnOnce() -> u64,
+    ) -> Result<()> {
         let tx = db::write(&self.db)?;
         let mut head = self.frontier()?;
         let current = self.identity(submission.identity())?;
         db::persist(|saved| {
             submission.commit(&mut head, current.as_ref(), |old, append| {
-                saved(append_tx(tx, old, append))
+                let class =
+                    Class::classify(matches!(append.state, State::Revoked), current.as_ref());
+                saved(
+                    crate::admission::charge(&tx, limits, class, append.id, now)
+                        .and_then(|()| append_tx(tx, old, append)),
+                )
             })
         })
     }

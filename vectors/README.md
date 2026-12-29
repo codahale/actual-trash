@@ -117,6 +117,16 @@ are complete published checkpoints with witness entries 2 and 0 in order.
 `stale_2` is the binary 409 response from a witness at size two, and
 `cosign_2_5` is the complete retry request for size five.
 
+`admission.txt` describes independent ten-second windows for three log
+histories. Each starts with two one-byte caps (global and per identity)
+followed by six-byte records. Each record contains an operation byte, Unix
+time in seconds, a big-endian u16 HTTP status, retry delay in seconds (zero
+when absent), and committed tree size. The low nibble indexes `initial` (0),
+`peer_publish` (1), `rotate` (5), `reuse` (6), `peer_revoke` (7), `revoke` (8)
+or signing-only `register` (9). Bit 4 flips the final signature bit and
+bit 7 reopens the database before submitting. The histories cover both
+revocation classes, rejected attempts, window rollover and clock rollback.
+
 ## Storage recovery
 
 `storage-recovery.txt` follows the same two rounds across restarts.

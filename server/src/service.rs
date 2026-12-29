@@ -2,12 +2,16 @@
 use crate::record::Record;
 use crate::{
     Error, LogStore, Result, WitnessStore,
+    admission::{self, Admission},
     https::{self, Endpoint},
 };
 use actual_trash_keys::{
-    Identity, VerifyingKey87,
+    Event, Identity, VerifyingKey87,
     checkpoint::{self, WitnessPolicy},
-    log,
+    log::{
+        self,
+        admission::{Class, Limits},
+    },
     witness::CosignRequest,
 };
 use axum::{
@@ -16,14 +20,14 @@ use axum::{
     extract::{Request, State},
     http::{
         Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
+        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER},
     },
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio::sync::Semaphore;
+use std::{collections::BTreeMap, net::IpAddr, num::NonZeroU32, path::PathBuf, sync::Arc};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use verified_garbage::mldsa87::SigningKey87;
 
 use actual_trash_https::{BINARY, binary};
@@ -63,6 +67,16 @@ fn failure(error: Error) -> Response {
     use checkpoint::Error as W;
     use log::Error as L;
     let status = match error {
+        Error::RateLimited(delay) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (RETRY_AFTER, delay.to_string()),
+                    (CACHE_CONTROL, NO_STORE.into()),
+                ],
+            )
+                .into_response();
+        }
         Error::Log(L::Event(actual_trash_keys::Error::Conflict)) => StatusCode::CONFLICT,
         Error::Log(L::MalformedPath | L::Event(_)) => StatusCode::BAD_REQUEST,
         Error::Log(L::NotFound) | Error::Witness(W::WrongLog) => StatusCode::NOT_FOUND,
@@ -83,18 +97,25 @@ fn failure(error: Error) -> Response {
     status.into_response()
 }
 
-// Keep the permit inside the blocking job even if its client disconnects.
+static WORKERS: Semaphore = Semaphore::const_new(16);
+// A framed Revoke may look up its identity even when all ordinary workers
+// are busy. Only one targeting an active identity can use reserved verification.
+static LOOKUPS: Semaphore = Semaphore::const_new(2);
+static REVOCATIONS: Semaphore = Semaphore::const_new(2);
+
 async fn execute(run: impl FnOnce() -> Result<Response> + Send + 'static) -> Response {
-    static WORKERS: Semaphore = Semaphore::const_new(16);
     let Ok(permit) = WORKERS.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        run()
-    })
-    .await
-    {
+    execute_on(permit, move |_permit| run()).await
+}
+
+// Keep the permit inside the blocking job even if its client disconnects.
+async fn execute_on(
+    permit: SemaphorePermit<'static>,
+    run: impl FnOnce(SemaphorePermit<'static>) -> Result<Response> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(move || run(permit)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => failure(error),
         Err(e) => {
@@ -111,6 +132,7 @@ pub struct LogService {
     pub(crate) peers: BTreeMap<Identity, (VerifyingKey87, Endpoint)>,
     threshold: usize,
     faults: usize,
+    admission: Admission,
 }
 
 impl LogService {
@@ -133,7 +155,15 @@ impl LogService {
             peers,
             threshold,
             faults,
+            admission: Admission::default(),
         })
+    }
+
+    /// Enable deployment-specific admission limits. The HTTPS listener
+    /// supplies the socket peer via an IpAddr request extension.
+    pub fn with_admission(mut self, limits: Limits, per_ip: Option<NonZeroU32>) -> Self {
+        self.admission = Admission::new(limits, per_ip);
+        self
     }
 
     fn policy(&self) -> Result<WitnessPolicy<'_>> {
@@ -184,9 +214,53 @@ async fn submit(
     State(log): State<Arc<LogService>>,
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let event = payload(req, 8861).await?;
-    Ok(execute(move || {
-        log.open()?.submit(&event)?;
+    let peer = req.extensions().get::<IpAddr>().copied();
+    let raw = payload(req, 8861).await?;
+    // Use the ordinary pool when it has capacity. Under saturation, check
+    // framing before reserving a lookup, then check state before verification.
+    let (permit, reserved) = match WORKERS.try_acquire() {
+        Ok(slot) => (slot, false),
+        Err(_) => {
+            if !Event::parse(&raw)
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+                .is_revoke()
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            (
+                LOOKUPS
+                    .try_acquire()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+                true,
+            )
+        }
+    };
+    Ok(execute_on(permit, move |mut permit| {
+        let event = Event::parse(&raw).map_err(log::Error::Event)?;
+        if !event.is_revoke() {
+            log.admission
+                .check_peer(peer, Class::Publish, admission::now())?;
+        }
+        let mut store = log.open()?;
+        let current = store.identity(event.identity())?;
+        if event.is_revoke() {
+            let class = Class::classify(true, current.as_ref());
+            log.admission.check_peer(peer, class, admission::now())?;
+            if reserved {
+                let workers = if class == Class::ActiveRevoke {
+                    &REVOCATIONS
+                } else {
+                    &WORKERS
+                };
+                let Ok(slot) = workers.try_acquire() else {
+                    return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                };
+                permit = slot;
+            }
+        }
+        let submission = log::Submission::from_event(event, current.as_ref())?;
+        store.commit_limited(submission, log.admission.limits, admission::now)?;
+        drop(permit);
         Ok(StatusCode::OK.into_response())
     })
     .await)
@@ -310,4 +384,66 @@ async fn cosign(
         Ok(bytes(StatusCode::OK, NO_STORE, result?.to_vec()))
     })
     .await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actual_trash_keys::SigningRequest;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn reserved_workers_only_verify_revocations_of_active_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(
+            LogService::new(
+                dir.path().join("log"),
+                SigningKey87::from_seed(&[1; 32]).unwrap(),
+                vec![],
+                0,
+                0,
+            )
+            .unwrap(),
+        );
+        log.initialize().unwrap();
+        let router = log.router().unwrap();
+        let send = |data: Vec<u8>| {
+            router.clone().oneshot(
+                Request::post("/submit/event")
+                    .header(CONTENT_TYPE, BINARY)
+                    .body(Body::from(data))
+                    .unwrap(),
+            )
+        };
+        let event = |label: u8, revoke: bool| {
+            let key = SigningKey87::from_seed(&[label; 32]).unwrap();
+            let request = if revoke {
+                SigningRequest::revoke(key.verifying_key())
+            } else {
+                SigningRequest::publish(key.verifying_key(), None, None).unwrap()
+            };
+            let signature = key.sign(request.message(), request.context()).unwrap();
+            request.finish(&signature).unwrap()
+        };
+        assert_eq!(
+            send(event(2, false)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let _busy = WORKERS.try_acquire_many(16).unwrap();
+        for request in [event(3, false), event(3, true)] {
+            assert_eq!(
+                send(request).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let revoke = event(2, true);
+        let mut invalid = revoke.clone();
+        *invalid.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            send(invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(send(revoke).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(log.open().unwrap().frontier().unwrap().size(), 2);
+    }
 }

@@ -409,7 +409,7 @@ fn initialization_binds_role_keys_policy_and_schema() {
         Err(Error::Configuration)
     ));
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA user_version = 2").unwrap();
+    db.execute_batch("PRAGMA user_version = 3").unwrap();
     assert!(matches!(
         LogStore::open(&path, &DATA.log, policy()),
         Err(Error::Schema)
@@ -424,6 +424,14 @@ fn initialization_binds_role_keys_policy_and_schema() {
     assert!(matches!(
         WitnessStore::open(&path, &DATA.keys[1], &DATA.keys[0]),
         Err(Error::Configuration)
+    ));
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 2")
+        .unwrap();
+    assert!(matches!(
+        WitnessStore::open(&path, &DATA.log, &DATA.keys[0]),
+        Err(Error::Schema)
     ));
     let path = dir.path().join("truncated");
     std::fs::File::create_new(&path).unwrap();

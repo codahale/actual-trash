@@ -65,8 +65,50 @@ and normally repeats every 60 seconds (`--interval-seconds`). Pending rounds
 retry with backoff. A successful event submission confirms durable admission.
 Clients confirm inclusion during witnessed freshening.
 
-The listeners cap simultaneous connections and blocking jobs. Public deployments
-still need operator admission controls under [§10.1](../KEYS.md#101-log-admission-abuse-controls-and-priority-revocation-lane).
+## Log admission limits
+
+The log accepts optional limits after `serve`. For example, add
+`--window-seconds 3600 --max-publications 100 --max-per-identity 4 --max-per-ip 60`
+to the log invocation above. Each omitted cap is disabled. All four options
+take positive integers. The window defaults to 3,600 seconds and aligns to
+Unix time independently of checkpoint publication.
+
+| Submission | Durable limits | IP attempt limit |
+| --- | --- | --- |
+| Register, rotate, enable or retire encryption | Global and per identity | Ordinary |
+| Revoke an unregistered identity | Global and per identity | Ordinary |
+| Revoke an active identity, including signing only | Exempt | Separate emergency allowance |
+
+The example permits 100 ordinary admissions per hour, at most four per
+identity. Each client tailing this log downloads at most 886,500 bytes of
+new ordinary entries per hour at the largest current event size, including
+four framing bytes per entry. Allow additional bandwidth for active
+revocations, checkpoints, tile overlap, retries and transport. Fixed
+windows allow bursts on either side of a boundary. Size the identity cap
+to leave room for emergency rotation after a routine update.
+
+The log verifies the signature, rechecks the transition under the append
+lock and commits the counters with the event. Rejections and rolled-back
+appends consume no durable quota. Existing log databases upgrade in place
+to schema version 2 with empty counters. Back up the database before
+upgrading. Use the same flags on every restart and for all writers to the
+same log. Limits are runtime settings. Changing them cannot retroactively
+count events accepted while a limit was off. An open window keeps its
+stored end across restarts and clock regression.
+
+`--max-per-ip` counts attempts before signature verification, including
+invalid signatures. It uses the socket peer and ignores forwarding headers.
+Clients behind a NAT or reverse proxy share the same allowance. Each
+allowance tracks up to 4,096 addresses in memory and evicts the oldest
+entry when full. Restarting clears those counters. The log reserves lookup
+and verification capacity for revocations during ordinary worker
+saturation. An unregistered identity cannot use reserved verification.
+
+An exhausted limit returns HTTP 429 with a `Retry-After` delay in seconds.
+Busy workers return HTTP 503. The listener, TLS handshake capacity and
+SQLite writer remain shared. Public deployments still need appropriate
+network controls and any required authentication. See
+[KEYS.md §10.1](../KEYS.md#101-log-admission-abuse-controls-and-priority-revocation-lane).
 
 ## Restart and recovery
 

@@ -100,6 +100,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_admission_policy"
+path = "fuzz_targets/fuzz_admission_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_admission_recovery"
+path = "fuzz_targets/fuzz_admission_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_log_admission"
 path = "fuzz_targets/fuzz_log_admission.rs"
 test = false

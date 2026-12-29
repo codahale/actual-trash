@@ -46,7 +46,16 @@ impl fmt::Display for Error {
                 f.write_str("HTTPS endpoints do not match the pinned deployment")
             }
             Self::Transport(e) => write!(f, "HTTPS request failed: {e}"),
-            Self::Http { status, .. } => write!(f, "unexpected HTTP status {status}"),
+            Self::Http {
+                status,
+                retry_after,
+            } => {
+                write!(f, "unexpected HTTP status {status}")?;
+                if let Some(delay) = retry_after {
+                    write!(f, " (Retry-After: {delay})")?;
+                }
+                Ok(())
+            }
             Self::InvalidResponse => f.write_str("invalid HTTP response"),
             Self::Protocol(e) => e.fmt(f),
         }

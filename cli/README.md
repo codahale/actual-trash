@@ -82,6 +82,10 @@ sync then warns about disabled witnessing and reports `no-witnesses`.
   inspect `alerts` and the latest state before using `--replace-pending`
   on `publish`, `rotate` or `retire`. Replacement keeps the old authorization
   and applies the retired key limit to its decryption key.
+- A rate-limited submission exits with code 4 and reports HTTP 429 and
+  the server's `Retry-After` value when provided. Wait for that interval,
+  sync, then use `retry ID` if still pending. Resubmit a revocation with
+  `revoke submit FILE`. The CLI never schedules automatic submission retries.
 - `alerts` lists unexpected publications, key mismatches and revocations.
   Investigate each event before using `review ID INDEX` to acknowledge
   its exact log index. Unreviewed events and key mismatches block signing

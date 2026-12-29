@@ -47,7 +47,7 @@ pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
     let db = connect(path)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if version != 1 || mode != "wal" {
+    if !matches!(version, 1 | 2) || mode != "wal" {
         return Err(Error::Schema);
     }
     let matches: bool = db.query_row(
@@ -57,6 +57,19 @@ pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
     )?;
     if !matches {
         return Err(Error::Configuration);
+    }
+    if version == 2 && role != "log" {
+        return Err(Error::Schema);
+    }
+    if role == "log" && version == 1 {
+        // Another opener may have completed the migration while we waited.
+        let tx = write(&db)?;
+        match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+            1 => tx.execute_batch(include_str!("admission.sql"))?,
+            2 => {}
+            _ => return Err(Error::Schema),
+        }
+        commit(tx)?;
     }
     Ok(db)
 }

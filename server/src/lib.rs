@@ -19,6 +19,7 @@
 //! Secret keys never enter the database.
 #![forbid(unsafe_code)]
 
+mod admission;
 mod db;
 pub mod https;
 mod log_store;
@@ -45,6 +46,8 @@ pub enum Error {
     CommitUnknown(rusqlite::Error),
     Schema,
     Configuration,
+    /// The admission window is full. Delay in seconds until the next window.
+    RateLimited(u64),
     Corrupt,
     /// The witness database disagrees with its independent signing record.
     Rollback,
@@ -63,6 +66,9 @@ impl fmt::Display for Error {
             Self::CommitUnknown(e) => return write!(f, "unconfirmed SQLite commit ({e})"),
             Self::Schema => "unsupported database schema",
             Self::Configuration => "database belongs to a different role, key or witness policy",
+            Self::RateLimited(delay) => {
+                return write!(f, "admission limited, retry in {delay} seconds");
+            }
             Self::Corrupt => "inconsistent stored protocol state",
             Self::Rollback => "witness checkpoint rollback or inconsistency, signing disabled",
             Self::Stale => "durable state changed",

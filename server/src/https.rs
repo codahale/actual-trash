@@ -13,6 +13,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
+use tower::Layer;
 
 pub fn acceptor(chain: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
     let provider = Arc::new(DEFAULT_TLS13_PROVIDER);
@@ -44,9 +45,9 @@ pub async fn serve(
             _ = &mut shutdown => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => result?,
             conn = listener.accept(), if tasks.len() < 128 => {
-                let (tcp, _) = conn?;
+                let (tcp, peer) = conn?;
                 let tls = tls.clone();
-                let service = TowerToHyperService::new(router.clone());
+                let service = TowerToHyperService::new(axum::Extension(peer.ip()).layer(router.clone()));
                 tasks.spawn(async move {
                     let _ = timeout(Duration::from_secs(30), async move {
                         let Ok(stream) = tls.accept(tcp).await else { return };

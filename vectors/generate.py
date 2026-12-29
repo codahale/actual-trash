@@ -770,6 +770,56 @@ def log_vectors(events, client, checkpoints):
     return fields
 
 
+def admission_vectors():
+    # Test identities A and B. These predecessor sets describe the signed
+    # fixture events independently of the Rust transition implementation.
+    events = {
+        0: ("A", [None], "initial"), 1: ("B", [None], "peer"),
+        5: ("A", ["initial"], "rotate"), 6: ("A", ["rotate"], "reuse"),
+        7: ("B", [None, "peer"], "revoked"),
+        8: ("A", [None, "initial", "rotate", "reuse", "signing"], "revoked"),
+        9: ("A", [None], "signing"),
+    }
+
+    def history(cap, per_id, steps):
+        output = u8(cap) + u8(per_id)
+        identities = {}
+        admitted = []
+        epoch = size = 0
+        for op, now in steps:
+            who, allowed, new = events[op & 15]
+            current = identities.get(who)
+            priority = new == "revoked" and current is not None
+            delay = 0
+            if current not in allowed:
+                status = 409
+            elif op & 16:
+                status = 400
+            else:
+                window = max(now // 10, epoch)
+                used = admitted if window == epoch else []
+                if not priority and (len(used) >= cap or used.count(who) >= per_id):
+                    status = 429
+                    delay = (window + 1) * 10 - now
+                else:
+                    status = 200
+                    size += 1
+                    identities[who] = new
+                    if not priority:
+                        epoch = window
+                        admitted = used + [who]
+            output += u8(op) + u8(now) + u16(status) + u8(delay) + u8(size)
+        return output
+
+    return dict(
+        global_cap=history(1, 2, [(16, 1), (0, 1), (129, 2), (7, 3), (0, 4),
+                                  (8, 5), (8, 5), (129, 10), (7, 11)]),
+        signing_only=history(1, 1, [(9, 2), (24, 2), (136, 2), (7, 4), (7, 10)]),
+        rotation=history(2, 1, [(0, 9), (5, 9), (1, 9), (5, 10), (134, 1),
+                                (6, 19), (6, 20), (8, 20)]),
+    )
+
+
 def recovery_vectors(log):
     # Use the authenticated bytes directly. A crash after the body commit
     # leaves the previous response visible until the signer succeeds.
@@ -967,6 +1017,7 @@ def generate(output):
     save("client.txt", client)
     log = log_vectors(events, client, checkpoints)
     save("log-server.txt", log)
+    save("admission.txt", admission_vectors())
     save("storage-recovery.txt", recovery_vectors(log))
     save("https.txt", https_vectors(log, checkpoints))
     save("client-sync.txt", sync_vectors(events, client, checkpoints))

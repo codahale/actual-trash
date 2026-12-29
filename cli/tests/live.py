@@ -99,7 +99,9 @@ def services(stack, root, bins, previous=None):
         log.extend(["--witness", f"w{i}.vk={url}"])
     if previous is None:
         subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
+    # A single long window covers the entire test including the restart.
     url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1",
+                "--window-seconds", "4294967295", "--max-publications", "5", "--max-per-identity", "3",
                 previous=previous[0] if previous else None)
     return url, witnesses
 
@@ -125,12 +127,19 @@ def exercise(stack, root, bins):
             raise RuntimeError(f"{user} {args} missing {diagnostic!r} in {result.stderr!r}")
         return result.stdout
 
-    def sync(user, size):
+    def sync(user, size, confirm=None):
+        # An intermediate checkpoint can confirm a pending event before all
+        # expected leaves are visible. The client reports each confirmation once.
+        confirmed = False
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             result = run(user, "sync", expect=(0, 4))
+            if confirm is not None and f"confirmed {confirm}".encode() in result.splitlines():
+                confirmed = True
             if result.startswith(f"size={size} freshness=verified\n".encode()):
-                return result
+                if confirm is not None and not confirmed:
+                    raise RuntimeError(f"{user} reached size {size} without confirming {confirm}")
+                return
             time.sleep(0.15)
         raise RuntimeError(f"{user} did not reach verified size {size}")
 
@@ -145,10 +154,10 @@ def exercise(stack, root, bins):
     run("alice", "revoke", "export", alice, "-o", "alice.cert")
     run("alice", "publish", alice, "--signing-only")
     run("bob", "publish", bob)
-    assert b"confirmed " in sync("alice", 2)
+    sync("alice", 2, confirm=alice)
     assert b"budget-deferred" in run("bob", "sync", "--budget", "1", expect=(4,))
     assert b"pending=true" in run("bob", "status")
-    assert b"confirmed " in sync("bob", 2)
+    sync("bob", 2, confirm=bob)
     # A second device with a cold cache loses the race to register Alice.
     run("monitor", "publish", alice, expect=(4,))
     sync("monitor", 2)
@@ -171,7 +180,7 @@ def exercise(stack, root, bins):
     assert services(stack, root, bins, (url, witnesses)) == (url, witnesses)
     assert b"pending=true" in run("bob", "status")
     assert run("bob", "decrypt", data=new, diagnostic=b"key=Pending") == b"after rotation"
-    assert b"confirmed " in sync("bob", 3)
+    sync("bob", 3, confirm=bob)
     assert run("bob", "decrypt", data=old, diagnostic=b"warning: message encrypted to a retired key") == b"delayed"
     assert b"pruned=1" in run("bob", "prune", bob)
     run("bob", "decrypt", data=old, expect=(3,))
@@ -179,15 +188,25 @@ def exercise(stack, root, bins):
     run("alice", "sign", "--from", alice, "--indexed", "-o", "signature", data=b"hello")
     assert run("bob", "verify", "--signature", "signature", data=b"hello") == b"5\n"
     run("bob", "retire", bob)
-    sync("bob", 4)
+    sync("bob", 4, confirm=bob)
     sync("alice", 4)
     run("alice", "encrypt", "--from", alice, "--to", "Bob", data=b"test", expect=(3,))
+    # Bob's fourth publication is denied. The last global slot remains available to Alice.
+    run("bob", "rotate", bob, expect=(4,), diagnostic=b"HTTP status 429 (Retry-After: ")
     sync("monitor", 4)
     run("monitor", "rotate", alice, expect=(3,))
     run("monitor", "rotate", alice, "--replace-pending")
-    assert b"confirmed " in sync("monitor", 5)
+    sync("monitor", 5, confirm=alice)
     sync("alice", 5)
     assert b"index=4" in run("alice", "alerts")
+    # The five ordinary admissions span both server processes. Explicit
+    # retries remain pending and an unregistered revocation pays the same cap.
+    third = run("bob", "identity", "generate").decode().strip()
+    run("bob", "publish", third, expect=(4,), diagnostic=b"HTTP status 429 (Retry-After: ")
+    run("bob", "retry", third, expect=(4,), diagnostic=b"Retry-After: ")
+    assert f"{third} state=unregistered pending=true".encode() in run("bob", "status")
+    cert = run("bob", "revoke", "export", third)
+    run("bob", "revoke", "submit", data=cert, expect=(4,), diagnostic=b"Retry-After: ")
     run("alice", "revoke", "submit", "alice.cert")
     sync("bob", 6)
     assert b"revoked" in run("bob", "contact", "list")
@@ -201,4 +220,4 @@ if __name__ == "__main__":
         work = Path(directory)
         provision(work, binaries)
         exercise(cleanup, work, binaries)
-    print("Provisioning, HTTPS lifecycle and restart passed")
+    print("Provisioning, HTTPS lifecycle, restart and priority revocation passed")

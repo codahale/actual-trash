@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/admission.rs"]
+mod admission;
 #[path = "support/http.rs"]
 mod http;
 #[path = "../../keys/tests/support/mod.rs"]
@@ -13,6 +15,30 @@ mod storage;
 
 use proptest::prelude::*;
 use storage::{check_log_storage, check_witness_recovery};
+
+#[test]
+fn reference_admissions() {
+    let vectors = key_events::vector::Vector(include_str!("../../vectors/admission.txt"));
+    for name in ["global_cap", "signing_only", "rotation"] {
+        let data = vectors.bytes_vec(name);
+        let policy = admission::limits(data[0], data[1], 10);
+        let (records, tail) = data[2..].as_chunks::<6>();
+        assert!(tail.is_empty());
+        let steps: Vec<_> = records.iter().map(|b| (b[0], b[1])).collect();
+        let trace = admission::check_recovery(policy, &steps);
+        for (result, &[op, time, hi, lo, delay, size]) in trace.into_iter().zip(records) {
+            assert_eq!(
+                result,
+                (
+                    u16::from_be_bytes([hi, lo]),
+                    u64::from(delay),
+                    u64::from(size)
+                ),
+                "{name}: operation {op} at {time}"
+            );
+        }
+    }
+}
 
 #[test]
 fn http_boundaries_and_reference_replies() {
@@ -45,6 +71,22 @@ fn reopen_at_every_boundary() {
 
 proptest! {
     #![proptest_config(proptest_config::proptest_config(16, file!()))]
+
+    #[test]
+    fn admission_windows(
+        cap in 0..=6u8, identity in 0..=4u8, width in prop_oneof![1..=32u32, 1..=u32::MAX],
+        ops in prop::collection::vec((0..16u8,
+            prop_oneof![0..32u64, any::<u64>(), Just(u64::MAX), Just(0)]), 1..=64),
+    ) {
+        admission::check_policy(admission::limits(cap, identity, width), ops);
+    }
+
+    #[test]
+    fn admission_recovery(cap in 0..=3u8, identity in 0..=2u8,
+        ops in prop::collection::vec((any::<u8>(), 0..=23u8), 1..=12),
+    ) {
+        admission::check_recovery(admission::limits(cap, identity, 10), &ops);
+    }
 
     #[test]
     fn deployment_pins(

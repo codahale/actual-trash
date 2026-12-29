@@ -11,6 +11,7 @@
 //! in a published checkpoint. Start or resume a [Publisher] independently
 //! and serve [Read] requests against committed snapshots.
 
+pub mod admission;
 mod publication;
 mod read;
 

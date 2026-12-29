@@ -761,3 +761,51 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     assert!(bob.client().unwrap().is_revoked(a));
     receive(&bob, &new, None);
 }
+
+#[tokio::test]
+async fn peer_limit_uses_socket_address_and_separates_active_revocations() {
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    let command = || {
+        let mut log = Command::new(LOG);
+        log.current_dir(dir.path()).args([
+            "--db",
+            "log.db",
+            "--signing-seed",
+            "log_seed",
+            "--threshold",
+            "0",
+        ]);
+        log
+    };
+    assert!(command().arg("init").status().unwrap().success());
+    let log = run(
+        &mut command(),
+        &["--max-per-ip", "1", "--window-seconds", "4294967295"],
+    );
+    let path = "/submit/event";
+    assert_eq!(post(&log, path, &HISTORY.entries[0]).await.status(), 200);
+    for i in [1, 7] {
+        let blocked = exchange(
+            &log,
+            Request::post(path)
+                .header("content-type", "application/octet-stream")
+                .header("x-forwarded-for", format!("192.0.2.{i}"))
+                .body(Bytes::copy_from_slice(&HISTORY.entries[i]))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(blocked.status(), 429);
+        assert!(
+            blocked.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(blocked.headers()["cache-control"], "no-store");
+        assert!(blocked.body().is_empty());
+    }
+    assert_eq!(post(&log, path, &HISTORY.entries[8]).await.status(), 200);
+}

@@ -19,6 +19,7 @@ rustls-verified-garbage.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync"] }
 tokio-rustls.workspace = true
+tower = { version = "0.5", features = ["util"] }
 verified-garbage = { workspace = true, features = ["getrandom"] }
 zeroize.workspace = true
 
@@ -26,4 +27,3 @@ zeroize.workspace = true
 actual-trash-client = { path = "../client", features = ["store", "sync"] }
 tokio = { workspace = true, features = ["io-util"] }
 proptest.workspace = true
-tower = { version = "0.5", features = ["util"] }

@@ -86,6 +86,9 @@ sh log.sh init
 These commands run each service in a separate background process. Wait for
 all four listening addresses. The log publishes immediately and then every
 two seconds for this exercise.
+The exercise leaves quotas disabled. To test a bounded deployment,
+add the [admission flags](README.md#log-admission-limits) after
+`sh log.sh serve` in `start_services` and keep them across restarts.
 
 ```sh
 start_services() {
