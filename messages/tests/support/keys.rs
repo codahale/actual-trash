@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use actual_trash::{DecapsulationKey1024, SigningKey87};
+use actual_trash_messages::{DecapsulationKey1024, SigningKey87};
 
 pub fn seeded_key_with_seeds(
     mldsa_seed: &[u8; 32],

@@ -5,7 +5,7 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
+use actual_trash_messages::{
     Error, authenticate, decrypt, decrypt_reader, encrypt, index_signature, sign, sign_indexed,
     strip_index, verify, verify_reader, verify_stream,
 };

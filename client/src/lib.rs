@@ -16,7 +16,7 @@
 //! operations can release a verified prefix before a later I/O or data error.
 //!
 //! ```
-//! use actual_trash::{Identity, SigningKey87};
+//! use actual_trash_messages::{Identity, SigningKey87};
 //! use actual_trash_keys::{checkpoint::WitnessPolicy, client::{Client, Sender}};
 //! use actual_trash_client::{Messages, Mode, Signers};
 //!
@@ -41,11 +41,11 @@ pub mod store;
 #[cfg(feature = "sync")]
 pub mod sync;
 
-use actual_trash::{
+use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, OwnIdentity, Sender};
+use actual_trash_messages::{
     DecapsulationKey1024, DecryptReader, EncapsulationKey1024, Identities, Identity, PinnedSigner,
     Signer,
 };
-use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, OwnIdentity, Sender};
 pub use signatures::Signers;
 use std::{
     fmt,
@@ -104,7 +104,7 @@ pub enum Error {
     Policy(PolicyError),
     UnknownContact(Identity),
     Revoked(Identity),
-    Message(actual_trash::Error),
+    Message(actual_trash_messages::Error),
     Rejected,
 }
 
@@ -136,8 +136,8 @@ impl From<PolicyError> for Error {
     }
 }
 
-impl From<actual_trash::Error> for Error {
-    fn from(e: actual_trash::Error) -> Self {
+impl From<actual_trash_messages::Error> for Error {
+    fn from(e: actual_trash_messages::Error) -> Self {
         Self::Message(e)
     }
 }
@@ -244,7 +244,7 @@ impl<'a> Messages<'a> {
                         .iter()
                         .any(|&(id, dk)| id == signer && dk.encapsulation_key() == ek)
                 })?;
-            actual_trash::encrypt(&key, &targets, file, output)?;
+            actual_trash_messages::encrypt(&key, &targets, file, output)?;
             Ok(Outcome {
                 report: self.report(signer),
                 value: (),
@@ -273,7 +273,12 @@ impl<'a> Messages<'a> {
     pub fn decrypt(&self, input: impl Read, output: impl Write) -> Result<Outcome<()>> {
         self.run(|| {
             stage(output, |staging| {
-                let ids = actual_trash::decrypt(&self.receivers, &self.senders(), input, staging)?;
+                let ids = actual_trash_messages::decrypt(
+                    &self.receivers,
+                    &self.senders(),
+                    input,
+                    staging,
+                )?;
                 Ok(Outcome {
                     report: self.received(ids)?,
                     value: (),
@@ -285,7 +290,8 @@ impl<'a> Messages<'a> {
     /// Authenticate without decrypting. Return the authenticated payload length.
     pub fn authenticate(&self, input: impl Read) -> Result<Outcome<u64>> {
         self.run(|| {
-            let auth = actual_trash::authenticate(&self.receivers, &self.senders(), input)?;
+            let auth =
+                actual_trash_messages::authenticate(&self.receivers, &self.senders(), input)?;
             Ok(Outcome {
                 report: self.received(auth.identities)?,
                 value: auth.payload_len,
@@ -298,7 +304,7 @@ impl<'a> Messages<'a> {
     pub fn decrypt_reader<R: Read + Seek>(&self, input: R) -> Result<Outcome<DecryptReader<R>>> {
         self.run(|| {
             let (ids, reader) =
-                actual_trash::decrypt_reader(&self.receivers, &self.senders(), input)?;
+                actual_trash_messages::decrypt_reader(&self.receivers, &self.senders(), input)?;
             Ok(Outcome {
                 report: self.received(ids)?,
                 value: reader,

@@ -213,7 +213,7 @@ impl<'a, S, R: Read> Index<'a, S, R> {
 /// # Examples
 ///
 /// ```
-/// use actual_trash::{Identity, SigningKey87, sign, verify_reader};
+/// use actual_trash_messages::{Identity, SigningKey87, sign, verify_reader};
 ///
 /// let key = SigningKey87::from_seed(&[3; 32]).unwrap();
 /// let signers = [Identity::from(key.verifying_key())];
@@ -225,7 +225,7 @@ impl<'a, S, R: Read> Index<'a, S, R> {
 /// assert_eq!(result.verifying_key, *key.verifying_key());
 /// assert_eq!(result.file_len, file.len() as u64);
 /// assert_eq!(verified, b"release notes");
-/// # Ok::<(), actual_trash::Error>(())
+/// # Ok::<(), actual_trash_messages::Error>(())
 /// ```
 ///
 /// # Errors

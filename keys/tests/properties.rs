@@ -7,7 +7,7 @@ mod client;
 #[path = "properties/deployment.rs"]
 mod deployment;
 pub use support::log;
-#[path = "../../tests/support/proptest.rs"]
+#[path = "../../messages/tests/support/proptest.rs"]
 mod proptest_config;
 #[path = "properties/server.rs"]
 mod server;

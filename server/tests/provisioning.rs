@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[path = "../../tests/support/vector.rs"]
+#[path = "../../messages/tests/support/vector.rs"]
 pub mod vector;
 
 use std::{fs, path::Path, process::Command};

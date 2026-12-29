@@ -4,9 +4,9 @@ use crate::key_events::{
     client::{HISTORY, new_client, sync},
     vector::Vector,
 };
-use actual_trash::{DecapsulationKey1024, SigningKey87};
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Outcome, Signers};
 use actual_trash_keys::client::{Client, Sender};
+use actual_trash_messages::{DecapsulationKey1024, SigningKey87};
 use std::{
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
     sync::LazyLock,
@@ -251,7 +251,7 @@ pub fn check_signature([state, flags, op, damage, lo, hi, offset, length, fault]
     let damage = damage % 6;
     let mut body = sample.body.as_slice();
     match damage {
-        1 => sig[at % actual_trash::FLAT_SIGNATURE_SIZE] ^= 1 << (hi % 8),
+        1 => sig[at % actual_trash_messages::FLAT_SIGNATURE_SIZE] ^= 1 << (hi % 8),
         2 => sig.truncate(at % sig.len()),
         3 => sig.push(lo),
         4 if !body.is_empty() => body = &body[..body.len() - 1],

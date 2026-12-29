@@ -5,12 +5,12 @@ mod enclave;
 
 use super::{ClientStore, Error, Result, changed};
 use crate::{KeyUse, Messages, Mode};
-use actual_trash::{Signer, SigningKey87};
 use actual_trash_keys::{
     DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, Revocation,
     SigningRequest, VerifyingKey87,
     client::{self, Client},
 };
+use actual_trash_messages::{Signer, SigningKey87};
 use rusqlite::{Connection, Row, Transaction, params};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 /// Callers cannot construct a key from an arbitrary CryptoKit representation.
 ///
 /// ```compile_fail,E0451
-/// use actual_trash::VerifyingKey87;
+/// use actual_trash_messages::VerifyingKey87;
 /// use actual_trash_client::store::SecureEnclaveKey;
 /// fn import(vk: Box<VerifyingKey87>, data: Vec<u8>) -> SecureEnclaveKey {
 ///     SecureEnclaveKey { vk, data: data.into() }
@@ -582,10 +582,10 @@ fn sign(
         .map_err(sign_error)
 }
 
-fn sign_error(e: actual_trash::Error) -> Error {
+fn sign_error(e: actual_trash_messages::Error) -> Error {
     match e {
-        actual_trash::Error::Signing(reason) => Error::Signing(reason),
-        actual_trash::Error::Randomness => Error::Randomness,
+        actual_trash_messages::Error::Signing(reason) => Error::Signing(reason),
+        actual_trash_messages::Error::Randomness => Error::Randomness,
         _ => Error::Cryptography,
     }
 }

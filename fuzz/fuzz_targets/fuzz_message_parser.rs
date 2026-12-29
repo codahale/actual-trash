@@ -5,13 +5,13 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
-    DecapsulationKey1024, Error, Identity, authenticate, decrypt, decrypt_reader, encrypt,
-};
 use actual_trash_fuzz::{
     Cursor,
     fixtures::{pools, receiver_pairs, recipient_pairs, test_keys},
     mutate_template,
+};
+use actual_trash_messages::{
+    DecapsulationKey1024, Error, Identity, authenticate, decrypt, decrypt_reader, encrypt,
 };
 use libfuzzer_sys::fuzz_target;
 

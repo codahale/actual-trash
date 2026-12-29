@@ -3,11 +3,11 @@ use crate::{
     Error, Result,
     args::{Provider, Token},
 };
-use actual_trash::{Error as SignError, Identity, Signer, SigningKey87, VerifyingKey87};
 use actual_trash_client::{
     Mode,
     store::{ClientStore, Error as StoreError, StoredSigner},
 };
+use actual_trash_messages::{Error as SignError, Identity, Signer, SigningKey87, VerifyingKey87};
 
 pub(crate) mod prompt;
 
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn hardware_encryption_withholds_the_entire_pipe_until_approval() {
         use crate::files::write_pipe;
-        use actual_trash::{DecapsulationKey1024, decrypt, encrypt};
+        use actual_trash_messages::{DecapsulationKey1024, decrypt, encrypt};
 
         let key = SigningKey87::from_seed(&[1; 32]).unwrap();
         let device = Device {
@@ -264,8 +264,8 @@ mod tests {
 
     #[test]
     fn external_signer_round_trips_after_reopening() {
-        use actual_trash::{DecapsulationKey1024, decrypt, encrypt};
         use actual_trash_client::Signers;
+        use actual_trash_messages::{DecapsulationKey1024, decrypt, encrypt};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");

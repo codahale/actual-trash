@@ -3,27 +3,13 @@
 version = 4
 
 [[package]]
-name = "actual-trash"
-version = "0.1.0"
-dependencies = [
- "actual-trash-identity",
- "getrandom",
- "proptest",
- "rayon",
- "subtle",
- "tempfile",
- "verified-garbage",
- "zeroize",
-]
-
-[[package]]
 name = "actual-trash-cli"
 version = "0.1.0"
 dependencies = [
- "actual-trash",
  "actual-trash-client",
  "actual-trash-https",
  "actual-trash-keys",
+ "actual-trash-messages",
  "asn1",
  "clap",
  "proptest",
@@ -42,9 +28,9 @@ dependencies = [
 name = "actual-trash-client"
 version = "0.1.0"
 dependencies = [
- "actual-trash",
  "actual-trash-https",
  "actual-trash-keys",
+ "actual-trash-messages",
  "cryptokit-rs",
  "futures-util",
  "getrandom",
@@ -62,10 +48,10 @@ dependencies = [
 name = "actual-trash-fuzz"
 version = "0.0.0"
 dependencies = [
- "actual-trash",
  "actual-trash-cli",
  "actual-trash-client",
  "actual-trash-keys",
+ "actual-trash-messages",
  "actual-trash-server",
  "axum",
  "hyper",
@@ -109,6 +95,20 @@ dependencies = [
  "base64 0.23.1",
  "proptest",
  "verified-garbage",
+]
+
+[[package]]
+name = "actual-trash-messages"
+version = "0.1.0"
+dependencies = [
+ "actual-trash-identity",
+ "getrandom",
+ "proptest",
+ "rayon",
+ "subtle",
+ "tempfile",
+ "verified-garbage",
+ "zeroize",
 ]
 
 [[package]]

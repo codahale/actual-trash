@@ -8,12 +8,12 @@ pub mod local;
 #[path = "support/store.rs"]
 pub mod store;
 
-use actual_trash::DecapsulationKey1024;
 use actual_trash_client::{
     KeyUse, Mode, Signers,
     store::{ClientStore, Error, Publication, StoredSigner},
 };
 use actual_trash_keys::{Event, Identity, client, decode_revoke, leaf_hash};
+use actual_trash_messages::DecapsulationKey1024;
 use key_events::KEYS;
 use local::{
     KEYS_LOCAL, LOCAL, config, confirm, contact, create, event, owner, prepare, reopen, roles,
@@ -57,7 +57,7 @@ fn reference_restarts_keep_only_selected_receivers() {
         if let Some(frame) = frames.get_mut(i) {
             let local = store.local().unwrap();
             // A remote sender may have seen this key before local confirmation.
-            actual_trash::encrypt(
+            actual_trash_messages::encrypt(
                 local.signer(owner()).unwrap().software().unwrap(),
                 &[(owner(), KEYS_LOCAL[i].encapsulation_key())],
                 b"delayed".as_slice(),
@@ -438,7 +438,7 @@ fn recovery_requires_tracking_from_the_first_event() {
     let mut store = ClientStore::create(&path, store::pins()).unwrap();
     store::advance(&mut store, 5, 20);
     let before = store.client().unwrap().snapshot().clone();
-    let key = actual_trash::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+    let key = actual_trash_messages::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
     for result in [
         store.import_identity(&KEYS.bytes("mldsa_seed")),
         store.attach_yubikey(&key, 42, 0x9c),
@@ -464,7 +464,7 @@ fn recovery_requires_tracking_from_the_first_event() {
         store.register_generated_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
     ));
-    let fresh = actual_trash::SigningKey87::from_seed(&[98; 32]).unwrap();
+    let fresh = actual_trash_messages::SigningKey87::from_seed(&[98; 32]).unwrap();
     let id = store.register_generated_yubikey(&fresh, 42, 0x9c).unwrap();
     assert_eq!(store.attach_yubikey(&fresh, 42, 0x9c).unwrap(), id);
 }
@@ -478,11 +478,12 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
     store::advance(&mut store, 5, 20);
     store.authorize_publish(event(1)).unwrap();
     let snapshot = store.client().unwrap().snapshot().clone();
-    let key = actual_trash::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+    let key = actual_trash_messages::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
     for name in ["log_seed", "w0_seed"] {
-        let operator =
-            actual_trash::SigningKey87::from_seed(&key_events::checkpoints::VECTORS.bytes(name))
-                .unwrap();
+        let operator = actual_trash_messages::SigningKey87::from_seed(
+            &key_events::checkpoints::VECTORS.bytes(name),
+        )
+        .unwrap();
         assert!(matches!(
             store.attach_yubikey(&operator, u32::MAX, 0x9c),
             Err(Error::OperatorKey)
@@ -563,7 +564,7 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
 
 #[test]
 fn signer_cannot_switch_keys_after_owner_checks() {
-    use actual_trash::{Signer, SigningKey87, VerifyingKey87};
+    use actual_trash_messages::{Signer, SigningKey87, VerifyingKey87};
     use std::cell::Cell;
 
     struct Device {
@@ -585,7 +586,8 @@ fn signer_cannot_switch_keys_after_owner_checks() {
             &self,
             message: &[u8],
             context: &[u8],
-        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash::Error> {
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash_messages::Error>
+        {
             self.other.try_sign(message, context)
         }
     }
@@ -629,7 +631,7 @@ fn signer_cannot_switch_keys_after_owner_checks() {
 
 #[test]
 fn concurrent_change_during_signing_aborts_publication() {
-    use actual_trash::{Signer, SigningKey87, VerifyingKey87};
+    use actual_trash_messages::{Signer, SigningKey87, VerifyingKey87};
 
     struct Device<'a>(&'a Path, SigningKey87);
     impl Signer for Device<'_> {
@@ -641,7 +643,8 @@ fn concurrent_change_during_signing_aborts_publication() {
             &self,
             message: &[u8],
             context: &[u8],
-        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash::Error> {
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash_messages::Error>
+        {
             reopen(self.0).pin_contact("changed", contact()).unwrap();
             self.1.try_sign(message, context)
         }

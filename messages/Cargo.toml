@@ -1,0 +1,26 @@
+[package]
+name = "actual-trash-messages"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+fuzzing = []
+
+[dependencies]
+actual-trash-identity.workspace = true
+getrandom.workspace = true
+rayon = "1"
+subtle.workspace = true
+verified-garbage = { workspace = true, features = ["getrandom"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "protocol"
+harness = false

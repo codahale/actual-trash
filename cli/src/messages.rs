@@ -155,7 +155,7 @@ pub(crate) fn execute(
 }
 
 fn copy_range(
-    mut reader: actual_trash::DecryptReader<std::fs::File>,
+    mut reader: actual_trash_messages::DecryptReader<std::fs::File>,
     range: Range,
     out: &mut dyn Write,
 ) -> Result<()> {

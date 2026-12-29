@@ -3,9 +3,9 @@
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
 
-use actual_trash::{CHUNK_SIZE, DecapsulationKey1024};
 use actual_trash_client::store::{ClientStore, Deployment};
 use actual_trash_keys::{Event, Identity, decode_revoke};
+use actual_trash_messages::{CHUNK_SIZE, DecapsulationKey1024};
 use key_events::{
     EVENTS, KEYS,
     checkpoints::{DATA, VECTORS},
@@ -469,7 +469,11 @@ fn trusted_authorization_files_are_bound_to_owner_and_never_overwritten() {
 
 // Only tests inject raw records into a disposable database. The store's
 // public API must never enroll an arbitrary CryptoKit representation.
-fn enclave_fixture(path: &Path, vk: &actual_trash::VerifyingKey87, data: &[u8]) -> Identity {
+fn enclave_fixture(
+    path: &Path,
+    vk: &actual_trash_messages::VerifyingKey87,
+    data: &[u8],
+) -> Identity {
     let id = Identity::from(vk);
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute(
@@ -482,8 +486,8 @@ fn enclave_fixture(path: &Path, vk: &actual_trash::VerifyingKey87, data: &[u8]) 
 
 #[test]
 fn hardware_identities_without_an_interactive_device() {
-    use actual_trash::{SigningKey87, sign};
     use actual_trash_client::store::Publication;
+    use actual_trash_messages::{SigningKey87, sign};
 
     for (token, description, enabled) in [
         (

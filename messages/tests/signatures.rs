@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
-use actual_trash::{
+use actual_trash_messages::{
     Error, Identity, SigningKey87, VerifiedReader, sign, strip_index, verify, verify_range,
     verify_reader, verify_stream,
 };

@@ -3,8 +3,8 @@ use crate::{
     key_events::{HISTORY, KEYS, client::stream, log::Log, vector::Vector},
     store::pins,
 };
-use actual_trash::{DecapsulationKey1024 as Receiver, Identity};
 use actual_trash_client::store::{ClientStore, Deployment, Error, Result, StoredSigner};
+use actual_trash_messages::{DecapsulationKey1024 as Receiver, Identity};
 use rusqlite::Connection;
 use std::{fs, path::Path, sync::LazyLock};
 use tempfile::tempdir;

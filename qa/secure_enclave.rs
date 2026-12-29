@@ -9,7 +9,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use actual_trash::{Identity, VerifyingKey87};
+    use actual_trash_messages::{Identity, VerifyingKey87};
     use cryptokit::CryptoKitError;
     use cryptokit::secure_enclave::{
         SecureEnclaveAuthenticationContext as Authentication, SecureEnclaveMldsa87PrivateKey as Key,

@@ -5,7 +5,6 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{Error, VerifiedReader, decrypt_reader, encrypt, verify_range};
 use actual_trash_fuzz::{
     Cursor,
     fail_read_after::FailReadAfter,
@@ -16,6 +15,7 @@ use actual_trash_fuzz::{
     },
     messages::Damaged,
 };
+use actual_trash_messages::{Error, VerifiedReader, decrypt_reader, encrypt, verify_range};
 use libfuzzer_sys::fuzz_target;
 
 // Tree shapes covering 0, 1, 2, 3, and 5 leaves (empty, single, power-of-two, asymmetric).

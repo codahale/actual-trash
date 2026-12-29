@@ -41,7 +41,7 @@ impl<F: Read + Seek, I: Read + Seek> VerifiedReader<F, I> {
     /// # Examples
     ///
     /// ```
-    /// use actual_trash::{Identity, SigningKey87, VerifiedReader, sign_indexed};
+    /// use actual_trash_messages::{Identity, SigningKey87, VerifiedReader, sign_indexed};
     /// use std::io::{Cursor, Read, Seek, SeekFrom};
     ///
     /// let key = SigningKey87::from_seed(&[3; 32]).unwrap();
@@ -56,7 +56,7 @@ impl<F: Read + Seek, I: Read + Seek> VerifiedReader<F, I> {
     /// let mut suffix = [0; 5];
     /// reader.read_exact(&mut suffix)?;
     /// assert_eq!(&suffix, b"notes");
-    /// # Ok::<(), actual_trash::Error>(())
+    /// # Ok::<(), actual_trash_messages::Error>(())
     /// ```
     ///
     /// # Errors

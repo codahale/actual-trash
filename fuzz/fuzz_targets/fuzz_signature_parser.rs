@@ -5,15 +5,15 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
-    Error, Identity, VerifiedReader, VerifyingKey87, index_signature, sign, strip_index, verify,
-    verify_range, verify_reader, verify_stream,
-};
 use actual_trash_fuzz::{
     Cursor,
     fixtures::{indexed, keys, pools, test_keys},
     layout::{FLAT, VK},
     mutate_template,
+};
+use actual_trash_messages::{
+    Error, Identity, VerifiedReader, VerifyingKey87, index_signature, sign, strip_index, verify,
+    verify_range, verify_reader, verify_stream,
 };
 use libfuzzer_sys::fuzz_target;
 

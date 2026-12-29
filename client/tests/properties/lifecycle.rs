@@ -6,12 +6,12 @@ use crate::key_events::{
     log::Log,
     vector::mldsa_sign_with_rnd,
 };
-use actual_trash::{DecapsulationKey1024, SigningKey87};
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Signers};
 use actual_trash_keys::{
     checkpoint::{CheckpointBody, CheckpointBuilder, WitnessPolicy},
     client::{Client, Error as PolicyError, Freshness, Reason, Reply, Sender},
 };
+use actual_trash_messages::{DecapsulationKey1024, SigningKey87};
 use std::io::{self, Cursor, Read};
 
 fn advance(client: &mut Client<'_>, log: &mut Log, event: &str) {
@@ -82,7 +82,7 @@ fn pending_rotation_and_retained_keys() {
         .authorize_publish(&HISTORY.entries[5], |_, _| true)
         .unwrap();
     let mut second = Vec::new();
-    actual_trash::encrypt(
+    actual_trash_messages::encrypt(
         signer(),
         &[(id, new.encapsulation_key())],
         BODY.as_slice(),

@@ -3,7 +3,7 @@ use super::{
     Binding, ClientStore, Error, Identity, Origin, SecureEnclaveKey, Signer, VerifyingKey87,
     sign_error,
 };
-use actual_trash::Error as SignError;
+use actual_trash_messages::Error as SignError;
 use cryptokit::secure_enclave::{
     AccessControl, AccessControlFlags as Flags, AccessControlProtection as Protection,
     SecureEnclaveAuthenticationContext as Authentication, SecureEnclaveMldsa87PrivateKey as Key,

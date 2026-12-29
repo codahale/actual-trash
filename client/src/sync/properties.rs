@@ -1,7 +1,7 @@
 use super::scenarios::{check_submission, check_sync};
 use proptest::prelude::*;
 
-#[path = "../../../tests/support/proptest.rs"]
+#[path = "../../../messages/tests/support/proptest.rs"]
 mod config;
 
 proptest! {

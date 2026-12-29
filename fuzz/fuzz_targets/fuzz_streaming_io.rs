@@ -5,10 +5,6 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
-    Error, Identity, authenticate, decrypt, decrypt_reader, encrypt, index_signature, sign,
-    sign_indexed, strip_index, verify, verify_range, verify_reader, verify_stream,
-};
 use actual_trash_fuzz::{
     Cursor,
     fail_read_after::FailReadAfter,
@@ -16,6 +12,10 @@ use actual_trash_fuzz::{
     fixtures::{payload, pools, receiver_pairs, recipient_pairs, test_keys},
     layout::{CHUNK, message_len, padded_recipient_count},
     scheduled::Scheduled,
+};
+use actual_trash_messages::{
+    Error, Identity, authenticate, decrypt, decrypt_reader, encrypt, index_signature, sign,
+    sign_indexed, strip_index, verify, verify_range, verify_reader, verify_stream,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -170,9 +170,9 @@ fn fuzz_encrypt_streaming(input: &mut Cursor<'_>) {
 
 #[allow(clippy::too_many_arguments)]
 fn check_encrypt_faults(
-    sender: &actual_trash::SigningKey87,
-    recs: &[(Identity, &actual_trash::EncapsulationKey1024)],
-    recvs: &[(Identity, &actual_trash::DecapsulationKey1024)],
+    sender: &actual_trash_messages::SigningKey87,
+    recs: &[(Identity, &actual_trash_messages::EncapsulationKey1024)],
+    recvs: &[(Identity, &actual_trash_messages::DecapsulationKey1024)],
     senders: &[Identity],
     body: &[u8],
     frame: &[u8],

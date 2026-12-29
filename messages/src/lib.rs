@@ -32,7 +32,7 @@
 //! directly:
 //!
 //! ```
-//! use actual_trash::{
+//! use actual_trash_messages::{
 //!     DecapsulationKey1024, Identity, SigningKey87, decrypt, encrypt,
 //! };
 //!
@@ -61,7 +61,7 @@
 //! assert_eq!(matched.recipient.0, bob_id);
 //! assert_eq!(matched.recipient.1, *bob_dk.encapsulation_key());
 //! assert_eq!(file, b"Hello, Bob.");
-//! # Ok::<(), actual_trash::Error>(())
+//! # Ok::<(), actual_trash_messages::Error>(())
 //! ```
 //!
 //! # Sign and verify a file
@@ -69,7 +69,7 @@
 //! Detached signatures use only `ML-DSA-87` keys:
 //!
 //! ```
-//! use actual_trash::{Identity, SigningKey87, sign, verify};
+//! use actual_trash_messages::{Identity, SigningKey87, sign, verify};
 //!
 //! let key = SigningKey87::from_seed(&[3; 32]).unwrap();
 //! let signers = [Identity::from(key.verifying_key())];
@@ -79,7 +79,7 @@
 //! assert_eq!(*verified.signer, signers[0]);
 //! assert_eq!(verified.verifying_key, *key.verifying_key());
 //! assert_eq!(verified.file_len, file.len() as u64);
-//! # Ok::<(), actual_trash::Error>(())
+//! # Ok::<(), actual_trash_messages::Error>(())
 //! ```
 //!
 //! An index also lets you verify 1 MiB leaves as they arrive with
@@ -89,7 +89,7 @@
 //! without signing again.
 //!
 //! ```
-//! use actual_trash::{Identity, SigningKey87, index_signature, sign, strip_index, verify_range};
+//! use actual_trash_messages::{Identity, SigningKey87, index_signature, sign, strip_index, verify_range};
 //! use std::io::Cursor;
 //!
 //! let key = SigningKey87::from_seed(&[3; 32]).unwrap();
@@ -103,7 +103,7 @@
 //! let mut part = Vec::new();
 //! verify_range(&signers, Cursor::new(file), Cursor::new(indexed), 8, Some(5), &mut part)?;
 //! assert_eq!(part, b"notes");
-//! # Ok::<(), actual_trash::Error>(())
+//! # Ok::<(), actual_trash_messages::Error>(())
 //! ```
 //!
 //! # Security notes

@@ -5,30 +5,30 @@ mod vector;
 pub use vector::Vector;
 use vector::mldsa_sign_with_rnd;
 
-pub const KEYS: Vector = Vector(include_str!("../vectors/keys.txt"));
-pub const DEM: Vector = Vector(include_str!("../vectors/dem.txt"));
-pub const REJECT: Vector = Vector(include_str!("../vectors/reject.txt"));
+pub const KEYS: Vector = Vector(include_str!("../../vectors/keys.txt"));
+pub const DEM: Vector = Vector(include_str!("../../vectors/dem.txt"));
+pub const REJECT: Vector = Vector(include_str!("../../vectors/reject.txt"));
 pub const SIGNATURES: [Vector; 7] = [
-    Vector(include_str!("../vectors/sign-0.txt")),
-    Vector(include_str!("../vectors/sign-1048575.txt")),
-    Vector(include_str!("../vectors/sign-1048576.txt")),
-    Vector(include_str!("../vectors/sign-1048577.txt")),
-    Vector(include_str!("../vectors/sign-2097152.txt")),
-    Vector(include_str!("../vectors/sign-2097153.txt")),
-    Vector(include_str!("../vectors/sign-4194305.txt")),
+    Vector(include_str!("../../vectors/sign-0.txt")),
+    Vector(include_str!("../../vectors/sign-1048575.txt")),
+    Vector(include_str!("../../vectors/sign-1048576.txt")),
+    Vector(include_str!("../../vectors/sign-1048577.txt")),
+    Vector(include_str!("../../vectors/sign-2097152.txt")),
+    Vector(include_str!("../../vectors/sign-2097153.txt")),
+    Vector(include_str!("../../vectors/sign-4194305.txt")),
 ];
 
 pub const ENCRYPTION: [Vector; 10] = [
-    Vector(include_str!("../vectors/encrypt-0.txt")),
-    Vector(include_str!("../vectors/encrypt-1.txt")),
-    Vector(include_str!("../vectors/encrypt-17.txt")),
-    Vector(include_str!("../vectors/encrypt-206.txt")),
-    Vector(include_str!("../vectors/encrypt-1048575.txt")),
-    Vector(include_str!("../vectors/encrypt-1048576.txt")),
-    Vector(include_str!("../vectors/encrypt-1048577.txt")),
-    Vector(include_str!("../vectors/encrypt-2097152.txt")),
-    Vector(include_str!("../vectors/encrypt-2097153.txt")),
-    Vector(include_str!("../vectors/encrypt-4194305.txt")),
+    Vector(include_str!("../../vectors/encrypt-0.txt")),
+    Vector(include_str!("../../vectors/encrypt-1.txt")),
+    Vector(include_str!("../../vectors/encrypt-17.txt")),
+    Vector(include_str!("../../vectors/encrypt-206.txt")),
+    Vector(include_str!("../../vectors/encrypt-1048575.txt")),
+    Vector(include_str!("../../vectors/encrypt-1048576.txt")),
+    Vector(include_str!("../../vectors/encrypt-1048577.txt")),
+    Vector(include_str!("../../vectors/encrypt-2097152.txt")),
+    Vector(include_str!("../../vectors/encrypt-2097153.txt")),
+    Vector(include_str!("../../vectors/encrypt-4194305.txt")),
 ];
 
 impl Vector {

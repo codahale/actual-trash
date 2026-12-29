@@ -5,7 +5,7 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
+use actual_trash_messages::{
     Error, Identity, Verification, VerifiedReader, verify, verify_range, verify_reader,
     verify_stream,
 };
@@ -233,7 +233,9 @@ pub fn check_sig_mutation_with(
 /// Exercise a device-like signer through the public APIs, including failure at EOF.
 pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
     use super::fixtures::{receiver_pairs, recipient_pairs};
-    use actual_trash::{Signer, VerifyingKey87, authenticate, encrypt, sign, sign_indexed};
+    use actual_trash_messages::{
+        Signer, VerifyingKey87, authenticate, encrypt, sign, sign_indexed,
+    };
     use std::cell::Cell;
 
     struct Device {

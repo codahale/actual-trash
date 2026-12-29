@@ -1,6 +1,6 @@
 use super::*;
 use crate::support::messages::Damaged;
-use actual_trash::{VerifiedReader, verify_range};
+use actual_trash_messages::{VerifiedReader, verify_range};
 
 const ENC_END: usize = 2 * CHUNK + 17;
 const ENC_EDGES: [usize; 12] = [

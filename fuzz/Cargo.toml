@@ -8,10 +8,10 @@ publish.workspace = true
 cargo-fuzz = true
 
 [dependencies]
-actual-trash = { path = "..", features = ["fuzzing"] }
 actual-trash-cli = { path = "../cli", features = ["fuzzing"] }
 actual-trash-client = { path = "../client", features = ["fuzzing", "store"] }
 actual-trash-keys = { path = "../keys" }
+actual-trash-messages = { workspace = true, features = ["fuzzing"] }
 actual-trash-server = { path = "../server" }
 axum = { version = "0.8", default-features = false }
 hyper.workspace = true

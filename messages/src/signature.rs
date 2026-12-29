@@ -125,7 +125,7 @@ pub fn sign(signer: &dyn Signer, file: impl Read) -> Result<Box<[u8; FLAT_SIGNAT
 /// # Examples
 ///
 /// ```
-/// use actual_trash::{Identity, SigningKey87, sign_indexed, verify};
+/// use actual_trash_messages::{Identity, SigningKey87, sign_indexed, verify};
 /// use std::io::Cursor;
 ///
 /// let key = SigningKey87::from_seed(&[3; 32]).unwrap();
@@ -134,7 +134,7 @@ pub fn sign(signer: &dyn Signer, file: impl Read) -> Result<Box<[u8; FLAT_SIGNAT
 /// let mut indexed = Vec::new();
 /// sign_indexed(&key, file, Cursor::new(Vec::new()), &mut indexed)?;
 /// verify(&signers, file, indexed.as_slice())?;
-/// # Ok::<(), actual_trash::Error>(())
+/// # Ok::<(), actual_trash_messages::Error>(())
 /// ```
 ///
 /// # Errors

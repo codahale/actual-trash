@@ -1,7 +1,8 @@
 [workspace]
-members = ["cli", "client", "fuzz", "https", "identity", "keys", "server", "xtask"]
+resolver = "3"
+members = ["cli", "client", "fuzz", "https", "identity", "keys", "messages", "server", "xtask"]
 exclude = ["vendor/cryptokit-rs"]
-default-members = [".", "cli", "client", "https", "identity", "keys", "server"]
+default-members = ["cli", "client", "https", "identity", "keys", "messages", "server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +14,7 @@ publish = false
 [workspace.dependencies]
 actual-trash-https = { path = "https", default-features = false }
 actual-trash-identity = { path = "identity" }
+actual-trash-messages = { path = "messages" }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 http-body-util = "0.1"
@@ -27,33 +29,6 @@ tokio = "1"
 tokio-rustls = { git = "https://github.com/rustls/tokio-rustls", rev = "5d9bd291c1edcb145b8a89598c804415849ca1ff", default-features = false }
 verified-garbage = { version = "=0.1.1", default-features = false, features = ["std"] }
 zeroize = "1"
-
-[package]
-name = "actual-trash"
-version.workspace = true
-license.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
-
-[features]
-fuzzing = []
-
-[dependencies]
-actual-trash-identity.workspace = true
-getrandom.workspace = true
-rayon = "1"
-subtle.workspace = true
-verified-garbage = { workspace = true, features = ["getrandom"] }
-zeroize.workspace = true
-
-[dev-dependencies]
-proptest.workspace = true
-tempfile.workspace = true
-
-[[bench]]
-name = "protocol"
-harness = false
 
 [profile.dev.package.verified-garbage]
 opt-level = 3

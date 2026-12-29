@@ -5,7 +5,7 @@ pub mod checkpoints;
 pub mod client;
 pub mod log;
 pub mod server;
-#[path = "../../../tests/support/vector.rs"]
+#[path = "../../../messages/tests/support/vector.rs"]
 pub mod vector;
 
 use std::sync::LazyLock;

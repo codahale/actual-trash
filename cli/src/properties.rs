@@ -1,4 +1,4 @@
-#[path = "../../tests/support/proptest.rs"]
+#[path = "../../messages/tests/support/proptest.rs"]
 mod proptest_config;
 use crate::{
     Error,

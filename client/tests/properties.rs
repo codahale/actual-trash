@@ -1,21 +1,21 @@
 #![forbid(unsafe_code)]
 
-#[path = "../../tests/support/fail_read_after.rs"]
+#[path = "../../messages/tests/support/fail_read_after.rs"]
 mod fail_read_after;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
-#[path = "../../tests/support/layout.rs"]
+#[path = "../../messages/tests/support/layout.rs"]
 mod layout;
 #[path = "properties/lifecycle.rs"]
 mod lifecycle;
 #[path = "support/offline.rs"]
 pub mod offline;
-#[path = "../../tests/support/proptest.rs"]
+#[path = "../../messages/tests/support/proptest.rs"]
 mod proptest_config;
 
-use actual_trash::{DecapsulationKey1024, Identity};
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Signers};
 use actual_trash_keys::client::{Error as PolicyError, Sender};
+use actual_trash_messages::{DecapsulationKey1024, Identity};
 use fail_read_after::FailReadAfter;
 use key_events::{
     KEYS,
@@ -52,7 +52,7 @@ proptest! {
             if automated {
                 prop_assert!(matches!(error, Error::Rejected));
             } else {
-                prop_assert!(matches!(error, Error::Message(actual_trash::Error::Io(_))));
+                prop_assert!(matches!(error, Error::Message(actual_trash_messages::Error::Io(_))));
             }
         }
     }
@@ -118,7 +118,7 @@ proptest! {
         let signature = if indexed { &file.indexed } else { &file.flat };
         let result = messages.verify(chosen, io::empty(), signature.as_slice());
         if !(if direct { !wrong } else { known }) {
-            prop_assert!(matches!(result, Err(Error::Message(actual_trash::Error::InvalidSignature))));
+            prop_assert!(matches!(result, Err(Error::Message(actual_trash_messages::Error::InvalidSignature))));
         } else if state >= 2 {
             prop_assert!(matches!(result, Err(Error::Revoked(id)) if id == HISTORY.owner));
         } else {
@@ -179,10 +179,12 @@ fn revoked_index_is_checked_before_file_access_or_range_validation() {
         assert!(matches!(err, Error::Revoked(id) if id == HISTORY.owner));
     }
     let mut corrupt = sig.to_vec();
-    corrupt[actual_trash::FLAT_SIGNATURE_SIZE + 8] ^= 1;
+    corrupt[actual_trash_messages::FLAT_SIGNATURE_SIZE + 8] ^= 1;
     assert!(matches!(
         messages.verify_stream(known, Untouched, corrupt.as_slice(), Untouched),
-        Err(Error::Message(actual_trash::Error::InvalidSignature))
+        Err(Error::Message(
+            actual_trash_messages::Error::InvalidSignature
+        ))
     ));
 }
 
@@ -208,7 +210,9 @@ fn revoked_only_after_flat_or_trailer_verification() {
     );
     assert!(matches!(
         invalid,
-        Err(Error::Message(actual_trash::Error::InvalidSignature))
+        Err(Error::Message(
+            actual_trash_messages::Error::InvalidSignature
+        ))
     ));
     let mut frame = FRAME.clone();
     *frame.last_mut().unwrap() ^= 1;
@@ -219,7 +223,7 @@ fn revoked_only_after_flat_or_trailer_verification() {
     ] {
         assert!(matches!(
             err,
-            Error::Message(actual_trash::Error::InvalidMessage)
+            Error::Message(actual_trash_messages::Error::InvalidMessage)
         ));
     }
     assert!(matches!(

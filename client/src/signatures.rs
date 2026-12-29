@@ -1,5 +1,5 @@
 use super::{Messages, Outcome, PolicyError, Report, Result, stage};
-use actual_trash::{
+use actual_trash_messages::{
     FLAT_SIGNATURE_SIZE, Identity, OpenedSignature, PinnedSigner, Signer, VerifiedReader,
 };
 use std::io::{self, Read, Seek, Write};
@@ -35,7 +35,7 @@ impl Messages<'_> {
             let (key, report) = self.signing(key)?;
             Ok(Outcome {
                 report,
-                value: actual_trash::sign(&key, file)?,
+                value: actual_trash_messages::sign(&key, file)?,
             })
         })
     }
@@ -49,7 +49,7 @@ impl Messages<'_> {
     ) -> Result<Outcome<()>> {
         self.run(|| {
             let (key, report) = self.signing(key)?;
-            actual_trash::sign_indexed(&key, file, tempfile::tempfile()?, output)?;
+            actual_trash_messages::sign_indexed(&key, file, tempfile::tempfile()?, output)?;
             Ok(Outcome { report, value: () })
         })
     }
@@ -77,7 +77,10 @@ impl Messages<'_> {
         signature: R,
     ) -> Result<(OpenedSignature<'s, Identity, R>, Report)> {
         let (opened, report) = self.open(selection, signature)?;
-        Ok((opened, report.ok_or(actual_trash::Error::InvalidSignature)?))
+        Ok((
+            opened,
+            report.ok_or(actual_trash_messages::Error::InvalidSignature)?,
+        ))
     }
 
     fn whole(

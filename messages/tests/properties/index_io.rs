@@ -1,5 +1,5 @@
 use super::*;
-use actual_trash::{
+use actual_trash_messages::{
     index_signature, sign_indexed, strip_index, verify_range, verify_reader, verify_stream,
 };
 use io::ErrorKind::{Other, UnexpectedEof};

@@ -6,7 +6,11 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{
+use actual_trash_fuzz::{
+    Cursor,
+    fixtures::{payload, pools, test_keys},
+};
+use actual_trash_messages::{
     __fuzz::{
         chunks::{
             apply_chunk, apply_tree_node, body_empty_hash, body_leaf_hash, body_node_hash,
@@ -25,10 +29,6 @@ use actual_trash::{
     },
     CHUNK_SIZE, DecapsulationKey1024, EncapsulationKey1024, Error, Identity, MAX_MESSAGE_LEN,
     MAX_PAYLOAD_LEN, MAX_RECIPIENTS, SigningKey87,
-};
-use actual_trash_fuzz::{
-    Cursor,
-    fixtures::{payload, pools, test_keys},
 };
 use libfuzzer_sys::fuzz_target;
 

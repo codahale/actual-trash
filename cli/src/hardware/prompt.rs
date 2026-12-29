@@ -108,7 +108,7 @@ pub(crate) fn publication(previous: Option<&State>, choice: Publication, pending
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actual_trash::DecapsulationKey1024;
+    use actual_trash_messages::DecapsulationKey1024;
 
     const ALICE: Identity = Identity::from_bytes([1; 64]);
     const BOB: Identity = Identity::from_bytes([2; 64]);

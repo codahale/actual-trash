@@ -25,7 +25,7 @@
 //!
 //! ```
 //! use actual_trash_client::{Mode, store::{ClientStore, Deployment, Publication}};
-//! use actual_trash::SigningKey87;
+//! use actual_trash_messages::SigningKey87;
 //!
 //! // Disposable test deployment. Production pins come from local configuration.
 //! let dir = tempfile::tempdir()?;

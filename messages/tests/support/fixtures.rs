@@ -2,7 +2,7 @@
 
 use std::{io::Cursor, sync::LazyLock};
 
-use actual_trash::{
+use actual_trash_messages::{
     DecapsulationKey1024, EncapsulationKey1024, Identity, SigningKey87, VerifyingKey87,
     sign_indexed,
 };

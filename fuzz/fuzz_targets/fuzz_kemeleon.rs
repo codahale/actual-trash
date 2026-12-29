@@ -2,11 +2,11 @@
 
 use std::sync::LazyLock;
 
-use actual_trash::__fuzz::kemeleon::{
+use actual_trash_fuzz::Cursor;
+use actual_trash_messages::__fuzz::kemeleon::{
     CT_SIZE, ENCODED_SIZE, MULTIPLIER_BYTES, Q, VECTOR_SIZE, decode, encode, encode_digits,
     encode_with,
 };
-use actual_trash_fuzz::Cursor;
 use libfuzzer_sys::fuzz_target;
 
 // Independent byte-wise big-integer reference decoder.
@@ -41,8 +41,8 @@ fn scalar_decode(encoded: &[u8; ENCODED_SIZE]) -> [u8; CT_SIZE] {
 // Independent byte-wise big-integer reference for `encode_digits`.
 fn scalar_encode_digits(
     digits: &[u32; 128],
-    byte: &mut impl FnMut() -> Result<u8, actual_trash::Error>,
-) -> Result<[u8; VECTOR_SIZE], actual_trash::Error> {
+    byte: &mut impl FnMut() -> Result<u8, actual_trash_messages::Error>,
+) -> Result<[u8; VECTOR_SIZE], actual_trash_messages::Error> {
     let mut x = [0u8; VECTOR_SIZE];
     for &pair in digits.iter().rev() {
         let hi = pair / Q;

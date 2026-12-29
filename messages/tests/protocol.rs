@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 
-use actual_trash::{
+use actual_trash_messages::{
     DecapsulationKey1024, Error, Identity, SigningKey87, authenticate, decrypt, decrypt_reader,
     encrypt, index_signature, sign, sign_indexed, strip_index, verify, verify_reader,
     verify_stream,
@@ -162,7 +162,7 @@ fn reject_invalid_recipient_lists_before_output() {
     for list in [
         vec![],
         vec![target, target],
-        vec![target; actual_trash::MAX_RECIPIENTS + 1],
+        vec![target; actual_trash_messages::MAX_RECIPIENTS + 1],
     ] {
         let mut output = Vec::new();
         assert!(matches!(
@@ -208,7 +208,8 @@ fn authentication_reads_the_message_once_and_stops_at_eof() {
     let end = msg.len();
     let mut input = Counted(Cursor::new(msg), 0);
     input.0.set_position(6);
-    let result: actual_trash::Authentication = authenticate(&keys, &senders, &mut input).unwrap();
+    let result: actual_trash_messages::Authentication =
+        authenticate(&keys, &senders, &mut input).unwrap();
     assert_eq!(&result.identities.sender, sender.verifying_key());
     assert_eq!(
         result.identities.recipient,
@@ -580,9 +581,9 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
 
 #[test]
 fn maximum_recipient_count() {
-    assert_eq!(actual_trash::MAX_RECIPIENTS, 1 << 12);
-    assert_eq!(actual_trash::MAX_PAYLOAD_LEN, 1 << 48);
-    assert_eq!(actual_trash::MAX_MESSAGE_LEN, 65 * (1 << 42));
+    assert_eq!(actual_trash_messages::MAX_RECIPIENTS, 1 << 12);
+    assert_eq!(actual_trash_messages::MAX_PAYLOAD_LEN, 1 << 48);
+    assert_eq!(actual_trash_messages::MAX_MESSAGE_LEN, 65 * (1 << 42));
 
     // 9 real recipients pad to s = 10 across encrypt, decrypt, authenticate, and decrypt_reader.
     let (sk, _) = generate_key();

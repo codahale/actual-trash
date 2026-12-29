@@ -5,7 +5,7 @@ use std::{
     sync::LazyLock,
 };
 
-use actual_trash::{Error, authenticate, decrypt, decrypt_reader, encrypt};
+use actual_trash_messages::{Error, authenticate, decrypt, decrypt_reader, encrypt};
 
 use super::{
     fixtures::{payload, pools, receiver_pairs, recipient_id, recipient_pairs, test_keys},

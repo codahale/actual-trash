@@ -5,9 +5,9 @@ pub mod key_events;
 #[path = "support/offline.rs"]
 pub mod offline;
 
-use actual_trash::Identity;
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Outcome, Signers};
 use actual_trash_keys::client::Sender;
+use actual_trash_messages::Identity;
 use key_events::client::{HISTORY, sync};
 use offline::{BODY, FILES, FRAME, PEER, VECTOR, owner, receiver, signer};
 use std::io::{Cursor, Read};

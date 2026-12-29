@@ -13,9 +13,9 @@ sync = ["actual-trash-https/transport", "dep:futures-util", "dep:http-body-util"
 fuzzing = ["sync"]
 
 [dependencies]
-actual-trash = { path = ".." }
 actual-trash-https = { workspace = true, optional = true }
 actual-trash-keys = { path = "../keys" }
+actual-trash-messages.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 getrandom = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }

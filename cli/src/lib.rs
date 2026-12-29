@@ -66,8 +66,10 @@ impl From<StoreError> for Error {
 impl From<MessageError> for Error {
     fn from(e: MessageError) -> Self {
         match e {
-            MessageError::Message(actual_trash::Error::Io(e)) => Self::from(e),
-            MessageError::Message(actual_trash::Error::Signing(reason)) => Self::local(reason),
+            MessageError::Message(actual_trash_messages::Error::Io(e)) => Self::from(e),
+            MessageError::Message(actual_trash_messages::Error::Signing(reason)) => {
+                Self::local(reason)
+            }
             MessageError::Revoked(id) => {
                 Self::reject(format!("authenticated signer {id} is revoked"))
             }

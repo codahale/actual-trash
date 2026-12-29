@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actual_trash::{
+use actual_trash_messages::{
     CHUNK_SIZE, DecapsulationKey1024, Error, Identity, SigningKey87, VerifiedReader, authenticate,
     decrypt, decrypt_reader, encrypt, sign, sign_indexed, strip_index, verify, verify_range,
     verify_stream,
@@ -118,7 +118,7 @@ fn discovery(op: &str) {
     let hdr_len = header_len(DISCOVERY_ENTRIES);
     let suffix_len = message_len(DISCOVERY_ENTRIES, 0) - hdr_len;
     let record_len = PREFIX + RECIPIENT_ENTRY_SIZE + suffix_len;
-    let fixture = include_bytes!("../vectors/discovery.bin")
+    let fixture = include_bytes!("../../vectors/discovery.bin")
         .chunks_exact(record_len)
         .nth(case)
         .unwrap();
