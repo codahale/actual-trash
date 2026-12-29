@@ -10,6 +10,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use actual_trash::{Identity, VerifyingKey87};
+    use cryptokit::CryptoKitError;
     use cryptokit::secure_enclave::{
         SecureEnclaveAuthenticationContext as Authentication, SecureEnclaveMldsa87PrivateKey as Key,
     };
@@ -45,8 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A general failure to sign without UI must never count as a pass.
     let control_data = Zeroizing::new(Key::generate()?.data_representation()?);
-    if reopen(&control_data[..4]).is_ok() {
-        return Err("a truncated control reference reopened".into());
+    match reopen(&control_data[..4]) {
+        Err(CryptoKitError::CorruptedData(_)) => {}
+        Err(_) => return Err("unexpected error reopening the truncated control reference".into()),
+        Ok(_) => return Err("a truncated control reference reopened".into()),
     }
     let control = reopen(&control_data)?;
     let vk = public(&control)?;
@@ -61,8 +64,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if Identity::from(&vk) == id || Identity::from(public(&protected)?) != id {
         return Err("reopened key does not match the QA identity".into());
     }
-    if sign(&protected).is_ok() {
-        return Err("enrolled key signed without user presence".into());
+    match sign(&protected) {
+        Err(CryptoKitError::InteractionNotAllowed(_)) => {}
+        Err(_) => return Err("expected denial because interaction was disabled".into()),
+        Ok(_) => return Err("enrolled key signed without user presence".into()),
     }
     println!("Control signed and verified. Enrolled key reopened and refused signing without UI.");
     Ok(())

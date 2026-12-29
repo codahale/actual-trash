@@ -1,4 +1,5 @@
 import CryptoKit
+import CryptoTokenKit
 import Darwin
 import Foundation
 import LocalAuthentication
@@ -17,6 +18,8 @@ let CK_AGREEMENT_FAILED: Int32 = -9
 let CK_AUTHENTICATION_CANCELED: Int32 = -10
 let CK_AUTHENTICATION_INTERRUPTED: Int32 = -11
 let CK_AUTHENTICATION_FAILED: Int32 = -12
+let CK_INTERACTION_NOT_ALLOWED: Int32 = -13
+let CK_CORRUPTED_DATA: Int32 = -14
 let CK_UNKNOWN: Int32 = -99
 
 let CK_HASH_SHA256: Int32 = 1
@@ -232,13 +235,18 @@ func ckAuthenticationStatus(_ error: Error, fallback: Int32) -> Int32 {
             case LAError.systemCancel.rawValue, LAError.appCancel.rawValue:
                 return CK_AUTHENTICATION_INTERRUPTED
             case LAError.authenticationFailed.rawValue: return CK_AUTHENTICATION_FAILED
+            case LAError.notInteractive.rawValue: return CK_INTERACTION_NOT_ALLOWED
             default: return fallback
             }
+        }
+        if current.domain == TKError.errorDomain, current.code == TKError.corruptedData.rawValue {
+            return CK_CORRUPTED_DATA
         }
         if current.domain == NSOSStatusErrorDomain {
             switch current.code {
             case Int(errSecUserCanceled): status = CK_AUTHENTICATION_CANCELED
             case Int(errSecAuthFailed): status = CK_AUTHENTICATION_FAILED
+            case Int(errSecInteractionNotAllowed): status = CK_INTERACTION_NOT_ALLOWED
             default: break
             }
         }
@@ -319,6 +327,10 @@ public func ck_authentication_context_set_interaction_not_allowed(
             throw CKBridgeError.invalidArgument("missing authentication-context handle")
         }
         context.interactionNotAllowed = value != 0
+        guard context.interactionNotAllowed == (value != 0) else {
+            ckWriteError(errorOut, "authentication context did not retain the interaction setting")
+            return CK_KEY_FAILED
+        }
         return CK_OK
     } catch let error as CKBridgeError {
         return ckFail(CK_INVALID_ARGUMENT, error, errorOut)

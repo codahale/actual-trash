@@ -23,6 +23,8 @@ pub mod status {
     pub const AUTHENTICATION_CANCELED: i32 = -10;
     pub const AUTHENTICATION_INTERRUPTED: i32 = -11;
     pub const AUTHENTICATION_FAILED: i32 = -12;
+    pub const INTERACTION_NOT_ALLOWED: i32 = -13;
+    pub const CORRUPTED_DATA: i32 = -14;
     pub const UNKNOWN: i32 = -99;
 }
 

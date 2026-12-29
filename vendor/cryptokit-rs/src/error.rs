@@ -39,6 +39,10 @@ pub enum CryptoKitError {
     AuthenticationInterrupted(String),
     /// Authentication failed.
     AuthenticationFailed(String),
+    /// Authentication requires interaction that the caller has disabled.
+    InteractionNotAllowed(String),
+    /// The token rejected corrupted data.
+    CorruptedData(String),
     /// Catch-all for unmapped Swift-side errors.
     Unknown { code: i32, message: String },
 }
@@ -60,6 +64,8 @@ impl CryptoKitError {
             Self::AuthenticationCanceled(_) => ffi::status::AUTHENTICATION_CANCELED,
             Self::AuthenticationInterrupted(_) => ffi::status::AUTHENTICATION_INTERRUPTED,
             Self::AuthenticationFailed(_) => ffi::status::AUTHENTICATION_FAILED,
+            Self::InteractionNotAllowed(_) => ffi::status::INTERACTION_NOT_ALLOWED,
+            Self::CorruptedData(_) => ffi::status::CORRUPTED_DATA,
             Self::Unknown { code, .. } => *code,
         }
     }
@@ -80,6 +86,8 @@ impl CryptoKitError {
             | Self::AuthenticationCanceled(message)
             | Self::AuthenticationInterrupted(message)
             | Self::AuthenticationFailed(message)
+            | Self::InteractionNotAllowed(message)
+            | Self::CorruptedData(message)
             | Self::Unknown { message, .. } => message,
         }
     }
@@ -156,6 +164,8 @@ pub const fn from_status_message(status: i32, message: String) -> CryptoKitError
             CryptoKitError::AuthenticationInterrupted(message)
         }
         ffi::status::AUTHENTICATION_FAILED => CryptoKitError::AuthenticationFailed(message),
+        ffi::status::INTERACTION_NOT_ALLOWED => CryptoKitError::InteractionNotAllowed(message),
+        ffi::status::CORRUPTED_DATA => CryptoKitError::CorruptedData(message),
         code => CryptoKitError::Unknown { code, message },
     }
 }

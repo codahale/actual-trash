@@ -1,4 +1,5 @@
 // Standalone checks for the local Swift bridge. No key access or authentication.
+import CryptoTokenKit
 import Foundation
 import LocalAuthentication
 import Security
@@ -27,10 +28,17 @@ expect(security(errSecUserCanceled), CK_AUTHENTICATION_CANCELED)
 expect(security(errSecAuthFailed), CK_AUTHENTICATION_FAILED)
 expect(security(errSecUserCanceled, underlying: local(.systemCancel)), CK_AUTHENTICATION_INTERRUPTED)
 expect(security(errSecAuthFailed, underlying: local(.userCancel)), CK_AUTHENTICATION_CANCELED)
+expect(local(.notInteractive), CK_INTERACTION_NOT_ALLOWED)
+expect(security(errSecInteractionNotAllowed), CK_INTERACTION_NOT_ALLOWED)
+expect(security(errSecAuthFailed, underlying: local(.notInteractive)), CK_INTERACTION_NOT_ALLOWED)
+expect(NSError(domain: TKError.errorDomain, code: TKError.corruptedData.rawValue), CK_CORRUPTED_DATA)
 
-// Numeric collisions, string matches and unavailable UI do not identify a cancellation.
+// Numeric collisions, string matches and unrelated device errors must stay unclassified.
 for error in [
-    local(.userFallback), local(.notInteractive), security(errSecInteractionNotAllowed),
+    local(.userFallback),
+    NSError(domain: TKError.errorDomain, code: TKError.communicationError.rawValue),
+    NSError(domain: "other", code: TKError.corruptedData.rawValue),
+    NSError(domain: "other", code: LAError.notInteractive.rawValue),
     NSError(domain: "other", code: LAError.userCancel.rawValue),
     NSError(domain: "other", code: Int(errSecUserCanceled)),
     NSError(domain: "other", code: 0, userInfo: [NSLocalizedDescriptionKey: "User canceled"]),

@@ -15,6 +15,8 @@ this binding in its root manifest.
 ## Local changes
 
 - Expose `LAContext.localizedReason` and check that macOS retained it.
+- Check that macOS retained the interaction setting. Distinguish a denied
+  request for UI and corrupted token data so QA can verify both failures.
 - Preserve authentication cancellation, interruption and failure when
   creating, reopening or signing with a Secure Enclave ML-DSA key. Classify
   by native domain and code, including wrapped errors. Preserve the

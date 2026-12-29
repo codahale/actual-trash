@@ -1,25 +1,43 @@
 // Manual QA only. Use a new, unpersisted Secure Enclave key for each run.
 import CryptoKit
+import CryptoTokenKit
 import Foundation
 import LocalAuthentication
 import Security
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
-    exit(1)
+    exit(2)
 }
 
 // Keep native error identities, never userInfo, keys or localized messages.
-func report(_ error: Error, stage: String) {
+func report(_ error: Error, stage: String) -> [NSError] {
     print("\(stage) threw \(type(of: error))")
     if case let CryptoKitError.underlyingCoreCryptoError(code) = error {
         print("corecrypto \(code)")
     }
     var current: NSError? = error as NSError
+    var causes: [NSError] = []
     for _ in 0..<8 {
         guard let cause = current else { break }
         print("\(cause.domain) \(cause.code)")
+        causes.append(cause)
         current = cause.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return causes
+}
+
+func expectedRejection(_ error: NSError, mode: String, stage: String) -> Bool {
+    switch (mode, stage) {
+    case ("invalid", "reopen"):
+        return error.domain == TKError.errorDomain && error.code == TKError.corruptedData.rawValue
+    case ("no-ui", "sign"):
+        return (error.domain == LAError.errorDomain && error.code == LAError.notInteractive.rawValue)
+            || (error.domain == NSOSStatusErrorDomain && error.code == Int(errSecInteractionNotAllowed))
+    case ("sign", "sign"):
+        return error.domain == LAError.errorDomain && error.code == LAError.userCancel.rawValue
+    default:
+        return false
     }
 }
 
@@ -62,11 +80,11 @@ func run(_ mode: String) {
             print("Signature \(attempt) verified")
         }
     } catch {
-        report(error, stage: stage)
-        if (mode == "no-ui" && stage == "sign") || (mode == "invalid" && stage == "reopen") {
-            return
+        let causes = report(error, stage: stage)
+        guard causes.contains(where: { expectedRejection($0, mode: mode, stage: stage) }) else {
+            fail("Unexpected failure for \(mode) at \(stage)")
         }
-        exit(1)
+        if mode == "sign" { exit(1) }
     }
 }
 
