@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    DecapsulationKey1024, EncapsulationKey1024, Error, Identity, MAX_MESSAGE_LEN, SigningKey87,
+    DecapsulationKey1024, EncapsulationKey1024, Error, Identity, MAX_MESSAGE_LEN, Signer,
     VerifyingKey87,
     chunks::{
         self, SeekableState,
@@ -52,9 +52,9 @@ pub struct Identities {
 /// [`crate::MAX_RECIPIENTS`], or contains a duplicate `(id_R, ek_R)` target.
 ///
 /// Returns [`Error::InvalidLength`] if the input exceeds [`crate::MAX_PAYLOAD_LEN`].
-/// Other failures return [`Error::Io`], [`Error::Randomness`], or [`Error::Cryptography`].
+/// Other failures return [`Error::Io`], [`Error::Randomness`], [`Error::Signing`] or [`Error::Cryptography`].
 pub fn encrypt(
-    sender: &SigningKey87,
+    sender: &dyn Signer,
     recipients: &[(Identity, &EncapsulationKey1024)],
     body: impl Read,
     output: impl Write,
@@ -266,6 +266,7 @@ mod properties;
 mod tests {
     use super::*;
     use crate::CHUNK_SIZE;
+    use crate::SigningKey87;
     use std::io::Cursor;
 
     #[test]

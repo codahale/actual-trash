@@ -12,7 +12,7 @@ use super::{
     seal_chunk_header_with_key, seal_trailer, write_padding,
 };
 use crate::{
-    Error, Identity, SigningKey87,
+    Error, Identity, Signer,
     dem::{Dem, TreeCipher},
     digest::{Hash, Tree, TreeDomain},
     header::Opened,
@@ -53,7 +53,7 @@ pub(crate) struct BodyContext<'a> {
 /// Encrypt all chunks, inline postorder tree nodes, padding, and EOF-signed
 /// trailer in a single pass with `O(log n)` tree memory (§6.1).
 pub(crate) fn encrypt_body(
-    sender: &SigningKey87,
+    sender: &dyn Signer,
     ctx: &BodyContext<'_>,
     mut body: impl Read,
     mut output: impl Write,

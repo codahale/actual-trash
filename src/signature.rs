@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    Error, Identity, SigningKey87, VerifyingKey87, boxed,
+    Error, Identity, Signer, VerifyingKey87, boxed,
     digest::{self, Hash, Salt},
     keys::{MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, pkh_mldsa_bytes, sign_bytes},
 };
@@ -83,7 +83,7 @@ fn find_signer<'a, S: Borrow<Identity>>(
 }
 
 fn sign_file(
-    signer: &SigningKey87,
+    signer: &dyn Signer,
     mut file: impl Read,
     outboard: &mut dyn Write,
 ) -> Result<(Box<Flat>, u64, Hash), Error> {
@@ -107,11 +107,8 @@ fn sign_file(
 /// # Errors
 /// Returns [`Error::Io`] on read failure or [`Error::InvalidLength`] for
 /// files larger than `u64::MAX` bytes. Signing can fail with
-/// [`Error::Randomness`] or [`Error::Cryptography`].
-pub fn sign(
-    signer: &SigningKey87,
-    file: impl Read,
-) -> Result<Box<[u8; FLAT_SIGNATURE_SIZE]>, Error> {
+/// [`Error::Randomness`], [`Error::Signing`] or [`Error::Cryptography`].
+pub fn sign(signer: &dyn Signer, file: impl Read) -> Result<Box<[u8; FLAT_SIGNATURE_SIZE]>, Error> {
     sign_file(signer, file, &mut io::sink()).map(|(flat, _, _)| flat)
 }
 
@@ -142,9 +139,9 @@ pub fn sign(
 /// # Errors
 /// Returns [`Error::Io`] on read, write, seek, or flush failure,
 /// [`Error::InvalidLength`] for files larger than `u64::MAX` bytes, or
-/// [`Error::Randomness`] / [`Error::Cryptography`] if signing fails.
+/// [`Error::Randomness`], [`Error::Signing`] or [`Error::Cryptography`] if signing fails.
 pub fn sign_indexed(
-    signer: &SigningKey87,
+    signer: &dyn Signer,
     file: impl Read,
     mut scratch: impl Read + Write + Seek,
     output: impl Write,
@@ -178,6 +175,7 @@ pub fn verify<'a, S: Borrow<Identity>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SigningKey87;
     use crate::vectors::{KEYS, REJECT, SIGNATURES};
 
     #[test]

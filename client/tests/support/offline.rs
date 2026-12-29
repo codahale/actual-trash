@@ -17,8 +17,11 @@ pub const EMPTY: Vector = Vector(include_str!("../../../vectors/sign-0.txt"));
 pub const MULTI: Vector = Vector(include_str!("../../../vectors/sign-1048577.txt"));
 pub static PEER: LazyLock<DecapsulationKey1024> =
     LazyLock::new(|| DecapsulationKey1024::from_seed(&VECTOR.bytes("peer_kem_seed")).unwrap());
-pub static SIGNER: LazyLock<SigningKey87> =
-    LazyLock::new(|| SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap());
+pub fn signer() -> &'static SigningKey87 {
+    static KEY: LazyLock<SigningKey87> =
+        LazyLock::new(|| SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap());
+    &KEY
+}
 pub static FRAME: LazyLock<Vec<u8>> = LazyLock::new(|| VECTOR.bytes_vec("message"));
 pub static BODY: LazyLock<Vec<u8>> = LazyLock::new(|| VECTOR.bytes_vec("plaintext"));
 

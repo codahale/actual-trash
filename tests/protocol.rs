@@ -914,3 +914,12 @@ fn damaged_messages_boundaries() {
         );
     }
 }
+
+#[test]
+fn external_signer_outcomes() {
+    for operation in 0..3 {
+        for fault in 0..5 {
+            support::signatures::check_signer(operation, fault, b"external signer");
+        }
+    }
+}

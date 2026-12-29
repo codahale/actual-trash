@@ -1,5 +1,5 @@
 use super::{Messages, Outcome, PolicyError, Report, Result, stage};
-use actual_trash::{FLAT_SIGNATURE_SIZE, Identity, OpenedSignature, SigningKey87, VerifiedReader};
+use actual_trash::{FLAT_SIGNATURE_SIZE, Identity, OpenedSignature, Signer, VerifiedReader};
 use std::io::{self, Read, Seek, Write};
 
 /// Verify against pinned contacts and own identities, or a single explicit
@@ -11,7 +11,7 @@ pub enum Signers {
 }
 
 impl Messages<'_> {
-    fn signing(&self, key: &SigningKey87) -> Result<Report> {
+    fn signing(&self, key: &dyn Signer) -> Result<Report> {
         let id = Identity::from(key.verifying_key());
         if self.client.is_revoked(id) {
             return Err(PolicyError::Revoked.into());
@@ -25,7 +25,7 @@ impl Messages<'_> {
     /// Create a flat signature. A local signing-only identity may sign before sync.
     pub fn sign(
         &self,
-        key: &SigningKey87,
+        key: &dyn Signer,
         file: impl Read,
     ) -> Result<Outcome<Box<[u8; FLAT_SIGNATURE_SIZE]>>> {
         self.run(|| {
@@ -39,7 +39,7 @@ impl Messages<'_> {
     /// Sign with an index using an anonymous temporary file for scratch space.
     pub fn sign_indexed(
         &self,
-        key: &SigningKey87,
+        key: &dyn Signer,
         file: impl Read,
         output: impl Write,
     ) -> Result<Outcome<()>> {

@@ -27,6 +27,8 @@ pub enum Error {
     InvalidSignature,
     /// The operating system could not supply randomness.
     Randomness,
+    /// Local signing failure. The diagnostic must be safe to display.
+    Signing(&'static str),
     /// An underlying cryptographic operation failed.
     Cryptography,
     /// A read, seek, write, or flush failed.
@@ -47,6 +49,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidSignature => f.write_str("signature verification failed"),
             Self::Randomness => f.write_str("operating system randomness unavailable"),
+            Self::Signing(reason) => f.write_str(reason),
             Self::Cryptography => f.write_str("cryptographic operation failed"),
             Self::Io(err) => err.fmt(f),
         }

@@ -9,7 +9,7 @@ use actual_trash::Identity;
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Outcome, Signers};
 use actual_trash_keys::client::Sender;
 use key_events::client::{HISTORY, sync};
-use offline::{BODY, FILES, FRAME, PEER, SIGNER, VECTOR, owner, receiver};
+use offline::{BODY, FILES, FRAME, PEER, VECTOR, owner, receiver, signer};
 use std::io::{Cursor, Read};
 
 fn incoming<T>(result: Result<Outcome<T>, Error>, status: Sender) -> Option<T> {
@@ -28,7 +28,7 @@ fn offline_decisions_at_every_prefix() {
     let h = &*HISTORY;
     assert_eq!(Identity::from_bytes(VECTOR.bytes("sender")), h.owner);
     assert_eq!(Identity::from_bytes(VECTOR.bytes("receiver")), h.peer);
-    assert_eq!(Identity::from(SIGNER.verifying_key()), h.owner);
+    assert_eq!(Identity::from(signer().verifying_key()), h.owner);
     let statuses = VECTOR.bytes::<11>("sender_status");
     let sign = VECTOR.bytes::<11>("can_sign");
     let encrypt = VECTOR.bytes::<11>("can_encrypt_peer");
@@ -50,7 +50,7 @@ fn offline_decisions_at_every_prefix() {
             10,
         );
         let mut encrypted = Vec::new();
-        let result = sender.encrypt(&SIGNER, &[h.peer, h.peer], BODY.as_slice(), &mut encrypted);
+        let result = sender.encrypt(signer(), &[h.peer, h.peer], BODY.as_slice(), &mut encrypted);
         assert_eq!(result.is_ok(), encrypt[i] == 1, "encrypt at {i}");
         if encrypt[i] == 1 {
             let mut copy = Vec::new();
@@ -61,10 +61,10 @@ fn offline_decisions_at_every_prefix() {
             assert!(encrypted.is_empty());
         }
 
-        let flat = sender.sign(&SIGNER, BODY.as_slice());
+        let flat = sender.sign(signer(), BODY.as_slice());
         assert_eq!(flat.is_ok(), sign[i] == 1, "sign at {i}");
         let mut indexed = Vec::new();
-        let signed = sender.sign_indexed(&SIGNER, BODY.as_slice(), &mut indexed);
+        let signed = sender.sign_indexed(signer(), BODY.as_slice(), &mut indexed);
         assert_eq!(signed.is_ok(), sign[i] == 1);
         if let Ok(out) = flat {
             for sig in [out.value.as_slice(), &indexed] {

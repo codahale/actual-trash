@@ -21,7 +21,7 @@ use key_events::{
     KEYS,
     client::{HISTORY, sync},
 };
-use offline::{BODY, FILES, FRAME, PEER, SIGNER, STATES, check_message, check_signature, owner};
+use offline::{BODY, FILES, FRAME, PEER, STATES, check_message, check_signature, owner, signer};
 use proptest::prelude::*;
 use proptest_config::proptest_config;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
@@ -86,7 +86,7 @@ proptest! {
         let ok = !ids.is_empty() && (!ids.contains(&h.owner) || have_key)
             && (!ids.contains(&h.peer) || peer_pinned);
         let mut encrypted = Vec::new();
-        let result = view.encrypt(&SIGNER, &ids, body.as_slice(), &mut encrypted);
+        let result = view.encrypt(signer(), &ids, body.as_slice(), &mut encrypted);
         prop_assert_eq!(result.is_ok(), ok);
         if !ok {
             prop_assert!(encrypted.is_empty());
@@ -234,26 +234,26 @@ fn outgoing_policy_precedes_input_and_output() {
     let mut alice = owner();
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 10, 5);
     assert!(matches!(
-        view.encrypt(&SIGNER, &[h.peer], Untouched, Untouched),
+        view.encrypt(signer(), &[h.peer], Untouched, Untouched),
         Err(Error::Policy(PolicyError::Unchecked))
     ));
     sync(&mut alice, 2, 10, 401);
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 10, 5);
     assert!(matches!(
-        view.encrypt(&SIGNER, &[h.owner], Untouched, Untouched),
+        view.encrypt(signer(), &[h.owner], Untouched, Untouched),
         Err(Error::Policy(PolicyError::NoEncryptionKey))
     ));
     let stranger = Identity::from_bytes([99; 64]);
     assert!(
-        matches!(view.encrypt(&SIGNER, &[stranger], Untouched, Untouched), Err(Error::UnknownContact(id)) if id == stranger)
+        matches!(view.encrypt(signer(), &[stranger], Untouched, Untouched), Err(Error::UnknownContact(id)) if id == stranger)
     );
     sync(&mut alice, 4, 11, 401);
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 11, 5);
     for err in [
-        view.encrypt(&SIGNER, &[h.peer], Untouched, Untouched)
+        view.encrypt(signer(), &[h.peer], Untouched, Untouched)
             .unwrap_err(),
-        view.sign(&SIGNER, Untouched).unwrap_err(),
-        view.sign_indexed(&SIGNER, Untouched, Untouched)
+        view.sign(signer(), Untouched).unwrap_err(),
+        view.sign_indexed(signer(), Untouched, Untouched)
             .unwrap_err(),
     ] {
         assert!(matches!(err, Error::Policy(PolicyError::OwnStateMismatch)));
@@ -262,7 +262,7 @@ fn outgoing_policy_precedes_input_and_output() {
     alice.import_revoke(&h.entries[7]).unwrap();
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 11, 5);
     assert!(matches!(
-        view.encrypt(&SIGNER, &[h.peer], Untouched, Untouched),
+        view.encrypt(signer(), &[h.peer], Untouched, Untouched),
         Err(Error::Policy(PolicyError::Revoked))
     ));
 }
@@ -319,22 +319,22 @@ fn matching_final_key_still_requires_review_of_each_rotation() {
         let view = Messages::new(&alice, [h.peer], [(h.owner, &dk)], Mode::Interactive, 11, 5);
         for id in [h.owner, h.peer] {
             assert!(matches!(
-                view.encrypt(&SIGNER, &[id], Untouched, Untouched),
+                view.encrypt(signer(), &[id], Untouched, Untouched),
                 Err(Error::Policy(PolicyError::OwnStateMismatch))
             ));
         }
         assert!(matches!(
-            view.sign(&SIGNER, Untouched),
+            view.sign(signer(), Untouched),
             Err(Error::Policy(PolicyError::OwnStateMismatch))
         ));
         alice.review(h.owner, index).unwrap();
     }
     let view = Messages::new(&alice, [h.peer], [(h.owner, &dk)], Mode::Interactive, 11, 5);
     assert!(
-        view.encrypt(&SIGNER, &[h.owner, h.peer], io::empty(), io::sink())
+        view.encrypt(signer(), &[h.owner, h.peer], io::empty(), io::sink())
             .is_ok()
     );
-    assert!(view.sign(&SIGNER, io::empty()).is_ok());
+    assert!(view.sign(signer(), io::empty()).is_ok());
 }
 
 #[cfg(feature = "store")]

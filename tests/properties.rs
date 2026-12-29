@@ -551,3 +551,11 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
         }
     );
 }
+
+#[test]
+fn external_signing() {
+    let bodies = prop::collection::vec(any::<u8>(), 0..4096);
+    proptest!(proptest_config(16, file!()), |(operation in 0u8..3, fault in 0u8..5, body in bodies)| {
+        support::signatures::check_signer(operation, fault, &body);
+    });
+}

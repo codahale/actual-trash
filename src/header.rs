@@ -10,13 +10,13 @@ use verified_garbage::{
     aead::aes_gcm::AesGcm,
     hashes::sha512::Sha512,
     kdf::hkdf::Hkdf,
-    mldsa87::{SigningKey87, VerifyingKey87},
+    mldsa87::VerifyingKey87,
     mlkem1024::{DecapsulationKey1024, EncapsulationKey1024},
 };
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Identities, Identity, MAX_RECIPIENTS, boxed, chunks,
+    Error, Identities, Identity, MAX_RECIPIENTS, Signer, boxed, chunks,
     dem::Dem,
     io_util::{read_at_least, read_exact},
     keys::{MLDSA_PUBLIC_KEY_SIZE, hkdf_expand, hkdf_extract},
@@ -141,7 +141,7 @@ pub(crate) fn seal_manifest(
 
 /// Sign and encrypt an entire message in a single pipe-to-pipe pass (§6.1).
 pub(crate) fn encrypt_stream(
-    sender: &SigningKey87,
+    sender: &dyn Signer,
     recipients: &[(Identity, &EncapsulationKey1024)],
     body: impl Read,
     mut output: impl Write,

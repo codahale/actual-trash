@@ -14,7 +14,7 @@
 //!
 //! | Goal | API |
 //! |---|---|
-//! | Cryptographic key types (re-exported from `verified-garbage`) and identity hash | [`Identity`], [`SigningKey87`], [`VerifyingKey87`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
+//! | Cryptographic key types (re-exported from `verified-garbage`) and identity hash | [`Signer`], [`Identity`], [`SigningKey87`], [`VerifyingKey87`], [`DecapsulationKey1024`], [`EncapsulationKey1024`] |
 //! | Sign and encrypt a file (streaming) | [`encrypt`] |
 //! | Verify and decrypt a whole message | [`decrypt`] |
 //! | Verify an encrypted message without decrypting | [`authenticate`] |
@@ -149,7 +149,7 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use keys::Identity;
+pub use keys::{Identity, Signer};
 pub use signature::{
     FLAT_SIGNATURE_SIZE, OpenedSignature, Verification, VerifiedReader, index_signature, sign,
     sign_indexed, strip_index, verify, verify_range, verify_reader, verify_stream,

@@ -34,23 +34,54 @@ pub(crate) fn hkdf_expand<const N: usize>(hkdf: &Hkdf<Sha512>, info: &[u8]) -> Z
     material
 }
 
-fn map_mldsa_err(err: MlDsaError) -> Error {
-    match err {
-        MlDsaError::Randomness => Error::Randomness,
-        MlDsaError::ContextTooLong | MlDsaError::LoopBound => Error::Cryptography,
+/// An ML-DSA-87 signing identity, including keys held by external devices.
+///
+/// The public key must stay fixed throughout an operation. Signing runs on
+/// the caller's thread once the complete transcript is available.
+pub trait Signer {
+    /// Canonical verification key for this identity.
+    fn verifying_key(&self) -> &VerifyingKey87;
+
+    /// Sign the exact message in pure mode with the supplied FIPS 204 context
+    /// and 32 fresh bytes of hedging randomness. Fail if this is unavailable.
+    /// Local diagnostics in [Error::Signing] must never contain secrets.
+    fn try_sign(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, Error>;
+}
+
+impl Signer for SigningKey87 {
+    fn verifying_key(&self) -> &VerifyingKey87 {
+        self.verifying_key()
+    }
+
+    fn try_sign(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<Box<[u8; MLDSA_SIGNATURE_SIZE]>, Error> {
+        self.sign(message, context)
+            .map(Box::new)
+            .map_err(|err| match err {
+                MlDsaError::Randomness => Error::Randomness,
+                MlDsaError::ContextTooLong | MlDsaError::LoopBound => Error::Cryptography,
+            })
     }
 }
 
 pub(crate) fn sign_bytes(
-    signer: &SigningKey87,
+    signer: &dyn Signer,
     message: &[u8],
     context: &[u8],
 ) -> Result<Box<[u8; MLDSA_SIGNATURE_SIZE]>, Error> {
-    debug_assert!(context.len() <= u8::MAX as usize);
+    let signature = signer.try_sign(message, context)?;
     signer
-        .sign(message, context)
-        .map(Box::new)
-        .map_err(map_mldsa_err)
+        .verifying_key()
+        .verify(message, context, &signature)
+        .map_err(|_| Error::Signing("signer returned an invalid signature"))?;
+    Ok(signature)
 }
 
 pub(crate) fn verify_bytes(

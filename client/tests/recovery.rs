@@ -18,7 +18,7 @@ use actual_trash_keys::{
     leaf_hash,
 };
 use key_events::{checkpoints::DATA, client::HISTORY, vector::Vector};
-use offline::{BODY, FRAME, PEER, SIGNER};
+use offline::{BODY, FRAME, PEER, signer};
 use rusqlite::Connection;
 use std::{path::Path, process::Command, sync::Barrier};
 use store::{advance, create, pins, replay};
@@ -203,11 +203,11 @@ fn returning_to_the_active_key_still_requires_review_after_restart() {
         );
         let mut output = Vec::new();
         assert!(matches!(
-            view.sign(&SIGNER, BODY.as_slice()),
+            view.sign(signer(), BODY.as_slice()),
             Err(Policy(OwnStateMismatch))
         ));
         assert!(matches!(
-            view.encrypt(&SIGNER, &[h.peer], BODY.as_slice(), &mut output),
+            view.encrypt(signer(), &[h.peer], BODY.as_slice(), &mut output),
             Err(Policy(OwnStateMismatch))
         ));
         assert!(output.is_empty());
@@ -227,7 +227,7 @@ fn returning_to_the_active_key_still_requires_review_after_restart() {
         30,
     );
     assert_eq!(
-        view.sign(&SIGNER, BODY.as_slice()).unwrap().report.status,
+        view.sign(signer(), BODY.as_slice()).unwrap().report.status,
         Sender::Valid
     );
 }

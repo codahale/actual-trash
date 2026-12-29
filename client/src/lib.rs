@@ -42,7 +42,7 @@ pub mod store;
 pub mod sync;
 
 use actual_trash::{
-    DecapsulationKey1024, DecryptReader, EncapsulationKey1024, Identities, Identity, SigningKey87,
+    DecapsulationKey1024, DecryptReader, EncapsulationKey1024, Identities, Identity, Signer,
 };
 use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, OwnIdentity, Sender};
 pub use signatures::Signers;
@@ -223,7 +223,7 @@ impl<'a> Messages<'a> {
     /// reading the file or writing any ciphertext.
     pub fn encrypt(
         &self,
-        key: &SigningKey87,
+        key: &dyn Signer,
         recipients: &[Identity],
         file: impl Read,
         output: impl Write,

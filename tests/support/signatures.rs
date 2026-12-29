@@ -229,3 +229,80 @@ pub fn check_sig_mutation_with(
     }
     assert!(out == base_file[..range_prefix]);
 }
+
+/// Exercise a device-like signer through the public APIs, including failure at EOF.
+pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
+    use super::fixtures::{receiver_pairs, recipient_pairs};
+    use actual_trash::{Signer, VerifyingKey87, authenticate, encrypt, sign, sign_indexed};
+    use std::cell::Cell;
+
+    struct Device {
+        encrypted: bool,
+        fault: u8,
+        called: Cell<bool>,
+    }
+
+    impl Signer for Device {
+        fn verifying_key(&self) -> &VerifyingKey87 {
+            &test_keys().verifying[0]
+        }
+
+        fn try_sign(
+            &self,
+            message: &[u8],
+            context: &[u8],
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, Error> {
+            assert!(!self.called.replace(true));
+            if self.encrypted {
+                assert_eq!(context, b"actual-trash-v1 sig:message");
+                assert_eq!(message.len(), 330);
+            } else {
+                assert_eq!(context, b"actual-trash-v1 sig:detached");
+                assert_eq!(message.len(), 104);
+            }
+            let keys = &test_keys().signing;
+            match self.fault {
+                0 => keys[0].try_sign(message, context),
+                1 => Err(Error::Signing("cancelled")),
+                2 => keys[1].try_sign(message, context),
+                3 => keys[0].try_sign(message, b""),
+                _ => Ok(Box::new([0; VerifyingKey87::SIGNATURE_SIZE])),
+            }
+        }
+    }
+
+    let device = Device {
+        encrypted: operation == 2,
+        fault,
+        called: Cell::new(false),
+    };
+    let mut out = Vec::new();
+    let result = match operation {
+        0 => sign(&device, body).map(|sig| out.extend_from_slice(&*sig)),
+        1 => sign_indexed(&device, body, Cursor::new(Vec::new()), &mut out),
+        _ => encrypt(&device, &recipient_pairs()[1..2], body, &mut out),
+    };
+    assert!(device.called.get());
+    let ids = [test_keys().identities[0]];
+    if fault == 0 {
+        result.unwrap();
+        let len = if device.encrypted {
+            authenticate(&receiver_pairs()[1..2], &ids, out.as_slice())
+                .unwrap()
+                .payload_len
+        } else {
+            verify(&ids, body, &out).unwrap().file_len
+        };
+        assert_eq!(len, body.len() as u64);
+    } else {
+        assert!(matches!(result, Err(Error::Signing(_))));
+        if device.encrypted {
+            assert_eq!(
+                out.len(),
+                message_len(MIN_PADDED_RECIPIENTS, body.len()) - TRAILER
+            );
+        } else {
+            assert!(out.is_empty());
+        }
+    }
+}

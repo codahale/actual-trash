@@ -352,7 +352,10 @@ fuzz_target!(
     },
     |data: &[u8]| {
         let mut input = Cursor::new(data);
-        if input.bool() {
+        if data.first() == Some(&0xff) {
+            input.u8();
+            actual_trash_fuzz::signatures::check_signer(input.u8() % 3, input.u8() % 5, input.bytes(4096));
+        } else if input.bool() {
             fuzz_encrypt_streaming(&mut input);
         } else {
             fuzz_signature_streaming(&mut input);

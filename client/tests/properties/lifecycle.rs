@@ -1,4 +1,4 @@
-use super::{BODY, FILES, FRAME, HISTORY, KEYS, PEER, SIGNER, Untouched, owner, sync};
+use super::{BODY, FILES, FRAME, HISTORY, KEYS, PEER, Untouched, owner, signer, sync};
 use crate::key_events::{
     EVENTS,
     checkpoints::{DATA, VECTORS},
@@ -70,7 +70,7 @@ fn pending_rotation_and_retained_keys() {
     let view = Messages::new(&client, [], keys, Mode::Interactive, 100, 1);
     let mut first = Vec::new();
     let sent = view
-        .encrypt(&SIGNER, &[id], BODY.as_slice(), &mut first)
+        .encrypt(signer(), &[id], BODY.as_slice(), &mut first)
         .unwrap();
     assert_eq!(
         sent.report.freshness,
@@ -83,7 +83,7 @@ fn pending_rotation_and_retained_keys() {
         .unwrap();
     let mut second = Vec::new();
     actual_trash::encrypt(
-        &SIGNER,
+        signer(),
         &[(id, new.encapsulation_key())],
         BODY.as_slice(),
         &mut second,
@@ -93,7 +93,7 @@ fn pending_rotation_and_retained_keys() {
     check(&client, &second, KeyUse::Pending);
     let pending_only = Messages::new(&client, [], [keys[1]], Mode::Interactive, 100, 1);
     assert!(matches!(
-        pending_only.encrypt(&SIGNER, &[id], Untouched, Untouched),
+        pending_only.encrypt(signer(), &[id], Untouched, Untouched),
         Err(Error::Policy(PolicyError::NoEncryptionKey))
     ));
 
@@ -105,10 +105,10 @@ fn pending_rotation_and_retained_keys() {
     check(&client, &second, KeyUse::Retired);
     let view = Messages::new(&client, [], keys, Mode::Interactive, 100, 1);
     assert!(matches!(
-        view.encrypt(&SIGNER, &[id], Untouched, Untouched),
+        view.encrypt(signer(), &[id], Untouched, Untouched),
         Err(Error::Policy(PolicyError::NoEncryptionKey))
     ));
-    assert!(view.sign(&SIGNER, io::empty()).is_ok());
+    assert!(view.sign(signer(), io::empty()).is_ok());
 }
 
 fn observe(client: &mut Client<'_>, ahead: bool) {
@@ -142,7 +142,7 @@ fn shortfall_and_lag_preserve_last_verified_time() {
         Sender::Unchecked
     );
     assert!(matches!(
-        view.encrypt(&SIGNER, &[h.peer], Untouched, Untouched),
+        view.encrypt(signer(), &[h.peer], Untouched, Untouched),
         Err(Error::Policy(PolicyError::Unchecked))
     ));
     sync(&mut client, 2, 50, 4096);
@@ -161,12 +161,12 @@ fn shortfall_and_lag_preserve_last_verified_time() {
         assert!(verified.report.stale);
         if reason == Reason::WitnessLag {
             assert!(matches!(
-                view.encrypt(&SIGNER, &[h.peer], Untouched, Untouched),
+                view.encrypt(signer(), &[h.peer], Untouched, Untouched),
                 Err(Error::Policy(PolicyError::WitnessLag))
             ));
         } else {
             let sent = view
-                .encrypt(&SIGNER, &[h.peer], io::empty(), io::sink())
+                .encrypt(signer(), &[h.peer], io::empty(), io::sink())
                 .unwrap();
             assert_eq!(sent.report, verified.report);
         }
@@ -178,12 +178,12 @@ fn direct_signer_absent_from_log_and_local_signing_only() {
     let mut alice = crate::key_events::client::new_client();
     let view = Messages::new(&alice, [], [], Mode::Interactive, 10, 5);
     assert!(matches!(
-        view.sign(&SIGNER, Untouched),
+        view.sign(signer(), Untouched),
         Err(Error::Policy(PolicyError::OwnStateMismatch))
     ));
     alice.register_own(HISTORY.owner, None);
     let view = Messages::new(&alice, [], [], Mode::Interactive, 10, 5);
-    let flat = view.sign(&SIGNER, BODY.as_slice()).unwrap().value;
+    let flat = view.sign(signer(), BODY.as_slice()).unwrap().value;
     let mut verifier = crate::key_events::client::new_client();
     sync(&mut verifier, 0, 10, 401);
     let direct = Signers::Only(HISTORY.owner);
@@ -201,7 +201,7 @@ fn direct_signer_absent_from_log_and_local_signing_only() {
     alice.import_revoke(&HISTORY.entries[8]).unwrap();
     let view = Messages::new(&alice, [], [], Mode::Interactive, 10, 5);
     assert!(matches!(
-        view.sign(&SIGNER, Untouched),
+        view.sign(signer(), Untouched),
         Err(Error::Policy(PolicyError::Revoked))
     ));
 }

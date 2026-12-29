@@ -6,7 +6,7 @@ use verified_garbage::hashes::sha3::Shake256;
 
 use super::*;
 use crate::{
-    CHUNK_SIZE, chunks,
+    CHUNK_SIZE, SigningKey87, chunks,
     dem::TreeCipher,
     digest::{self, Hash, NODE_SIZE, TreeDomain},
     keys::sign_bytes,
