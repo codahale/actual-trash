@@ -378,8 +378,8 @@ impl ClientStore<'_> {
         Ok(signer(rows.next()?.ok_or(Error::MissingSigningKey)?, &self.client)?.1)
     }
 
-    fn owner(&self, key: &dyn Signer) -> Result<Identity> {
-        let id = Identity::from(key.verifying_key());
+    fn owner(&self, vk: &VerifyingKey87) -> Result<Identity> {
+        let id = Identity::from(vk);
         if !self.client()?.snapshot().own.contains_key(&id) {
             return Err(client::Error::UnknownOwner.into());
         }
@@ -389,8 +389,9 @@ impl ClientStore<'_> {
     /// Export a standalone signed Revoke for offline safekeeping. This does
     /// not revoke the identity locally or transmit the certificate.
     pub fn revoke_certificate(&self, key: &dyn Signer) -> Result<Revocation<'static>> {
-        self.owner(key)?;
-        let request = SigningRequest::revoke(key.verifying_key());
+        let vk = key.verifying_key();
+        self.owner(vk)?;
+        let request = SigningRequest::revoke(vk);
         let signature = sign(key, &request)?;
         Ok(request
             .finish_revoke(&signature)
@@ -402,7 +403,8 @@ impl ClientStore<'_> {
     /// retries. A new preparation supersedes the prior pending event. Its
     /// key is then subject to the same retention limit as a retired key.
     pub fn prepare_publish(&mut self, key: &dyn Signer, choice: Publication) -> Result<Vec<u8>> {
-        let id = self.owner(key)?;
+        let vk = key.verifying_key();
+        let id = self.owner(vk)?;
         if self.client.is_revoked(id) {
             return Err(client::Error::Revoked.into());
         }
@@ -413,7 +415,7 @@ impl ClientStore<'_> {
             Publication::SigningOnly => None,
         };
         let request = SigningRequest::publish(
-            key.verifying_key(),
+            vk,
             self.client.snapshot().identities.get(&id),
             receiver.as_ref(),
         )

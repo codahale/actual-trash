@@ -240,11 +240,14 @@ pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
         encrypted: bool,
         fault: u8,
         called: Cell<bool>,
+        queried: Cell<bool>,
     }
 
     impl Signer for Device {
         fn verifying_key(&self) -> &VerifyingKey87 {
-            &test_keys().verifying[0]
+            // Change the advertised key on any second query or after signing.
+            let changed = self.queried.replace(true) || self.called.get();
+            &test_keys().verifying[usize::from(changed)]
         }
 
         fn try_sign(
@@ -275,6 +278,7 @@ pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
         encrypted: operation == 2,
         fault,
         called: Cell::new(false),
+        queried: Cell::new(false),
     };
     let mut out = Vec::new();
     let result = match operation {
@@ -283,6 +287,7 @@ pub fn check_signer(operation: u8, fault: u8, body: &[u8]) {
         _ => encrypt(&device, &recipient_pairs()[1..2], body, &mut out),
     };
     assert!(device.called.get());
+    assert!(device.queried.get());
     let ids = [test_keys().identities[0]];
     if fault == 0 {
         result.unwrap();

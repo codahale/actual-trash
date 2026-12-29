@@ -149,7 +149,7 @@ mod signature;
 mod signcryption;
 
 pub use error::Error;
-pub use keys::{Identity, Signer};
+pub use keys::{Identity, PinnedSigner, Signer};
 pub use signature::{
     FLAT_SIGNATURE_SIZE, OpenedSignature, Verification, VerifiedReader, index_signature, sign,
     sign_indexed, strip_index, verify, verify_range, verify_reader, verify_stream,

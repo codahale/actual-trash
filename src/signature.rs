@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    Error, Identity, Signer, VerifyingKey87, boxed,
+    Error, Identity, PinnedSigner, Signer, VerifyingKey87, boxed,
     digest::{self, Hash, Salt},
     keys::{MLDSA_PUBLIC_KEY_SIZE, MLDSA_SIGNATURE_SIZE, pkh_mldsa_bytes, sign_bytes},
 };
@@ -87,10 +87,11 @@ fn sign_file(
     mut file: impl Read,
     outboard: &mut dyn Write,
 ) -> Result<(Box<Flat>, u64, Hash), Error> {
+    let signer = PinnedSigner::new(signer);
     let mut salt = [0; 32];
     getrandom::fill(&mut salt).map_err(|_| Error::Randomness)?;
     let (length, root) = digest::build_detached(&salt, &mut file, outboard, &mut io::sink())?;
-    let sig = sign_bytes(signer, &transcript(&salt, length, root), DETACHED_SIG_CTX)?;
+    let sig = sign_bytes(&signer, &transcript(&salt, length, root), DETACHED_SIG_CTX)?;
     let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
     flat[0] = TAG_FLAT;
     flat[VK_OFFSET..SALT_OFFSET].copy_from_slice(signer.verifying_key().as_bytes());

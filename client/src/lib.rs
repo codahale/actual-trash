@@ -42,7 +42,8 @@ pub mod store;
 pub mod sync;
 
 use actual_trash::{
-    DecapsulationKey1024, DecryptReader, EncapsulationKey1024, Identities, Identity, Signer,
+    DecapsulationKey1024, DecryptReader, EncapsulationKey1024, Identities, Identity, PinnedSigner,
+    Signer,
 };
 use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, OwnIdentity, Sender};
 pub use signatures::Signers;
@@ -229,6 +230,7 @@ impl<'a> Messages<'a> {
         output: impl Write,
     ) -> Result<Outcome<()>> {
         self.run(|| {
+            let key = PinnedSigner::new(key);
             let signer = Identity::from(key.verifying_key());
             for &id in recipients {
                 if self.known.binary_search(&id).is_err() {
@@ -242,7 +244,7 @@ impl<'a> Messages<'a> {
                         .iter()
                         .any(|&(id, dk)| id == signer && dk.encapsulation_key() == ek)
                 })?;
-            actual_trash::encrypt(key, &targets, file, output)?;
+            actual_trash::encrypt(&key, &targets, file, output)?;
             Ok(Outcome {
                 report: self.report(signer),
                 value: (),

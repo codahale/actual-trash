@@ -16,7 +16,7 @@ use verified_garbage::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Identities, Identity, MAX_RECIPIENTS, Signer, boxed, chunks,
+    Error, Identities, Identity, MAX_RECIPIENTS, PinnedSigner, Signer, boxed, chunks,
     dem::Dem,
     io_util::{read_at_least, read_exact},
     keys::{MLDSA_PUBLIC_KEY_SIZE, hkdf_expand, hkdf_extract},
@@ -147,6 +147,7 @@ pub(crate) fn encrypt_stream(
     mut output: impl Write,
 ) -> Result<(), Error> {
     let padded_recipient_count = padded_recipient_count(recipients.len())?;
+    let sender = PinnedSigner::new(sender);
     let h = header_len(padded_recipient_count)?;
     let s_u16 = padded_recipient_count as u16;
     // Release the recipient region and temporary keys before allocating chunk buffers.
@@ -167,7 +168,7 @@ pub(crate) fn encrypt_stream(
     };
 
     chunks::encrypt_body(
-        sender,
+        &sender,
         &chunks::BodyContext {
             cm: &cm,
             dem: &dem,

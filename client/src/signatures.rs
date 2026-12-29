@@ -1,5 +1,7 @@
 use super::{Messages, Outcome, PolicyError, Report, Result, stage};
-use actual_trash::{FLAT_SIGNATURE_SIZE, Identity, OpenedSignature, Signer, VerifiedReader};
+use actual_trash::{
+    FLAT_SIGNATURE_SIZE, Identity, OpenedSignature, PinnedSigner, Signer, VerifiedReader,
+};
 use std::io::{self, Read, Seek, Write};
 
 /// Verify against pinned contacts and own identities, or a single explicit
@@ -11,7 +13,8 @@ pub enum Signers {
 }
 
 impl Messages<'_> {
-    fn signing(&self, key: &dyn Signer) -> Result<Report> {
+    fn signing<'a>(&self, key: &'a dyn Signer) -> Result<(PinnedSigner<'a>, Report)> {
+        let key = PinnedSigner::new(key);
         let id = Identity::from(key.verifying_key());
         if self.client.is_revoked(id) {
             return Err(PolicyError::Revoked.into());
@@ -19,7 +22,7 @@ impl Messages<'_> {
         if !self.client.own_state_matches(id) {
             return Err(PolicyError::OwnStateMismatch.into());
         }
-        Ok(self.report(id))
+        Ok((key, self.report(id)))
     }
 
     /// Create a flat signature. A local signing-only identity may sign before sync.
@@ -29,9 +32,10 @@ impl Messages<'_> {
         file: impl Read,
     ) -> Result<Outcome<Box<[u8; FLAT_SIGNATURE_SIZE]>>> {
         self.run(|| {
+            let (key, report) = self.signing(key)?;
             Ok(Outcome {
-                report: self.signing(key)?,
-                value: actual_trash::sign(key, file)?,
+                report,
+                value: actual_trash::sign(&key, file)?,
             })
         })
     }
@@ -44,8 +48,8 @@ impl Messages<'_> {
         output: impl Write,
     ) -> Result<Outcome<()>> {
         self.run(|| {
-            let report = self.signing(key)?;
-            actual_trash::sign_indexed(key, file, tempfile::tempfile()?, output)?;
+            let (key, report) = self.signing(key)?;
+            actual_trash::sign_indexed(&key, file, tempfile::tempfile()?, output)?;
             Ok(Outcome { report, value: () })
         })
     }

@@ -52,6 +52,37 @@ pub trait Signer {
     ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, Error>;
 }
 
+/// A signer bound to the verification key observed at the start of an operation.
+/// Use this when checking identity policy before calling a signing API. The API
+/// still verifies the returned signature against that same key.
+pub struct PinnedSigner<'a> {
+    signer: &'a dyn Signer,
+    vk: &'a VerifyingKey87,
+}
+
+impl<'a> PinnedSigner<'a> {
+    pub fn new(signer: &'a dyn Signer) -> Self {
+        Self {
+            signer,
+            vk: signer.verifying_key(),
+        }
+    }
+}
+
+impl Signer for PinnedSigner<'_> {
+    fn verifying_key(&self) -> &VerifyingKey87 {
+        self.vk
+    }
+
+    fn try_sign(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<Box<[u8; MLDSA_SIGNATURE_SIZE]>, Error> {
+        self.signer.try_sign(message, context)
+    }
+}
+
 impl Signer for SigningKey87 {
     fn verifying_key(&self) -> &VerifyingKey87 {
         self.verifying_key()
@@ -76,10 +107,9 @@ pub(crate) fn sign_bytes(
     message: &[u8],
     context: &[u8],
 ) -> Result<Box<[u8; MLDSA_SIGNATURE_SIZE]>, Error> {
+    let vk = signer.verifying_key();
     let signature = signer.try_sign(message, context)?;
-    signer
-        .verifying_key()
-        .verify(message, context, &signature)
+    vk.verify(message, context, &signature)
         .map_err(|_| Error::Signing("signer returned an invalid signature"))?;
     Ok(signature)
 }

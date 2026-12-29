@@ -574,6 +574,72 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
 }
 
 #[test]
+fn signer_cannot_switch_keys_after_owner_checks() {
+    use actual_trash::{Signer, SigningKey87, VerifyingKey87};
+    use std::cell::Cell;
+
+    struct Device {
+        first: SigningKey87,
+        other: SigningKey87,
+        queried: Cell<bool>,
+    }
+
+    impl Signer for Device {
+        fn verifying_key(&self) -> &VerifyingKey87 {
+            if self.queried.replace(true) {
+                self.other.verifying_key()
+            } else {
+                self.first.verifying_key()
+            }
+        }
+
+        fn try_sign(
+            &self,
+            message: &[u8],
+            context: &[u8],
+        ) -> Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, actual_trash::Error> {
+            self.other.try_sign(message, context)
+        }
+    }
+
+    let device = Device {
+        first: SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap(),
+        other: SigningKey87::from_seed(&[99; 32]).unwrap(),
+        queried: Cell::new(false),
+    };
+    let dir = tempdir().unwrap();
+    let mut store = create(&dir.path().join("client"));
+    let other = store.import_identity(device.other.seed()).unwrap();
+    prepare(&mut store, 0).unwrap();
+    confirm(&mut store, 0).unwrap();
+    let local = store.local().unwrap();
+    let view = local.messages(Mode::Interactive, 12, 10);
+    let file = b"file".as_slice();
+    assert!(view.sign(&device, file).is_err());
+    device.queried.set(false);
+    let mut output = Vec::new();
+    assert!(view.sign_indexed(&device, file, &mut output).is_err());
+    assert!(output.is_empty());
+    device.queried.set(false);
+    assert!(
+        view.encrypt(&device, &[owner()], file, &mut output)
+            .is_err()
+    );
+    assert!(!output.is_empty()); // Reached EOF signing after the policy check.
+    device.queried.set(false);
+    assert!(store.revoke_certificate(&device).is_err());
+    device.queried.set(false);
+    assert!(
+        store
+            .prepare_publish(&device, Publication::SigningOnly)
+            .is_err()
+    );
+    for id in [owner(), other] {
+        assert!(store.pending_publish(id).unwrap().is_none());
+    }
+}
+
+#[test]
 fn concurrent_change_during_signing_aborts_publication() {
     use actual_trash::{Signer, SigningKey87, VerifyingKey87};
 
