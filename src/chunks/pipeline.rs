@@ -71,6 +71,7 @@ pub(crate) enum Operation {
     Encrypt,
     Decrypt,
     Hash,
+    Indexed { streaming: bool },
 }
 
 pub(crate) struct Pipeline<'a, 'scope, T, F> {
@@ -97,19 +98,26 @@ where
     where
         W: FnOnce() -> Result<T, Error> + Send + 'scope,
     {
-        let sensitive = !matches!(operation, Operation::Hash);
-        let (is_final, first) = read(0, ChunkBuf::new(Vec::new(), sensitive))?;
+        let (sensitive, limit) = match operation {
+            Operation::Encrypt | Operation::Decrypt => (true, MAX_BUFFERS),
+            Operation::Hash => (false, MAX_BUFFERS),
+            // Streaming releases each verified leaf before reading the next.
+            Operation::Indexed { streaming } => (false, if streaming { 1 } else { 8 }),
+        };
+        let (mut is_final, mut work) = read(0, ChunkBuf::new(Vec::new(), sensitive))?;
         if is_final {
             // No second chunk to overlap with. Avoid even starting the Rayon pool.
-            on_ready(first()?)?;
+            on_ready(work()?)?;
             return Ok(());
         }
 
         let drive = |pipe: &mut Pipeline<'_, 'scope, T, F>| {
-            pipe.submit(0, first)?;
-            for index in 1.. {
+            let mut index = 0;
+            while !is_final {
+                pipe.submit(index, work)?;
+                index += 1;
                 let buf = pipe.acquire_buf()?;
-                let (is_final, work) = match read(index, buf) {
+                (is_final, work) = match read(index, buf) {
                     Ok(next) => next,
                     Err(err) => {
                         // Finish earlier leaves before reporting a later read failure.
@@ -119,20 +127,26 @@ where
                         return Err(err);
                     }
                 };
-                pipe.submit(index, work)?;
-                if is_final {
-                    break;
-                }
             }
-            pipe.finish()
+            // No more reads to overlap. Process the last chunk here and deliver it in order.
+            let result = work();
+            pipe.finish()?;
+            (pipe.on_ready)(result?)?;
+            Ok(())
         };
-        let workers = rayon::current_num_threads();
+        let workers = if limit == 1 {
+            1
+        } else {
+            rayon::current_num_threads()
+        };
         if workers == 1 {
             let mut pipe = Pipeline::sync(sensitive, on_ready);
             drive(&mut pipe)
         } else {
             rayon::in_place_scope(|scope| {
-                let mut pipe = Pipeline::parallel(scope, workers, sensitive, on_ready);
+                // Keep one buffer available for reading while workers hash.
+                let max_buffers = (workers + 1).min(limit);
+                let mut pipe = Pipeline::parallel(scope, max_buffers, sensitive, on_ready);
                 drive(&mut pipe)
             })
         }
@@ -151,12 +165,10 @@ where
 
     fn parallel(
         scope: &'a rayon::Scope<'scope>,
-        workers: usize,
+        max_buffers: usize,
         sensitive: bool,
         on_ready: F,
     ) -> Self {
-        // Allow the caller to fill another chunk while the pool is busy.
-        let max_buffers = (workers + 1).min(MAX_BUFFERS);
         let (tx, rx) = mpsc::channel();
         Self {
             par: Some(Parallel {
@@ -267,7 +279,7 @@ mod tests {
             // explicit yield can run queued work. Complete chunk 1 first.
             let mut delivered = Vec::new();
             rayon::in_place_scope(|scope| {
-                let mut pipe = Pipeline::parallel(scope, 1, false, |buf: ChunkBuf| {
+                let mut pipe = Pipeline::parallel(scope, 2, false, |buf: ChunkBuf| {
                     delivered.push(buf[0]);
                     Ok(buf)
                 });

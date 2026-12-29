@@ -206,14 +206,8 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
         assert_io_kind(index_signature(reader(), file, scratch(), &mut out), kind);
         assert!(out.is_empty());
         assert_io_kind(verify_reader(senders, input(), sig, &mut out), kind);
-        if !parallel {
-            // With one worker a complete leaf is staged before the next read.
-            assert!(out == file[..at / CHUNK * CHUNK]);
-        } else {
-            // With multiple workers, only a valid prefix of complete leaves up to `at` may be staged.
-            assert!(file.starts_with(&out));
-            assert!(out.len() <= at);
-        }
+        // Complete leaves precede the file error even with work in flight.
+        assert!(out == file[..at / CHUNK * CHUNK]);
 
         if field < FLAT {
             assert_io_kind(strip_index(reader()), kind);
@@ -227,20 +221,16 @@ fn check_conversion_and_staging(at: usize, field: usize, kind: io::ErrorKind, pa
         }
         out.clear();
         assert_io_kind(verify_reader(senders, file, reader(), &mut out), kind);
-        if !parallel {
-            // The first leaf needs the root and left pair. The right pair
-            // is needed at leaf three. The EOF probe follows the entire file.
-            let staged = if field == sig.len() {
-                file.len()
-            } else if field >= OUTBOARD + 2 * NODE {
-                2 * CHUNK
-            } else {
-                0
-            };
-            assert!(out == file[..staged]);
+        // The first leaf needs the root and left pair. The right pair
+        // is needed at leaf three. The EOF probe follows the entire file.
+        let staged = if field == sig.len() {
+            file.len()
+        } else if field >= OUTBOARD + 2 * NODE {
+            2 * CHUNK
         } else {
-            assert!(file.starts_with(&out));
-        }
+            0
+        };
+        assert!(out == file[..staged]);
 
         if field < sig.len() {
             let mut output = Fail::new(scratch(), Fault::Write(field));

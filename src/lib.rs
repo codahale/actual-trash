@@ -129,7 +129,7 @@
 //!
 //! [`DecryptReader`] caches one verified chunk of up to 1 MiB and one authenticated
 //! tree path (at most 28 nodes). Indexed verification with [`verify_reader`] or
-//! [`verify_range`] batches up to eight 1 MiB leaves across Rayon workers.
+//! [`verify_range`] uses the same pipeline with at most eight 1 MiB buffers.
 //! [`verify_stream`] and [`VerifiedReader`] buffer one 1 MiB leaf at a time.
 //! [`VerifiedReader`] also caches one tree path.
 #![forbid(unsafe_code)]

@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     CHUNK_SIZE, Error, Identity, VerifyingKey87, boxed,
+    chunks::pipeline::Operation,
     digest::{self, Hash, Salt, TreeDomain, leaf_count, left_count},
     io_util::next_byte,
     keys::verify_bytes,
@@ -135,37 +136,32 @@ impl<'a, S, R: Read> Index<'a, S, R> {
         mut read_leaf: impl FnMut(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         const S: u64 = CHUNK_SIZE as u64;
-        let mut at = range.start / S * S;
-        let end = range.end.div_ceil(S).saturating_mul(S).min(self.length);
-        let span = end - at;
-        let batch = if streaming || span <= S {
-            S
-        } else {
-            digest::batch_size() as u64
-        };
-        let mut buffer = vec![0; span.min(batch) as usize];
-        let mut hashes = Vec::new();
-        while at < range.end {
-            let bytes = &mut buffer[..(end - at).min(batch) as usize];
-            // Verify complete leaves before reporting a later read error.
-            let mut filled = 0;
-            let read: Result<(), Error> = bytes.chunks_mut(CHUNK_SIZE).try_for_each(|leaf| {
-                read_leaf(leaf)?;
-                filled += leaf.len();
-                Ok(())
-            });
-            let bytes = &bytes[..filled];
-            digest::detached_leaves(&self.salt, at / S, bytes, &mut hashes);
-            for (leaf, &hash) in bytes.chunks(CHUNK_SIZE).zip(&hashes) {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let length = self.length;
+        let salt = self.salt;
+        let first = range.start / S;
+        let last = (range.end - 1) / S;
+        let mut at = first * S;
+        digest::hash_leaves(
+            &salt,
+            first,
+            Operation::Indexed { streaming },
+            &mut |i, buf| {
+                buf.resize((length - i * S).min(S) as usize, 0);
+                read_leaf(buf)?;
+                Ok(i == last)
+            },
+            &mut |hash, leaf| {
                 self.check_leaf(hash)?;
                 let from = range.start.saturating_sub(at) as usize;
                 let to = (range.end - at).min(S) as usize;
                 output.write_all(&leaf[from..to])?;
                 at += leaf.len() as u64;
-            }
-            read?;
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn check_leaf(&mut self, actual: Hash) -> Result<(), Error> {

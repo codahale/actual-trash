@@ -144,6 +144,17 @@ fn release_precedes_later_read_and_end_checks() {
         Err(Error::Io(_))
     ));
     assert_eq!(out, &data[..S]);
+    // A failed first write must leave the next leaf unread, even on a pool.
+    support::fixtures::pools().1.install(|| {
+        let mut input = data.as_slice();
+        let output = Fail::new(io::sink(), Fault::Write(0));
+        assert!(matches!(
+            verify_stream(&keys, &mut input, sig.as_slice(), output),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(input, &data[S..]);
+    });
+
     let mut extra = sig.clone();
     extra.push(0);
     out.clear();
@@ -270,24 +281,35 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
 }
 
 #[test]
-fn range_read_failure_releases_complete_leaves_across_batches() {
+fn range_read_failure_releases_all_complete_leaves() {
     let (sk, _, signers, _) = keys();
-    let file = support::fixtures::payload(37, 6 * S + 17);
+    let mut file = support::fixtures::payload(37, 6 * S + 17);
     let sig = indexed(sk, &file);
-    // The second batch contains a complete leaf followed by a partial read.
+    // Read past the initial buffers and fail partway through the final leaf.
     support::fixtures::pools().1.install(|| {
         let mut out = Vec::new();
         let start = S + 7;
-        let result = verify_range(
-            signers,
-            FailReadAfter::new(&file, 5 * S + 3),
-            Cursor::new(&sig),
-            start as u64,
-            None,
-            &mut out,
-        );
-        assert!(matches!(result, Err(Error::Io(_))));
+        let verify = |bytes: &[u8], out: &mut Vec<u8>| {
+            verify_range(
+                signers,
+                FailReadAfter::new(bytes, 5 * S + 3),
+                Cursor::new(&sig),
+                start as u64,
+                None,
+                out,
+            )
+        };
+        assert!(matches!(verify(&file, &mut out), Err(Error::Io(_))));
         assert!(out == file[start..6 * S]);
+
+        // An earlier invalid leaf takes precedence over the later read error.
+        file[5 * S] ^= 1;
+        out.clear();
+        assert!(matches!(
+            verify(&file, &mut out),
+            Err(Error::InvalidSignature)
+        ));
+        assert!(out == file[start..5 * S]);
     });
 }
 

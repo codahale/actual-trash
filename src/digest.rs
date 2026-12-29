@@ -2,12 +2,12 @@
 //! detached signatures (§§3.3, 5.3, 7.1).
 use std::io::{Read, Write};
 
-use rayon::prelude::*;
 use verified_garbage::hashes::sha512::Sha512;
 
 use crate::{
     CHUNK_SIZE, Error,
     chunks::{
+        ChunkBuf,
         pipeline::{Operation, Pipeline},
         read_chunk_with_lookahead,
     },
@@ -84,10 +84,6 @@ pub(crate) const fn left_count(leaves: u64) -> u64 {
     1 << (leaves - 1).ilog2()
 }
 
-pub(crate) fn batch_size() -> usize {
-    rayon::current_num_threads().min(8) * CHUNK_SIZE
-}
-
 // Each set bit of the leaf count corresponds to one complete subtree,
 // largest first. The final fold combines the smaller right subtrees first.
 pub(crate) struct Tree<'a> {
@@ -95,21 +91,6 @@ pub(crate) struct Tree<'a> {
     salt: &'a [u8],
     count: u64,
     stack: Vec<Hash>,
-}
-
-pub(crate) fn detached_leaves(salt: &Salt, first: u64, bytes: &[u8], hashes: &mut Vec<Hash>) {
-    if bytes.len() <= CHUNK_SIZE {
-        hashes.clear();
-        if !bytes.is_empty() {
-            hashes.push(TreeDomain::DETACHED.leaf(salt, first, bytes));
-        }
-        return;
-    }
-    bytes
-        .par_chunks(CHUNK_SIZE)
-        .enumerate()
-        .map(|(j, leaf_bytes)| TreeDomain::DETACHED.leaf(salt, first + j as u64, leaf_bytes))
-        .collect_into_vec(hashes);
 }
 
 impl<'a> Tree<'a> {
@@ -209,8 +190,35 @@ impl TreePath {
     }
 }
 
+/// Share one pipeline across signing, index construction and verification.
+/// `read` returns true for the final leaf. Deliver nonempty leaves in order.
+pub(crate) fn hash_leaves(
+    salt: &Salt,
+    first: u64,
+    operation: Operation,
+    read: &mut dyn FnMut(u64, &mut ChunkBuf) -> Result<bool, Error>,
+    ready: &mut dyn FnMut(Hash, &ChunkBuf) -> Result<(), Error>,
+) -> Result<(), Error> {
+    Pipeline::run(
+        operation,
+        |i, mut buf| {
+            let index = first + i;
+            let last = read(index, &mut buf)?;
+            Ok((last, move || {
+                let hash = (!buf.is_empty()).then(|| TreeDomain::DETACHED.leaf(salt, index, &buf));
+                Ok((hash, buf))
+            }))
+        },
+        |(hash, buf)| {
+            if let Some(hash) = hash {
+                ready(hash, &buf)?;
+            }
+            Ok(buf)
+        },
+    )
+}
+
 /// Flush scratch for index emission. The caller flushes staging after verification.
-/// Keep a single pipeline instantiation across signing, indexing and verification.
 pub(crate) fn build_detached(
     salt: &Salt,
     mut file: &mut dyn Read,
@@ -225,10 +233,12 @@ pub(crate) fn build_detached(
     let mut length = 0u64;
     let mut carry = None;
     let mut probe_error = None;
-    Pipeline::run(
+    hash_leaves(
+        salt,
+        0,
         Operation::Hash,
-        |index, mut buf| {
-            carry = match read_chunk_with_lookahead(&mut file, carry, &mut buf) {
+        &mut |_, buf| {
+            carry = match read_chunk_with_lookahead(&mut file, carry, buf) {
                 // A failed lookahead still leaves a complete leaf to stage.
                 Err(err) if buf.len() == CHUNK_SIZE => {
                     probe_error = Some(err);
@@ -239,17 +249,12 @@ pub(crate) fn build_detached(
             length = length
                 .checked_add(buf.len() as u64)
                 .ok_or(Error::InvalidLength)?;
-            Ok((carry.is_none(), move || {
-                let hash = (!buf.is_empty()).then(|| TreeDomain::DETACHED.leaf(salt, index, &buf));
-                Ok((hash, buf))
-            }))
+            Ok(carry.is_none())
         },
-        |(hash, buf)| {
-            if let Some(hash) = hash {
-                tree.push(hash, &mut write_node)?;
-                staging.write_all(&buf)?;
-            }
-            Ok(buf)
+        &mut |hash, bytes| {
+            tree.push(hash, &mut write_node)?;
+            staging.write_all(bytes)?;
+            Ok(())
         },
     )?;
     if let Some(err) = probe_error {
