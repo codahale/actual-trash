@@ -137,6 +137,34 @@ fn generation_requires_two_confirmed_empty_reads() {
 }
 
 #[test]
+fn malformed_metadata_cannot_prompt_or_authorize_generation() {
+    let key = SigningKey87::from_seed(&[3; 32]).unwrap();
+    let vk = key.verifying_key();
+    let valid = metadata(vk);
+    let invalid = [
+        [&valid[..3], &tlv(2, &[]), &valid[7..]].concat(),
+        [&valid[..3], &tlv(2, &[3]), &valid[7..]].concat(),
+        [&valid[..3], &tlv(2, &[3, 2, 0]), &valid[7..]].concat(),
+        valid[..3].to_vec(),
+        [&valid[..3], &valid[7..]].concat(),
+        [&valid[..7], &valid[3..]].concat(),
+        [&valid[..], &[2, 2, 3, 2]].concat(),
+        valid[..valid.len() - 1].to_vec(),
+        [&valid[..10], &tlv(4, &tlv(0x87, &[0; 8]))].concat(),
+        [&valid[..10], &tlv(4, &tlv(0x86, vk.as_bytes()))].concat(),
+        [&valid[..10], &tlv(4, &[&valid[14..], &[1, 0]].concat())].concat(),
+    ];
+    for data in invalid {
+        let mut card = Card::new(42);
+        card.reply(0xf7, data.clone());
+        card.reply(0xf7, data);
+        let mut session = card.session();
+        assert!(sign_on_card(&mut session, Slot::Signature, vk, b"m", b"c", || panic!()).is_err());
+        assert!(generate(&mut session, Slot::Signature, |_| panic!()).is_err());
+    }
+}
+
+#[test]
 fn check_origin_algorithm_policies_and_binding_before_pin() {
     let key = SigningKey87::from_seed(&[3; 32]).unwrap();
     let vk = key.verifying_key();
@@ -250,6 +278,21 @@ fn pure_signing_preserves_message_and_context() {
 }
 
 proptest! {
+    #[test]
+    fn slot_metadata_requires_exact_policies(
+        policy in prop_oneof![Just(vec![3, 2]), proptest::collection::vec(any::<u8>(), 0..16)],
+        suffix in prop_oneof![Just(Vec::new()), proptest::collection::vec(any::<u8>(), 1..64)]
+    ) {
+        // A valid response can put policy after the public key.
+        let key = [42; VerifyingKey87::SIZE];
+        let mut data = vec![1, 1, 0xe4, 3, 1, 1];
+        data.extend(tlv(4, &tlv(0x87, &key)));
+        data.extend(tlv(2, &policy));
+        data.extend(&suffix);
+        let result = decode_key(&data);
+        prop_assert_eq!(result.is_ok(), policy == [3, 2] && suffix.is_empty());
+    }
+
     #[test]
     fn pin_length_is_bounded_in_both_characters_and_bytes(
         value in prop_oneof!["[a-z£]{4,10}", ".{0,12}"]

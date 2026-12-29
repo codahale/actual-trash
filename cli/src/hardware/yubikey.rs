@@ -73,30 +73,65 @@ fn public_key(key: &PublicKey) -> DeviceResult<Box<VerifyingKey87>> {
     Err(Signing("invalid PIV ML-DSA-87 public key"))
 }
 
+// yubikit 1.0.0-beta.1 indexes the slot policy without checking its length.
+// Use its APDU transport and decode only the four key-slot metadata fields.
+// https://docs.yubico.com/yesdk/users-manual/application-piv/apdu/metadata.html
+fn slot_metadata<C: SmartCardConnection>(
+    session: &mut PivSession<C>,
+    slot: Slot,
+) -> Result<Vec<u8>, SmartCardError> {
+    session
+        .protocol_mut()
+        .send_apdu(0, 0xf7, 0, slot as u8, &[])
+}
+
 fn read_key<C: SmartCardConnection>(
     session: &mut PivSession<C>,
     slot: Slot,
 ) -> DeviceResult<Box<VerifyingKey87>> {
-    let meta = session
-        .get_slot_metadata(slot)
-        .map_err(|_| Signing("cannot read PIV slot metadata"))?;
-    if meta.key_type != ALGORITHM || !meta.generated {
+    let bytes =
+        slot_metadata(session, slot).map_err(|_| Signing("cannot read PIV slot metadata"))?;
+    decode_key(&bytes)
+}
+
+fn decode_key(mut bytes: &[u8]) -> DeviceResult<Box<VerifyingKey87>> {
+    const INVALID: &str = "invalid PIV slot metadata";
+    let mut fields = [None; 4];
+    while !bytes.is_empty() {
+        let (field, rest) = asn1::strip_tlv(bytes).map_err(|_| Signing(INVALID))?;
+        let Some(tag @ 1..=4) = field.tag().as_u8() else {
+            return Err(Signing(INVALID));
+        };
+        if fields[usize::from(tag - 1)].replace(field.data()).is_some() {
+            return Err(Signing(INVALID));
+        }
+        bytes = rest;
+    }
+    let [Some(algorithm), Some(policy), Some(origin), Some(public)] = fields else {
+        return Err(Signing(INVALID));
+    };
+    if algorithm != [ALGORITHM as u8] || origin != [1] {
         return Err(Signing(
             "PIV requires an ML-DSA-87 key generated on the device",
         ));
     }
-    if meta.pin_policy != PinPolicy::Always || meta.touch_policy != TouchPolicy::Always {
+    if policy != [PinPolicy::Always as u8, TouchPolicy::Always as u8] {
         return Err(Signing("PIV requires PIN and touch policies set to always"));
     }
-    public_key(&meta.public_key)
+    let key = asn1::parse_single::<asn1::Tlv<'_>>(public).map_err(|_| Signing(INVALID))?;
+    if key.tag().as_u8() != Some(0x87) {
+        return Err(Signing(INVALID));
+    }
+    let raw = key.data().try_into().map_err(|_| Signing(INVALID))?;
+    Ok(Box::new(VerifyingKey87::from_bytes(raw)))
 }
 
 fn require_empty<C: SmartCardConnection>(
     session: &mut PivSession<C>,
     slot: Slot,
 ) -> DeviceResult<()> {
-    match session.get_slot_metadata(slot) {
-        Err(PivError::Connection(SmartCardError::Apdu { sw, data }))
+    match slot_metadata(session, slot) {
+        Err(SmartCardError::Apdu { sw, data })
             if sw == Sw::ReferenceDataNotFound as u16 && data.is_empty() =>
         {
             Ok(())

@@ -24,6 +24,7 @@ dependencies = [
  "actual-trash-client",
  "actual-trash-https",
  "actual-trash-keys",
+ "asn1",
  "clap",
  "cryptokit-rs",
  "getrandom",

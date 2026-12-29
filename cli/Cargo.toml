@@ -13,13 +13,14 @@ path = "src/main.rs"
 [features]
 fuzzing = []
 secure-enclave = ["dep:cryptokit"]
-yubikey = ["dep:rpassword", "dep:yubikit"]
+yubikey = ["dep:asn1", "dep:rpassword", "dep:yubikit"]
 
 [dependencies]
 actual-trash = { path = ".." }
 actual-trash-client = { path = "../client", features = ["store", "sync"] }
 actual-trash-https = { workspace = true, features = ["transport"] }
 actual-trash-keys = { path = "../keys" }
+asn1 = { version = "0.25", optional = true, default-features = false }
 clap.workspace = true
 getrandom.workspace = true
 rpassword = { version = "7", optional = true }
