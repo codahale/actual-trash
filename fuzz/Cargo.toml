@@ -212,6 +212,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_authorizations"
+path = "fuzz_targets/fuzz_authorizations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_client_recovery"
 path = "fuzz_targets/fuzz_client_recovery.rs"
 test = false

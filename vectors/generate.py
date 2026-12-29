@@ -938,6 +938,20 @@ def sync_vectors(events, client, checkpoints):
     return fields
 
 
+def authorization_vectors(material, events, checkpoints):
+    # Trusted local files, independent of the witness policy. Even malformed
+    # ordering and duplicate cases have correct checksums.
+    prefix = b"ATKA\x01" + pkh_mldsa(checkpoints["log_vk"]) + material["id"]
+    hashes = [h(LABEL + b"hash:tlog:leaf" + events[name]) for name in ("initial", "rotate")]
+
+    def encode(entries):
+        data = prefix + b"".join(entries)
+        return data + h(data)
+
+    return dict(empty=encode([]), initial=encode(hashes[:1]), both=encode(sorted(hashes)),
+                duplicate=encode(hashes[:1] * 2), unordered=encode(sorted(hashes, reverse=True)))
+
+
 def client_recovery_vectors(events, client):
     # Restart with an authorized initial key at 2, authorize the rotation,
     # then import the peer revocation before the log reports it at 8.
@@ -1055,6 +1069,7 @@ def generate(output):
     save("https.txt", https_vectors(log, checkpoints))
     save("client-sync.txt", sync_vectors(events, client, checkpoints))
     save("client-recovery.txt", client_recovery_vectors(events, client))
+    save("authorizations.txt", authorization_vectors(material, events, checkpoints))
     save("client-local.txt", local_vectors(material, events, client, checkpoints))
     save("cli.txt", cli_vectors(material, client))
     seed = h(b"client peer kem")

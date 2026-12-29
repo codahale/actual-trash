@@ -427,3 +427,35 @@ fn check_every_coexisting_policy_without_opening_private_state() {
     compare(&["profile/other"], 2);
     assert!(!folder.join("client.db").exists());
 }
+
+#[test]
+fn trusted_authorization_files_are_bound_to_owner_and_never_overwritten() {
+    let dir = fixture();
+    let root = dir.path();
+    let id = owner();
+    cli(root, &["init"], &[], 0);
+    cli(
+        root,
+        &["identity", "import"],
+        &KEYS.bytes_vec("mldsa_seed"),
+        0,
+    );
+    let fixtures = Vector(include_str!("../../vectors/authorizations.txt"));
+    let bytes = fixtures.bytes_vec("both");
+    fs::write(root.join("history"), &bytes).unwrap();
+    let import = ["identity", "import-authorizations", &id, "history"];
+    assert_eq!(cli(root, &import, &[], 0).stdout, b"added=2\n");
+    assert_eq!(cli(root, &import, &[], 0).stdout, b"added=0\n");
+    let other = cli(root, &["identity", "generate"], &[], 0);
+    let other = std::str::from_utf8(&other.stdout).unwrap().trim();
+    cli(
+        root,
+        &["identity", "import-authorizations", other, "history"],
+        &[],
+        3,
+    );
+    let export = ["identity", "export-authorizations", &id, "-o", "saved"];
+    cli(root, &export, &[], 0);
+    cli(root, &export, &[], 1);
+    assert_eq!(fs::read(root.join("saved")).unwrap(), bytes);
+}

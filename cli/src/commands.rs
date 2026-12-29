@@ -66,6 +66,18 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
                 writeln!(stdout, "{}", store.import_identity(&seed)?)?;
             }
             Identities::List => owners(&store, &mut stdout)?,
+            Identities::ExportAuthorizations { id, output } => {
+                let bytes = store
+                    .client()?
+                    .export_authorizations(id)
+                    .map_err(|e| Error::reject(e.to_string()))?;
+                files::output(&output, false, |out| Ok(out.write_all(&bytes)?))?;
+            }
+            Identities::ImportAuthorizations { id, input } => {
+                let bytes = std::fs::read(input)?;
+                let added = store.import_authorizations(id, &bytes)?;
+                writeln!(stdout, "added={added}")?;
+            }
         },
         Command::Contact(op) => match op {
             Contacts::Add { name, id } => store.pin_contact(&name, id)?,

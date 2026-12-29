@@ -193,6 +193,14 @@ followed by one `initial` event. Only the last entry changes identity state.
 
 ## Client recovery
 
+`authorizations.txt` covers the local backup for this owner and log.
+Each file starts with ASCII `ATKA`, version byte 1, the 64-byte log ID
+and the 64-byte owner ID. It ends with SHA-512 of all preceding bytes.
+The intervening 64-byte leaf hashes must be strictly increasing.
+`empty`, `initial` and `both` contain zero, one or both authorizations
+for `initial` and `rotate`. `duplicate` and `unordered` have correct
+checksums but invalid sets.
+
 `client-recovery.txt` records logical state across restarts at sizes 2, 5,
 6, 7 and 9 of the `client.txt` history. Authorize the initial Publish
 before the first sync. After size 2 authorize the rotation and import the

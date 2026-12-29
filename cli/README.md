@@ -131,6 +131,38 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
   applies it to this store immediately. `revoke submit FILE` sends it to
   the log independently. Preserve the exact text with no trailing newline.
 
+## Backing up publication authorizations
+
+Keep a trusted offline copy of each identity's authorization history
+alongside its revocation certificate. Update the backup after each new
+publication attempt, including failed submissions. Use a new output name
+each time. The backup includes pending and superseded publication hashes.
+It contains no private keys.
+
+```sh
+actual-trash identity export-authorizations "$id" -o alice.auth
+```
+
+For recovery, initialize a **new** profile pinned to the same log. Import
+the signing seed and its matching trusted backup before the first sync.
+
+```sh
+actual-trash init
+id=$(actual-trash identity import alice.seed)
+actual-trash identity import-authorizations "$id" alice.auth
+actual-trash sync
+actual-trash alerts
+```
+
+**Only import backups from your own trusted storage.** The checksum
+detects accidental corruption. Anyone who can replace the file can add
+hashes that suppress alerts for unexpected publications. Imports merge
+the exact hashes atomically and stop once the client has ingested any
+events. A stale backup can leave legitimate events needing review.
+Restoring the history cannot recover decryption keys, pending submissions
+or prior review decisions. Investigate mismatches before using a recovered
+identity. See [KEYS.md §10.4](../KEYS.md#104-hardware-key-recovery-and-archival-verification).
+
 ## Message I/O
 
 Input defaults to stdin and binary output to stdout. Use `-` explicitly

@@ -12,6 +12,11 @@ use proptest::prelude::*;
 proptest! {
     #![proptest_config(proptest_config(64, file!()))]
     #[test]
+    fn backup_authorizations(mode in any::<u8>(), bytes in prop::collection::vec(any::<u8>(), 0..=64)) {
+        check_authorizations(mode, &bytes);
+    }
+
+    #[test]
     fn incremental_matches_replay(cuts in prop::collection::btree_set(0usize..=END, 0..=10),
         chunk in 1usize..=4096) {
         let mut a = new_client();

@@ -454,3 +454,75 @@ fn recover_after_process_exit() {
     assert_eq!(own.unreviewed[&3], leaf_hash(&h.entries[3]));
     assert!(advance(&mut store, 6, 12).confirmed.contains(&h.owner));
 }
+
+#[test]
+fn restore_authorizations_before_replay_keeps_unexpected_rotations_visible() {
+    let fixtures = Vector(include_str!("../../vectors/authorizations.txt"));
+    let dir = tempdir().unwrap();
+    let h = &*HISTORY;
+    let id = h.owner;
+    let mut source = create(&dir.path().join("source"));
+    let export =
+        |store: &ClientStore<'_>| store.client().unwrap().export_authorizations(id).unwrap();
+    assert_eq!(export(&source), fixtures.bytes_vec("empty"));
+    source.authorize_publish(&h.entries[0]).unwrap();
+    assert_eq!(export(&source), fixtures.bytes_vec("initial"));
+    advance(&mut source, 2, 5);
+    source.authorize_publish(&h.entries[5]).unwrap();
+    let backup = export(&source);
+    assert_eq!(backup, fixtures.bytes_vec("both"));
+
+    let path = dir.path().join("restored");
+    let mut target = create(&path);
+    for name in ["duplicate", "unordered"] {
+        assert!(
+            target
+                .import_authorizations(id, &fixtures.bytes_vec(name))
+                .is_err()
+        );
+    }
+    // A failure on the second insert must leave no partial backup.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE INSERT ON authorized
+        WHEN EXISTS (SELECT 1 FROM authorized)
+        BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        target.import_authorizations(id, &backup),
+        Err(Error::Sql(_))
+    ));
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    assert_eq!(export(&target), fixtures.bytes_vec("empty"));
+    drop(target);
+    let mut target = reopen(&path);
+    assert_eq!(export(&target), fixtures.bytes_vec("empty"));
+    assert_eq!(target.import_authorizations(id, &backup).unwrap(), 2);
+    assert_eq!(
+        target
+            .import_authorizations(id, &fixtures.bytes_vec("initial"))
+            .unwrap(),
+        0
+    );
+    drop(target);
+    let mut target = reopen(&path);
+    assert_eq!(export(&target), backup);
+    let report = advance(&mut target, 7, 10);
+    assert!(report.confirmed.is_empty());
+    let owned = &target.client().unwrap().snapshot().own[&id];
+    assert!(owned.active.is_none() && owned.pending.is_none());
+    assert_eq!(owned.unreviewed.keys().copied().collect::<Vec<_>>(), [3, 6]);
+    assert!(matches!(
+        target.import_authorizations(id, &backup),
+        Err(Error::Protocol(
+            actual_trash_keys::client::Error::AlreadyIngested
+        ))
+    ));
+    assert_eq!(
+        reopen(&path).client().unwrap().snapshot().own[&id]
+            .unreviewed
+            .len(),
+        2
+    );
+}

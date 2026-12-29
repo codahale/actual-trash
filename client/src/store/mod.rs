@@ -319,6 +319,24 @@ impl<'a> ClientStore<'a> {
         Ok(raw)
     }
 
+    /// Merge an independently trusted backup before replay from genesis.
+    pub fn import_authorizations(&mut self, id: Identity, backup: &[u8]) -> Result<usize> {
+        self.db.check()?;
+        let mut saved = Ok(());
+        let result = self.client.import_authorizations(id, backup, |hashes| {
+            saved = self.db.write(|tx| {
+                let mut insert = tx.prepare("INSERT INTO authorized VALUES(?, ?)")?;
+                for hash in hashes {
+                    changed(insert.execute(params![id.as_bytes(), hash])?)?;
+                }
+                Ok(())
+            });
+            saved.is_ok()
+        });
+        saved?;
+        Ok(result?)
+    }
+
     /// Acknowledge only the specified event. This never authorizes its hash.
     pub fn review(&mut self, id: Identity, index: u64) -> Result<Option<Hash>> {
         let Some(&leaf) = self

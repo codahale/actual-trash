@@ -334,3 +334,67 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
     }
     assert_eq!(client.snapshot(), &before);
 }
+
+/// Generate an authorization set from the input, round-trip it, then
+/// exercise binding, corruption and failed durable commits.
+pub fn check_authorizations(mode: u8, data: &[u8]) {
+    use actual_trash_keys::client::{OwnIdentity, Snapshot};
+    use std::collections::BTreeSet;
+    use verified_garbage::hashes::sha512::Sha512;
+
+    let id = HISTORY.owner;
+    let records: BTreeSet<_> = data.iter().map(|&b| [b; 64]).collect();
+    let mut snapshot = Snapshot::default();
+    snapshot.own.insert(
+        id,
+        OwnIdentity {
+            authorized: records.clone(),
+            ..Default::default()
+        },
+    );
+    let source = Client::restore(&DATA.log, super::server::policy(), snapshot).unwrap();
+    let mut backup = source.export_authorizations(id).unwrap();
+    let mut target = new_client();
+    target.register_own(id, None);
+    let before = target.snapshot().clone();
+    let action = mode & 7;
+    match action {
+        1 => {
+            backup.pop();
+        }
+        2 => backup.push(mode),
+        3..=5 => {
+            // Recompute the checksum, leaving only the binding/version wrong.
+            let at = [0, 5, 69][usize::from(action - 3)];
+            backup[at] ^= 1;
+            let len = backup.len() - 64;
+            let checksum = Sha512::digest(&backup[..len]);
+            backup[len..].copy_from_slice(&checksum);
+        }
+        6 => {
+            let at = usize::from(mode >> 3) % backup.len();
+            let end = backup.len() - 1;
+            backup[end - at] ^= 1;
+        }
+        _ => (),
+    }
+    let result = target.import_authorizations(id, &backup, |leaves| {
+        assert!(matches!(action, 0 | 7));
+        assert!(leaves.iter().copied().eq(records.iter().copied()));
+        action != 7
+    });
+    if (1..=6).contains(&action) {
+        assert_eq!(result, Err(Error::InvalidBackup));
+        assert_eq!(target.snapshot(), &before);
+    } else if action == 7 && !records.is_empty() {
+        assert_eq!(result, Err(Error::CommitFailed));
+        assert_eq!(target.snapshot(), &before);
+    } else {
+        assert_eq!(result.unwrap(), records.len());
+        assert_eq!(source.snapshot(), target.snapshot());
+        assert_eq!(
+            target.import_authorizations(id, &backup, |_| panic!("duplicate insertion")),
+            Ok(0)
+        );
+    }
+}

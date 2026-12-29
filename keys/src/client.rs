@@ -9,6 +9,7 @@
 //! the clock. Resolve a message sender only after authenticating the message
 //! and before releasing any plaintext, metadata or range results.
 
+mod backup;
 mod freshen;
 mod ingest;
 
@@ -48,6 +49,8 @@ pub enum Error {
     Incomplete,
     CommitFailed,
     UnknownOwner,
+    InvalidBackup,
+    AlreadyIngested,
     OwnStateMismatch,
     Unchecked,
     WitnessLag,
@@ -67,6 +70,8 @@ impl std::fmt::Display for Error {
             Self::Incomplete => "incomplete event stream",
             Self::CommitFailed => "client state commit failed",
             Self::UnknownOwner => "unknown local identity",
+            Self::InvalidBackup => "invalid authorization backup or wrong log or identity",
+            Self::AlreadyIngested => "restore authorizations before ingesting any log events",
             Self::OwnStateMismatch => "local identity requires review",
             Self::Unchecked => "no verified initial sync",
             Self::WitnessLag => "a witness has a newer checkpoint",

@@ -147,6 +147,14 @@ pub(crate) enum Identities {
     },
     /// List local identities, publication state and retention limits.
     List,
+    /// Back up authorized Publish hashes without exporting any secret keys.
+    ExportAuthorizations {
+        id: Identity,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Merge a trusted local backup before replaying the log from genesis.
+    ImportAuthorizations { id: Identity, input: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
