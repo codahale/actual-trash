@@ -61,14 +61,15 @@ impl<F: Read + Seek, I: Read + Seek> VerifiedReader<F, I> {
     ///
     /// # Errors
     /// Returns [`Error::InvalidSignature`] for flat or invalid signatures,
-    /// unrecognized signers, or inconsistent lengths, [`Error::InvalidLength`]
-    /// for a file starting past EOF, and [`Error::Io`] on I/O failure.
+    /// unrecognized signers, or inconsistent lengths. I/O failures return
+    /// [`Error::Io`], including [`io::ErrorKind::InvalidInput`] when either
+    /// input starts past EOF.
     pub fn open<S: Borrow<Identity>>(
         signers: &[S],
         file: F,
         signature: I,
     ) -> Result<(Verification<'_, S>, Self), Error> {
-        OpenedSignature::open(signers, signature)?.into_reader(file)
+        OpenedSignature::open_seekable(signers, signature)?.into_reader(file)
     }
 }
 

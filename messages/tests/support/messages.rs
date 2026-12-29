@@ -12,6 +12,47 @@ use super::{
     layout::*,
 };
 
+/// An empty remaining input is a format question. A position past the end
+/// is a caller error, including for an authenticated zero-length range.
+pub fn check_start_positions(body: &[u8], frame: &[u8], signature: &[u8], delta: u64) {
+    use actual_trash_messages::{VerifiedReader, verify_range};
+    use std::io::Cursor;
+    fn at_end(bytes: &[u8], extra: u64) -> Cursor<&[u8]> {
+        let mut cursor = Cursor::new(bytes);
+        cursor.set_position((bytes.len() as u64).saturating_add(extra));
+        cursor
+    }
+    let (_, receivers, signers, _) = super::fixtures::keys();
+    let opened = decrypt_reader(receivers, signers, at_end(frame, delta));
+    if delta == 0 {
+        assert!(matches!(opened, Err(Error::InvalidMessage)));
+    } else {
+        assert!(matches!(opened, Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput));
+    }
+    for file_at_end in [false, true] {
+        let (file, sig) = if file_at_end {
+            (at_end(body, delta), Cursor::new(signature))
+        } else {
+            (Cursor::new(body), at_end(signature, delta))
+        };
+        let mut out = Vec::new();
+        let range = verify_range(signers, file.clone(), sig.clone(), 0, Some(0), &mut out);
+        let reader = VerifiedReader::open(signers, file, sig);
+        assert!(out.is_empty());
+        for result in [range.map(|_| ()), reader.map(|_| ())] {
+            if delta > 0 {
+                assert!(
+                    matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+                );
+            } else if file_at_end && body.is_empty() {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::InvalidSignature)));
+            }
+        }
+    }
+}
+
 pub const FIXTURES: [usize; 9] = [
     0,
     1,

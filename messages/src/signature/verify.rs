@@ -49,13 +49,39 @@ pub struct OpenedSignature<'a, S, R>(Opened<'a, S, R>);
 
 impl<'a, S: Borrow<Identity>, R: Read> OpenedSignature<'a, S, R> {
     /// Parse a flat signature or authenticate an indexed header. Retain the
-    /// original signature reader for subsequent index verification.
-    pub fn open(signers: &'a [S], mut input: R) -> Result<Self, Error> {
+    /// original signature reader for subsequent index verification. For
+    /// range reads use [Self::open_seekable] to diagnose starting past EOF.
+    pub fn open(signers: &'a [S], input: R) -> Result<Self, Error> {
+        Self::open_with(signers, input, |_| Ok(()))
+    }
+
+    /// Open as in [Self::open], returning [`Error::Io`] with
+    /// [`io::ErrorKind::InvalidInput`] if the signature starts past EOF.
+    pub fn open_seekable(signers: &'a [S], input: R) -> Result<Self, Error>
+    where
+        R: io::Seek,
+    {
+        Self::open_with(signers, input, |r| crate::io_util::seek_end(r).map(|_| ()))
+    }
+
+    fn open_with(
+        signers: &'a [S],
+        mut input: R,
+        check_eof: impl FnOnce(&mut R) -> io::Result<()>,
+    ) -> Result<Self, Error> {
         if signers.is_empty() {
             return Err(Error::InvalidSignature);
         }
         let mut flat = boxed::zeroed::<FLAT_SIGNATURE_SIZE>();
-        read_field(&mut input, &mut *flat)?;
+        // A position past EOF cannot supply even the prefix. Seek only
+        // after a short read so valid opens need no extra seeks.
+        match read_field(&mut input, &mut *flat) {
+            Err(Error::InvalidSignature) => {
+                check_eof(&mut input)?;
+                return Err(Error::InvalidSignature);
+            }
+            result => result?,
+        }
         let (tag, vk_bytes, salt, sig) = split(&flat);
         match tag {
             TAG_FLAT => {

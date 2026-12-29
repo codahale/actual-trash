@@ -49,11 +49,7 @@ impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {
         let Opened::Indexed(mut index) = self.0 else {
             return Err(Error::InvalidSignature);
         };
-        let base = file.stream_position()?;
-        let size = file
-            .seek(SeekFrom::End(0))?
-            .checked_sub(base)
-            .ok_or(Error::InvalidLength)?;
+        let (base, size) = crate::io_util::seek_end(file)?;
         let outboard = index.input.stream_position()?;
         let end = index.input.seek(SeekFrom::End(0))?;
         let pairs = node_count(size);
@@ -85,9 +81,9 @@ impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {
 /// prefix. Success covers only the requested range and its paths.
 ///
 /// # Errors
-/// Returns [`Error::InvalidLength`] for an out-of-bounds range or a `file`
-/// starting past EOF, or the verification and I/O errors described in
-/// [`super::verify_reader`].
+/// Returns [`Error::InvalidLength`] for an out-of-bounds range and [`Error::Io`]
+/// with [`std::io::ErrorKind::InvalidInput`] for either input starting past EOF.
+/// Other errors are described in [`super::verify_reader`].
 pub fn verify_range<S: Borrow<Identity>>(
     signers: &[S],
     file: impl Read + Seek,
@@ -96,7 +92,7 @@ pub fn verify_range<S: Borrow<Identity>>(
     length: Option<u64>,
     output: impl Write,
 ) -> Result<Verification<'_, S>, Error> {
-    OpenedSignature::open(signers, signature)?.verify_range(file, offset, length, output)
+    OpenedSignature::open_seekable(signers, signature)?.verify_range(file, offset, length, output)
 }
 
 impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {

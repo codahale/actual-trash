@@ -213,6 +213,21 @@ fn reader_operations_boundaries() {
 }
 
 #[test]
+fn seekable_inputs_at_and_past_eof() {
+    let (sk, _, _, recipients) = keys();
+    let mut frame = Vec::new();
+    encrypt(sk, recipients, io::empty(), &mut frame).unwrap();
+    let sig = indexed(sk, &[]);
+    for delta in [0, 1, u64::MAX] {
+        crate::support::messages::check_start_positions(&[], &frame, &sig, delta);
+    }
+    let fixture = reader_fixture();
+    proptest!(proptest_config(16, file!()), |(delta in prop_oneof![Just(0), any::<u64>()])| {
+        crate::support::messages::check_start_positions(&fixture.body, &fixture.frame, &fixture.signature, delta);
+    });
+}
+
+#[test]
 fn reader_operations_match_plaintext_cursor() {
     let _ = reader_fixture();
     let operand = prop_oneof![

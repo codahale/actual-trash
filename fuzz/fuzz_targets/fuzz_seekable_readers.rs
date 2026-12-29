@@ -382,7 +382,13 @@ fuzz_target!(
     |data: &[u8]| {
         let mut input = Cursor::new(data);
         let case = usize::from(input.u8()) % LENGTHS.len();
-        let mode = input.u8() % 3;
+        let mode = input.u8();
+        if mode == 255 {
+            let f = &fixtures()[case];
+            actual_trash_fuzz::messages::check_start_positions(&f.body, &f.frame, &f.sig, input.u64());
+            return;
+        }
+        let mode = mode % 3;
         let base = usize::from(input.u8() % 24);
         let sig_base = usize::from(input.u8() % 24);
         let fixture = &fixtures()[case];

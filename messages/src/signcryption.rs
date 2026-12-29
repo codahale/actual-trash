@@ -179,6 +179,7 @@ pub struct DecryptReader<R> {
 ///
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
+/// Starting past EOF returns [`Error::Io`] with [`io::ErrorKind::InvalidInput`].
 /// Subsequent reads report authentication failures as [`io::ErrorKind::InvalidData`].
 pub fn decrypt_reader<R: Read + Seek, S: Borrow<Identity>>(
     receivers: &[(Identity, &DecapsulationKey1024)],
@@ -188,9 +189,7 @@ pub fn decrypt_reader<R: Read + Seek, S: Borrow<Identity>>(
     if receivers.is_empty() || senders.is_empty() {
         return Err(Error::InvalidMessage);
     }
-    let base = input.stream_position()?;
-    let end = input.seek(SeekFrom::End(0))?;
-    let frame_len = end.checked_sub(base).ok_or(Error::InvalidMessage)?;
+    let (base, frame_len) = crate::io_util::seek_end(&mut input)?;
     if !(MIN_MESSAGE_LEN..=MAX_MESSAGE_LEN).contains(&frame_len) || padme(frame_len) != frame_len {
         return Err(Error::InvalidMessage);
     }
@@ -199,7 +198,7 @@ pub fn decrypt_reader<R: Read + Seek, S: Borrow<Identity>>(
     let mut limited = (&mut input).take(frame_len);
     let opened = header::read_capped(&mut limited, receivers, senders, max_candidates)?;
     let (matched, state) = SeekableState::open(opened, base, frame_len, &mut input)?;
-    input.seek(SeekFrom::Start(end))?;
+    input.seek(SeekFrom::Start(base + frame_len))?;
     let reader = DecryptReader {
         input,
         state,

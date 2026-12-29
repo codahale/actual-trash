@@ -54,33 +54,18 @@ impl Messages<'_> {
         })
     }
 
-    fn open<'s, R: Read>(
-        &'s self,
-        selection: &'s Signers,
-        signature: R,
-    ) -> Result<(OpenedSignature<'s, Identity, R>, Option<Report>)> {
-        let signers = match selection {
-            Signers::Known => &self.known[..],
+    fn signers<'s>(&'s self, selection: &'s Signers) -> &'s [Identity] {
+        match selection {
+            Signers::Known => &self.known,
             Signers::Only(id) => std::slice::from_ref(id),
-        };
-        let opened = OpenedSignature::open(signers, signature)?;
-        let report = opened
-            .authenticated_signer()
-            .map(|&id| self.accept(id))
-            .transpose()?;
-        Ok((opened, report))
+        }
     }
 
-    fn indexed<'s, R: Read>(
-        &'s self,
-        selection: &'s Signers,
-        signature: R,
-    ) -> Result<(OpenedSignature<'s, Identity, R>, Report)> {
-        let (opened, report) = self.open(selection, signature)?;
-        Ok((
-            opened,
-            report.ok_or(actual_trash_messages::Error::InvalidSignature)?,
-        ))
+    fn accept_indexed(&self, opened: &OpenedSignature<'_, Identity, impl Read>) -> Result<Report> {
+        let id = opened
+            .authenticated_signer()
+            .ok_or(actual_trash_messages::Error::InvalidSignature)?;
+        self.accept(*id)
     }
 
     fn whole(
@@ -90,7 +75,11 @@ impl Messages<'_> {
         signature: impl Read,
         staging: impl Write,
     ) -> Result<Outcome<u64>> {
-        let (opened, report) = self.open(&selection, signature)?;
+        let opened = OpenedSignature::open(self.signers(&selection), signature)?;
+        let report = opened
+            .authenticated_signer()
+            .map(|&id| self.accept(id))
+            .transpose()?;
         let verified = opened.verify_reader(file, staging)?;
         let report = match report {
             Some(report) => report,
@@ -137,7 +126,8 @@ impl Messages<'_> {
         output: impl Write,
     ) -> Result<Outcome<u64>> {
         self.run(|| {
-            let (opened, report) = self.indexed(&selection, signature)?;
+            let opened = OpenedSignature::open(self.signers(&selection), signature)?;
+            let report = self.accept_indexed(&opened)?;
             let verified = opened.verify_stream(file, output)?;
             Ok(Outcome {
                 report,
@@ -158,7 +148,8 @@ impl Messages<'_> {
         output: impl Write,
     ) -> Result<Outcome<u64>> {
         self.run(|| {
-            let (opened, report) = self.indexed(&selection, signature)?;
+            let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
+            let report = self.accept_indexed(&opened)?;
             let verified = opened.verify_range(file, offset, length, output)?;
             Ok(Outcome {
                 report,
@@ -176,7 +167,8 @@ impl Messages<'_> {
         signature: I,
     ) -> Result<Outcome<(u64, VerifiedReader<F, I>)>> {
         self.run(|| {
-            let (opened, report) = self.indexed(&selection, signature)?;
+            let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
+            let report = self.accept_indexed(&opened)?;
             let (verified, reader) = opened.into_reader(file)?;
             Ok(Outcome {
                 report,

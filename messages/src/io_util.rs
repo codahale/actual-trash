@@ -1,7 +1,16 @@
 //! Shared `EINTR`-retrying read helpers.
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::Error;
+
+/// Leave the stream at EOF and return the original position and remaining
+/// length. Starting exactly at EOF is valid, even for a nonempty stream.
+pub(crate) fn seek_end(input: &mut impl Seek) -> io::Result<(u64, u64)> {
+    let base = input.stream_position()?;
+    let end = input.seek(SeekFrom::End(0))?;
+    let len = end.checked_sub(base).ok_or(io::ErrorKind::InvalidInput)?;
+    Ok((base, len))
+}
 
 pub(crate) fn next_byte(input: &mut impl Read) -> io::Result<Option<u8>> {
     let mut buf = [0];
