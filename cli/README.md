@@ -192,6 +192,10 @@ network failures or incomplete sync.
 
 ## Recipes
 
+For an interactive [local QA session](../qa/README.md), run `qa/run.py`
+from the workspace root, then `qa/at.py demo` in another terminal.
+The launcher provisions Alice and Bob and preserves state across restarts.
+
 For a self-contained run, execute `python3 -B cli/tests/live.py` from the
 workspace root. It builds the binaries, starts a temporary HTTPS log and
 three witnesses on loopback, and tests recovery after a restart. It creates

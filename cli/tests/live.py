@@ -1,71 +1,24 @@
 """Run the complete client recipe against disposable local HTTPS services."""
 
-import json
-import queue
 import secrets
-import ssl
 import subprocess
 import sys
-import threading
 import time
-from contextlib import ExitStack, closing
-from http.client import HTTPSConnection
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "qa"))
+from cluster import ROOT, build, published, services, write_profile
 
 if not __debug__:
     raise RuntimeError("The live CLI test requires Python assertions")
 
 
-def build():
-    # Resolve the actual executables even with a custom Cargo target directory.
-    build = subprocess.run(
-        ["cargo", "build", "--locked", "-p", "actual-trash-cli", "-p", "actual-trash-server",
-         "--bins", "--message-format=json-render-diagnostics"],
-        cwd=ROOT, stdout=subprocess.PIPE, check=True,
-    )
-    return {event["target"]["name"]: event["executable"]
-            for event in map(json.loads, build.stdout.splitlines()) if event.get("executable")}
-
-
 def fixtures(name):
     data = (ROOT / "vectors" / name).read_text(encoding="ascii")
     return dict(line.split(" = ", 1) for line in data.splitlines())
-
-
-def stop(process):
-    if process.poll() is None:
-        process.kill()
-    process.wait()
-
-
-def serve(stack, root, command, *args, previous=None):
-    address = urlsplit(previous).netloc if previous else "127.0.0.1:0"
-    process = subprocess.Popen(
-        [*command, "serve", "--listen", address, "--tls-cert", "chain",
-         "--tls-key", "key", "--base-path", "/keys", *args],
-        cwd=root, stderr=subprocess.PIPE, text=True,
-    )
-    stack.callback(stop, process)
-    ready = queue.Queue()
-
-    def read():
-        with process.stderr as lines:
-            for line in lines:
-                if line.startswith("listening on "):
-                    ready.put(line.split()[-1])
-                else:
-                    print(line, file=sys.stderr, end="")
-        ready.put(None)
-
-    threading.Thread(target=read, daemon=True).start()
-    url = ready.get(timeout=20)
-    if not url:
-        raise RuntimeError(f"{command[0]} exited during startup")
-    return url
 
 
 def provision(root, bins):
@@ -89,56 +42,14 @@ def provision(root, bins):
         ids.add(fingerprint)
 
 
-def services(stack, root, bins, previous=None):
-    log = [bins["actual-trash-log"], "--signing-seed", "log.seed", "--signing-vk", "log.vk",
-           "--db", "log.db", "--threshold", "2"]
-    witnesses = []
-    for i in range(3):
-        cmd = [bins["actual-trash-witness"], "--checkpoint-dir", f"records-{i}",
-               "--signing-seed", f"w{i}.seed", "--signing-vk", f"w{i}.vk", "--log", f"log.vk=w{i}.db"]
-        if previous is None:
-            (root / f"records-{i}").mkdir()
-            subprocess.run([*cmd, "init"], cwd=root, check=True, timeout=15)
-        url = serve(stack, root, cmd, previous=previous[1][i] if previous else None)
-        witnesses.append(url)
-        log.extend(["--witness", f"w{i}.vk={url}"])
-    if previous is None:
-        subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
-    # A single long window covers the entire test including the restart.
-    url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1",
-                "--submission-token", "server.token",
-                "--window-seconds", "4294967295", "--max-publications", "5", "--max-per-identity", "3",
-                previous=previous[0] if previous else None)
-    return url, witnesses
-
-
 def exercise(stack, root, bins):
     cli = bins["actual-trash"]
-    url, witnesses = services(stack, root, bins)
-
-    def published(size):
-        # Witness responses can reach the client before the log publishes.
-        endpoint = urlsplit(url)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_verify_locations(cafile=str(root / "ca"))
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            with closing(HTTPSConnection(endpoint.netloc, timeout=5, context=context)) as conn:
-                conn.request("GET", endpoint.path + "/checkpoint")
-                reply = conn.getresponse()
-                data = reply.read()
-                if reply.status == 200 and int.from_bytes(data[64:72], "big") == size:
-                    return data
-            time.sleep(0.1)
-        raise RuntimeError(f"log did not publish size {size}")
-
+    # One admission window covers both processes. Kill them abruptly to
+    # exercise crash recovery instead of graceful shutdown.
+    limits = ("--window-seconds", "4294967295", "--max-publications", "5", "--max-per-identity", "3")
+    url, witnesses = services(stack, root, bins, children=[], limits=limits, crash=True)
     for user in ("alice", "bob", "monitor"):
-        profile = (f"database='{user}.db'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
-                   "submission_token='client.token'\n"
-                   f"[log]\nkey='log.vk'\nurl='{url}'\n")
-        for i, witness in enumerate(witnesses):
-            profile += f"[[witnesses]]\nkey='w{i}.vk'\nurl='{witness}'\n"
-        (root / f"{user}.toml").write_text(profile, encoding="utf-8")
+        write_profile(root, user, url, witnesses)
 
     def run(user, *args, data=b"", expect=(0,), diagnostic=None):
         result = subprocess.run([cli, "--config", f"{user}.toml", *args],
@@ -182,7 +93,7 @@ def exercise(stack, root, bins):
     run("alice", "retry", alice)
     run("bob", "publish", bob)
     sync("alice", 2, confirm=alice)
-    (root / "retained").write_bytes(published(2))
+    (root / "retained").write_bytes(published(root, url, 2))
     assert b"budget-deferred" in run("bob", "sync", "--budget", "1", expect=(4,))
     assert b"pending=true" in run("bob", "status")
     sync("bob", 2, confirm=bob)
@@ -205,7 +116,7 @@ def exercise(stack, root, bins):
     # Stop all four servers without a graceful shutdown. Keep their original
     # keys, addresses, databases and independent witness records.
     stack.close()
-    assert services(stack, root, bins, (url, witnesses)) == (url, witnesses)
+    assert services(stack, root, bins, (url, witnesses), children=[], limits=limits, crash=True) == (url, witnesses)
     assert b"pending=true" in run("bob", "status")
     assert run("bob", "decrypt", data=new, diagnostic=b"key=Pending") == b"after rotation"
     sync("bob", 3, confirm=bob)
@@ -242,7 +153,7 @@ def exercise(stack, root, bins):
     assert b"revoked" in run("bob", "contact", "list")
     run("bob", "decrypt", data=new, expect=(3,))
     run("bob", "verify", "--signature", "signature", data=b"hello", expect=(3,))
-    head = published(6)
+    head = published(root, url, 6)
     stack.close()
     audit = [bins["actual-trash-log"], "--db", "log.db", "--signing-vk", "log.vk",
              "--threshold", "2", "--witness", "w0.vk", "--witness", "w1.vk",

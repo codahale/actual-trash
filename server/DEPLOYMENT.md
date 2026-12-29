@@ -1,5 +1,8 @@
 # Provision a log, three witnesses and two clients
 
+To automate the whole setup with generated loopback TLS credentials,
+run [`qa/run.py`](../qa/README.md) from the workspace root.
+
 This exercise runs the shipped binaries on loopback. Each service gets a
 fresh ML-DSA-87 signing seed. The two-of-three policy assumes zero compromised
 witnesses. A single host is useful for testing. For an operational deployment,
