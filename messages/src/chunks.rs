@@ -26,7 +26,7 @@ use crate::{
 pub(crate) use seek::SeekableState;
 #[cfg(feature = "fuzzing")]
 pub(crate) use stream::read_chunk;
-pub(crate) use stream::{BodyContext, encrypt_body, verify_body};
+pub(crate) use stream::{encrypt_body, verify_body};
 
 const PADDING_HASH_LABEL: &[u8] = b"actual-trash-v1 hash:padding";
 pub(crate) const MESSAGE_SIG_CTX: &[u8] = b"actual-trash-v1 sig:message";

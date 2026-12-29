@@ -12,10 +12,10 @@ use super::{
     seal_chunk_header_with_key, seal_trailer, write_padding,
 };
 use crate::{
-    Error, Identity, PinnedSigner, Signer,
+    Error, Identity, Signer,
     dem::{Dem, TreeCipher},
     digest::{Hash, Tree, TreeDomain},
-    header::Opened,
+    header::{Opened, Sealed},
     io_util::read_exact,
     keys::sign_bytes,
     layout::{CHUNK_HEADER_SIZE, padding_len, unpadded_message_len},
@@ -41,30 +41,22 @@ fn encrypt_chunk(
     Ok(EncryptedChunk { hdr, leaf, data })
 }
 
-/// Header metadata passed from [`crate::header::encrypt_stream`] to [`encrypt_body`].
-pub(crate) struct BodyContext<'a> {
-    pub(crate) cm: &'a [u8; 64],
-    pub(crate) dem: &'a Dem,
-    pub(crate) padded_recipient_count: u16,
-    pub(crate) region_digest: &'a [u8; 64],
-    pub(crate) header_len: u64,
-}
-
 /// Encrypt all chunks, inline postorder tree nodes, padding, and EOF-signed
 /// trailer in a single pass with `O(log n)` tree memory (§6.1).
 pub(crate) fn encrypt_body(
-    sender: &PinnedSigner<'_>,
-    ctx: &BodyContext<'_>,
+    sealed: &Sealed<'_>,
     mut body: impl Read,
     mut output: impl Write,
 ) -> Result<(), Error> {
-    let mut tree = Tree::new(TreeDomain::BODY, ctx.cm);
+    let cm = &sealed.cm;
+    let dem = &sealed.dem;
+    let mut tree = Tree::new(TreeDomain::BODY, cm);
     let mut tree_cipher = TreeCipher::default();
     let mut node_idx = 0u64;
 
     let mut emit_node = |out: &mut dyn Write, children: &[Hash; 2]| -> Result<(), Error> {
         let mut encrypted = *children;
-        tree_cipher.apply_node(ctx.dem, node_idx, &mut encrypted);
+        tree_cipher.apply_node(dem, node_idx, &mut encrypted);
         node_idx += 1;
         out.write_all(encrypted.as_flattened())?;
         Ok(())
@@ -93,7 +85,7 @@ pub(crate) fn encrypt_body(
                 };
                 payload_len = meta.end_offset(payload_len).ok_or(Error::InvalidLength)?;
                 Ok((meta.is_final, move || {
-                    encrypt_chunk(ctx.cm, ctx.dem, index, meta, buf)
+                    encrypt_chunk(cm, dem, index, meta, buf)
                 }))
             },
             on_ready,
@@ -102,22 +94,22 @@ pub(crate) fn encrypt_body(
 
     let body_root = tree.root(|children| emit_node(&mut output, children))?;
 
-    let unpadded = unpadded_message_len(ctx.header_len, payload_len)?;
+    let unpadded = unpadded_message_len(sealed.header_len, payload_len)?;
     let pad = padding_len(unpadded);
-    let h_pad = write_padding(&mut output, ctx.cm, pad)?;
+    let h_pad = write_padding(&mut output, cm, pad)?;
 
-    let sender_id = Identity::from_verifying_key(sender.verifying_key());
+    let sender_id = Identity::from_verifying_key(sealed.sender.verifying_key());
     let msg = message_sign_message(
-        ctx.cm,
+        cm,
         sender_id.as_bytes(),
-        ctx.padded_recipient_count,
-        ctx.region_digest,
+        sealed.padded_recipient_count,
+        &sealed.region_digest,
         payload_len,
         &body_root,
         &h_pad,
     );
-    let sig_end = sign_bytes(sender, &msg, MESSAGE_SIG_CTX)?;
-    let trailer = seal_trailer(ctx.dem, ctx.cm, payload_len, &body_root, &h_pad, &sig_end);
+    let sig_end = sign_bytes(&sealed.sender, &msg, MESSAGE_SIG_CTX)?;
+    let trailer = seal_trailer(dem, cm, payload_len, &body_root, &h_pad, &sig_end);
     output.write_all(&*trailer)?;
     output.flush()?;
     Ok(())

@@ -57,9 +57,10 @@ pub fn encrypt(
     sender: &dyn Signer,
     recipients: &[(Identity, &EncapsulationKey1024)],
     body: impl Read,
-    output: impl Write,
+    mut output: impl Write,
 ) -> Result<(), Error> {
-    header::encrypt_stream(sender, recipients, body, output)
+    let sealed = header::write(sender, recipients, &mut output)?;
+    chunks::encrypt_body(&sealed, body, output)
 }
 
 /// The result of checking a whole message with [`authenticate`].

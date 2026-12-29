@@ -16,7 +16,7 @@ use verified_garbage::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Identities, Identity, MAX_RECIPIENTS, PinnedSigner, Signer, boxed, chunks,
+    Error, Identities, Identity, MAX_RECIPIENTS, PinnedSigner, Signer, boxed,
     dem::Dem,
     io_util::{read_at_least, read_exact},
     keys::{MLDSA_PUBLIC_KEY_SIZE, hkdf_expand, hkdf_extract},
@@ -139,46 +139,44 @@ pub(crate) fn seal_manifest(
     bytes
 }
 
-/// Sign and encrypt an entire message in a single pipe-to-pipe pass (§6.1).
-pub(crate) fn encrypt_stream(
-    sender: &dyn Signer,
+/// State retained after writing a header, including the pinned signing key.
+pub(crate) struct Sealed<'a> {
+    pub(crate) sender: PinnedSigner<'a>,
+    pub(crate) cm: [u8; 64],
+    pub(crate) dem: Dem,
+    pub(crate) padded_recipient_count: u16,
+    pub(crate) region_digest: [u8; 64],
+    pub(crate) header_len: u64,
+}
+
+pub(crate) fn write<'a>(
+    sender: &'a dyn Signer,
     recipients: &[(Identity, &EncapsulationKey1024)],
-    body: impl Read,
-    mut output: impl Write,
-) -> Result<(), Error> {
-    let padded_recipient_count = padded_recipient_count(recipients.len())?;
+    output: &mut impl Write,
+) -> Result<Sealed<'a>, Error> {
+    let count = padded_recipient_count(recipients.len())?;
     let sender = PinnedSigner::new(sender);
-    let h = header_len(padded_recipient_count)?;
-    let s_u16 = padded_recipient_count as u16;
-    // Release the recipient region and temporary keys before allocating chunk buffers.
-    let (cm, dem, region_digest) = {
-        let assignment = recipients::assign(recipients, padded_recipient_count)?;
-        let mut z = Zeroizing::new([0; 64]);
-        getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
-        let sender_vk = sender.verifying_key();
-        let sender_id = Identity::from_verifying_key(sender_vk);
-        let keys = MessageKeys::derive(&z, &sender_id);
-        let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
-        let manifest = seal_manifest(&keys, sender_vk, s_u16, &region_digest);
+    let header_len = header_len(count)?;
+    let assignment = recipients::assign(recipients, count)?;
+    let mut z = Zeroizing::new([0; 64]);
+    getrandom::fill(&mut *z).map_err(|_| Error::Randomness)?;
+    let sender_vk = sender.verifying_key();
+    let sender_id = Identity::from_verifying_key(sender_vk);
+    let keys = MessageKeys::derive(&z, &sender_id);
+    let (region, region_digest) = Region::build(&assignment, &keys.cm, &z)?;
+    let manifest = seal_manifest(&keys, sender_vk, count as u16, &region_digest);
 
-        output.write_all(&keys.cm)?;
-        output.write_all(&*manifest)?;
-        region.write_to(&mut output)?;
-        (keys.cm, Dem::new(&keys.stream), region_digest)
-    };
-
-    chunks::encrypt_body(
-        &sender,
-        &chunks::BodyContext {
-            cm: &cm,
-            dem: &dem,
-            padded_recipient_count: s_u16,
-            region_digest: &region_digest,
-            header_len: h,
-        },
-        body,
-        output,
-    )
+    output.write_all(&keys.cm)?;
+    output.write_all(&*manifest)?;
+    region.write_to(output)?;
+    Ok(Sealed {
+        sender,
+        cm: keys.cm,
+        dem: Dem::new(&keys.stream),
+        padded_recipient_count: count as u16,
+        region_digest,
+        header_len,
+    })
 }
 
 /// Header state returned after recipient search and `H_R` check (§6.2).
