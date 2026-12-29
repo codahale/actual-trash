@@ -43,8 +43,18 @@ fn migrate_and_discard_unusable_partial_tiles() {
     drop(store);
 
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("DROP TABLE partial_tile; PRAGMA user_version=3")
+    db.execute_batch("ALTER TABLE head DROP COLUMN deferred_lag; PRAGMA user_version=4")
         .unwrap();
+    drop(db);
+    assert_eq!(
+        reopen(&path).client().unwrap().snapshot().partial_tile,
+        frames
+    );
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE head DROP COLUMN deferred_lag; DROP TABLE partial_tile; PRAGMA user_version=3",
+    )
+    .unwrap();
     let mut wrong = pins();
     wrong.log.1 = "https://other.test";
     assert!(matches!(
@@ -57,7 +67,7 @@ fn migrate_and_discard_unusable_partial_tiles() {
     };
     assert_eq!(version(), 3);
     assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
-    assert_eq!(version(), 4);
+    assert_eq!(version(), 5);
 
     // A wrong leaf with valid framing, an older width, and oversized data.
     let mut tampered = frames.clone();

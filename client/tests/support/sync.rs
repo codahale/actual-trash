@@ -337,7 +337,11 @@ pub fn check_sync(input: [u8; 9]) {
     let state = client.snapshot();
     if matches!(fault, 9 | 10) {
         let mut expected = old;
-        expected.freshness = Some(Freshness::NotFresh(Reason::BudgetDeferred));
+        expected.freshness = Some(Freshness::NotFresh(if ahead && !newer {
+            Reason::WitnessLagDeferred
+        } else {
+            Reason::BudgetDeferred
+        }));
         assert_eq!(state, &expected);
         assert_eq!(result.freshness, expected.freshness.unwrap());
         assert!(result.report.invalid_entries.is_empty());

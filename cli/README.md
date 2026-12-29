@@ -96,7 +96,9 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
 - `init` creates a new store. `status` reports local log size, freshness,
   last verified sync time in Unix seconds, staleness and identity state.
   `sync --budget N` overrides the optional per-invocation download budget.
-  If updates are deferred, repeat with a sufficient budget. Check for
+  If updates are deferred, repeat with a sufficient budget.
+  `freshness=witness-lag,budget-deferred` blocks encryption until a
+  completed sync resolves the lag, even across restarts. Check for
   `freshness=verified` and the expected confirmations.
 - `identity generate` creates a software key and prints the new ID.
   For device keys, see [Hardware signing](#hardware-signing).

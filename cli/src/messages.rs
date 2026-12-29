@@ -20,6 +20,7 @@ pub(crate) fn freshness(value: Option<Freshness>) -> &'static str {
             WitnessShortfall => "witness-shortfall",
             WitnessLag => "witness-lag",
             BudgetDeferred => "budget-deferred",
+            WitnessLagDeferred => "witness-lag,budget-deferred",
             NoWitnesses => "no-witnesses",
         },
     }

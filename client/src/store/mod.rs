@@ -53,6 +53,8 @@
 //! ```
 
 mod db;
+#[cfg(all(test, feature = "sync"))]
+mod lag_tests;
 mod local;
 mod restore;
 

@@ -30,7 +30,7 @@ fn pending(id: Identity, bytes: &[u8]) -> Result<Pending> {
 
 fn head(db: &Connection, threshold: usize) -> Result<Snapshot> {
     let mut stmt = db.prepare(
-        "SELECT checkpoint, size, roots, freshness, verified_at FROM head WHERE singleton=1",
+        "SELECT checkpoint, size, roots, freshness, verified_at, deferred_lag FROM head WHERE singleton=1",
     )?;
     let mut rows = stmt.query([])?;
     let row = rows.next()?.ok_or(Error::Corrupt)?;
@@ -61,6 +61,12 @@ fn head(db: &Connection, threshold: usize) -> Result<Snapshot> {
     let verified = row.get::<_, Option<[u8; 8]>>(4)?.map(u64::from_be_bytes);
     let freshness = match row.get::<_, Option<String>>(3)?.as_deref() {
         None if checkpoint.is_none() => None,
+        Some("deferred") if row.get::<_, bool>(5)? => {
+            if threshold == 0 {
+                return Err(Error::Corrupt);
+            }
+            Some(Freshness::NotFresh(Reason::WitnessLagDeferred))
+        }
         Some("deferred") => Some(Freshness::NotFresh(Reason::BudgetDeferred)),
         _ if checkpoint.is_none() => return Err(Error::Corrupt),
         Some("verified") if threshold > 0 && verified.is_some() => Some(Freshness::Verified),

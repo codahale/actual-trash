@@ -136,7 +136,11 @@ pub fn check_freshening(log: u8, replies: [u8; 3], retry: u8, fault: u8, chunk: 
         assert!(client.snapshot().checkpoint.is_none());
         assert_eq!(
             client.snapshot().freshness,
-            Some(Freshness::NotFresh(Reason::BudgetDeferred))
+            Some(Freshness::NotFresh(if sizes.iter().any(|&n| n > target) {
+                Reason::WitnessLagDeferred
+            } else {
+                Reason::BudgetDeferred
+            }))
         );
         return;
     }

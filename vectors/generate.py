@@ -726,6 +726,10 @@ def client_vectors(events, checkpoints):
     for size in range(len(entries) + 1):
         checkpoint(str(size), leaves[:size])
     checkpoint("fork", [leaves[1], leaves[0]] + leaves[2:5])
+    # Verified prefix, log checkpoint and one ahead witness during deferral.
+    lag = leaves[:2] + [leaves[4]] * 10
+    for size in (10, 11, 12):
+        checkpoint(f"lag_{size}", lag[:size])
     # Expected reduction for this history. Only the initial Publish is authorized.
     fields["active_own_leaves"] = leaves[0] + leaves[5] + leaves[6]
     fields["active_peer_leaf"] = leaves[1]

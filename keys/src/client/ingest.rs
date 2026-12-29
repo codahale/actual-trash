@@ -207,14 +207,20 @@ impl<'a> Ingestion<'a> {
         ))
     }
 
-    /// Persist only the budget warning. The prior checkpoint, map, alerts
+    /// Persist the budget warning and preserve any witness lag. The prior checkpoint, map, alerts
     /// and verified sync time remain unchanged. Return witness diagnostics
     /// and discard all findings from the uncommitted event stream.
     pub fn defer(self, persist: impl FnOnce(Freshness) -> bool) -> Result<Report, Error> {
         if self.tile.is_none() {
             return Err(Error::Incomplete);
         }
-        let status = Freshness::NotFresh(Reason::BudgetDeferred);
+        let lag = self.update.freshness.witness_lag()
+            || self.state.freshness.is_some_and(Freshness::witness_lag);
+        let status = Freshness::NotFresh(if lag {
+            Reason::WitnessLagDeferred
+        } else {
+            Reason::BudgetDeferred
+        });
         if !persist(status) {
             return Err(Error::CommitFailed);
         }

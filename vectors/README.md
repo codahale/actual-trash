@@ -178,6 +178,11 @@ the conflicting but independently valid `wrong_previous` publication.
 
 ## HTTPS client
 
+`client.txt` also contains `checkpoint_lag_10` through `checkpoint_lag_12`.
+This history starts with the first two publications and continues with ten
+single-byte unknown tags (`ff`). A client at 10 defers downloading through
+11 while one witness reports 12.
+
 `client-sync.txt` uses the same history. `heal` lists the method, path and
 optional Cache-Control value of each request, separated by newlines. The
 log returns size 2 on both reads. Two witnesses have size 6 and the third

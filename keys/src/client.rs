@@ -37,6 +37,17 @@ pub enum Reason {
     WitnessShortfall,
     WitnessLag,
     BudgetDeferred,
+    /// Updates are pending and this or a previous round observed witness lag.
+    WitnessLagDeferred,
+}
+
+impl Freshness {
+    fn witness_lag(self) -> bool {
+        matches!(
+            self,
+            Self::NotFresh(Reason::WitnessLag | Reason::WitnessLagDeferred)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,7 +395,7 @@ impl<'key> Client<'key> {
         if !self.own_state_matches(sender) {
             return Err(Error::OwnStateMismatch);
         }
-        if self.state.freshness == Some(Freshness::NotFresh(Reason::WitnessLag)) {
+        if self.state.freshness.is_some_and(Freshness::witness_lag) {
             return Err(Error::WitnessLag);
         }
         let mut targets = BTreeMap::new();

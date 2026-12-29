@@ -36,7 +36,7 @@ fn status(value: Freshness) -> &'static str {
         Freshness::Verified => "verified",
         Freshness::NotFresh(Reason::WitnessShortfall) => "shortfall",
         Freshness::NotFresh(Reason::WitnessLag) => "lag",
-        Freshness::NotFresh(Reason::BudgetDeferred) => "deferred",
+        Freshness::NotFresh(Reason::BudgetDeferred | Reason::WitnessLagDeferred) => "deferred",
         Freshness::NotFresh(Reason::NoWitnesses) => "unwitnessed",
     }
 }
@@ -62,6 +62,7 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
         tx.execute_batch(include_str!("partial_tile.sql"))?;
+        tx.execute_batch(include_str!("deferred_lag.sql"))?;
         tx.execute("INSERT INTO head(singleton,binding) VALUES(1,?)", [binding])?;
         tx.commit().map_err(Error::CommitUnknown)?;
         Ok(Self {
@@ -80,9 +81,12 @@ impl Database {
             return Err(Error::Uninitialized);
         }
         let mut conn = connect(path)?;
-        // Serialize v3 upgrades, then recheck the version in case another
+        // Serialize upgrades, then recheck the version in case another
         // opener migrated while we waited. Normal opens stay read-only.
-        let tx = if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 3 {
+        let tx = if matches!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            3 | 4
+        ) {
             conn.transaction_with_behavior(TransactionBehavior::Immediate)?
         } else {
             conn.transaction()?
@@ -93,7 +97,7 @@ impl Database {
         if version == 0 && application == 0 {
             return Err(Error::Uninitialized);
         }
-        if !matches!(version, 3 | 4) || application != 0x4154434c || journal != "wal" {
+        if !matches!(version, 3..=5) || application != 0x4154434c || journal != "wal" {
             return Err(Error::Schema);
         }
         let (matches, generation): (bool, i64) = tx.query_row(
@@ -106,6 +110,9 @@ impl Database {
         }
         if version == 3 {
             tx.execute_batch(include_str!("partial_tile.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("deferred_lag.sql"))?;
         }
         let snapshot = restore::snapshot(&tx, policy.threshold())?;
         let client =
@@ -194,8 +201,11 @@ impl Database {
     pub fn defer(&mut self, freshness: Freshness) -> Result<()> {
         self.write(|tx| {
             changed(tx.execute(
-                "UPDATE head SET freshness = ? WHERE singleton = 1",
-                [status(freshness)],
+                "UPDATE head SET freshness = ?, deferred_lag = ? WHERE singleton = 1",
+                params![
+                    status(freshness),
+                    freshness == Freshness::NotFresh(Reason::WitnessLagDeferred)
+                ],
             )?)
         })
     }
@@ -242,7 +252,7 @@ impl Database {
                 }
             }
             changed(tx.execute(
-                "UPDATE head SET checkpoint=?, size=?, roots=?, freshness=?, verified_at=?
+                "UPDATE head SET checkpoint=?, size=?, roots=?, freshness=?, verified_at=?, deferred_lag=0
                  WHERE singleton=1",
                 params![
                     update.checkpoint,
