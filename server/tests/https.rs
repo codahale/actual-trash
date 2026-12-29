@@ -503,6 +503,23 @@ async fn exact_cosign_wire_and_cached_response() {
     );
     retry.push(0);
     assert_eq!(post(&server, "/cosign", &retry).await.status(), 400);
+    // A conflicting record after startup must block both GET and a cache hit.
+    let record = rusqlite::Connection::open(
+        root.join("records-0")
+            .join(actual_trash_keys::Identity::from(&DATA.log).to_string()),
+    )
+    .unwrap();
+    let mut conflicting = signed.body()[..136].to_vec();
+    conflicting[135] ^= 1;
+    record
+        .execute("UPDATE checkpoint SET body=?", [&conflicting])
+        .unwrap();
+    assert_eq!(get(&server, &path).await.status(), 500);
+    assert_eq!(post(&server, "/cosign", &duplicate).await.status(), 500);
+    record
+        .execute("UPDATE checkpoint SET body=?", [&signed.body()[..136]])
+        .unwrap();
+    drop(record);
     drop(server);
     // A properly bound, formerly valid database is still unsafe after a restore.
     let old = actual_trash_server::WitnessService::new(

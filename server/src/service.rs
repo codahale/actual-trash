@@ -337,18 +337,15 @@ impl WitnessService {
         Ok(())
     }
 
-    fn open(&self, id: Identity) -> Result<(WitnessStore<'_>, Record)> {
+    fn connect(&self, id: Identity) -> Result<WitnessStore<'_>> {
         let (log, path) = self.logs.get(&id).ok_or(checkpoint::Error::WrongLog)?;
         let record = Record::open(&self.records, id, self.key.verifying_key())?;
-        let expected = record.body()?;
-        let store = WitnessStore::open(path, log, self.key.verifying_key())?;
-        Record::check(expected, store.state()?.last_body())?;
-        Ok((store, record))
+        WitnessStore::connect_recorded(path, log, self.key.verifying_key(), record)
     }
 
     pub fn router(self: &Arc<Self>) -> Result<Router> {
         for &id in self.logs.keys() {
-            self.open(id)?;
+            self.connect(id)?.state()?;
         }
         Ok(Router::new()
             .route("/checkpoint/", get(last_signed))
@@ -378,7 +375,7 @@ async fn last_signed(
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(execute(move || {
-        Ok(match witness.open(id)?.0.last_signed()? {
+        Ok(match witness.connect(id)?.last_signed()? {
             Some(data) => bytes(StatusCode::OK, NO_STORE, data),
             None => StatusCode::NOT_FOUND.into_response(),
         })
@@ -396,13 +393,11 @@ async fn cosign(
     )
     .await?;
     Ok(execute(move || {
-        let id = CosignRequest::parse(&wire)?.log_id();
-        let (mut store, record) = witness.open(id)?;
-        let result = store.cosign_checked(
-            &wire,
-            |previous, next| record.reserve(previous, next),
-            |msg, ctx| witness.key.sign(msg, ctx).ok(),
-        );
+        let request = CosignRequest::parse(&wire)?;
+        let id = request.log_id();
+        let result = witness
+            .connect(id)?
+            .cosign_request(request, |msg, ctx| witness.key.sign(msg, ctx).ok());
         if matches!(result, Err(Error::Witness(checkpoint::Error::Equivocation))) {
             eprintln!("verified conflicting checkpoints for log {id}");
         }

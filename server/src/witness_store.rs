@@ -1,4 +1,4 @@
-use crate::{Error, Result, db};
+use crate::{Error, Result, db, record::Record};
 use actual_trash_keys::{
     Identity, VerifyingKey87,
     checkpoint::{CheckpointBody, Signature},
@@ -17,6 +17,7 @@ pub struct WitnessStore<'a> {
     lock: PathBuf,
     log: &'a VerifyingKey87,
     key: &'a VerifyingKey87,
+    record: Option<Record>,
 }
 
 impl<'a> WitnessStore<'a> {
@@ -25,7 +26,9 @@ impl<'a> WitnessStore<'a> {
         log: &'a VerifyingKey87,
         key: &'a VerifyingKey87,
     ) -> Result<Self> {
-        Self::connect(path.as_ref(), log, key, true)
+        let store = Self::connect(path.as_ref(), log, key, true)?;
+        store.state()?;
+        Ok(store)
     }
 
     pub fn open(
@@ -33,7 +36,21 @@ impl<'a> WitnessStore<'a> {
         log: &'a VerifyingKey87,
         key: &'a VerifyingKey87,
     ) -> Result<Self> {
-        Self::connect(path.as_ref(), log, key, false)
+        let store = Self::connect(path.as_ref(), log, key, false)?;
+        store.state()?;
+        Ok(store)
+    }
+
+    // The service validates on its first state read, under the lock for POST.
+    pub(crate) fn connect_recorded(
+        path: &Path,
+        log: &'a VerifyingKey87,
+        key: &'a VerifyingKey87,
+        record: Record,
+    ) -> Result<Self> {
+        let mut store = Self::connect(path, log, key, false)?;
+        store.record = Some(record);
+        Ok(store)
     }
 
     fn connect(
@@ -71,19 +88,21 @@ impl<'a> WitnessStore<'a> {
         };
         let mut lock = path.canonicalize()?.into_os_string();
         lock.push(".lock");
-        let store = Self {
+        Ok(Self {
             db,
             lock: lock.into(),
             log,
             key,
-        };
-        store.state()?;
-        Ok(store)
+            record: None,
+        })
     }
 
     /// Load both records in one snapshot, including the authenticated but
     /// possibly still unsigned advance left by an interrupted request.
     pub fn state(&self) -> Result<WitnessState<'a>> {
+        // The main advance precedes the independent record. Read in reverse
+        // order so a concurrent advance cannot look like a rollback.
+        let expected = self.record.as_ref().map(Record::body).transpose()?;
         // A fresh transaction also rules out reading from an earlier write
         // transaction whose commit and rollback both failed.
         let _snapshot = self.db.unchecked_transaction()?;
@@ -108,7 +127,12 @@ impl<'a> WitnessStore<'a> {
             None if body.tree_size() != 0 => return Err(Error::Corrupt),
             None => {}
         }
-        WitnessState::restore(self.log, self.key, body, last.as_deref()).map_err(|_| Error::Corrupt)
+        let state = WitnessState::restore(self.log, self.key, body, last.as_deref())
+            .map_err(|_| Error::Corrupt)?;
+        if let Some(expected) = expected {
+            Record::check(expected, state.last_body())?;
+        }
+        Ok(state)
     }
 
     /// Read-only GET. An unfinished advance never displaces the prior response.
@@ -124,16 +148,15 @@ impl<'a> WitnessStore<'a> {
         raw: &[u8],
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
     ) -> Result<Signature> {
-        self.cosign_checked(raw, |_, _| Ok(()), sign)
+        self.cosign_request(CosignRequest::parse(raw)?, sign)
     }
 
-    pub(crate) fn cosign_checked(
+    pub(crate) fn cosign_request(
         &mut self,
-        raw: &[u8],
-        reserve: impl FnOnce(CheckpointBody, CheckpointBody) -> Result<()>,
+        request: CosignRequest<'_>,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
     ) -> Result<Signature> {
-        let request = CosignRequest::parse(raw)?.verify(self.log)?;
+        let request = request.verify(self.log)?;
         let next = request.signed().body();
         let log_sig = request.signed().signature();
         let guard = OpenOptions::new()
@@ -153,7 +176,9 @@ impl<'a> WitnessStore<'a> {
                 advance.commit(|old, new| saved(self.advance(old, new, log_sig)))
             })?,
         };
-        reserve(previous, next)?;
+        if let Some(record) = &self.record {
+            record.reserve(previous, next)?;
+        }
         let sig = sign(signing.message(), signing.context()).ok_or(Error::Signing)?;
         db::persist(|saved| {
             signing.finish(&sig, |body, bytes| {
