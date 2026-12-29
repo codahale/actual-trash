@@ -184,10 +184,13 @@ log returns size 2 on both reads. Two witnesses have size 6 and the third
 has size 2. `fallback` withholds the size 6 event tile, forcing a restart
 at size 2. `hash_tile` contains all six leaf hashes. `event_bytes` and
 `event_digest` are the big-endian length and SHA-512 digest of the framed
-size 6 event tile. `publish_leaf` and `revoke_leaf` bind the two submitted
-events to their exact wire bytes.
+size 6 event tile. Starting from the verified size 2 prefix, `range_2_6`
+and `content_range_2_6` give the Range and Content-Range header values.
+`suffix_digest` covers just the four newly transferred frames. `publish_leaf`
+and `revoke_leaf` bind the two submitted events to their exact wire bytes.
 
-`checkpoint_257` signs a separate history with witnessing disabled.
+`checkpoint_255`, `checkpoint_256` and `checkpoint_257` sign prefixes of
+a separate history with witnessing disabled.
 `full_then_partial` fetches 256 one-byte entries with unknown tag `ff`
 followed by one `initial` event. Only the last entry changes identity state.
 

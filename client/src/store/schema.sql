@@ -1,5 +1,5 @@
 -- One trusted deployment per database. Protocol counters are big-endian u64s.
-PRAGMA user_version = 3;
+-- Finish initialization with partial_tile.sql (also the v3 migration).
 PRAGMA application_id = 0x4154434c; -- ATCL
 
 CREATE TABLE head (

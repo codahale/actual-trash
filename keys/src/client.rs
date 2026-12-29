@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     EncapsulationKey1024, Event, Identity, Revocation, State, VerifyingKey87,
     checkpoint::{self, WitnessPolicy, WitnessedCheckpoint},
-    tlog::{self, Frontier, Hash},
+    tlog::{self, EventTile, Frontier, Hash, TILE_WIDTH},
 };
 
 pub use freshen::{Checks, CrossCheck, Reply, WitnessWarning};
@@ -165,6 +165,8 @@ impl OwnIdentity {
 pub struct Snapshot {
     pub checkpoint: Option<Vec<u8>>,
     pub frontier: Frontier,
+    /// Disposable framed prefix of the last partial event tile. Empty on a miss.
+    pub partial_tile: Vec<u8>,
     pub identities: BTreeMap<Identity, State>,
     pub imported: BTreeSet<Identity>,
     pub own: BTreeMap<Identity, OwnIdentity>,
@@ -173,6 +175,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    // At the committed width resume skips every frame, checking the trailing
+    // frontier roots without applying any event to the map or own-key audit.
+    fn check_partial_tile(&self) -> Result<(), Error> {
+        let size = self.frontier.size();
+        let tile = EventTile::for_size(size, size / TILE_WIDTH as u64).ok_or(Error::Incomplete)?;
+        let mut decoder = tile.resume(&self.frontier)?;
+        decoder.feed(&self.partial_tile, |_| unreachable!())?;
+        Ok(decoder.finish()?)
+    }
+
     /// Time and threshold use the same units as [Ingestion::commit].
     pub fn is_stale(&self, now: u64, threshold: u64) -> bool {
         self.last_verified_sync_time
@@ -216,7 +228,7 @@ impl<'key> Client<'key> {
     pub fn restore(
         log: &'key VerifyingKey87,
         policy: WitnessPolicy<'key>,
-        state: Snapshot,
+        mut state: Snapshot,
     ) -> Result<Self, Error> {
         if let Some(bytes) = &state.checkpoint {
             let cp = WitnessedCheckpoint::parse(bytes)?.verify(log, &policy, None)?;
@@ -230,6 +242,9 @@ impl<'key> Client<'key> {
             || state.last_verified_sync_time.is_some()
         {
             return Err(Error::Incomplete);
+        }
+        if !state.partial_tile.is_empty() && state.check_partial_tile().is_err() {
+            state.partial_tile = Vec::new();
         }
         Ok(Self { log, policy, state })
     }

@@ -93,8 +93,9 @@ impl Network {
     }
 
     /// Verify the log, consult the pinned witnesses and stream the missing
-    /// prefix. `remaining` counts event tile body bytes including any repeated
-    /// prefix and fallback downloads. Use `u64::MAX` for unmetered sync.
+    /// events. `remaining` counts downloaded event tile body bytes, including
+    /// repeated bytes on full responses and fallback downloads. Replaying a
+    /// cached prefix costs no budget. Use `u64::MAX` for unmetered sync.
     /// This is an application budget. TLS overhead, proof tiles and bytes
     /// buffered by the transport are outside it.
     /// The caller supplies local time at commit and must durably apply the

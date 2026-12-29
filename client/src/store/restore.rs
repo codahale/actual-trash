@@ -3,9 +3,9 @@ use actual_trash_keys::{
     EncapsulationKey1024 as Key, Event, Identity, State,
     checkpoint::WitnessedCheckpoint,
     client::{Freshness, OwnIdentity, Pending, Reason, Snapshot},
-    tlog::{Frontier, Hash, leaf_hash},
+    tlog::{Frontier, Hash, MAX_TILE_ENTRY_SIZE, TILE_WIDTH, leaf_hash},
 };
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 
 fn key(row: &Row<'_>, column: usize) -> Result<Option<Box<Key>>> {
     row.get::<_, Option<[u8; Key::SIZE]>>(column)?
@@ -48,6 +48,16 @@ fn head(db: &Connection, threshold: usize) -> Result<Snapshot> {
         return Err(Error::Corrupt);
     }
     let frontier = Frontier::restore(size, roots).map_err(|_| Error::Corrupt)?;
+    // Bound the allocation before Client::restore checks framing and roots.
+    let width = (size % TILE_WIDTH as u64) as i64;
+    let partial_tile = db
+        .query_row(
+            "SELECT frames FROM partial_tile WHERE singleton=1 AND length(frames) BETWEEN ? AND ?",
+            [width * 4, width * (4 + MAX_TILE_ENTRY_SIZE as i64)],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
     let verified = row.get::<_, Option<[u8; 8]>>(4)?.map(u64::from_be_bytes);
     let freshness = match row.get::<_, Option<String>>(3)?.as_deref() {
         None if checkpoint.is_none() => None,
@@ -65,6 +75,7 @@ fn head(db: &Connection, threshold: usize) -> Result<Snapshot> {
     Ok(Snapshot {
         checkpoint: checkpoint.map(<[u8]>::to_vec),
         frontier,
+        partial_tile,
         freshness,
         last_verified_sync_time: verified,
         ..Snapshot::default()

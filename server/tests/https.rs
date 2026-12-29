@@ -170,6 +170,18 @@ async fn get(process: &Process, path: &str) -> Response<Bytes> {
     .await
 }
 
+async fn ranged_get(process: &Process, path: &str, range: &str) -> Response<Bytes> {
+    exchange(
+        process,
+        Request::get(path)
+            .header("accept-encoding", "identity")
+            .header("range", range)
+            .body(Bytes::new())
+            .unwrap(),
+    )
+    .await
+}
+
 async fn post(process: &Process, path: &str, bytes: &[u8]) -> Response<Bytes> {
     exchange(
         process,
@@ -325,6 +337,7 @@ async fn restart_partial_round_and_converge() {
             .contains(&h.owner)
     );
     let tile = get(&log, "/tile/entries/0.p/2").await;
+    assert_eq!(tile.headers()["accept-ranges"], "bytes");
     assert!(
         tile.headers()["cache-control"]
             .to_str()
@@ -392,6 +405,43 @@ async fn restart_partial_round_and_converge() {
     assert_eq!(alice.snapshot().identities, bob.snapshot().identities);
     assert_eq!(alice.snapshot().checkpoint, bob.snapshot().checkpoint);
     assert_eq!(alice.snapshot().frontier, bob.snapshot().frontier);
+
+    // Resolve the old width before slicing, even though a third entry exists.
+    let path = "/tile/entries/0.p/2";
+    let start = h.entries[0].len() + 4;
+    let len = tile.body().len();
+    let suffix = ranged_get(&log, path, &format!("bytes={start}-")).await;
+    assert_eq!(suffix.status(), 206);
+    assert_eq!(
+        suffix.headers()["content-range"],
+        format!("bytes {start}-{}/{len}", len - 1)
+    );
+    assert_eq!(
+        suffix.headers()["content-length"],
+        (len - start).to_string()
+    );
+    assert_eq!(
+        suffix.headers()["cache-control"],
+        tile.headers()["cache-control"]
+    );
+    assert_eq!(suffix.body(), &tile.body().slice(start..));
+    let past = ranged_get(&log, path, &format!("bytes={len}-")).await;
+    assert_eq!(past.status(), 416);
+    assert_eq!(past.headers()["content-range"], format!("bytes */{len}"));
+    assert_eq!(
+        ranged_get(&log, "/tile/entries/0", "bytes=1-")
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        ranged_get(&log, "/tile/0/0.p/2", "bytes=1-").await.status(),
+        200
+    );
+    assert_eq!(
+        ranged_get(&log, path, "bytes=1-2,4-").await.body(),
+        tile.body()
+    );
 
     let signer =
         verified_garbage::mldsa87::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
@@ -663,8 +713,11 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     drop(store);
     let mut store = reopen();
     assert_eq!(store.client().unwrap().snapshot(), &expected);
-    budget = u64::MAX;
+    // After reopening, the exact bytes of the Revoke alone must suffice.
+    budget = (4 + h.entries[8].len()) as u64;
     let sync = store.freshen(&ca, &mut budget, || 102).await.unwrap();
+    assert_eq!(budget, 0);
+    assert_freshness(&sync, Freshness::Verified);
     assert!(sync.report.own_alerts.contains(&h.owner));
     drop(store);
     assert!(reopen().client().unwrap().is_revoked(h.owner));

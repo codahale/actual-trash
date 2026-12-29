@@ -12,6 +12,9 @@ use crate::{
 pub struct Update {
     pub checkpoint: Vec<u8>,
     pub frontier: Frontier,
+    /// Replace the cached framed prefix, clearing it for an empty vector.
+    /// No change when the checkpoint has not grown.
+    pub partial_tile: Option<Vec<u8>>,
     pub identities: BTreeMap<Identity, State>,
     pub own: BTreeMap<Identity, OwnerUpdate>,
     pub freshness: Freshness,
@@ -104,15 +107,16 @@ impl<'a> Ingestion<'a> {
         freshness: Freshness,
         warnings: BTreeMap<Identity, WitnessWarning>,
     ) -> Self {
+        let tile = next(state.frontier.size(), target.body.tree_size());
         let update = Update {
             checkpoint: target.bytes,
             frontier: state.frontier.clone(),
+            partial_tile: tile.map(|_| Vec::new()),
             identities: BTreeMap::new(),
             own: BTreeMap::new(),
             freshness,
             last_verified_sync_time: state.last_verified_sync_time,
         };
-        let tile = next(state.frontier.size(), target.body.tree_size());
         Self {
             state,
             target: target.body,
@@ -131,17 +135,52 @@ impl<'a> Ingestion<'a> {
         self.tile
     }
 
+    /// Byte offset to request for the starting tile, or zero for a full GET.
+    pub fn cached_prefix_len(&self) -> usize {
+        if self.tile.is_some()
+            && self.decoder.is_none()
+            && self.update.frontier.size() == self.state.frontier.size()
+        {
+            self.state.partial_tile.len()
+        } else {
+            0
+        }
+    }
+
+    /// After accepting a partial response, replay the committed prefix before
+    /// supplying the suffix to [Self::feed]. Skip this for a full response.
+    pub fn feed_cached_prefix(&mut self) -> Result<(), Error> {
+        if self.cached_prefix_len() == 0 {
+            return Err(Error::Incomplete);
+        }
+        self.feed_fragment(None)
+    }
+
     pub fn feed(&mut self, fragment: &[u8]) -> Result<(), Error> {
+        self.feed_fragment(Some(fragment))
+    }
+
+    fn feed_fragment(&mut self, fragment: Option<&[u8]>) -> Result<(), Error> {
         let tile = self.tile.ok_or(Error::Incomplete)?;
         if self.decoder.is_none() {
             self.decoder = Some(tile.resume(&self.update.frontier)?);
         }
+        let fragment = fragment.unwrap_or(&self.state.partial_tile);
         self.decoder.as_mut().unwrap().feed(fragment, |raw| {
             let index = self.update.frontier.size();
             if self.update.entry(self.state, raw).is_err() {
                 self.report.invalid_entries.push(index);
             }
         })?;
+        // Only the final tile can be partial. The decoder bounds its size
+        // and rejects excess data before we retain any of this fragment.
+        if tile.width() < TILE_WIDTH {
+            self.update
+                .partial_tile
+                .as_mut()
+                .unwrap()
+                .extend_from_slice(fragment);
+        }
         Ok(())
     }
 
@@ -208,6 +247,9 @@ impl<'a> Ingestion<'a> {
         }
         self.state.checkpoint = Some(self.update.checkpoint);
         self.state.frontier = self.update.frontier;
+        if let Some(bytes) = self.update.partial_tile {
+            self.state.partial_tile = bytes;
+        }
         self.state.identities.extend(self.update.identities);
         for (id, change) in self.update.own {
             let own = self.state.own.get_mut(&id).expect("registered owner");

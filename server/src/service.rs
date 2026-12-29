@@ -20,8 +20,11 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{
-        Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE},
+        HeaderMap, Method, StatusCode,
+        header::{
+            ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE,
+            RETRY_AFTER, WWW_AUTHENTICATE,
+        },
     },
     middleware,
     response::{IntoResponse, Response},
@@ -253,10 +256,54 @@ impl LogService {
     }
 }
 
+// Support only the single open-ended request used by §7.2. There are no
+// validators for If-Range. Other forms get the ordinary complete response.
+fn range_start(headers: &HeaderMap) -> Option<usize> {
+    let mut values = headers.get_all(RANGE).iter();
+    let (unit, range) = values.next()?.to_str().ok()?.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || values.next().is_some()
+        || headers.contains_key(IF_RANGE)
+    {
+        return None;
+    }
+    let start = range.strip_suffix('-')?;
+    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // A decimal offset too large for usize is beyond any tile.
+    Some(start.parse().unwrap_or(usize::MAX))
+}
+
+fn event_response(cache: &'static str, data: Bytes, start: Option<usize>) -> Response {
+    let len = data.len();
+    let mut response = match start {
+        None => bytes(StatusCode::OK, cache, data),
+        Some(offset) if offset < len => {
+            let mut response = bytes(StatusCode::PARTIAL_CONTENT, cache, data.slice(offset..));
+            let range = format!("bytes {offset}-{}/{len}", len - 1);
+            response
+                .headers_mut()
+                .insert(CONTENT_RANGE, range.parse().unwrap());
+            response
+        }
+        Some(_) => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(CONTENT_RANGE, format!("bytes */{len}"))],
+        )
+            .into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, "bytes".parse().unwrap());
+    response
+}
+
 async fn log_get(
     State(log): State<Arc<LogService>>,
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
+    let start = range_start(req.headers());
     let path = read_path(req).await?;
     Ok(execute(move || {
         let cache = if path == "/checkpoint" {
@@ -264,7 +311,11 @@ async fn log_get(
         } else {
             "public, max-age=31536000, immutable"
         };
-        Ok(bytes(StatusCode::OK, cache, log.connect()?.get(&path)?))
+        let data = log.connect()?.get(&path)?;
+        if path.starts_with("/tile/entries/") {
+            return Ok(event_response(cache, data.into(), start));
+        }
+        Ok(bytes(StatusCode::OK, cache, data))
     })
     .await)
 }

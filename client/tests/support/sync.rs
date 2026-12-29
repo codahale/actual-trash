@@ -76,6 +76,16 @@ pub fn binary(data: impl Into<Bytes>) -> Response<Bytes> {
         .unwrap()
 }
 
+pub fn partial(data: Bytes, start: usize) -> Response<Bytes> {
+    let len = data.len();
+    Response::builder()
+        .status(206)
+        .header("content-type", "application/octet-stream")
+        .header("content-range", format!("bytes {start}-{}/{len}", len - 1))
+        .body(data.slice(start..))
+        .unwrap()
+}
+
 pub fn missing() -> Response<Bytes> {
     Response::builder()
         .status(404)
@@ -104,7 +114,7 @@ pub fn check_sync(input: [u8; 9]) {
     let high = low + 1 + usize::from(input[1]) % (9 - low);
     let modes = [input[2], input[3], input[4]].map(|v| v % 8);
     let retry = input[5] % 3;
-    let fault = input[6] % 16;
+    let fault = input[6] % 20;
     let disabled = input[7] & 1 != 0;
     let mut client = if disabled {
         unwitnessed()
@@ -123,6 +133,15 @@ pub fn check_sync(input: [u8; 9]) {
             assert_eq!(request.method(), "GET");
             assert!(request.body().is_empty());
             let path = request.uri().path();
+            let range = request.headers().get("range");
+            if path.starts_with("/tile/entries/") {
+                assert_eq!(request.headers()["accept-encoding"], "identity");
+                let expected = (!old.partial_tile.is_empty())
+                    .then(|| format!("bytes={}-", old.partial_tile.len()));
+                assert_eq!(range.map(|v| v.to_str().unwrap()), expected.as_deref());
+            } else {
+                assert!(range.is_none());
+            }
             let cache = request.headers().get("cache-control");
             if let Some(id) = id {
                 assert!(!disabled);
@@ -205,9 +224,15 @@ pub fn check_sync(input: [u8; 9]) {
             let mut frames = h
                 .log
                 .event_tile(EventTile::for_size(size as u64, 0).unwrap());
+            // Independently vary whether the origin honors a valid request.
+            let offset = if input[7] & 4 != 0 {
+                old.partial_tile.len()
+            } else {
+                0
+            };
             match fault {
                 5 => frames.push(0),
-                6 => frames[4] ^= 1,
+                6 => frames[offset + 4] ^= 1,
                 7 => {
                     frames.pop();
                 }
@@ -215,7 +240,27 @@ pub fn check_sync(input: [u8; 9]) {
                 15 => return Err(Error::Transport("connection lost".into())),
                 _ => (),
             }
-            Ok(binary(frames))
+            if offset == 0 && fault < 16 {
+                return Ok(binary(frames));
+            }
+            let mut reply = partial(frames.into(), offset);
+            let headers = reply.headers_mut();
+            match fault {
+                16 => {
+                    headers.remove("content-range");
+                }
+                17 => {
+                    headers.append("content-range", "bytes 1-3/4".parse().unwrap());
+                }
+                18 => {
+                    headers.insert("content-encoding", "gzip".parse().unwrap());
+                }
+                19 => {
+                    headers.insert("content-length", "1".parse().unwrap());
+                }
+                _ => (),
+            }
+            Ok(reply)
         },
     };
     let mut budget = match fault {
@@ -251,7 +296,7 @@ pub fn check_sync(input: [u8; 9]) {
     let assembled = !published && count(1) >= 2;
     let fallback = assembled && matches!(fault, 1 | 4);
     let newer = (published || assembled) && !fallback;
-    let invalid = matches!(fault, 5..=8 | 11 | 13..=15)
+    let invalid = matches!(fault, 5..=8 | 11 | 13..=19)
         || ahead && matches!(fault, 2 | 3)
         || ahead && retry != 2 && fault == 12
         || published && matches!(fault, 1 | 4);
@@ -319,6 +364,11 @@ pub fn check_sync(input: [u8; 9]) {
         }
     );
     assert_eq!(state.frontier.size(), target as u64);
+    assert_eq!(
+        state.partial_tile,
+        h.log
+            .event_tile(EventTile::for_size(target as u64, 0).unwrap())
+    );
     assert_eq!(state.frontier.root(), h.checkpoints[target][72..136]);
     assert_eq!(
         result.report.invalid_entries,

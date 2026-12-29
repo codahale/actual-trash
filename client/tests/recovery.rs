@@ -31,6 +31,54 @@ fn reopen(path: &Path) -> ClientStore<'static> {
     ClientStore::open(path, pins()).unwrap()
 }
 
+#[test]
+fn migrate_and_discard_unusable_partial_tiles() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    advance(&mut store, 2, 10);
+    let mut expected = store.client().unwrap().snapshot().clone();
+    let frames = std::mem::take(&mut expected.partial_tile);
+    assert!(!frames.is_empty());
+    drop(store);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE partial_tile; PRAGMA user_version=3")
+        .unwrap();
+    let mut wrong = pins();
+    wrong.log.1 = "https://other.test";
+    assert!(matches!(
+        ClientStore::open(&path, wrong),
+        Err(Error::Configuration)
+    ));
+    let version = || {
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 3);
+    assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
+    assert_eq!(version(), 4);
+
+    // A wrong leaf with valid framing, an older width, and oversized data.
+    let mut tampered = frames.clone();
+    tampered[4] ^= 1;
+    for bad in [
+        tampered,
+        frames[..4 + HISTORY.entries[0].len()].to_vec(),
+        vec![0; 40_000],
+    ] {
+        db.execute("INSERT OR REPLACE INTO partial_tile VALUES(1, ?)", [bad])
+            .unwrap();
+        assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
+    }
+    let mut store = reopen(&path);
+    advance(&mut store, 5, 11);
+    let next = store.client().unwrap().snapshot().clone();
+    assert!(next.partial_tile.starts_with(&frames));
+    drop(store);
+    assert_eq!(reopen(&path).client().unwrap().snapshot(), &next);
+}
+
 #[cfg(feature = "sync")]
 #[tokio::test]
 async fn retry_rechecks_the_current_owner_before_connecting() {
@@ -77,6 +125,11 @@ fn reference_restarts() {
         let client = store.client().unwrap();
         let snapshot = client.snapshot();
         assert_eq!(snapshot.frontier.size(), n as u64);
+        assert_eq!(
+            snapshot.partial_tile,
+            h.log
+                .event_tile(actual_trash_keys::tlog::EventTile::for_size(n as u64, 0).unwrap())
+        );
         assert_eq!(
             snapshot.frontier.roots().as_flattened(),
             RECOVERY.bytes_vec(&format!("frontier_{n}"))

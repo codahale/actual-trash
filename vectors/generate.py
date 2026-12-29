@@ -918,21 +918,26 @@ def sync_vectors(events, client, checkpoints):
     witness = get + b"/" + log_id.hex().encode() + b" no-store"
     requests = [get, witness, witness, witness, get + b" no-cache",
                 b"GET /tile/0/0.p/6", b"GET /tile/entries/0.p/6"]
+    offset = sum(4 + len(ev) for ev in entries[:2])
     fields = dict(heal=b"\n".join(requests),
                   fallback=b"\n".join(requests + [b"GET /tile/entries/0.p/2"]),
                   hash_tile=hashes, event_bytes=u64(len(frames)), event_digest=h(frames),
+                  range_2_6=f"bytes={offset}-".encode(),
+                  content_range_2_6=f"bytes {offset}-{len(frames)-1}/{len(frames)}".encode(),
+                  suffix_digest=h(frames[offset:]),
                   publish_leaf=hashes[:64], revoke_leaf=h(LABEL + b"hash:tlog:leaf" + events["revoke"]))
 
     # A complete tile of unknown tags, followed by a valid registration.
-    nodes = [h(LABEL + b"hash:tlog:leaf\xff")] * 256
-    while len(nodes) > 1:
-        nodes = [h(LABEL + b"hash:tlog:node" + a + b)
-                 for a, b in zip(nodes[::2], nodes[1::2])]
-    root = h(LABEL + b"hash:tlog:node" + nodes[0] + hashes[:64])
-    body = log_id + u64(257) + root
+    leaves = [h(LABEL + b"hash:tlog:leaf\xff")] * 256 + [hashes[:64]]
     _, log = mldsa_keypair(checkpoints["log_seed"])
-    signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, h(b"sync 257")[:32])
-    fields["checkpoint_257"] = signed + u16(0)
+    for size in (255, 256, 257):
+        nodes = leaves[:size]
+        while len(nodes) > 1:
+            nodes = [h(LABEL + b"hash:tlog:node" + a + b)
+                     for a, b in zip(nodes[::2], nodes[1::2])] + (nodes[-1:] if len(nodes) % 2 else [])
+        body = log_id + u64(size) + nodes[0]
+        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, h(f"sync {size}".encode())[:32])
+        fields[f"checkpoint_{size}"] = signed + u16(0)
     fields["full_then_partial"] = b"\n".join([get, b"GET /tile/entries/0",
                                             b"GET /tile/entries/1.p/1"])
     return fields

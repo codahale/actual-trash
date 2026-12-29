@@ -61,6 +61,7 @@ impl Database {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute_batch(include_str!("partial_tile.sql"))?;
         tx.execute("INSERT INTO head(singleton,binding) VALUES(1,?)", [binding])?;
         tx.commit().map_err(Error::CommitUnknown)?;
         Ok(Self {
@@ -79,14 +80,20 @@ impl Database {
             return Err(Error::Uninitialized);
         }
         let mut conn = connect(path)?;
-        let tx = conn.transaction()?;
+        // Serialize v3 upgrades, then recheck the version in case another
+        // opener migrated while we waited. Normal opens stay read-only.
+        let tx = if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 3 {
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)?
+        } else {
+            conn.transaction()?
+        };
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let application: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let journal: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         if version == 0 && application == 0 {
             return Err(Error::Uninitialized);
         }
-        if version != 3 || application != 0x4154434c || journal != "wal" {
+        if !matches!(version, 3 | 4) || application != 0x4154434c || journal != "wal" {
             return Err(Error::Schema);
         }
         let (matches, generation): (bool, i64) = tx.query_row(
@@ -96,6 +103,9 @@ impl Database {
         )?;
         if !matches {
             return Err(Error::Configuration);
+        }
+        if version == 3 {
+            tx.execute_batch(include_str!("partial_tile.sql"))?;
         }
         let snapshot = restore::snapshot(&tx, policy.threshold())?;
         let client =
@@ -222,6 +232,13 @@ impl Database {
                         "INSERT INTO alerts VALUES(?,?,?)",
                         params![index.to_be_bytes(), id.as_bytes(), leaf],
                     )?)?;
+                }
+            }
+            if let Some(frames) = &update.partial_tile {
+                if frames.is_empty() {
+                    tx.execute("DELETE FROM partial_tile", [])?;
+                } else {
+                    tx.execute("INSERT OR REPLACE INTO partial_tile VALUES(1, ?)", [frames])?;
                 }
             }
             changed(tx.execute(
