@@ -20,6 +20,11 @@ func security(_ code: OSStatus, underlying: NSError? = nil) -> NSError {
     return NSError(domain: NSOSStatusErrorDomain, code: Int(code), userInfo: info)
 }
 
+func token(_ code: TKError.Code, underlying: NSError? = nil) -> NSError {
+    let info = underlying.map { [NSUnderlyingErrorKey: $0] }
+    return NSError(domain: TKError.errorDomain, code: code.rawValue, userInfo: info)
+}
+
 expect(local(.userCancel), CK_AUTHENTICATION_CANCELED)
 expect(local(.systemCancel), CK_AUTHENTICATION_INTERRUPTED)
 expect(local(.appCancel), CK_AUTHENTICATION_INTERRUPTED)
@@ -31,12 +36,19 @@ expect(security(errSecAuthFailed, underlying: local(.userCancel)), CK_AUTHENTICA
 expect(local(.notInteractive), CK_INTERACTION_NOT_ALLOWED)
 expect(security(errSecInteractionNotAllowed), CK_INTERACTION_NOT_ALLOWED)
 expect(security(errSecAuthFailed, underlying: local(.notInteractive)), CK_INTERACTION_NOT_ALLOWED)
-expect(NSError(domain: TKError.errorDomain, code: TKError.corruptedData.rawValue), CK_CORRUPTED_DATA)
+expect(token(.corruptedData), CK_CORRUPTED_DATA)
+expect(token(.canceledByUser), CK_AUTHENTICATION_CANCELED)
+expect(token(.authenticationFailed), CK_AUTHENTICATION_FAILED)
+expect(security(errSecAuthFailed, underlying: token(.canceledByUser)), CK_AUTHENTICATION_CANCELED)
+expect(token(.authenticationFailed, underlying: local(.systemCancel)), CK_AUTHENTICATION_INTERRUPTED)
+expect(token(.canceledByUser, underlying: security(errSecAuthFailed)), CK_AUTHENTICATION_CANCELED)
 
 // Numeric collisions, string matches and unrelated device errors must stay unclassified.
 for error in [
     local(.userFallback),
-    NSError(domain: TKError.errorDomain, code: TKError.communicationError.rawValue),
+    token(.communicationError), token(.authenticationNeeded),
+    NSError(domain: "other", code: TKError.canceledByUser.rawValue),
+    NSError(domain: "other", code: TKError.authenticationFailed.rawValue),
     NSError(domain: "other", code: TKError.corruptedData.rawValue),
     NSError(domain: "other", code: LAError.notInteractive.rawValue),
     NSError(domain: "other", code: LAError.userCancel.rawValue),

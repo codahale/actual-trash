@@ -222,11 +222,12 @@ func ckCopyOptionalData(
     return ckCopyData(data, outBytes, outLen, errorOut)
 }
 
-// Prefer a specific LocalAuthentication cause over a generic Security wrapper.
+// Prefer LocalAuthentication, then CryptoTokenKit, then Security.
 // Never interpret translated error text or a numeric code outside its domain.
 func ckAuthenticationStatus(_ error: Error, fallback: Int32) -> Int32 {
     var cause: NSError? = error as NSError
-    var status = fallback
+    var tokenStatus: Int32?
+    var securityStatus = fallback
     for _ in 0..<8 {
         guard let current = cause else { break }
         if current.domain == LAError.errorDomain {
@@ -239,20 +240,25 @@ func ckAuthenticationStatus(_ error: Error, fallback: Int32) -> Int32 {
             default: return fallback
             }
         }
-        if current.domain == TKError.errorDomain, current.code == TKError.corruptedData.rawValue {
-            return CK_CORRUPTED_DATA
+        if current.domain == TKError.errorDomain {
+            switch current.code {
+            case TKError.corruptedData.rawValue: return CK_CORRUPTED_DATA
+            case TKError.canceledByUser.rawValue: tokenStatus = CK_AUTHENTICATION_CANCELED
+            case TKError.authenticationFailed.rawValue: tokenStatus = CK_AUTHENTICATION_FAILED
+            default: break
+            }
         }
         if current.domain == NSOSStatusErrorDomain {
             switch current.code {
-            case Int(errSecUserCanceled): status = CK_AUTHENTICATION_CANCELED
-            case Int(errSecAuthFailed): status = CK_AUTHENTICATION_FAILED
-            case Int(errSecInteractionNotAllowed): status = CK_INTERACTION_NOT_ALLOWED
+            case Int(errSecUserCanceled): securityStatus = CK_AUTHENTICATION_CANCELED
+            case Int(errSecAuthFailed): securityStatus = CK_AUTHENTICATION_FAILED
+            case Int(errSecInteractionNotAllowed): securityStatus = CK_INTERACTION_NOT_ALLOWED
             default: break
             }
         }
         cause = current.userInfo[NSUnderlyingErrorKey] as? NSError
     }
-    return status
+    return tokenStatus ?? securityStatus
 }
 
 final class CKAuthenticationContextHolder {

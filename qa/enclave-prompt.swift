@@ -35,7 +35,9 @@ func expectedRejection(_ error: NSError, mode: String, stage: String) -> Bool {
         return (error.domain == LAError.errorDomain && error.code == LAError.notInteractive.rawValue)
             || (error.domain == NSOSStatusErrorDomain && error.code == Int(errSecInteractionNotAllowed))
     case ("sign", "sign"):
-        return error.domain == LAError.errorDomain && error.code == LAError.userCancel.rawValue
+        return (error.domain == LAError.errorDomain && error.code == LAError.userCancel.rawValue)
+            || (error.domain == TKError.errorDomain && error.code == TKError.canceledByUser.rawValue)
+            || (error.domain == NSOSStatusErrorDomain && error.code == Int(errSecUserCanceled))
     default:
         return false
     }

@@ -19,8 +19,9 @@ this binding in its root manifest.
   request for UI and corrupted token data so QA can verify both failures.
 - Preserve authentication cancellation, interruption and failure when
   creating, reopening or signing with a Secure Enclave ML-DSA key. Classify
-  by native domain and code, including wrapped errors. Preserve the
-  original failure category for unrecognized errors.
+  by native domain and code, including wrapped errors. Prefer a specific
+  LocalAuthentication result over CryptoTokenKit and Security errors.
+  Preserve the original failure category for unrecognized errors.
 
 When refreshing the dependency, verify the new archive, import it unchanged
 and reapply the local changes separately. Keep the [native checks](qa/main.swift)

@@ -26,7 +26,7 @@ doesn't retain the context settings or the result differs from the matrix.
 | --- | --- | --- |
 | `target/enclave-prompt invalid` | No interaction | Reopen returns `TKError.corruptedData`, no prompt, probe exits 0 |
 | `target/enclave-prompt no-ui` | No interaction | Key reopens, signing returns `LAError.notInteractive` or `errSecInteractionNotAllowed`, no prompt, probe exits 0 |
-| `target/enclave-prompt sign` | Cancel | Signing returns `LAError.userCancel` (−2), exit 1 |
+| `target/enclave-prompt sign` | Cancel | Signing returns `LAError.userCancel`, `TKError.canceledByUser` or `errSecUserCanceled`, exit 1 |
 | `target/enclave-prompt sign` | Choose Use Password, then cancel | Same reason on the password dialog and same cancellation result |
 | `target/enclave-prompt repeat` | Approve twice | Separate prompts for messages 1 and 2, both signatures verify, exit 0 |
 
