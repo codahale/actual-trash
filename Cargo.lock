@@ -25,6 +25,7 @@ dependencies = [
  "actual-trash-https",
  "actual-trash-keys",
  "clap",
+ "cryptokit-rs",
  "getrandom",
  "proptest",
  "serde",
@@ -394,6 +395,17 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "cryptokit-rs"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1e1640cd5873701e7f05724c9bba29d9920811550e4607dc71fa115a513a595"
+dependencies = [
+ "libc",
+ "security-rs",
+ "zeroize",
+]
 
 [[package]]
 name = "either"
@@ -865,6 +877,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "security-rs"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee76736485c822ad5e937b3e2392726f76a0dd7ad17451e566883be236dfaa3f"
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1256,6 +1274,6 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.2"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"

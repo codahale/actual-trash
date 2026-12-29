@@ -9,6 +9,9 @@ use actual_trash_client::{
     store::{ClientStore, Error as StoreError, HardwareKey, StoredSigner},
 };
 
+#[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+mod enclave;
+
 type Signature = Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>;
 type DeviceResult<T> = std::result::Result<T, SignError>;
 
@@ -32,8 +35,17 @@ fn interactive(mode: Mode) -> Result<()> {
 }
 
 pub(crate) fn resolve(key: &StoredSigner, mode: Mode) -> Result<impl Signer + '_> {
-    if matches!(key, StoredSigner::Hardware(..)) {
+    if let StoredSigner::Hardware(_, handle) = key {
         interactive(mode)?;
+        match handle {
+            HardwareKey::SecureEnclave(_)
+                if !cfg!(all(target_os = "macos", feature = "secure-enclave")) =>
+            {
+                return Err(Error::local(ENCLAVE_UNAVAILABLE));
+            }
+            HardwareKey::YubiKey { .. } => return Err(Error::local(YUBIKEY_UNAVAILABLE)),
+            _ => {}
+        }
     }
     Ok(Resolved(key))
 }
@@ -51,6 +63,11 @@ impl Signer for Resolved<'_> {
     fn try_sign(&self, message: &[u8], context: &[u8]) -> DeviceResult<Signature> {
         match self.0 {
             StoredSigner::Software(sk) => sk.try_sign(message, context),
+            #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+            StoredSigner::Hardware(vk, HardwareKey::SecureEnclave(data)) => {
+                enclave::sign(vk, data, message, context)
+            }
+            #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
             StoredSigner::Hardware(_, HardwareKey::SecureEnclave(_)) => {
                 Err(SignError::Signing(ENCLAVE_UNAVAILABLE))
             }
@@ -72,7 +89,10 @@ pub(crate) fn generate(
 ) -> Result<Identity> {
     interactive(mode)?;
     let key = match provider {
-        Provider::SecureEnclave => enclave()?,
+        #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+        Provider::SecureEnclave => enclave::generate()?,
+        #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
+        Provider::SecureEnclave => return Err(Error::local(ENCLAVE_UNAVAILABLE)),
         Provider::YubiKey(token) => token_key(token, true)?,
     };
     enroll(store, &key)
@@ -81,10 +101,6 @@ pub(crate) fn generate(
 pub(crate) fn attach(store: &mut ClientStore<'_>, mode: Mode, token: Token) -> Result<Identity> {
     interactive(mode)?;
     enroll(store, &token_key(token, false)?)
-}
-
-fn enclave() -> Result<StoredSigner> {
-    Err(Error::local(ENCLAVE_UNAVAILABLE))
 }
 
 fn token_key(_token: Token, _generate: bool) -> Result<StoredSigner> {
