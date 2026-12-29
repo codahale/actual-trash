@@ -8,6 +8,24 @@ pub enum Tile {
     Events(EventTile),
 }
 
+impl Tile {
+    /// Canonical §7.2 path for this tile at its snapshot width.
+    pub fn path(self) -> String {
+        fn path(level: impl std::fmt::Display, index: u64, width: usize) -> String {
+            if width == TILE_WIDTH {
+                format!("/tile/{level}/{index}")
+            } else {
+                format!("/tile/{level}/{index}.p/{width}")
+            }
+        }
+
+        match self {
+            Self::Hash(t) => path(t.level(), t.index(), t.width()),
+            Self::Events(t) => path("entries", t.index(), t.width()),
+        }
+    }
+}
+
 /// A validated §7.2 read. The requested width can be smaller than the
 /// current tile width, including when the stored tile has become full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

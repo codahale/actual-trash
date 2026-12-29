@@ -95,6 +95,7 @@ proptest! {
         } else {
             let Read::Prefix { tile, width: wanted } = read.unwrap() else { unreachable!() };
             prop_assert_eq!(wanted, width);
+            prop_assert_eq!(Read::parse(&tile.path(), size), Ok(Read::Prefix { tile, width: available }));
             match tile {
                 Tile::Events(t) => {
                     prop_assert!(entries);
@@ -116,6 +117,8 @@ proptest! {
         let publisher = Journal::default().recover();
         for kind in ["0", "entries"] {
             let path = format!("/tile/{kind}/0.p/{width}");
+            let Read::Prefix { tile: original, .. } = Read::parse(&path, width as u64).unwrap() else { unreachable!() };
+            prop_assert_eq!(original.path(), path.as_str());
             let plan = Read::parse(&path, size).unwrap();
             let Read::Prefix { tile, .. } = plan else { unreachable!() };
             let (current, expected) = match tile {

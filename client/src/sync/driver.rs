@@ -4,7 +4,8 @@ use actual_trash_keys::{
     Identity, Revocation,
     checkpoint::WitnessedCheckpoint,
     client::{self, Client, Freshness, Pending, Reply, Report, Update},
-    tlog::{MAX_TILE_ENTRY_SIZE, TILE_WIDTH},
+    log::Tile,
+    tlog::MAX_TILE_ENTRY_SIZE,
     witness::RESPONSE_SIZE,
 };
 use futures_util::{StreamExt, stream};
@@ -193,14 +194,6 @@ async fn witness(
     (id, reply)
 }
 
-fn tile_path(level: &str, index: u64, width: usize) -> String {
-    if width == TILE_WIDTH {
-        format!("/tile/{level}/{index}")
-    } else {
-        format!("/tile/{level}/{index}.p/{width}")
-    }
-}
-
 // Return false only for a budget deferral. Once a frame has been fed to
 // the staged decoder, a broken transfer must abort the entire attempt.
 async fn stream_tile(
@@ -271,7 +264,7 @@ async fn checked_ingestion<'a>(
     let checks = round.checks(retry.as_deref())?;
     let mut hashes = BTreeMap::new();
     for tile in checks.hash_tiles() {
-        let path = tile_path(&tile.level().to_string(), tile.index(), tile.width());
+        let path = Tile::Hash(tile).path();
         let size = tile.width() * 64;
         match io.send(None, get(&path, None), |r| bounded(r, size)).await {
             Ok(bytes) => {
@@ -297,7 +290,7 @@ pub async fn freshen(
         let Some(tile) = ingest.next_tile() else {
             break ingest.commit(now(), |update| persist(Change::Commit(update)))?;
         };
-        let path = tile_path("entries", tile.index(), tile.width());
+        let path = Tile::Events(tile).path();
         let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);
         let complete = if *remaining == 0 {
             Ok(false)
