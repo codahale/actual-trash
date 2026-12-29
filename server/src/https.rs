@@ -1,5 +1,5 @@
 //! TLS and bounded HTTP/1.1 connections for both server roles.
-pub use actual_trash_https::{Endpoint, Result, connector};
+pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::Router;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use rustls_verified_garbage::DEFAULT_TLS13_PROVIDER;

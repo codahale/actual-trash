@@ -26,7 +26,7 @@ mod scenarios;
 #[cfg(test)]
 mod tests;
 
-pub use actual_trash_https::Endpoint;
+pub use actual_trash_https::{Endpoint, SubmissionToken};
 use actual_trash_https::{TlsConnector, connector};
 use actual_trash_keys::{
     Identity,
@@ -46,6 +46,7 @@ pub struct Network {
     log: Endpoint,
     witnesses: BTreeMap<Identity, Endpoint>,
     tls: TlsConnector,
+    token: Option<SubmissionToken>,
 }
 
 impl Network {
@@ -69,7 +70,14 @@ impl Network {
             log: log.1,
             witnesses: peers,
             tls: connector(roots).map_err(Error::Transport)?,
+            token: None,
         })
+    }
+
+    /// Supply a credential for submissions to this log only.
+    pub fn with_submission_token(mut self, token: SubmissionToken) -> Self {
+        self.token = Some(token);
+        self
     }
 
     fn check(&self, client: &Client<'_>) -> Result<()> {
@@ -144,12 +152,17 @@ impl driver::Transport for Network {
     async fn send<T, F: Future<Output = Result<T>>>(
         &self,
         witness: Option<Identity>,
-        request: Request<Bytes>,
+        mut request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
         let endpoint = match witness {
             Some(id) => self.witnesses.get(&id).ok_or(Error::Configuration)?,
-            None => &self.log,
+            None => {
+                if let Some(token) = &self.token {
+                    token.attach(&mut request);
+                }
+                &self.log
+            }
         };
         endpoint
             .request(&self.tls, request, read)

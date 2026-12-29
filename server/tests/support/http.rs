@@ -233,3 +233,113 @@ pub fn check_reply(mode: u8, input: &[u8]) {
         None => (),
     }
 }
+
+/// Cross the current state, event class and credential. Use the known
+/// predecessors of the fixtures as the oracle and check durable charging.
+pub fn check_submission_auth(mode: u8, data: &[u8]) {
+    use actual_trash_keys::log::admission::Limits;
+    use actual_trash_server::https::SubmissionToken;
+    use axum::http::HeaderValue;
+    use std::num::NonZeroU32;
+
+    let raw_file = data.strip_suffix(b"\n").unwrap_or(data);
+    let valid = raw_file.len() == 64
+        && raw_file
+            .iter()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    assert_eq!(SubmissionToken::read(data).is_ok(), valid);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let key = SigningKey87::from_seed(&VECTORS.bytes("log_seed")).unwrap();
+    let mut service = LogService::new(path.clone(), key, vec![], 0, 0)
+        .unwrap()
+        .with_admission(
+            Limits {
+                publications: NonZeroU32::new(1),
+                ..Limits::default()
+            },
+            None,
+        );
+    let auth = mode >> 5;
+    if auth != 7 {
+        service = service.with_submission_token(SubmissionToken::read(&[b'a'; 64][..]).unwrap());
+    }
+    service.initialize().unwrap();
+    let state = mode & 3;
+    let mut db = LogStore::open(&path, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
+    match state {
+        0 => (),
+        1 => db.submit(&HISTORY.entries[0]).unwrap(),
+        2 => db.submit(&crate::key_events::HISTORY[0]).unwrap(),
+        _ => db.submit(&HISTORY.entries[8]).unwrap(),
+    }
+    let old = db.frontier().unwrap();
+    let event = (mode >> 2) & 3;
+    let mut raw = HISTORY.entries[[0, 5, 8, 8][event as usize]].clone();
+    if mode & 16 != 0 {
+        *raw.last_mut().unwrap() ^= 1;
+    }
+    if event == 3 {
+        raw.push(0);
+    }
+    let mut request = Request::post("/submit/event").header("content-type", BINARY);
+    let correct = format!("Bearer {}", "a".repeat(64));
+    match auth {
+        1 => request = request.header("authorization", &correct),
+        2 => request = request.header("authorization", format!("Bearer {}", "b".repeat(64))),
+        3 => {
+            request = request
+                .header("authorization", &correct)
+                .header("authorization", &correct)
+        }
+        4 => {
+            if let Ok(value) = HeaderValue::from_bytes(data) {
+                request = request.header("authorization", value);
+            }
+        }
+        5 => request = request.header("authorization", correct.to_lowercase()),
+        6 => request = request.header("authorization", format!("Basic {}", "a".repeat(64))),
+        _ => (),
+    }
+    let ordinary = matches!(auth, 1 | 5 | 7)
+        || (auth == 4
+            && data.len() == 71
+            && data[..7].eq_ignore_ascii_case(b"Bearer ")
+            && data[7..] == [b'a'; 64]);
+    let emergency = event == 2 && matches!(state, 1 | 2);
+    let allowed = match event {
+        0 => state == 0,
+        1 => state == 1,
+        _ => state != 3,
+    };
+    let status = if event == 3 {
+        400
+    } else if !ordinary && !emergency {
+        401
+    } else if !allowed {
+        409
+    } else if mode & 16 != 0 {
+        400
+    } else {
+        200
+    };
+    let router = Arc::new(service).router().unwrap();
+    let reply = RUNTIME
+        .block_on(router.oneshot(request.body(Body::from(raw)).unwrap()))
+        .unwrap();
+    assert_eq!(reply.status().as_u16(), status, "mode {mode}");
+    if status == 401 {
+        assert_eq!(reply.headers()["www-authenticate"], "Bearer");
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+    }
+    assert_eq!(
+        db.frontier().unwrap().size(),
+        old.size() + u64::from(status == 200)
+    );
+    let charged: u32 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT total FROM admission", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(charged, u32::from(status == 200 && !emergency));
+}

@@ -2,6 +2,9 @@
 //! verified connection and deadline, including consumption of the body.
 #![forbid(unsafe_code)]
 
+mod token;
+pub use token::SubmissionToken;
+
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::{
     HeaderMap,

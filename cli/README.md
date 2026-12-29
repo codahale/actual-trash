@@ -28,6 +28,7 @@ threshold = 2
 faults = 0
 stale_after_seconds = 86400
 # budget_bytes = 67108864
+# submission_token = "submit.token"
 
 [log]
 url = "https://log.example/keys"
@@ -57,6 +58,13 @@ The example requires two of three witnesses and assumes zero compromised
 witnesses. `faults` defaults to zero. For an explicitly unwitnessed
 deployment, omit the witness tables and set `threshold = 0`. A successful
 sync then warns about disabled witnessing and reports `no-witnesses`.
+
+For an [invitation-only log](../server/README.md#optional-submission-authentication),
+set `submission_token` to the path of the private token file. The CLI
+reads the file only when submitting an event. If the log returns HTTP 401
+for a publication, correct the file, sync and retry the pending publication.
+Use `revoke submit --without-token FILE` to submit an active identity's
+certificate even after losing access to the token.
 
 ## Operation and recovery
 

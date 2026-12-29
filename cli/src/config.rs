@@ -19,6 +19,7 @@ struct Peer {
 pub(crate) struct Config {
     pub database: PathBuf,
     pub ca: PathBuf,
+    submission_token: Option<PathBuf>,
     log: Peer,
     #[serde(default)]
     witnesses: Vec<Peer>,
@@ -42,8 +43,14 @@ impl Config {
                 return Err(Error::usage("empty verifying key path"));
             }
         }
-        if config.database.as_os_str().is_empty() || config.ca.as_os_str().is_empty() {
-            return Err(Error::usage("empty database or CA path"));
+        if config.database.as_os_str().is_empty()
+            || config.ca.as_os_str().is_empty()
+            || config
+                .submission_token
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(Error::usage("empty database, CA or submission token path"));
         }
         Ok(config)
     }
@@ -63,6 +70,7 @@ impl Profile {
         let dir = path.parent().unwrap_or(Path::new("."));
         config.database = dir.join(&config.database);
         config.ca = dir.join(&config.ca);
+        config.submission_token = config.submission_token.map(|p| dir.join(p));
         let key = |peer: &Peer| -> Result<VerifyingKey87> {
             let path = dir.join(&peer.key);
             let bytes = fs::read(&path)
@@ -98,5 +106,18 @@ impl Profile {
 
     pub fn roots(&self) -> Result<Vec<u8>> {
         fs::read(&self.config.ca).map_err(|e| Error::local(format!("cannot read TLS roots: {e}")))
+    }
+
+    pub fn submission_token(&self) -> Result<Option<actual_trash_https::SubmissionToken>> {
+        self.config
+            .submission_token
+            .as_ref()
+            .map(|path| {
+                let file = fs::File::open(path).map_err(|e| {
+                    Error::local(format!("cannot open submission token file ({e})"))
+                })?;
+                Ok(actual_trash_https::SubmissionToken::read(file)?)
+            })
+            .transpose()
     }
 }

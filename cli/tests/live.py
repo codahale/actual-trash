@@ -2,6 +2,7 @@
 
 import json
 import queue
+import secrets
 import ssl
 import subprocess
 import sys
@@ -68,6 +69,8 @@ def serve(stack, root, command, *args, previous=None):
 
 
 def provision(root, bins):
+    (root / "server.token").write_text(secrets.token_hex(32), encoding="ascii")
+    (root / "client.token").write_text(secrets.token_hex(32), encoding="ascii")
     # The only static credentials are the test HTTPS certificate and key.
     tls = fixtures("https.txt")
     for field in ("ca", "chain", "key"):
@@ -103,6 +106,7 @@ def services(stack, root, bins, previous=None):
         subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
     # A single long window covers the entire test including the restart.
     url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1",
+                "--submission-token", "server.token",
                 "--window-seconds", "4294967295", "--max-publications", "5", "--max-per-identity", "3",
                 previous=previous[0] if previous else None)
     return url, witnesses
@@ -130,6 +134,7 @@ def exercise(stack, root, bins):
 
     for user in ("alice", "bob", "monitor"):
         profile = (f"database='{user}.db'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
+                   "submission_token='client.token'\n"
                    f"[log]\nkey='log.vk'\nurl='{url}'\n")
         for i, witness in enumerate(witnesses):
             profile += f"[[witnesses]]\nkey='w{i}.vk'\nurl='{witness}'\n"
@@ -171,7 +176,10 @@ def exercise(stack, root, bins):
     run("alice", "contact", "add", "Bob", bob)
     run("bob", "contact", "add", "Alice", alice)
     run("alice", "revoke", "export", alice, "-o", "alice.cert")
-    run("alice", "publish", alice, "--signing-only")
+    run("alice", "publish", alice, "--signing-only", expect=(4,), diagnostic=b"HTTP status 401")
+    assert b"pending=true" in run("alice", "status")
+    (root / "client.token").write_bytes((root / "server.token").read_bytes())
+    run("alice", "retry", alice)
     run("bob", "publish", bob)
     sync("alice", 2, confirm=alice)
     (root / "retained").write_bytes(published(2))
@@ -227,7 +235,9 @@ def exercise(stack, root, bins):
     assert f"{third} state=unregistered pending=true".encode() in run("bob", "status")
     cert = run("bob", "revoke", "export", third)
     run("bob", "revoke", "submit", data=cert, expect=(4,), diagnostic=b"Retry-After: ")
-    run("alice", "revoke", "submit", "alice.cert")
+    (root / "client.token").unlink()
+    run("bob", "revoke", "submit", "--without-token", data=cert, expect=(4,), diagnostic=b"HTTP status 401")
+    run("alice", "revoke", "submit", "--without-token", "alice.cert")
     sync("bob", 6)
     assert b"revoked" in run("bob", "contact", "list")
     run("bob", "decrypt", data=new, expect=(3,))
@@ -248,4 +258,4 @@ if __name__ == "__main__":
         work = Path(directory)
         provision(work, binaries)
         exercise(cleanup, work, binaries)
-    print("Provisioning, HTTPS lifecycle, restart, priority revocation and offline audit passed")
+    print("Provisioning, authenticated submission, restart, priority revocation and offline audit passed")

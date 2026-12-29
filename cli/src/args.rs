@@ -166,6 +166,9 @@ pub(crate) enum Revocations {
     },
     /// Send a certificate to the log, permanently revoking its identity.
     Submit {
+        /// Use the emergency lane without reading the submission token.
+        #[arg(long)]
+        without_token: bool,
         #[arg(default_value = "-")]
         input: PathBuf,
     },

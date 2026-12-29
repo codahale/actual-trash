@@ -81,8 +81,10 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls-verified-garbage",
+ "subtle",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

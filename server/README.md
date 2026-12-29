@@ -65,6 +65,26 @@ and normally repeats every 60 seconds (`--interval-seconds`). Pending rounds
 retry with backoff. A successful event submission confirms durable admission.
 Clients confirm inclusion during witnessed freshening.
 
+## Optional submission authentication
+
+For a small invited group, generate a shared bearer token in a private
+directory and distribute it separately to clients. For example, run
+`(umask 077 && set -C && openssl rand -hex 32 > submit.token)`.
+Supply `--submission-token submit.token` after `serve`. The file contains
+64 lowercase hex digits with one optional final LF. The log reads it at
+startup. Omit the option to keep ordinary submissions open.
+
+Publish and unregistered Revoke require the token when enabled. Missing,
+incorrect or duplicate credentials receive HTTP 401 before signature
+verification and consume no durable allowance. A correctly framed Revoke
+for an active identity can proceed without credentials, including for a
+signing-only identity. Signature checks and peer throttling still apply.
+Log reads and witness requests remain public.
+
+The token grants group access. Anyone with a copy can use that access.
+Keep it out of logs and command arguments. To rotate it, update clients
+and restart the log with the replacement file.
+
 ## Log admission limits
 
 The log accepts optional limits after `serve`. For example, add
@@ -107,7 +127,7 @@ saturation. An unregistered identity cannot use reserved verification.
 An exhausted limit returns HTTP 429 with a `Retry-After` delay in seconds.
 Busy workers return HTTP 503. The listener, TLS handshake capacity and
 SQLite writer remain shared. Public deployments still need appropriate
-network controls and any required authentication. See
+network controls. See
 [KEYS.md §10.1](../KEYS.md#101-log-admission-abuse-controls-and-priority-revocation-lane).
 
 ## Offline log audit

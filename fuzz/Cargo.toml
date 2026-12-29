@@ -156,6 +156,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_submission_auth"
+path = "fuzz_targets/fuzz_submission_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_http_requests"
 path = "fuzz_targets/fuzz_http_requests.rs"
 test = false

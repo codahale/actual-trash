@@ -7,7 +7,7 @@ use actual_trash_keys::{
 };
 use actual_trash_server::{
     LogService, audit_log,
-    https::{Result, connector},
+    https::{Result, SubmissionToken, connector},
     provision,
     publication::Publisher,
 };
@@ -61,6 +61,9 @@ enum Command {
         /// PEM trust anchors for direct witness connections.
         #[arg(long)]
         ca: Option<PathBuf>,
+        /// File containing the bearer token for ordinary submissions.
+        #[arg(long)]
+        submission_token: Option<PathBuf>,
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
         interval_seconds: u64,
         /// Fixed admission window in seconds, aligned to Unix time.
@@ -147,6 +150,7 @@ async fn main() -> Result<()> {
         Command::Serve {
             listen,
             ca,
+            submission_token,
             interval_seconds,
             window_seconds,
             max_publications,
@@ -158,7 +162,11 @@ async fn main() -> Result<()> {
                 publications: max_publications,
                 per_identity: max_per_identity,
             };
-            let log = Arc::new(service()?.with_admission(limits, max_per_ip));
+            let mut log = service()?.with_admission(limits, max_per_ip);
+            if let Some(path) = submission_token {
+                log = log.with_submission_token(SubmissionToken::read(File::open(path)?)?);
+            }
+            let log = Arc::new(log);
             let tls = ca.map(|file| connector(&fs::read(file)?)).transpose()?;
             let publisher = Publisher::new(log.clone(), tls)?;
             listen

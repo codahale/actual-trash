@@ -426,8 +426,22 @@ impl ClientStore<'_> {
     /// Save the authorization and pending event before opening the connection.
     /// A failed or cancelled request can still have been admitted by the log.
     pub async fn publish(&mut self, roots: &[u8], raw: &[u8]) -> Result<crate::sync::Admission> {
+        self.publish_with_token(roots, raw, None).await
+    }
+
+    /// Publish using an optional deployment credential. Only the signed
+    /// event and its authorization are persisted, never the credential.
+    pub async fn publish_with_token(
+        &mut self,
+        roots: &[u8],
+        raw: &[u8],
+        token: Option<crate::sync::SubmissionToken>,
+    ) -> Result<crate::sync::Admission> {
         self.db.check()?;
-        let network = self.network(roots)?;
+        let mut network = self.network(roots)?;
+        if let Some(token) = token {
+            network = network.with_submission_token(token);
+        }
         let mut saved = Ok(());
         let result = network
             .publish(&mut self.client, raw, |id, pending| {

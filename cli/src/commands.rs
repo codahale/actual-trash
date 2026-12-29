@@ -189,6 +189,14 @@ async fn online(
     out: &mut impl Write,
 ) -> Result<()> {
     let ca = profile.roots()?;
+    let token = match command {
+        Command::Sync { .. }
+        | Command::Revoke(Revocations::Submit {
+            without_token: true,
+            ..
+        }) => None,
+        _ => profile.submission_token()?,
+    };
     let (id, bytes) = match command {
         Command::Sync { budget } => {
             let mut remaining = budget.or(profile.config.budget_bytes).unwrap_or(u64::MAX);
@@ -219,13 +227,16 @@ async fn online(
             }
             return Ok(());
         }
-        Command::Revoke(Revocations::Submit { input }) => {
+        Command::Revoke(Revocations::Submit { input, .. }) => {
             let raw = certificate(&input)?;
             let id = Event::parse(&raw)
                 .map_err(|e| Error::reject(e.to_string()))?
                 .identity();
-            let result = store
-                .network(&ca)?
+            let mut network = store.network(&ca)?;
+            if let Some(token) = token {
+                network = network.with_submission_token(token);
+            }
+            let result = network
                 .revoke(&raw)
                 .await
                 .map_err(|e| Error::online(e.to_string()))?;
@@ -252,9 +263,12 @@ async fn online(
         ),
         _ => unreachable!("offline command"),
     };
-    let result = store.publish(&ca, &bytes).await.inspect_err(|_| {
-        eprintln!("publication saved locally, sync before retrying");
-    })?;
+    let result = store
+        .publish_with_token(&ca, &bytes, token)
+        .await
+        .inspect_err(|_| {
+            eprintln!("publication saved locally, sync before retrying");
+        })?;
     receipt(out, id, result)
 }
 

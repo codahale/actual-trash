@@ -19,6 +19,13 @@ use proptest::prelude::*;
 use storage::{check_log_storage, check_witness_recovery};
 
 #[test]
+fn submission_credentials_and_emergency_revocations() {
+    for mode in [0, 8, 9, 10, 11, 12, 25, 32, 40, 64, 96, 160, 193, 224] {
+        http::check_submission_auth(mode, &[]);
+    }
+}
+
+#[test]
 fn reference_admissions() {
     let vectors = key_events::vector::Vector(include_str!("../../vectors/admission.txt"));
     for name in ["global_cap", "signing_only", "rotation"] {
@@ -130,6 +137,11 @@ proptest! {
         prop_assert!(result.stdout.is_empty());
         prop_assert_eq!(std::fs::read(root.join("occupied")).unwrap(), old);
         prop_assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn submission_auth(mode in any::<u8>(), data in prop::collection::vec(any::<u8>(), 0..96)) {
+        http::check_submission_auth(mode, &data);
     }
 
     #[test]

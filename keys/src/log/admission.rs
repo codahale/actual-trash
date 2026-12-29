@@ -12,6 +12,12 @@ pub enum Class {
 }
 
 impl Class {
+    /// Only an active identity can use the emergency lane without the
+    /// ordinary admission credential. Every lane still checks signatures.
+    pub fn permitted(self, ordinary_access: bool) -> bool {
+        ordinary_access || self == Self::ActiveRevoke
+    }
+
     /// Classify once for scheduling, then again against the locked state after
     /// verification. The transition check handles an already revoked identity.
     pub fn classify(revoke: bool, current: Option<&State>) -> Self {

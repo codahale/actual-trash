@@ -20,7 +20,7 @@ use axum::{
     extract::{Request, State},
     http::{
         Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER},
+        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE},
     },
     middleware,
     response::{IntoResponse, Response},
@@ -133,6 +133,7 @@ pub struct LogService {
     threshold: usize,
     faults: usize,
     admission: Admission,
+    token: Option<https::SubmissionToken>,
 }
 
 impl LogService {
@@ -156,6 +157,7 @@ impl LogService {
             threshold,
             faults,
             admission: Admission::default(),
+            token: None,
         })
     }
 
@@ -163,6 +165,12 @@ impl LogService {
     /// supplies the socket peer via an IpAddr request extension.
     pub fn with_admission(mut self, limits: Limits, per_ip: Option<NonZeroU32>) -> Self {
         self.admission = Admission::new(limits, per_ip);
+        self
+    }
+
+    /// Require a bearer token for Publish and unregistered Revoke only.
+    pub fn with_submission_token(mut self, token: https::SubmissionToken) -> Self {
+        self.token = Some(token);
         self
     }
 
@@ -215,6 +223,10 @@ async fn submit(
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let peer = req.extensions().get::<IpAddr>().copied();
+    let ordinary_access = log
+        .token
+        .as_ref()
+        .is_none_or(|key| key.accepts(req.headers()));
     let raw = payload(req, 8861).await?;
     // Use the ordinary pool when it has capacity. Under saturation, check
     // framing before reserving a lookup, then check state before verification.
@@ -237,15 +249,28 @@ async fn submit(
     };
     Ok(execute_on(permit, move |mut permit| {
         let event = Event::parse(&raw).map_err(log::Error::Event)?;
+        let challenge = || {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, "Bearer"), (CACHE_CONTROL, NO_STORE)],
+            )
+                .into_response()
+        };
         if !event.is_revoke() {
             log.admission
                 .check_peer(peer, Class::Publish, admission::now())?;
+            if !Class::Publish.permitted(ordinary_access) {
+                return Ok(challenge());
+            }
         }
         let mut store = log.open()?;
         let current = store.identity(event.identity())?;
         if event.is_revoke() {
             let class = Class::classify(true, current.as_ref());
             log.admission.check_peer(peer, class, admission::now())?;
+            if !class.permitted(ordinary_access) {
+                return Ok(challenge());
+            }
             if reserved {
                 let workers = if class == Class::ActiveRevoke {
                     &REVOCATIONS
