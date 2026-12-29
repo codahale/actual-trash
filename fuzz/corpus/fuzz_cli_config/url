@@ -1,0 +1,7 @@
+database='client.db'
+ca='ca.pem'
+threshold=0
+stale_after_seconds=3600
+[log]
+url='https://[::1]:8443/keys'
+key='log.vk'

@@ -904,6 +904,36 @@ def local_vectors(material, events, client, checkpoints):
     return fields
 
 
+def cli_vectors(material, client):
+    # Independent process transcript. All invocations share one cold profile.
+    owner = material["id"].hex()
+    peer = client["peer_id"].hex()
+    fields = {}
+
+    def step(name, args, out="", err="", code=0):
+        fields[name] = "\0".join((args, str(code), out, err)).encode()
+
+    step("init", "init", err="warning: database and backups contain plaintext private keys\n")
+    step("exists", "init", err="actual-trash: client database already exists\n", code=1)
+    step("import", "identity import seed", owner + "\n")
+    step("status", "status", "size=0 freshness=unsynced last-verified=never stale=false\n"
+         f"{owner} state=unregistered pending=false retention=2 alerts=0\n")
+    step("pin", f"contact add bob {peer}")
+    step("list", "contact list", f"bob\t{peer}\tunchecked\n")
+    step("conflict", f"contact add bob {owner}",
+         err="actual-trash: contact binding differs from the requested identity\n", code=3)
+    step("retention", f"retention {owner} 1", "retention=1 pruned=0\n")
+    step("signature", "verify --signature flat empty", "0\n", f"signer={owner} status=Unchecked\n"
+         "warning: unchecked sender status, no verified log sync\nwarning: freshness=unsynced\n")
+    step("automated", "--automated verify --signature flat empty",
+         err="actual-trash: operation rejected\n", code=3)
+    step("import_revoke", "revoke import cert", f"revoked locally {owner}\n")
+    step("revoked", "verify --signature flat empty",
+         err=f"actual-trash: authenticated signer {owner} is revoked\n", code=3)
+    step("alerts", "alerts", f"alert: {owner} revoked\n")
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -933,6 +963,7 @@ def generate(output):
     save("client-sync.txt", sync_vectors(events, client, checkpoints))
     save("client-recovery.txt", client_recovery_vectors(events, client))
     save("client-local.txt", local_vectors(material, events, client, checkpoints))
+    save("cli.txt", cli_vectors(material, client))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

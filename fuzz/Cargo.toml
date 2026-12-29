@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 actual-trash = { path = "..", features = ["fuzzing"] }
+actual-trash-cli = { path = "../cli", features = ["fuzzing"] }
 actual-trash-client = { path = "../client", features = ["fuzzing", "store"] }
 actual-trash-keys = { path = "../keys" }
 actual-trash-server = { path = "../server" }
@@ -24,6 +25,20 @@ verified-garbage.workspace = true
 
 [lib]
 path = "src/lib.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cli_args"
+path = "fuzz_targets/fuzz_cli_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cli_config"
+path = "fuzz_targets/fuzz_cli_config.rs"
 test = false
 doc = false
 bench = false

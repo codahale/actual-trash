@@ -1,0 +1,290 @@
+use crate::{
+    Error, Result,
+    args::{Cli, Command, Contacts, Identities, PublicationTarget, Revocations},
+    config::Profile,
+    files, messages, now,
+};
+use actual_trash_client::{
+    Mode,
+    store::{ClientStore, Publication},
+    sync::Admission,
+};
+use actual_trash_keys::{
+    Event, Identity, State,
+    client::{Contact, Freshness, Reason},
+    decode_revoke, encode_revoke,
+};
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+};
+
+pub(crate) fn execute(args: Cli) -> Result<()> {
+    let profile = Profile::load(&args.config)?;
+    let config = &profile.config;
+    let mut stdout = io::stdout().lock();
+    if matches!(args.command, Command::Init) {
+        actual_trash_https::connector(&profile.roots()?)
+            .map_err(|_| Error::usage("invalid PEM trust roots"))?;
+        ClientStore::create(&config.database, profile.deployment())?;
+        eprintln!("warning: database and backups contain plaintext private keys");
+        return Ok(());
+    }
+    let mut store = ClientStore::open(&config.database, profile.deployment())?;
+    match args.command {
+        Command::Init => unreachable!(),
+        Command::Status => {
+            let state = store.client()?.snapshot();
+            let last = state
+                .last_verified_sync_time
+                .map_or_else(|| "never".to_string(), |t| t.to_string());
+            writeln!(
+                stdout,
+                "size={} freshness={} last-verified={last} stale={}",
+                state.frontier.size(),
+                messages::freshness(state.freshness),
+                state.is_stale(now(), config.stale_after_seconds)
+            )?;
+            owners(&store, &mut stdout)?;
+            alerts(&store, &mut io::stderr().lock())?;
+        }
+        Command::Identity(op) => match op {
+            Identities::Generate => writeln!(stdout, "{}", store.generate_identity()?)?,
+            Identities::Import { input } => {
+                let seed = files::seed(&input)?;
+                writeln!(stdout, "{}", store.import_identity(&seed)?)?;
+            }
+            Identities::List => owners(&store, &mut stdout)?,
+        },
+        Command::Contact(op) => match op {
+            Contacts::Add { name, id } => store.pin_contact(&name, id)?,
+            Contacts::Remove { name, id } => store.remove_contact(&name, id)?,
+            Contacts::List => {
+                let local = store.local()?;
+                let client = store.client()?;
+                for (name, id) in local.contacts() {
+                    let status = match client.contact(*id) {
+                        Contact::Ready(_) => "ready",
+                        Contact::NoEncryptionKey => "no-encryption-key",
+                        Contact::Unchecked => "unchecked",
+                        Contact::Revoked => "revoked",
+                    };
+                    writeln!(stdout, "{name}\t{id}\t{status}")?;
+                }
+            }
+        },
+        Command::Alerts => alerts(&store, &mut stdout)?,
+        Command::Review { id, index } => {
+            let leaf = store
+                .review(id, index)?
+                .ok_or_else(|| Error::reject("no matching alert"))?;
+            writeln!(stdout, "reviewed {id} index={index} leaf={}", hex(&leaf))?;
+        }
+        Command::Retention { id, keep } => {
+            if let Some(n) = keep {
+                let removed = store.set_retention(id, n)?;
+                writeln!(stdout, "retention={n} pruned={removed}")?;
+            } else {
+                writeln!(stdout, "retention={}", store.retention(id)?)?;
+            }
+        }
+        Command::Prune { id } => writeln!(stdout, "pruned={}", store.prune_retired(id)?)?,
+        Command::Revoke(Revocations::Export { id, output }) => {
+            files::output(&output, false, |out| {
+                let raw = store.revoke_certificate(id)?;
+                let text = encode_revoke(&raw).map_err(|e| Error::local(e.to_string()))?;
+                out.write_all(text.as_bytes())?;
+                Ok(())
+            })?;
+        }
+        Command::Revoke(Revocations::Import { input }) => {
+            let id = store.import_revoke(&certificate(&input)?)?;
+            writeln!(stdout, "revoked locally {id}")?;
+        }
+        command @ (Command::Sync { .. }
+        | Command::Publish { .. }
+        | Command::Rotate(_)
+        | Command::Retry { .. }
+        | Command::Retire(_)
+        | Command::Revoke(Revocations::Submit { .. })) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(online(&mut store, &profile, command, &mut stdout))?;
+        }
+        command => {
+            drop(stdout);
+            let mode = if args.automated {
+                Mode::Automated
+            } else {
+                Mode::Interactive
+            };
+            messages::execute(&store.local()?, command, mode, config.stale_after_seconds)?;
+        }
+    }
+    Ok(())
+}
+
+fn owners(store: &ClientStore<'_>, out: &mut impl Write) -> Result<()> {
+    let client = store.client()?;
+    for (id, own) in &client.snapshot().own {
+        let state = if client.is_revoked(*id) {
+            "revoked"
+        } else {
+            match client.snapshot().identities.get(id) {
+                None => "unregistered",
+                Some(State::Active { ek: None, .. }) => "signing-only",
+                Some(State::Active { .. }) => "active",
+                Some(State::Revoked) => "revoked",
+            }
+        };
+        writeln!(
+            out,
+            "{id} state={state} pending={} retention={} alerts={}",
+            own.pending.is_some(),
+            store.retention(*id)?,
+            own.unreviewed.len()
+        )?;
+    }
+    Ok(())
+}
+
+fn hex(hash: &[u8; 64]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(128);
+    for byte in hash {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
+fn alerts(store: &ClientStore<'_>, out: &mut impl Write) -> Result<()> {
+    let client = store.client()?;
+    for (id, own) in &client.snapshot().own {
+        if client.is_revoked(*id) {
+            writeln!(out, "alert: {id} revoked")?;
+        } else if !client.own_state_matches(*id) && own.unreviewed.is_empty() {
+            writeln!(out, "alert: {id} local key mismatch")?;
+        }
+        for (index, leaf) in &own.unreviewed {
+            writeln!(out, "alert: {id} index={index} leaf={}", hex(leaf))?;
+        }
+    }
+    Ok(())
+}
+
+fn certificate(path: &Path) -> Result<Vec<u8>> {
+    let mut text = Vec::new();
+    files::input(path)?.take(9628).read_to_end(&mut text)?;
+    std::str::from_utf8(&text)
+        .ok()
+        .and_then(|s| decode_revoke(s).ok())
+        .ok_or_else(|| Error::reject("invalid revocation certificate"))
+}
+
+async fn online(
+    store: &mut ClientStore<'_>,
+    profile: &Profile,
+    command: Command,
+    out: &mut impl Write,
+) -> Result<()> {
+    let ca = profile.roots()?;
+    let (id, bytes) = match command {
+        Command::Sync { budget } => {
+            let mut remaining = budget.or(profile.config.budget_bytes).unwrap_or(u64::MAX);
+            let sync = store.freshen(&ca, &mut remaining, now).await?;
+            let state = store.client()?.snapshot();
+            writeln!(
+                out,
+                "size={} freshness={}",
+                state.frontier.size(),
+                messages::freshness(Some(sync.freshness))
+            )?;
+            for id in sync.report.confirmed {
+                writeln!(out, "confirmed {id}")?;
+            }
+            for (id, warning) in sync.report.warnings {
+                eprintln!("warning: witness {id} {warning:?}");
+            }
+            for index in sync.report.invalid_entries {
+                eprintln!("warning: invalid log entry {index}");
+            }
+            alerts(store, &mut io::stderr().lock())?;
+            match sync.freshness {
+                Freshness::Verified => {}
+                Freshness::NotFresh(Reason::NoWitnesses) => {
+                    eprintln!("warning: witnessing is disabled")
+                }
+                Freshness::NotFresh(_) => return Err(Error::online("sync incomplete")),
+            }
+            return Ok(());
+        }
+        Command::Revoke(Revocations::Submit { input }) => {
+            let raw = certificate(&input)?;
+            let id = Event::parse(&raw)
+                .map_err(|e| Error::reject(e.to_string()))?
+                .identity();
+            let result = store
+                .network(&ca)?
+                .revoke(&raw)
+                .await
+                .map_err(|e| Error::online(e.to_string()))?;
+            return receipt(out, id, result);
+        }
+        Command::Publish {
+            target,
+            signing_only,
+        } => {
+            let choice = if signing_only {
+                Publication::SigningOnly
+            } else {
+                Publication::Rotate
+            };
+            prepare(store, target, choice, true)?
+        }
+        Command::Rotate(target) => prepare(store, target, Publication::Rotate, false)?,
+        Command::Retire(target) => prepare(store, target, Publication::SigningOnly, false)?,
+        Command::Retry { id } => (
+            id,
+            store
+                .pending_publish(id)?
+                .ok_or_else(|| Error::reject("no pending publication"))?,
+        ),
+        _ => unreachable!("offline command"),
+    };
+    let result = store.publish(&ca, &bytes).await.inspect_err(|_| {
+        eprintln!("publication saved locally, sync before retrying");
+    })?;
+    receipt(out, id, result)
+}
+
+fn prepare(
+    store: &mut ClientStore<'_>,
+    target: PublicationTarget,
+    choice: Publication,
+    initial: bool,
+) -> Result<(Identity, Vec<u8>)> {
+    let id = target.id;
+    if !target.replace_pending && store.pending_publish(id)?.is_some() {
+        return Err(Error::reject(
+            "publication already pending, sync or retry before using --replace-pending",
+        ));
+    }
+    if store.client()?.snapshot().identities.contains_key(&id) == initial {
+        return Err(Error::reject(if initial {
+            "identity already registered"
+        } else {
+            "sync or publish this identity first"
+        }));
+    }
+    Ok((id, store.prepare_publish(id, choice)?))
+}
+
+fn receipt(out: &mut impl Write, id: Identity, result: Admission) -> Result<()> {
+    let state = match result {
+        Admission::Admitted => "admitted",
+        Admission::Queued => "queued",
+    };
+    writeln!(out, "{state} {id} (unconfirmed, run sync)")?;
+    Ok(())
+}

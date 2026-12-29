@@ -188,6 +188,16 @@ before and after confirmation. A byte of 0 means absent, 1 pending,
 2 active and 3 retired. `pruned` follows a reduction to one retained key.
 These seeds are public test inputs.
 
+## Command-line transcript
+
+`cli.txt` defines consecutive invocations against one fresh client profile.
+Each hex value contains four NUL-separated UTF-8 fields giving space-separated
+arguments, decimal exit status, exact stdout and exact stderr. The arguments
+in these examples contain no embedded spaces. The inputs are the signing
+seed from `keys.txt`, the flat signature from `sign-0.txt`, an empty file,
+and the canonical `revoke_text` from `key-events.txt` without a newline.
+The Python generator computes expectations without invoking the CLI.
+
 ## Offline Messages policy
 
 `client-messages.txt` contains a complete encrypted `message` and 17-byte

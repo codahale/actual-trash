@@ -43,6 +43,8 @@ jobs:
           - {target: "fuzz_client_recovery", seconds: 120, max_len: 12}
           - {target: "fuzz_local_records", seconds: 120, max_len: 256}
           - {target: "fuzz_key_lifecycle", seconds: 120, max_len: 12}
+          - {target: "fuzz_cli_args", seconds: 120, max_len: 1024}
+          - {target: "fuzz_cli_config", seconds: 120, max_len: 4096}
           - {target: "fuzz_client_messages", seconds: 120, max_len: 9}
           - {target: "fuzz_client_signatures", seconds: 120, max_len: 9}
           - {target: "fuzz_signature_parser", seconds: 120, max_len: 20480}

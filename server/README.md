@@ -3,6 +3,8 @@
 These experimental services implement [KEYS.md §§6–7](../KEYS.md#7-network-protocol).
 Build both with `cargo build --release -p actual-trash-server --bins`.
 The examples assume `target/release` is on your PATH.
+See the [client CLI guide](../cli/README.md) for client profiles and a
+local exercise with one log and three witnesses.
 
 Each process takes a raw 32-byte ML-DSA-87 signing seed. Peers are pinned
 by raw 2,592-byte ML-DSA-87 verifying keys. Protect the seed files and the

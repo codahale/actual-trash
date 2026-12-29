@@ -1,0 +1,8 @@
+database='client.db'
+ca='ca.pem'
+threshold=0
+stale_after_seconds=3600
+[log]
+url='https://log.test'
+key='log.vk'
+key='x'

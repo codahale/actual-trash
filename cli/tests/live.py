@@ -1,0 +1,180 @@
+"""Run the complete client recipe against disposable local HTTPS services."""
+
+import json
+import queue
+import subprocess
+import sys
+import threading
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[2]
+
+if not __debug__:
+    raise RuntimeError("The live CLI test requires Python assertions")
+
+
+def build():
+    # Resolve the actual executables even with a custom Cargo target directory.
+    build = subprocess.run(
+        ["cargo", "build", "--locked", "-p", "actual-trash-cli", "-p", "actual-trash-server",
+         "--bins", "--message-format=json-render-diagnostics"],
+        cwd=ROOT, stdout=subprocess.PIPE, check=True,
+    )
+    return {event["target"]["name"]: event["executable"]
+            for event in map(json.loads, build.stdout.splitlines()) if event.get("executable")}
+
+
+def fixtures(name):
+    data = (ROOT / "vectors" / name).read_text(encoding="ascii")
+    return dict(line.split(" = ", 1) for line in data.splitlines())
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def serve(stack, root, command, *args):
+    process = subprocess.Popen(
+        [*command, "serve", "--listen", "127.0.0.1:0", "--tls-cert", "chain",
+         "--tls-key", "key", "--base-path", "/keys", *args],
+        cwd=root, stderr=subprocess.PIPE, text=True,
+    )
+    stack.callback(stop, process)
+    ready = queue.Queue()
+
+    def read():
+        with process.stderr as lines:
+            for line in lines:
+                if line.startswith("listening on "):
+                    ready.put(line.split()[-1])
+                else:
+                    print(line, file=sys.stderr, end="")
+        ready.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    url = ready.get(timeout=20)
+    if not url:
+        raise RuntimeError(f"{command[0]} exited during startup")
+    return url
+
+
+def services(stack, root, bins):
+    tls = fixtures("https.txt")
+    for field in ("ca", "chain", "key"):
+        (root / field).write_bytes(bytes.fromhex(tls[field]))
+    keys = fixtures("checkpoints.txt")
+    for who in ("log", "w0", "w1", "w2"):
+        for kind in ("seed", "vk"):
+            name = f"{who}_{kind}"
+            (root / name).write_bytes(bytes.fromhex(keys[name]))
+    log = [bins["actual-trash-log"], "--signing-seed", "log_seed", "--db", "log.db", "--threshold", "2"]
+    witnesses = []
+    for i in range(3):
+        (root / f"records-{i}").mkdir()
+        cmd = [bins["actual-trash-witness"], "--checkpoint-dir", f"records-{i}",
+               "--signing-seed", f"w{i}_seed", "--log", f"log_vk=w{i}.db"]
+        subprocess.run([*cmd, "init"], cwd=root, check=True)
+        url = serve(stack, root, cmd)
+        witnesses.append(url)
+        log.extend(["--witness", f"w{i}_vk={url}"])
+    subprocess.run([*log, "init"], cwd=root, check=True)
+    url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1")
+    return url, witnesses
+
+
+def exercise(root, cli, url, witnesses):
+    for user in ("alice", "bob", "monitor"):
+        profile = (f"database='{user}.db'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
+                   f"[log]\nkey='log_vk'\nurl='{url}'\n")
+        for i, witness in enumerate(witnesses):
+            profile += f"[[witnesses]]\nkey='w{i}_vk'\nurl='{witness}'\n"
+        (root / f"{user}.toml").write_text(profile, encoding="utf-8")
+
+    def run(user, *args, data=b"", expect=(0,), diagnostic=None):
+        result = subprocess.run([cli, "--config", f"{user}.toml", *args],
+                                cwd=root, input=data, capture_output=True, timeout=30)
+        if result.returncode not in expect:
+            raise RuntimeError(f"{user} {args} exited {result.returncode}: {result.stderr!r}")
+        if result.returncode and result.stdout and args[0] != "sync":
+            raise RuntimeError("unexpected output on rejection")
+        if diagnostic is not None and diagnostic not in result.stderr:
+            raise RuntimeError(f"{user} {args} missing {diagnostic!r} in {result.stderr!r}")
+        return result.stdout
+
+    def sync(user, size):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            result = run(user, "sync", expect=(0, 4))
+            if result.startswith(f"size={size} freshness=verified\n".encode()):
+                return result
+            time.sleep(0.15)
+        raise RuntimeError(f"{user} did not reach verified size {size}")
+
+    for user in ("alice", "bob", "monitor"):
+        run(user, "init")
+    sync("alice", 0)
+    seed = bytes.fromhex(fixtures("keys.txt")["mldsa_seed"])
+    alice = run("alice", "identity", "import", data=seed).decode().strip()
+    bob = run("bob", "identity", "generate").decode().strip()
+    run("monitor", "identity", "import", data=seed)
+    run("alice", "contact", "add", "Bob", bob)
+    run("bob", "contact", "add", "Alice", alice)
+    run("alice", "revoke", "export", alice, "-o", "alice.cert")
+    run("alice", "publish", alice, "--signing-only")
+    run("bob", "publish", bob)
+    assert b"confirmed " in sync("alice", 2)
+    assert b"budget-deferred" in run("bob", "sync", "--budget", "1", expect=(4,))
+    assert b"pending=true" in run("bob", "status")
+    assert b"confirmed " in sync("bob", 2)
+    # A second device with a cold cache loses the race to register Alice.
+    run("monitor", "publish", alice, expect=(4,))
+    sync("monitor", 2)
+    assert b"index=0" in run("monitor", "alerts")
+    assert b"pending=true" in run("monitor", "status")
+    run("monitor", "sign", "--from", alice, data=b"test", expect=(3,))
+    run("monitor", "review", alice, "0")
+    assert run("monitor", "sign", "--from", alice, data=b"test")
+
+    def send(body):
+        return run("alice", "encrypt", "--from", alice, "--to", "Bob", data=body)
+
+    old = send(b"delayed")
+    run("bob", "rotate", bob)
+    sync("alice", 3)
+    new = send(b"after rotation")
+    assert run("bob", "decrypt", data=new, diagnostic=b"key=Pending") == b"after rotation"
+    assert b"confirmed " in sync("bob", 3)
+    assert run("bob", "decrypt", data=old, diagnostic=b"warning: message encrypted to a retired key") == b"delayed"
+    assert b"pruned=1" in run("bob", "prune", bob)
+    run("bob", "decrypt", data=old, expect=(3,))
+    assert run("bob", "authenticate", data=new) == b"14\n"
+    run("alice", "sign", "--from", alice, "--indexed", "-o", "signature", data=b"hello")
+    assert run("bob", "verify", "--signature", "signature", data=b"hello") == b"5\n"
+    run("bob", "retire", bob)
+    sync("bob", 4)
+    sync("alice", 4)
+    run("alice", "encrypt", "--from", alice, "--to", "Bob", data=b"test", expect=(3,))
+    sync("monitor", 4)
+    run("monitor", "rotate", alice, expect=(3,))
+    run("monitor", "rotate", alice, "--replace-pending")
+    assert b"confirmed " in sync("monitor", 5)
+    sync("alice", 5)
+    assert b"index=4" in run("alice", "alerts")
+    run("alice", "revoke", "submit", "alice.cert")
+    sync("bob", 6)
+    assert b"revoked" in run("bob", "contact", "list")
+    run("bob", "decrypt", data=new, expect=(3,))
+    run("bob", "verify", "--signature", "signature", data=b"hello", expect=(3,))
+
+
+if __name__ == "__main__":
+    binaries = build()
+    with TemporaryDirectory() as directory, ExitStack() as cleanup:
+        work = Path(directory)
+        exercise(work, binaries["actual-trash"], *services(cleanup, work, binaries))
+    print("CLI HTTPS lifecycle passed")

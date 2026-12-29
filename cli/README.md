@@ -1,0 +1,171 @@
+# Actual Trash CLI
+
+Build the standalone client with
+`cargo build --locked --release -p actual-trash-cli --bin actual-trash`.
+The examples assume `target/release` is on your PATH. The CLI uses the
+[Keys client](../KEYS.md#8-local-state-and-messages-integration) and [Messages](../MESSAGES.md)
+offline APIs. Only `sync`, `publish`, `rotate`, `retire`, `retry` and
+`revoke submit` contact the [services](../server/README.md).
+
+**Experimental plaintext storage.** The SQLite database, write-ahead log
+and backups can contain private signing and decryption seeds. Keep the
+whole directory private. New databases use mode 0600 on Unix. Use
+consistent backups, including the audit history. Restoring an older copy
+can silently undo revocations and alerts. Pruning does not securely erase
+old pages, backups or copies in other processes.
+
+## Local profile
+
+Create `actual-trash.toml` in the working directory or pass
+`--config PATH`. Paths inside the profile resolve relative to that file.
+Command arguments resolve relative to the working directory. Use a
+separate database for each profile.
+
+```toml
+database = "client.db"
+ca = "roots.pem"
+threshold = 2
+faults = 0
+stale_after_seconds = 86400
+# budget_bytes = 67108864
+
+[log]
+url = "https://log.example/keys"
+key = "log.vk"
+
+[[witnesses]]
+url = "https://w0.example/keys"
+key = "w0.vk"
+
+[[witnesses]]
+url = "https://w1.example/keys"
+key = "w1.vk"
+
+[[witnesses]]
+url = "https://w2.example/keys"
+key = "w2.vk"
+```
+
+Obtain the raw 2,592-byte ML-DSA-87 verification keys and the PEM TLS trust
+roots through a trusted channel. Use HTTPS base URLs without a trailing
+slash. The database binds each key to its URL and records the witness
+policy. Changing those pins requires a separate policy transition. The CLI
+reads the public keys on every invocation. It loads TLS roots separately
+at initialization and for network operations.
+
+The example requires two of three witnesses and assumes zero compromised
+witnesses. `faults` defaults to zero. For an explicitly unwitnessed
+deployment, omit the witness tables and set `threshold = 0`. A successful
+sync then warns about disabled witnessing and reports `no-witnesses`.
+
+## Operation and recovery
+
+- `init` creates a new store. `status` reports local log size, freshness,
+  last verified sync time in Unix seconds, staleness and identity state.
+  `sync --budget N` overrides the optional per-invocation download budget.
+  If updates are deferred, repeat with a sufficient budget. Check for
+  `freshness=verified` and the expected confirmations.
+- `identity generate` prints the new ID. `identity import [FILE]` takes
+  exactly 32 raw signing seed bytes. Restoring a signing seed alone leaves
+  past decryption keys and audit records unrecovered. `identity list`
+  shows registration, pending publications, retention and alerts.
+- `contact add NAME ID` pins an ID verified out of band. `contact list`
+  shows recipient readiness. `contact remove NAME ID` requires an exact
+  match. A name cannot silently change identities.
+- `publish ID` registers a new identity with a fresh encryption key.
+  `--signing-only` omits that key. `rotate ID` enables or rotates encryption
+  and `retire ID` returns to signing only. Each saves the signed event
+  and any new key before submission. Admission and queueing both require
+  a later `sync` to confirm the exact event.
+- After an interrupted submission, run `sync` and inspect `status`.
+  `retry ID` resends the saved bytes. If a competing event was logged,
+  inspect `alerts` and the latest state before using `--replace-pending`
+  on `publish`, `rotate` or `retire`. Replacement keeps the old authorization
+  and applies the retired key limit to its decryption key.
+- `alerts` lists unexpected publications, key mismatches and revocations.
+  Investigate each event before using `review ID INDEX` to acknowledge
+  its exact log index. Unreviewed events and key mismatches block signing
+  and encryption. Review alone cannot repair a missing key.
+- `retention ID [COUNT]` reads or sets the retired key limit (default 2).
+  Lowering the limit prunes immediately. `prune ID` discards all retired
+  keys without changing the limit. Delayed messages may become unreadable.
+- `revoke export ID -o FILE` writes a permanent revocation certificate.
+  Protect it offline. Anyone holding it can submit it. `revoke import FILE`
+  applies it to this store immediately. `revoke submit FILE` sends it to
+  the log independently. Preserve the exact text with no trailing newline.
+
+## Message I/O
+
+Input defaults to stdin and binary output to stdout. Use `-` explicitly
+for a pipe. A detached signature and its file cannot both use stdin.
+Binary and sensitive output requires a pipe, redirection or `-o FILE`.
+Named outputs use a temporary file in the destination directory and
+never replace an existing path. Check the exit status before using
+streamed ciphertext or signatures.
+
+`authenticate` prints the authenticated payload length. `verify` accepts
+flat and indexed signatures, checks pinned contacts and local identities,
+and prints the verified length. Use `--signer ID` to require a specific
+identity or `-o FILE` to copy verified bytes. `decrypt` and indexed `verify`
+accept `--range OFFSET[:LENGTH]` in bytes, through EOF when length is
+omitted. Ranges require seekable input files and default to stdout.
+Only the requested range is authenticated by a range read. Decryption
+and verified copies stage output until the entire request succeeds.
+
+Keep stderr local. It carries signer and receiver details, freshness
+warnings and error diagnostics. Interactive use permits unchecked senders
+with a warning. `--automated` withholds unchecked input and returns a
+generic message rejection. It does not conceal timing or local I/O errors.
+
+Exit codes are 0 for success, 1 for local I/O or store errors, 2 for
+usage or configuration errors, 3 for rejected operations, and 4 for
+network failures or incomplete sync.
+
+## Recipes
+
+For a self-contained run, execute `python3 -B cli/tests/live.py` from the
+workspace root. It builds the binaries, starts a temporary HTTPS log and
+three witnesses on loopback, and exercises the lifecycle using public test
+fixtures. Never reuse fixture secrets for a deployment.
+
+For a running deployment, prepare `alice.toml` and `bob.toml` with the
+same pins and different database paths. Run in a private directory.
+
+```sh
+alice() { actual-trash --config alice.toml "$@"; }
+bob() { actual-trash --config bob.toml "$@"; }
+
+alice init
+bob init
+alice_id=$(alice identity generate)
+bob_id=$(bob identity generate)
+alice revoke export "$alice_id" -o alice.revoke
+bob revoke export "$bob_id" -o bob.revoke
+alice contact add Bob "$bob_id"
+bob contact add Alice "$alice_id"
+alice publish "$alice_id" --signing-only
+bob publish "$bob_id"
+alice sync
+bob sync
+```
+
+Repeat sync as needed until both publications are confirmed and Bob
+is ready in `alice contact list`. The following commands work offline.
+
+```sh
+printf 'hello Bob\n' > note
+alice encrypt --from "$alice_id" --to Bob note -o message
+bob authenticate message
+bob decrypt message -o received
+cmp note received
+alice sign --from "$alice_id" --indexed note -o note.sig
+bob verify --signature note.sig --signer "$alice_id" note
+bob verify --signature note.sig --range 6:3 note -o name
+```
+
+To rotate Bob's key, run `bob rotate "$bob_id"`. Sync both profiles until
+Bob confirms the rotation and Alice sees the new checkpoint. The old
+message will decrypt with a retired key under the default retention
+policy. `bob retire "$bob_id"` followed by sync disables new encryption
+to Bob. To permanently revoke Alice, use `alice revoke import alice.revoke`
+and `alice revoke submit alice.revoke`, then sync both profiles.

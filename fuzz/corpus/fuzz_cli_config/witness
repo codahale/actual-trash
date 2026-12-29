@@ -1,0 +1,10 @@
+database='client.db'
+ca='ca.pem'
+threshold=1
+stale_after_seconds=3600
+[log]
+url='https://log.test'
+key='log.vk'
+[[witnesses]]
+key='w0'
+url='https://w.test'

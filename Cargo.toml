@@ -1,6 +1,6 @@
 [workspace]
-members = ["client", "fuzz", "https", "identity", "keys", "server", "xtask"]
-default-members = [".", "client", "https", "identity", "keys", "server"]
+members = ["cli", "client", "fuzz", "https", "identity", "keys", "server", "xtask"]
+default-members = [".", "cli", "client", "https", "identity", "keys", "server"]
 
 [workspace.package]
 version = "0.1.0"
