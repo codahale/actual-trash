@@ -3,6 +3,7 @@
 pub mod checkpoints;
 pub mod client;
 pub mod log;
+pub mod server;
 #[path = "../../../tests/support/vector.rs"]
 pub mod vector;
 
@@ -34,6 +35,17 @@ pub const REVOKE: usize = NAMES.len() - 1;
 pub static HISTORY: LazyLock<[Vec<u8>; NAMES.len()]> =
     LazyLock::new(|| NAMES.map(|name| EVENTS.bytes_vec(name)));
 
+fn allowed(name: &str, last: Option<&str>) -> bool {
+    match name {
+        "register" | "initial" => last.is_none(),
+        "enable" => last == Some("register"),
+        "rotate" | "retire" => last == Some("initial"),
+        "retire_after_rotate" | "reuse" => last == Some("rotate"),
+        "revoke" => last != Some("revoke"),
+        _ => false,
+    }
+}
+
 pub fn check_history(ops: &[u8]) {
     let mut state = None;
     let mut last = None;
@@ -41,14 +53,7 @@ pub fn check_history(ops: &[u8]) {
         let index = usize::from(op) % NAMES.len();
         let name = NAMES[index];
         let event = Event::parse(&HISTORY[index]).unwrap();
-        let allowed = match name {
-            "register" | "initial" => last.is_none(),
-            "enable" => last == Some("register"),
-            "rotate" | "retire" => last == Some("initial"),
-            "retire_after_rotate" | "reuse" => last == Some("rotate"),
-            "revoke" => last != Some("revoke"),
-            _ => false,
-        };
+        let allowed = allowed(name, last);
         assert_eq!(
             event.precheck(state.as_ref()).is_ok(),
             allowed,

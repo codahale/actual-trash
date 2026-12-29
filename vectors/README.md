@@ -96,6 +96,21 @@ give a conflicting signed checkpoint at size 3.
 `w0_3` is the raw cosign reply. `response` is the same witness's 9,390-byte
 signed checkpoint response for direct cross-checks.
 
+## Log admission and publication
+
+`log-server.txt` uses the keys from `checkpoints.txt`. The ten big-endian
+u16 `statuses` correspond to a single byte `ff`, `initial`, its replay,
+`wrong_previous`, `rotate` with its last bit flipped, `peer_publish`,
+`rotate`, `revoke`, `peer_revoke`, and a replay of `revoke`. Peer events
+come from `client.txt` and the rest from `key-events.txt`.
+
+`hashes` concatenates the five admitted leaf hashes in order. `roots` gives
+the tree root after each successful append. `checkpoint_2` and `checkpoint_5`
+are complete published checkpoints with witness entries 2 and 0 in order.
+`log_N_rnd` supplies the signing randomness for each log signature.
+`stale_2` is the binary 409 response from a witness at size two, and
+`cosign_2_5` is the complete retry request for size five.
+
 ## Client freshening
 
 `client.txt` uses the log and witnesses from `checkpoints.txt`. Entries in

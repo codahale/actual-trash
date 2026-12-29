@@ -182,6 +182,7 @@ impl<'a> SignedCheckpoint<'a> {
 }
 
 /// Accumulate verified replies for one fixed, log-signed body.
+#[derive(Clone)]
 pub struct CheckpointBuilder {
     body: CheckpointBody,
     witnesses: BTreeSet<Identity>,
@@ -222,6 +223,19 @@ impl CheckpointBuilder {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub(crate) fn signed(&self) -> SignedCheckpoint<'_> {
+        SignedCheckpoint {
+            body: self.body,
+            signature: self.bytes[CheckpointBody::SIZE..SIGNED_SIZE]
+                .try_into()
+                .unwrap(),
+        }
+    }
+
+    pub(crate) fn witnesses(&self) -> &BTreeSet<Identity> {
+        &self.witnesses
     }
 }
 
@@ -299,6 +313,43 @@ impl<'a> WitnessedCheckpoint<'a> {
         self.bytes
     }
 
+    fn signed(&self, log: &VerifyingKey87) -> Result<SignedCheckpoint<'a>, Error> {
+        let signature = self.bytes[CheckpointBody::SIZE..SIGNED_SIZE]
+            .try_into()
+            .unwrap();
+        self.body.signing_request(log)?.finish(signature)
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (Identity, &'a Signature)> {
+        self.bytes[HEADER..]
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
+            .map(|entry| {
+                (
+                    Identity::from_bytes(*entry.first_chunk().unwrap()),
+                    entry.last_chunk().unwrap(),
+                )
+            })
+    }
+
+    /// A log may have saved fewer than k replies, but every saved entry
+    /// must come from one of its configured witnesses.
+    pub(crate) fn resume(
+        self,
+        log: &VerifyingKey87,
+        policy: &WitnessPolicy<'_>,
+    ) -> Result<CheckpointBuilder, Error> {
+        let mut builder = CheckpointBuilder::new(self.signed(log)?);
+        for (id, signature) in self.entries() {
+            builder.add(
+                policy.trusted.get(&id).ok_or(Error::InvalidPolicy)?,
+                signature,
+            )?;
+        }
+        Ok(builder)
+    }
+
     /// Check every trusted entry, even after reaching the threshold.
     pub fn verify(
         self,
@@ -306,19 +357,15 @@ impl<'a> WitnessedCheckpoint<'a> {
         policy: &WitnessPolicy<'_>,
         previous: Option<&CheckpointBody>,
     ) -> Result<VerifiedCheckpoint<'a>, Error> {
-        let signature = self.bytes[CheckpointBody::SIZE..SIGNED_SIZE]
-            .try_into()
-            .unwrap();
-        let signed = self.body.signing_request(log)?.finish(signature)?;
+        let signed = self.signed(log)?;
         let mut seen = BTreeSet::new();
         let mut valid = 0;
-        for entry in self.bytes[HEADER..].as_chunks::<ENTRY>().0 {
-            let id = Identity::from_bytes(*entry.first_chunk().unwrap());
+        for (id, signature) in self.entries() {
             if !seen.insert(id) {
                 return Err(Error::DuplicateWitness);
             }
             if let Some(key) = policy.trusted.get(&id) {
-                self.body.verify_witness(key, entry.last_chunk().unwrap())?;
+                self.body.verify_witness(key, signature)?;
                 valid += 1;
             }
         }

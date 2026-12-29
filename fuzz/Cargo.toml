@@ -66,6 +66,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_log_admission"
+path = "fuzz_targets/fuzz_log_admission.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_checkpoint_publication"
+path = "fuzz_targets/fuzz_checkpoint_publication.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_freshening"
 path = "fuzz_targets/fuzz_freshening.rs"
 test = false

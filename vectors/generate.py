@@ -734,6 +734,42 @@ def client_vectors(events, checkpoints):
     return fields
 
 
+def log_vectors(events, client, checkpoints):
+    # Submission order and expected results are documented in README.md.
+    # Only accepted events contribute a leaf. Compute each prefix directly.
+    raw = [events["initial"], client["peer_publish"], events["rotate"],
+           events["revoke"], client["peer_revoke"]]
+    leaves = [h(LABEL + b"hash:tlog:leaf" + event) for event in raw]
+
+    def root(nodes):
+        if len(nodes) == 1:
+            return nodes[0]
+        mid = 1 << ((len(nodes) - 1).bit_length() - 1)
+        return h(LABEL + b"hash:tlog:node" + root(nodes[:mid]) + root(nodes[mid:]))
+
+    fields = dict(
+        statuses=b"".join(map(u16, [400, 200, 409, 409, 400, 200, 200, 200, 200, 409])),
+        roots=b"".join(root(leaves[:n]) for n in range(1, 6)),
+        hashes=b"".join(leaves),
+    )
+    vk, log = mldsa_keypair(checkpoints["log_seed"])
+    for n in (2, 5):
+        body = pkh_mldsa(vk) + u64(n) + root(leaves[:n])
+        rnd = h(b"log publication" + u64(n))[:32]
+        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd)
+        fields[f"log_{n}_rnd"] = rnd
+        replies = []
+        for i in (2, 0):
+            key, sk = mldsa_keypair(checkpoints[f"w{i}_seed"])
+            sig = sign(sk, LABEL + b"sig:log:witness", body, h(rnd + u8(i))[:32])
+            replies.append(pkh_mldsa(key) + sig)
+        fields[f"checkpoint_{n}"] = signed + u16(2) + b"".join(replies)
+        if n == 5:
+            fields["stale_2"] = u64(2)
+            fields["cosign_2_5"] = u64(2) + u8(2) + root(leaves[2:4]) + leaves[4] + signed
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -756,6 +792,7 @@ def generate(output):
     save("checkpoints.txt", checkpoints)
     client = client_vectors(events, checkpoints)
     save("client.txt", client)
+    save("log-server.txt", log_vectors(events, client, checkpoints))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

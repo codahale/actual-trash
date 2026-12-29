@@ -25,6 +25,7 @@
 pub mod checkpoint;
 pub mod client;
 mod event;
+pub mod log;
 mod state;
 pub mod tlog;
 pub mod witness;

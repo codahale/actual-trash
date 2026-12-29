@@ -1,28 +1,23 @@
 //! Independent OpenSSL signatures, wire encodings, state transitions, and log trees.
 #[path = "vectors/checkpoint.rs"]
 mod checkpoint;
-#[path = "support/checkpoints.rs"]
-pub mod checkpoints;
 #[path = "vectors/client.rs"]
 mod client;
-#[path = "support/client.rs"]
-pub mod client_support;
-#[path = "support/log.rs"]
-pub mod log;
+#[path = "vectors/server.rs"]
+mod server;
+pub mod support;
 #[path = "vectors/tlog.rs"]
 mod tlog;
-#[path = "../../tests/support/vector.rs"]
-mod vector;
 
 use actual_trash_keys::{
     DecapsulationKey1024, Error, Event, Identity, SigningRequest, State, decode_revoke,
     encode_revoke, leaf_hash,
 };
-use vector::{Vector, mldsa_sign_with_rnd};
+use support::{
+    EVENTS, KEYS, checkpoints, client as client_support, log,
+    vector::{Vector, mldsa_sign_with_rnd},
+};
 use verified_garbage::mldsa87::SigningKey87;
-
-const KEYS: Vector = Vector(include_str!("../../vectors/keys.txt"));
-const EVENTS: Vector = Vector(include_str!("../../vectors/key-events.txt"));
 
 fn check_request(name: &str, sk: &SigningKey87, request: SigningRequest<'_>) -> Vec<u8> {
     let message = EVENTS.bytes_vec(&format!("{name}_message"));
