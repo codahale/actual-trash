@@ -11,7 +11,11 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use rustls_verified_garbage::DEFAULT_TLS13_PROVIDER;
 use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::timeout,
+};
 pub use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{
     ClientConfig, RootCertStore,
@@ -45,6 +49,12 @@ pub fn connector(roots: &[u8]) -> Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+async fn bounded(response: Response<Incoming>, limit: usize) -> Result<Response<Bytes>> {
+    let (parts, body) = response.into_parts();
+    let bytes = Limited::new(body, limit).collect().await?.to_bytes();
+    Ok(Response::from_parts(parts, bytes))
+}
+
 impl Endpoint {
     /// Make a single direct request with a bounded response. No redirects,
     /// proxy discovery, shared cache, or connection reuse.
@@ -54,12 +64,8 @@ impl Endpoint {
         request: Request<Bytes>,
         limit: usize,
     ) -> Result<Response<Bytes>> {
-        self.request(tls, request, |response| async move {
-            let (parts, body) = response.into_parts();
-            let bytes = Limited::new(body, limit).collect().await?.to_bytes();
-            Ok(Response::from_parts(parts, bytes))
-        })
-        .await?
+        self.request(tls, request, |response| bounded(response, limit))
+            .await?
     }
 
     /// Process an incoming response within the connection deadline. The caller
@@ -86,6 +92,15 @@ impl Endpoint {
             .trim_end_matches(']');
         let tcp = TcpStream::connect((host, self.authority.port_u16().unwrap_or(443))).await?;
         let stream = tls.connect(self.name.clone(), tcp).await?;
+        self.send_http1(stream, request, read).await
+    }
+
+    async fn send_http1<T, F: Future<Output = T>>(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        request: Request<Bytes>,
+        read: impl FnOnce(Response<Incoming>) -> F,
+    ) -> Result<T> {
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         let (mut parts, bytes) = request.into_parts();
@@ -104,10 +119,15 @@ impl Endpoint {
         tokio::pin!(exchange);
         tokio::select! {
             result = &mut exchange => result,
-            result = connection => {
-                result?;
-                exchange.await
-            }
+            // Shutdown can fail after Hyper has delivered the response.
+            // Let the exchange report any request, body or reader error.
+            result = connection => match result {
+                Err(e) if !e.is_shutdown() => Err(e.into()),
+                _ => exchange.await,
+            },
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

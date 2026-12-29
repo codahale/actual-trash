@@ -24,3 +24,6 @@ subtle = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "net", "time"], optional = true }
 tokio-rustls = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "test-util"] }
