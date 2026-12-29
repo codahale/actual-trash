@@ -68,7 +68,7 @@ impl<'a> LogStore<'a> {
         Ok(store)
     }
 
-    // Publication operations authenticate the head inside their own snapshot.
+    // Reads and publication operations authenticate the head in their own snapshot.
     pub(crate) fn connect(
         path: &Path,
         log: &'a VerifyingKey87,
@@ -198,16 +198,15 @@ impl<'a> LogStore<'a> {
     /// a single read transaction. Pending signatures are never exposed.
     pub fn get(&self, path: &str) -> Result<Vec<u8>> {
         let _snapshot = self.db.unchecked_transaction()?;
-        let read = Read::parse(path, self.frontier()?.size())?;
+        let (head, publisher) = self.read_head()?;
+        let read = Read::parse(path, head.size())?;
         match read {
-            Read::Checkpoint => Ok(read.serve(&self.publisher()?, |_| None)?.to_vec()),
-            Read::Prefix { tile, width } => {
+            Read::Checkpoint => Ok(read.serve(&publisher, |_| None)?.to_vec()),
+            Read::Prefix { tile, .. } => {
                 let mut bytes = self.tile(tile)?;
-                let prefix = match tile {
-                    Tile::Events(t) => t.prefix(&bytes, width),
-                    Tile::Hash(t) => t.prefix(&bytes, width),
-                }
-                .map_err(|_| Error::Corrupt)?;
+                let prefix = read
+                    .serve(&publisher, |_| Some(&bytes))
+                    .map_err(|_| Error::Corrupt)?;
                 bytes.truncate(prefix.len());
                 Ok(bytes)
             }

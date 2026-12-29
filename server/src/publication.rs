@@ -61,7 +61,7 @@ impl LogService {
         f: impl FnOnce(&mut LogStore<'_>) -> crate::Result<T> + Send + 'static,
     ) -> crate::Result<T> {
         let log = self.clone();
-        spawn_blocking(move || f(&mut log.publication_store()?))
+        spawn_blocking(move || f(&mut log.connect()?))
             .await
             .map_err(std::io::Error::other)?
     }

@@ -237,7 +237,7 @@ impl LogService {
         LogStore::open(&self.path, self.key.verifying_key(), self.policy()?)
     }
 
-    pub(crate) fn publication_store(&self) -> Result<LogStore<'_>> {
+    pub(crate) fn connect(&self) -> Result<LogStore<'_>> {
         LogStore::connect(&self.path, self.key.verifying_key(), self.policy()?)
     }
 
@@ -263,7 +263,7 @@ async fn log_get(
         } else {
             "public, max-age=31536000, immutable"
         };
-        Ok(bytes(StatusCode::OK, cache, log.open()?.get(&path)?))
+        Ok(bytes(StatusCode::OK, cache, log.connect()?.get(&path)?))
     })
     .await)
 }

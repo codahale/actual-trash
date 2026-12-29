@@ -456,6 +456,9 @@ fn inconsistent_records_fail_closed() {
     let fork = [&DATA.request(0, 2)[9..], &[0, 0]].concat();
     db.execute("UPDATE head SET pending = ?", [&fork]).unwrap();
     assert_eq!(log.publisher().unwrap().pending(), Some(DATA.bodies[2]));
+    for path in ["/checkpoint", "/tile/entries/0.p/2", "/tile/0.p/2"] {
+        assert!(matches!(log.get(path), Err(Error::Corrupt)));
+    }
     assert!(matches!(log.request(witness(0), None), Err(Error::Corrupt)));
     assert!(matches!(log.accept(witness(0), &[]), Err(Error::Corrupt)));
     assert!(matches!(
