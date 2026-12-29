@@ -1,4 +1,4 @@
-//! Actual Trash key events, identity state, and transparency log (KEYS.md §§3–5).
+//! Actual Trash key events, identity state, transparency log, and witnesses (KEYS.md §§3–6).
 //!
 //! This experimental crate performs no I/O. The caller supplies storage, fresh
 //! key material, and a hedged ML-DSA signer. To ingest an event, parse its
@@ -22,9 +22,11 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
 mod event;
 mod state;
 pub mod tlog;
+pub mod witness;
 
 pub use actual_trash_identity::{Identity, InvalidIdentity};
 pub use event::{Event, SigningRequest, VerifiedEvent, decode_revoke, encode_revoke};

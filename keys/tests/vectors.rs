@@ -1,4 +1,8 @@
 //! Independent OpenSSL signatures, wire encodings, state transitions, and log trees.
+#[path = "vectors/checkpoint.rs"]
+mod checkpoint;
+#[path = "support/checkpoints.rs"]
+pub mod checkpoints;
 #[path = "support/log.rs"]
 pub mod log;
 #[path = "vectors/tlog.rs"]

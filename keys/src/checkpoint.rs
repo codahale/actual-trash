@@ -1,0 +1,345 @@
+//! Checkpoint signing, assembly, and client verification (KEYS.md §6.1).
+//!
+//! Signatures authenticate a checkpoint body. A returning client must still
+//! fold new event tiles into its saved frontier and compare the resulting root.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    Identity, VerifyingKey87,
+    tlog::{Frontier, Hash, empty_root},
+};
+
+/// Maximum number of entries on the wire, including untrusted witnesses.
+pub const MAX_WITNESSES: usize = 256;
+/// A pure-mode ML-DSA-87 signature.
+pub type Signature = [u8; VerifyingKey87::SIGNATURE_SIZE];
+pub(crate) const SIG_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
+pub(crate) const SIGNED_SIZE: usize = CheckpointBody::SIZE + SIG_SIZE;
+const HEADER: usize = SIGNED_SIZE + 2;
+const ENTRY: usize = Identity::SIZE + SIG_SIZE;
+const LOG_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:checkpoint";
+pub(crate) const WITNESS_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:witness";
+
+/// Failures shared by log, witness, and client operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Malformed,
+    InvalidGenesis,
+    WrongLog,
+    InvalidLogSignature,
+    InvalidWitnessSignature,
+    DuplicateWitness,
+    TooManyWitnesses,
+    InvalidPolicy,
+    InsufficientWitnesses,
+    Rollback,
+    Equivocation,
+    InvalidProof,
+    /// Return the durable tree size as eight big-endian bytes (§7.4).
+    Stale(u64),
+    /// The caller could not confirm the required durable write.
+    CommitFailed,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "malformed checkpoint or witness message",
+            Self::InvalidGenesis => "incorrect genesis root",
+            Self::WrongLog => "checkpoint belongs to a different log",
+            Self::InvalidLogSignature => "invalid log signature",
+            Self::InvalidWitnessSignature => "invalid witness signature",
+            Self::DuplicateWitness => "duplicate witness",
+            Self::TooManyWitnesses => "too many witness entries",
+            Self::InvalidPolicy => "invalid witness threshold or compromise bound",
+            Self::InsufficientWitnesses => "witness threshold unmet",
+            Self::Rollback => "checkpoint size decreased",
+            Self::Equivocation => "conflicting checkpoints at the same tree size",
+            Self::InvalidProof => "invalid consistency proof",
+            Self::Stale(size) => {
+                return write!(f, "witness requires a proof from tree size {size}");
+            }
+            Self::CommitFailed => "witness state commit failed",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Exact transcript shared by the log and its witnesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointBody([u8; 136]);
+
+impl CheckpointBody {
+    pub const SIZE: usize = 136;
+
+    pub fn from_frontier(log: &VerifyingKey87, frontier: &Frontier) -> Self {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..64].copy_from_slice(Identity::from(log).as_bytes());
+        bytes[64..72].copy_from_slice(&frontier.size().to_be_bytes());
+        bytes[72..].copy_from_slice(&frontier.root());
+        Self(bytes)
+    }
+
+    /// Parse an unauthenticated body, checking the unique genesis root.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let body = Self(bytes.try_into().map_err(|_| Error::Malformed)?);
+        if body.tree_size() == 0 && *body.root() != empty_root() {
+            return Err(Error::InvalidGenesis);
+        }
+        Ok(body)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; Self::SIZE] {
+        &self.0
+    }
+
+    pub fn log_id(&self) -> Identity {
+        Identity::from_bytes(*self.0.first_chunk().unwrap())
+    }
+
+    pub fn tree_size(&self) -> u64 {
+        u64::from_be_bytes(self.0[64..72].try_into().unwrap())
+    }
+
+    pub fn root(&self) -> &Hash {
+        self.0.last_chunk().unwrap()
+    }
+
+    pub(crate) fn check_successor(&self, old: &Self) -> Result<(), Error> {
+        if self.log_id() != old.log_id() {
+            return Err(Error::WrongLog);
+        }
+        if self.tree_size() < old.tree_size() {
+            return Err(Error::Rollback);
+        }
+        if self.tree_size() == old.tree_size() && self != old {
+            return Err(Error::Equivocation);
+        }
+        Ok(())
+    }
+
+    pub fn signing_request(self, log: &VerifyingKey87) -> Result<LogSigningRequest<'_>, Error> {
+        if self.log_id() != Identity::from(log) {
+            return Err(Error::WrongLog);
+        }
+        Ok(LogSigningRequest { body: self, log })
+    }
+
+    pub(crate) fn verify_witness(
+        &self,
+        key: &VerifyingKey87,
+        signature: &Signature,
+    ) -> Result<(), Error> {
+        key.verify(self.as_bytes(), WITNESS_CONTEXT, signature)
+            .map_err(|_| Error::InvalidWitnessSignature)
+    }
+}
+
+/// Supply the message and context to an external hedged ML-DSA-87 signer.
+pub struct LogSigningRequest<'a> {
+    body: CheckpointBody,
+    log: &'a VerifyingKey87,
+}
+
+impl LogSigningRequest<'_> {
+    pub fn message(&self) -> &[u8] {
+        self.body.as_bytes()
+    }
+
+    pub fn context(&self) -> &'static [u8] {
+        LOG_CONTEXT
+    }
+
+    /// Verify a newly produced or previously stored log signature.
+    pub fn finish(self, signature: &Signature) -> Result<SignedCheckpoint<'_>, Error> {
+        self.log
+            .verify(self.message(), self.context(), signature)
+            .map_err(|_| Error::InvalidLogSignature)?;
+        Ok(SignedCheckpoint {
+            body: self.body,
+            signature,
+        })
+    }
+}
+
+/// A verified log signature, without a witness threshold check.
+#[derive(Clone, Copy, Debug)]
+pub struct SignedCheckpoint<'a> {
+    pub(crate) body: CheckpointBody,
+    pub(crate) signature: &'a Signature,
+}
+
+impl<'a> SignedCheckpoint<'a> {
+    pub fn body(&self) -> CheckpointBody {
+        self.body
+    }
+
+    pub fn signature(&self) -> &'a Signature {
+        self.signature
+    }
+}
+
+/// Accumulate verified replies for one fixed, log-signed body.
+pub struct CheckpointBuilder {
+    body: CheckpointBody,
+    witnesses: BTreeSet<Identity>,
+    bytes: Vec<u8>,
+}
+
+impl CheckpointBuilder {
+    pub fn new(signed: SignedCheckpoint<'_>) -> Self {
+        let mut bytes = Vec::with_capacity(HEADER);
+        bytes.extend_from_slice(signed.body.as_bytes());
+        bytes.extend_from_slice(signed.signature);
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        Self {
+            body: signed.body,
+            witnesses: BTreeSet::new(),
+            bytes,
+        }
+    }
+
+    /// Check a raw cosign response against its configured key. Rejected replies
+    /// leave the checkpoint unchanged, so collection can continue.
+    pub fn add(&mut self, key: &VerifyingKey87, reply: &[u8]) -> Result<(), Error> {
+        if self.witnesses.len() == MAX_WITNESSES {
+            return Err(Error::TooManyWitnesses);
+        }
+        let signature = reply.try_into().map_err(|_| Error::Malformed)?;
+        self.body.verify_witness(key, signature)?;
+        let id = Identity::from(key);
+        if !self.witnesses.insert(id) {
+            return Err(Error::DuplicateWitness);
+        }
+        self.bytes.extend_from_slice(id.as_bytes());
+        self.bytes.extend_from_slice(signature);
+        self.bytes[SIGNED_SIZE..HEADER]
+            .copy_from_slice(&(self.witnesses.len() as u16).to_be_bytes());
+        Ok(())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Local trust configuration. For a common threshold, two quorums must
+/// intersect in more than `f` witnesses. Use `k = f = 0` to opt out.
+pub struct WitnessPolicy<'a> {
+    trusted: BTreeMap<Identity, &'a VerifyingKey87>,
+    k: usize,
+    f: usize,
+}
+
+impl<'a> WitnessPolicy<'a> {
+    pub fn new(
+        keys: impl IntoIterator<Item = &'a VerifyingKey87>,
+        k: usize,
+        f: usize,
+    ) -> Result<Self, Error> {
+        let mut trusted = BTreeMap::new();
+        for key in keys {
+            if trusted.insert(Identity::from(key), key).is_some() {
+                return Err(Error::DuplicateWitness);
+            }
+        }
+        let n = trusted.len();
+        if k == 0 {
+            if f != 0 {
+                return Err(Error::InvalidPolicy);
+            }
+        } else if k > n.min(MAX_WITNESSES) || f >= k || n - k >= k - f {
+            return Err(Error::InvalidPolicy);
+        }
+        Ok(Self { trusted, k, f })
+    }
+
+    /// Number of fresh, distinct origin responses required by §8.2.
+    pub fn required_responses(&self) -> usize {
+        if self.k == 0 {
+            0
+        } else {
+            self.trusted.len() - self.k + self.f + 1
+        }
+    }
+}
+
+/// A framed checkpoint borrowing the original signatures and witness entries.
+#[derive(Debug)]
+pub struct WitnessedCheckpoint<'a> {
+    bytes: &'a [u8],
+    body: CheckpointBody,
+}
+
+impl<'a> WitnessedCheckpoint<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let header = bytes.get(..HEADER).ok_or(Error::Malformed)?;
+        let count = u16::from_be_bytes(*header.last_chunk().unwrap()) as usize;
+        if count > MAX_WITNESSES {
+            return Err(Error::TooManyWitnesses);
+        }
+        if bytes.len() != HEADER + count * ENTRY {
+            return Err(Error::Malformed);
+        }
+        let body = CheckpointBody::parse(&header[..CheckpointBody::SIZE])?;
+        Ok(Self { bytes, body })
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Check every trusted entry, even after reaching the threshold.
+    pub fn verify(
+        self,
+        log: &VerifyingKey87,
+        policy: &WitnessPolicy<'_>,
+        previous: Option<&CheckpointBody>,
+    ) -> Result<VerifiedCheckpoint<'a>, Error> {
+        let signature = self.bytes[CheckpointBody::SIZE..SIGNED_SIZE]
+            .try_into()
+            .unwrap();
+        let signed = self.body.signing_request(log)?.finish(signature)?;
+        let mut seen = BTreeSet::new();
+        let mut valid = 0;
+        for entry in self.bytes[HEADER..].as_chunks::<ENTRY>().0 {
+            let id = Identity::from_bytes(*entry.first_chunk().unwrap());
+            if !seen.insert(id) {
+                return Err(Error::DuplicateWitness);
+            }
+            if let Some(key) = policy.trusted.get(&id) {
+                self.body.verify_witness(key, entry.last_chunk().unwrap())?;
+                valid += 1;
+            }
+        }
+        if valid < policy.k {
+            return Err(Error::InsufficientWitnesses);
+        }
+        if let Some(old) = previous {
+            self.body.check_successor(old)?;
+        }
+        Ok(VerifiedCheckpoint {
+            signed,
+            bytes: self.bytes,
+        })
+    }
+}
+
+/// Authenticated under a local policy. Growth still requires event replay.
+#[derive(Debug)]
+pub struct VerifiedCheckpoint<'a> {
+    signed: SignedCheckpoint<'a>,
+    bytes: &'a [u8],
+}
+
+impl<'a> VerifiedCheckpoint<'a> {
+    pub fn body(&self) -> CheckpointBody {
+        self.signed.body
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+}

@@ -82,6 +82,20 @@ bottom-up order. The `uniform_*` fields use zero-length entries throughout
 so a 65-hash proof from 3 to 2^64 − 1 can be calculated by caching equal
 subtrees.
 
+## Checkpoints and witnesses
+
+`checkpoints.txt` uses the first three entries of `tlog.txt`. The log and
+three witnesses (`w0`, `w1`, `w2`) each have a separate public test seed and
+verification key. `body_N` is the 136-byte checkpoint body, `log_N` its log
+signature, and `wI_N` its signature by witness `I`. Each signature has a
+corresponding `_rnd` field for deterministic replay. `body_fork` and `log_fork`
+give a conflicting signed checkpoint at size 3.
+
+`checkpoint` contains all three witness entries in order 2, 0, 1.
+`cosign_0_3` and `cosign_2_3` are complete requests from genesis and size 2.
+`w0_3` is the raw cosign reply. `response` is the same witness's 9,390-byte
+signed checkpoint response for direct cross-checks.
+
 ## Subkeys
 
 - `dem.txt` records the 32-byte stream key `k`, chunk header and body keys with

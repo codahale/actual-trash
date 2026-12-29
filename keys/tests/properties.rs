@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "properties/checkpoint.rs"]
+mod checkpoint;
 #[path = "support/log.rs"]
 pub mod log;
 #[path = "../../tests/support/proptest.rs"]

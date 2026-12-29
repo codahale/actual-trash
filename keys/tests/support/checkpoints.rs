@@ -1,0 +1,191 @@
+//! Public, independently signed fixtures for checkpoint and witness tests.
+use std::sync::LazyLock;
+
+use super::vector::Vector;
+use actual_trash_keys::{
+    VerifyingKey87,
+    checkpoint::{CheckpointBody, Error, Signature, WitnessPolicy, WitnessedCheckpoint},
+    tlog::leaf_hash,
+    witness::{CosignRequest, Decision, WitnessState},
+};
+
+pub const VECTORS: Vector = Vector(include_str!("../../../vectors/checkpoints.txt"));
+
+pub struct Fixtures {
+    pub log: VerifyingKey87,
+    pub keys: [VerifyingKey87; 3],
+    pub checkpoint: Vec<u8>,
+    pub response: Vec<u8>,
+    pub bodies: [CheckpointBody; 4],
+    pub signatures: [Vec<u8>; 4],
+    requests: Vec<Vec<Vec<u8>>>,
+}
+
+pub static DATA: LazyLock<Fixtures> = LazyLock::new(|| {
+    let log = VerifyingKey87::from_bytes(&VECTORS.bytes("log_vk"));
+    let keys =
+        std::array::from_fn(|i| VerifyingKey87::from_bytes(&VECTORS.bytes(&format!("w{i}_vk"))));
+    let bodies: [CheckpointBody; 4] = std::array::from_fn(|i| {
+        CheckpointBody::parse(&VECTORS.bytes_vec(&format!("body_{i}"))).unwrap()
+    });
+    let signatures = std::array::from_fn(|i| VECTORS.bytes_vec(&format!("w0_{i}")));
+    let requests = bodies
+        .iter()
+        .enumerate()
+        .map(|(n, body)| {
+            let sig: Signature = VECTORS.bytes(&format!("log_{n}"));
+            let signed = body.signing_request(&log).unwrap().finish(&sig).unwrap();
+            (0..=n)
+                .map(|m| {
+                    // In a tree of at most three leaves, all proof siblings are leaves.
+                    let proof: Vec<_> = (m..n)
+                        .filter(|_| m != 0)
+                        .map(|i| leaf_hash(&(i as u64).to_be_bytes()))
+                        .collect();
+                    CosignRequest::new(m as u64, &proof, signed)
+                        .unwrap()
+                        .encode()
+                })
+                .collect()
+        })
+        .collect();
+    Fixtures {
+        log,
+        keys,
+        bodies,
+        signatures,
+        requests,
+        checkpoint: VECTORS.bytes_vec("checkpoint"),
+        response: VECTORS.bytes_vec("response"),
+    }
+});
+
+impl Fixtures {
+    pub fn request(&self, old: usize, new: usize) -> &[u8] {
+        &self.requests[new][old]
+    }
+
+    pub fn verify(&self, bytes: &[u8], trusted: usize, k: usize) -> Result<CheckpointBody, Error> {
+        let policy = WitnessPolicy::new(&self.keys[..trusted], k, 0)?;
+        Ok(WitnessedCheckpoint::parse(bytes)?
+            .verify(&self.log, &policy, None)?
+            .body())
+    }
+}
+
+/// Build arbitrary permutations, repeats and altered signatures from the three
+/// signed entries. The oracle tracks each trusted witness independently.
+pub fn check_entries(policy: u8, entries: &[u8]) {
+    let (trusted, k) = [(0, 0), (1, 1), (2, 2), (3, 2), (3, 3)][usize::from(policy) % 5];
+    let mut bytes = DATA.checkpoint[..4763].to_vec();
+    bytes.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    let mut seen = [false; 3];
+    let mut valid = true;
+    for &op in entries {
+        let index = usize::from(op % 3);
+        let start = 4765 + [1, 2, 0][index] * 4691;
+        bytes.extend_from_slice(&DATA.checkpoint[start..start + 4691]);
+        valid &= !seen[index];
+        seen[index] = true;
+        if op & 128 != 0 {
+            *bytes.last_mut().unwrap() ^= 1;
+            valid &= index >= trusted;
+        }
+    }
+    valid &= seen[..trusted].iter().filter(|&&v| v).count() >= k;
+    let result = DATA.verify(&bytes, trusted, k);
+    assert_eq!(result.is_ok(), valid);
+    if valid {
+        assert_eq!(result.unwrap(), DATA.bodies[3]);
+    }
+}
+
+/// An independent model of the durable tree size and optional signed size.
+/// Each byte selects a body, a starting size, and a simulated failure point.
+pub fn check_history(ops: &[u8]) {
+    let data = &*DATA;
+    let mut state = WitnessState::genesis(&data.log, &data.keys[0]);
+    let mut durable = 0;
+    let mut cached = None;
+    for &op in ops {
+        let target = usize::from(op & 3);
+        let old = if op & 4 != 0 { 0 } else { durable.min(target) };
+        let mut bytes = data.request(old, target).to_vec();
+        let corrupt = op & 8 != 0 && old != 0 && old < target;
+        if corrupt {
+            bytes[9] ^= 1;
+        }
+        let request = CosignRequest::parse(&bytes)
+            .unwrap()
+            .verify(&data.log)
+            .unwrap();
+        let decision = state.plan(request);
+        if target < durable {
+            assert_eq!(decision.err(), Some(Error::Rollback));
+        } else if old != durable {
+            assert_eq!(decision.err(), Some(Error::Stale(durable as u64)));
+        } else if corrupt {
+            assert_eq!(decision.err(), Some(Error::InvalidProof));
+        } else if cached == Some(target) {
+            let Decision::Cached(sig) = decision.unwrap() else {
+                panic!("duplicate signed again")
+            };
+            assert_eq!(sig.as_slice(), data.signatures[target]);
+        } else {
+            let sign = match decision.unwrap() {
+                Decision::Advance(proposal) => {
+                    assert!(target > durable);
+                    let result = proposal.commit(|expected, next| {
+                        assert_eq!(expected, &data.bodies[durable]);
+                        assert_eq!(next, &data.bodies[target]);
+                        op & 16 == 0
+                    });
+                    if op & 16 == 0 {
+                        durable = target;
+                        Some(result.unwrap())
+                    } else {
+                        assert_eq!(result.err(), Some(Error::CommitFailed));
+                        None
+                    }
+                }
+                Decision::Sign(sign) => {
+                    assert_eq!(target, durable);
+                    Some(sign)
+                }
+                Decision::Cached(_) => panic!("unexpected cached response"),
+            };
+            if let Some(sign) = sign {
+                assert_eq!(sign.message(), data.bodies[durable].as_bytes());
+                // Drop the request before signing to simulate a crash after commit.
+                if op & 32 == 0 {
+                    let sig = data.signatures[target].as_slice().try_into().unwrap();
+                    let result = sign.finish(sig, |expected, response| {
+                        assert_eq!(expected, &data.bodies[durable]);
+                        assert_eq!(&response[4763..], data.signatures[target]);
+                        op & 64 == 0
+                    });
+                    if op & 64 == 0 {
+                        assert_eq!(result.unwrap(), sig);
+                        cached = Some(target);
+                    } else {
+                        assert_eq!(result, Err(Error::CommitFailed));
+                    }
+                }
+            }
+        }
+        assert_eq!(state.last_body(), data.bodies[durable]);
+        assert_eq!(
+            state.last_signed().map(|b| &b[4763..]),
+            cached.map(|i| data.signatures[i].as_slice())
+        );
+        if op & 128 != 0 {
+            state = WitnessState::restore(
+                &data.log,
+                &data.keys[0],
+                state.last_body(),
+                state.last_signed().map(|b| b.as_slice()),
+            )
+            .unwrap();
+        }
+    }
+}

@@ -27,6 +27,8 @@ jobs:
           - {target: "fuzz_key_transitions", seconds: 120, max_len: 32}
           - {target: "fuzz_log_tiles", seconds: 120, max_len: 20480}
           - {target: "fuzz_consistency_proofs", seconds: 120, max_len: 8192}
+          - {target: "fuzz_checkpoints", seconds: 120, max_len: 20480}
+          - {target: "fuzz_cosign", seconds: 120, max_len: 9216}
           - {target: "fuzz_signature_parser", seconds: 120, max_len: 20480}
           - {target: "fuzz_message_parser", seconds: 120, max_len: 32768}
           - {target: "fuzz_seekable_readers", seconds: 120, max_len: 512}

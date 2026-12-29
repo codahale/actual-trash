@@ -51,6 +51,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_checkpoints"
+path = "fuzz_targets/fuzz_checkpoints.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cosign"
+path = "fuzz_targets/fuzz_cosign.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_signature_parser"
 path = "fuzz_targets/fuzz_signature_parser.rs"
 test = false

@@ -639,6 +639,46 @@ def tlog_vectors():
     return fields
 
 
+def checkpoint_vectors(tlog):
+    fields = {}
+
+    def key(name):
+        seed = h(b"checkpoint key " + name.encode("ascii"))[:32]
+        vk, private = mldsa_keypair(seed)
+        fields[name + "_seed"] = seed
+        fields[name + "_vk"] = vk
+        return pkh_mldsa(vk), private
+
+    def signature(name, private, role, body):
+        rnd = h(b"checkpoint signature " + name.encode("ascii"))[:32]
+        fields[name + "_rnd"] = rnd
+        fields[name] = sign(private, LABEL + b"sig:log:" + role, body, rnd)
+        return fields[name]
+
+    log_id, log = key("log")
+    witnesses = [key(f"w{i}") for i in range(3)]
+    for name in ("0", "1", "2", "3", "fork"):
+        # A second log-signed size-three body for equivocation tests.
+        size = 3 if name == "fork" else int(name)
+        root = h(b"conflicting root") if name == "fork" else tlog[f"root_{size}"]
+        body = log_id + u64(size) + root
+        fields[f"body_{name}"] = body
+        signed = body + signature(f"log_{name}", log, b"checkpoint", body)
+        if name != "fork":
+            signature(f"w0_{name}", witnesses[0][1], b"witness", body)
+        if name == "3":
+            for i in (1, 2):
+                signature(f"w{i}_3", witnesses[i][1], b"witness", body)
+            fields["checkpoint"] = signed + u16(3) + b"".join(
+                witnesses[i][0] + fields[f"w{i}_3"] for i in (2, 0, 1)
+            )
+            fields["cosign_0_3"] = u64(0) + u8(0) + signed
+            proof = tlog["proof_2_3"]
+            fields["cosign_2_3"] = u64(2) + u8(len(proof) // 64) + proof + signed
+            fields["response"] = signed + fields["w0_3"]
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -654,7 +694,9 @@ def generate(output):
     material = keys(vk_s)
     save("keys.txt", material)
     save("key-events.txt", key_events(material, private_s))
-    save("tlog.txt", tlog_vectors())
+    tlog = tlog_vectors()
+    save("tlog.txt", tlog)
+    save("checkpoints.txt", checkpoint_vectors(tlog))
     save("dem.txt", stream_vectors())
 
     ctx_detached = LABEL + b"sig:detached"
