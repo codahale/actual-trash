@@ -32,6 +32,8 @@ use actual_trash_keys::{
     Identity,
     client::{Client, Pending},
 };
+#[cfg(feature = "store")]
+pub(crate) use driver::submit;
 pub use driver::{Admission, Change, Error, Result, SyncReport};
 use hyper::{
     Request, Response,

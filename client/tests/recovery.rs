@@ -31,6 +31,36 @@ fn reopen(path: &Path) -> ClientStore<'static> {
     ClientStore::open(path, pins()).unwrap()
 }
 
+#[cfg(feature = "sync")]
+#[tokio::test]
+async fn retry_rechecks_the_current_owner_before_connecting() {
+    use actual_trash_keys::client::Error as Protocol;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    let id = HISTORY.owner;
+    let raw = &key_events::HISTORY[0]; // Competing signing-only registration.
+    store.authorize_publish(raw).unwrap();
+    let stale = reopen(&path);
+    advance(&mut store, 2, 10);
+    assert!(matches!(
+        stale.submit_pending(&[], id, None).await,
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        store.submit_pending(&[], id, None).await,
+        Err(Error::Protocol(Protocol::Event(
+            actual_trash_keys::Error::Conflict
+        )))
+    ));
+    store.import_revoke(&HISTORY.entries[8]).unwrap();
+    assert!(matches!(
+        store.submit_pending(&[], id, None).await,
+        Err(Error::Protocol(Protocol::Revoked))
+    ));
+    assert_eq!(store.pending_publish(id).unwrap().as_ref(), Some(raw));
+}
+
 #[test]
 fn reference_restarts() {
     let dir = tempdir().unwrap();

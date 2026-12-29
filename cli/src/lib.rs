@@ -52,6 +52,7 @@ impl From<StoreError> for Error {
             StoreError::Configuration | StoreError::InvalidNickname => Self::usage(e.to_string()),
             StoreError::Sync(_) => Self::online(e.to_string()),
             StoreError::Protocol(_)
+            | StoreError::NoPendingPublication
             | StoreError::ContactConflict
             | StoreError::KeyMismatch
             | StoreError::OperatorKey => Self::reject(e.to_string()),

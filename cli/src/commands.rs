@@ -249,7 +249,7 @@ async fn online(
         }) => None,
         _ => profile.submission_token()?,
     };
-    let (id, bytes) = match command {
+    let id = match command {
         Command::Sync { budget } => {
             let mut remaining = budget.or(profile.config.budget_bytes).unwrap_or(u64::MAX);
             let sync = store.freshen(&ca, &mut remaining, now).await?;
@@ -307,19 +307,16 @@ async fn online(
         }
         Command::Rotate(target) => prepare(store, target, Publication::Rotate, false)?,
         Command::Retire(target) => prepare(store, target, Publication::SigningOnly, false)?,
-        Command::Retry { id } => (
-            id,
-            store
-                .pending_publish(id)?
-                .ok_or_else(|| Error::reject("no pending publication"))?,
-        ),
+        Command::Retry { id } => id,
         _ => unreachable!("offline command"),
     };
     let result = store
-        .publish_with_token(&ca, &bytes, token)
+        .submit_pending(&ca, id, token)
         .await
-        .inspect_err(|_| {
-            eprintln!("publication saved locally, sync before retrying");
+        .inspect_err(|error| {
+            if matches!(error, actual_trash_client::store::Error::Sync(_)) {
+                eprintln!("publication saved locally, sync before retrying");
+            }
         })?;
     receipt(out, id, result)
 }
@@ -329,7 +326,7 @@ fn prepare(
     target: PublicationTarget,
     choice: Publication,
     initial: bool,
-) -> Result<(Identity, Vec<u8>)> {
+) -> Result<Identity> {
     let id = target.id;
     if !target.replace_pending && store.pending_publish(id)?.is_some() {
         return Err(Error::reject(
@@ -343,7 +340,8 @@ fn prepare(
             "sync or publish this identity first"
         }));
     }
-    Ok((id, store.prepare_publish(id, choice)?))
+    store.prepare_publish(id, choice)?;
+    Ok(id)
 }
 
 fn receipt(out: &mut impl Write, id: Identity, result: Admission) -> Result<()> {

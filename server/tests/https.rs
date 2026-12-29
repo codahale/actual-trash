@@ -713,10 +713,14 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     let mut bob = reopen();
     let pending = bob.pending_publish(b).unwrap().unwrap();
     assert_eq!(pending, rotation);
+    let observer = reopen();
     assert_eq!(
-        bob.publish(&ca, &pending).await.unwrap(),
+        bob.submit_pending(&ca, b, None).await.unwrap(),
         Admission::Admitted
     );
+    // Submission must not write a new generation or invalidate other readers.
+    assert_eq!(observer.pending_publish(b).unwrap(), Some(rotation));
+    drop(observer);
     wait_for(&log, "/checkpoint", 3).await;
     drop(alice);
     let mut alice = ClientStore::open(root.join("alice"), config()).unwrap();
@@ -743,6 +747,10 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     let mut bob = reopen();
     receive(&bob, &old, Some(KeyUse::Retired));
     receive(&bob, &new, Some(KeyUse::Active));
+    assert!(matches!(
+        bob.submit_pending(&ca, b, None).await,
+        Err(StoreError::NoPendingPublication)
+    ));
     assert_eq!(bob.prune_retired(b).unwrap(), 1);
     receive(&reopen(), &old, None);
     assert_eq!(

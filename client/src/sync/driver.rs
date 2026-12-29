@@ -344,7 +344,7 @@ pub async fn revoke(io: &impl Transport, raw: &[u8]) -> Result<Admission> {
     submit(io, raw).await
 }
 
-async fn submit(io: &impl Transport, raw: &[u8]) -> Result<Admission> {
+pub(crate) async fn submit(io: &impl Transport, raw: &[u8]) -> Result<Admission> {
     let request = Request::post("/submit/event")
         .header(CONTENT_TYPE, BINARY)
         .body(Bytes::copy_from_slice(raw))

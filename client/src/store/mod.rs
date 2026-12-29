@@ -76,6 +76,7 @@ pub enum Error {
     Configuration,
     Corrupt,
     MissingSigningKey,
+    NoPendingPublication,
     OperatorKey,
     KeyMismatch,
     InvalidNickname,
@@ -101,6 +102,7 @@ impl fmt::Display for Error {
             Self::Configuration => "invalid or mismatched pinned deployment",
             Self::Corrupt => "inconsistent client records",
             Self::MissingSigningKey => "no local signing key for this identity",
+            Self::NoPendingPublication => "no pending publication",
             Self::OperatorKey => "cannot import a pinned log or witness key as a user identity",
             Self::KeyMismatch => "decryption key does not match the local publication",
             Self::InvalidNickname => "invalid contact nickname",
@@ -442,6 +444,44 @@ impl ClientStore<'_> {
         result.map_err(Error::Sync)
     }
 
+    fn submission_network(
+        &self,
+        roots: &[u8],
+        token: Option<crate::sync::SubmissionToken>,
+    ) -> Result<crate::sync::Network> {
+        let network = self.network(roots)?;
+        Ok(match token {
+            Some(token) => network.with_submission_token(token),
+            None => network,
+        })
+    }
+
+    /// Send the exact event saved by [Self::prepare_publish] or a prior
+    /// authorization. A retry never replaces the event or changes retention.
+    pub async fn submit_pending(
+        &self,
+        roots: &[u8],
+        id: Identity,
+        token: Option<crate::sync::SubmissionToken>,
+    ) -> Result<crate::sync::Admission> {
+        // The checked snapshot binds the bytes to the already verified leaf.
+        // A subsequent sync or local import may have made it ineligible.
+        let raw = self
+            .pending_publish(id)?
+            .ok_or(Error::NoPendingPublication)?;
+        if self.client.is_revoked(id) {
+            return Err(client::Error::Revoked.into());
+        }
+        actual_trash_keys::Event::parse(&raw)
+            .and_then(|event| event.precheck(self.client.snapshot().identities.get(&id)))
+            .map_err(client::Error::from)?;
+        let network = self.submission_network(roots, token)?;
+        self.db.check()?;
+        crate::sync::submit(&network, &raw)
+            .await
+            .map_err(Error::Sync)
+    }
+
     /// Save the authorization and pending event before opening the connection.
     /// A failed or cancelled request can still have been admitted by the log.
     pub async fn publish(&mut self, roots: &[u8], raw: &[u8]) -> Result<crate::sync::Admission> {
@@ -457,10 +497,7 @@ impl ClientStore<'_> {
         token: Option<crate::sync::SubmissionToken>,
     ) -> Result<crate::sync::Admission> {
         self.db.check()?;
-        let mut network = self.network(roots)?;
-        if let Some(token) = token {
-            network = network.with_submission_token(token);
-        }
+        let network = self.submission_network(roots, token)?;
         let mut saved = Ok(());
         let result = network
             .publish(&mut self.client, raw, |id, pending| {
