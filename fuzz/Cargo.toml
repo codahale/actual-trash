@@ -9,11 +9,12 @@ cargo-fuzz = true
 
 [dependencies]
 actual-trash = { path = "..", features = ["fuzzing"] }
-actual-trash-client = { path = "../client" }
+actual-trash-client = { path = "../client", features = ["fuzzing"] }
 actual-trash-keys = { path = "../keys" }
 actual-trash-server = { path = "../server" }
 axum = { version = "0.8", default-features = false }
-tokio = { version = "1", features = ["rt"] }
+hyper.workspace = true
+tokio = { workspace = true, features = ["rt", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile.workspace = true
 libfuzzer-sys = "0.4"
@@ -106,6 +107,20 @@ bench = false
 [[bin]]
 name = "fuzz_witness_replies"
 path = "fuzz_targets/fuzz_witness_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sync_transcripts"
+path = "fuzz_targets/fuzz_sync_transcripts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_submission_replies"
+path = "fuzz_targets/fuzz_submission_replies.rs"
 test = false
 doc = false
 bench = false

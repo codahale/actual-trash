@@ -4,6 +4,8 @@
 //! Refresh the [Client] separately, independently of incoming messages. Surface
 //! [Report] to the local user, especially unchecked status, stale or missing
 //! witness evidence and use of retired keys. Errors and reports are local.
+//! Enable the optional `sync` feature for explicit HTTPS freshening and
+//! event submission through `actual_trash_client::sync::Network`.
 //!
 //! Whole-file output is staged in anonymous temporary files. Choose a trusted
 //! temporary directory with enough room for the plaintext. Dropping a file
@@ -31,6 +33,8 @@
 #![forbid(unsafe_code)]
 
 mod signatures;
+#[cfg(feature = "sync")]
+pub mod sync;
 
 use actual_trash::{DecapsulationKey1024, DecryptReader, Identities, Identity, SigningKey87};
 use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, Sender};

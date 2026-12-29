@@ -1,0 +1,159 @@
+//! Explicit online operations for one pinned Keys deployment (KEYS.md §§7–8).
+//!
+//! Enable the `sync` feature and call these methods on a Tokio runtime.
+//! The application owns the clock, storage, and signers. Nothing in the
+//! offline [Messages](crate::Messages) API starts network traffic.
+//!
+//! A successful submission is only an admission receipt. Check
+//! [Report::confirmed](actual_trash_keys::client::Report::confirmed) after
+//! freshening for an exact pending Publish, and the logged identity state
+//! for a Revoke. A lost reply may still mean the event was admitted.
+
+#[cfg(not(feature = "fuzzing"))]
+mod driver;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod driver;
+
+#[cfg(test)]
+#[path = "../../../keys/tests/support/mod.rs"]
+pub mod key_events;
+#[cfg(test)]
+mod properties;
+#[cfg(test)]
+#[path = "../../tests/support/sync.rs"]
+mod scenarios;
+#[cfg(test)]
+mod tests;
+
+pub use actual_trash_https::Endpoint;
+use actual_trash_https::{TlsConnector, connector};
+use actual_trash_keys::{
+    Identity,
+    client::{Client, Pending},
+};
+pub use driver::{Admission, Change, Error, Result, SyncReport};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+};
+use std::collections::BTreeMap;
+
+/// Bind locally configured HTTPS origins to pinned log and witness identities.
+/// Each request opens a fresh TLS 1.3 connection with the supplied PEM roots.
+pub struct Network {
+    id: Identity,
+    log: Endpoint,
+    witnesses: BTreeMap<Identity, Endpoint>,
+    tls: TlsConnector,
+}
+
+impl Network {
+    /// Supply the log and witness IDs derived from the locally pinned keys.
+    /// Each endpoint is an HTTPS base URL without a trailing slash. With
+    /// witnessing enabled, provide one endpoint for each trusted witness.
+    /// The PEM bundle authenticates TLS independently of the protocol keys.
+    pub fn new(
+        log: (Identity, Endpoint),
+        witnesses: impl IntoIterator<Item = (Identity, Endpoint)>,
+        roots: &[u8],
+    ) -> Result<Self> {
+        let mut peers = BTreeMap::new();
+        for (id, endpoint) in witnesses {
+            if peers.insert(id, endpoint).is_some() {
+                return Err(Error::Configuration);
+            }
+        }
+        Ok(Self {
+            id: log.0,
+            log: log.1,
+            witnesses: peers,
+            tls: connector(roots).map_err(Error::Transport)?,
+        })
+    }
+
+    fn check(&self, client: &Client<'_>) -> Result<()> {
+        let policy = client.policy();
+        if self.id != client.log_id()
+            || (policy.threshold() != 0 && !policy.witness_ids().eq(self.witnesses.keys().copied()))
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(())
+    }
+
+    /// Verify the log, consult the pinned witnesses and stream the missing
+    /// prefix. `remaining` counts event tile body bytes including any repeated
+    /// prefix and fallback downloads. Use `u64::MAX` for unmetered sync.
+    /// This is an application budget. TLS overhead, proof tiles and bytes
+    /// buffered by the transport are outside it.
+    /// The caller supplies local time at commit and must durably apply the
+    /// entire change before returning true. Cancellation drops staged updates.
+    /// Inspect the returned freshness and warnings even on success.
+    ///
+    /// ```no_run
+    /// use actual_trash_client::sync::{Change, Network, Result, SyncReport};
+    /// use actual_trash_keys::client::{Client, Freshness, Report, Update};
+    ///
+    /// async fn refresh(
+    ///     net: &Network, client: &mut Client<'_>, budget: &mut u64,
+    ///     clock: impl FnOnce() -> u64,
+    ///     save_update: impl FnOnce(&Update, &Report) -> bool,
+    ///     save_status: impl FnOnce(Freshness) -> bool,
+    /// ) -> Result<SyncReport> {
+    ///     net.freshen(client, budget, clock, |change| match change {
+    ///         Change::Commit(delta, report) => save_update(delta, report),
+    ///         Change::Deferred(status) => save_status(status),
+    ///     }).await
+    /// }
+    /// ```
+    pub async fn freshen(
+        &self,
+        client: &mut Client<'_>,
+        remaining: &mut u64,
+        now: impl FnOnce() -> u64,
+        persist: impl FnOnce(Change<'_>) -> bool,
+    ) -> Result<SyncReport> {
+        self.check(client)?;
+        driver::freshen(self, client, remaining, now, persist).await
+    }
+
+    /// Verify a signed own Publish and durably authorize its exact leaf
+    /// before sending any bytes. The callback must also save the pending
+    /// key material. Keep the record even if the request fails or is cancelled.
+    pub async fn publish(
+        &self,
+        client: &mut Client<'_>,
+        raw: &[u8],
+        persist: impl FnOnce(Identity, &Pending) -> bool,
+    ) -> Result<Admission> {
+        self.check(client)?;
+        driver::publish(self, client, raw, persist).await
+    }
+
+    /// Submit a verified Revoke certificate, including one supplied offline.
+    /// This does not import it into local client state.
+    pub async fn revoke(&self, raw: &[u8]) -> Result<Admission> {
+        driver::revoke(self, raw).await
+    }
+}
+
+impl driver::Transport for Network {
+    type Body = Incoming;
+
+    async fn send<T, F: Future<Output = Result<T>>>(
+        &self,
+        witness: Option<Identity>,
+        request: Request<Bytes>,
+        read: impl FnOnce(Response<Incoming>) -> F,
+    ) -> Result<T> {
+        let endpoint = match witness {
+            Some(id) => self.witnesses.get(&id).ok_or(Error::Configuration)?,
+            None => &self.log,
+        };
+        endpoint
+            .request(&self.tls, request, read)
+            .await
+            .map_err(Error::Transport)?
+    }
+}

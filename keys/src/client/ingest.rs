@@ -120,6 +120,11 @@ impl<'a> Ingestion<'a> {
         self.tile
     }
 
+    /// Witness diagnostics remain relevant even when ingestion is deferred.
+    pub fn warnings(&self) -> &BTreeMap<Identity, WitnessWarning> {
+        &self.report.warnings
+    }
+
     pub fn feed(&mut self, fragment: &[u8]) -> Result<(), Error> {
         let tile = self.tile.ok_or(Error::Incomplete)?;
         if self.decoder.is_none() {

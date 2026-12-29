@@ -303,6 +303,9 @@ pub struct WitnessedCheckpoint<'a> {
 }
 
 impl<'a> WitnessedCheckpoint<'a> {
+    /// Upper bound for a checkpoint response including untrusted signatures.
+    pub const MAX_SIZE: usize = HEADER + MAX_WITNESSES * ENTRY;
+
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let header = bytes.get(..HEADER).ok_or(Error::Malformed)?;
         let count = u16::from_be_bytes(*header.last_chunk().unwrap()) as usize;

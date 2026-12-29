@@ -4,7 +4,14 @@
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
 
-use actual_trash_keys::client::{Client, Freshness, Reply};
+use actual_trash_client::{
+    KeyUse, Messages, Mode,
+    sync::{Admission, Change, Error, Network},
+};
+use actual_trash_keys::{
+    DecapsulationKey1024, Identity,
+    client::{Client, Freshness, Reason, Report, Sender},
+};
 use actual_trash_server::{
     LogStore,
     https::{Endpoint, connector},
@@ -14,6 +21,7 @@ use axum::{
     http::{Request, Response},
 };
 use key_events::{
+    KEYS,
     checkpoints::{DATA, VECTORS},
     client::{HISTORY, new_client, witness},
     server::policy,
@@ -144,7 +152,14 @@ async fn get(process: &Process, path: &str) -> Response<Bytes> {
     exchange(
         process,
         Request::get(path)
-            .header("cache-control", "no-cache")
+            .header(
+                "cache-control",
+                if path.starts_with("/checkpoint/") {
+                    "no-store"
+                } else {
+                    "no-cache"
+                },
+            )
             .body(Bytes::new())
             .unwrap(),
     )
@@ -182,36 +197,38 @@ async fn wait_for(process: &Process, path: &str, size: u64) -> Bytes {
     .expect("checkpoint failed to advance")
 }
 
-async fn freshen(client: &mut Client<'_>, server: &Process, witnesses: &[Process; 3], n: u64) {
-    let cp = wait_for(server, "/checkpoint", n).await;
-    let mut check = client.begin(&cp).unwrap();
-    // At least a quorum of origins has cosigned this body. A third may still lag.
-    for (i, origin) in witnesses.iter().enumerate() {
-        let reply = get(origin, &witness_path()).await;
-        assert_eq!(reply.headers()["cache-control"], "no-store");
-        if reply.status() == 200 && reply.body()[..136] == cp[..136] {
-            check = check
-                .observe(witness(i), Reply::Direct(reply.body()))
-                .unwrap();
-        }
-    }
-    let mut ingest = check.checks(None).unwrap().verify(|_| None).unwrap();
-    let tile = ingest.next_tile().unwrap();
-    assert_eq!(tile.width() as u64, n);
-    let reply = get(server, &format!("/tile/entries/0.p/{n}")).await;
-    assert!(
-        reply.headers()["cache-control"]
-            .to_str()
-            .unwrap()
-            .contains("immutable")
-    );
-    ingest.feed(reply.body()).unwrap();
-    ingest
-        .finish_tile()
-        .unwrap()
-        .commit(100, |_, _| true)
+fn network(log: &Process, witnesses: &[Process; 3]) -> Network {
+    Network::new(
+        (Identity::from(&DATA.log), log.url.parse().unwrap()),
+        witnesses
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (witness(i), w.url.parse().unwrap())),
+        &TLS.bytes_vec("ca"),
+    )
+    .unwrap()
+}
+
+async fn freshen(client: &mut Client<'_>, net: &Network, n: u64) -> Report {
+    let mut budget = u64::MAX;
+    let result = net
+        .freshen(
+            client,
+            &mut budget,
+            || 100,
+            |change| {
+                let Change::Commit(update, _) = change else {
+                    panic!("unexpected deferral")
+                };
+                assert_eq!(update.frontier.size(), n);
+                true
+            },
+        )
+        .await
         .unwrap();
+    assert_eq!(result.freshness, Freshness::Verified);
     assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
+    result.report
 }
 
 #[tokio::test]
@@ -238,22 +255,84 @@ async fn restart_partial_round_and_converge() {
     };
     let log = start(&witnesses);
     wait_for(&log, "/checkpoint", 0).await;
-    let submit = |i: usize| post(&log, "/submit/event", &HISTORY.entries[i]);
-    let (a, b) = tokio::join!(submit(0), submit(0));
-    let mut statuses = [a.status().as_u16(), b.status().as_u16()];
-    statuses.sort();
-    assert_eq!(statuses, [200, 409]);
-    assert!(a.body().is_empty() && b.body().is_empty());
-    assert_eq!(submit(1).await.status(), 200);
-    let mut returning = new_client();
-    freshen(&mut returning, &log, &witnesses, 2).await;
+    let net = network(&log, &witnesses);
+    let h = &*HISTORY;
+    let mut alice = new_client();
+    alice.register_own(h.owner, None);
+    let mut bob = new_client();
+    bob.register_own(h.peer, None);
+    let publish = |id, pending: &actual_trash_keys::client::Pending| {
+        assert_eq!(id, h.owner);
+        assert_eq!(
+            pending.leaf_hash,
+            actual_trash_keys::leaf_hash(&h.entries[0])
+        );
+        true
+    };
+    let (a, b) = tokio::join!(biased;
+        net.publish(&mut alice, &h.entries[0], publish),
+        post(&log, "/submit/event", &h.entries[0])
+    );
+    assert!(matches!(
+        (a, b.status().as_u16()),
+        (Ok(Admission::Admitted), 409) | (Err(Error::Http { status: 409, .. }), 200)
+    ));
+    assert!(b.body().is_empty());
+    assert!(alice.snapshot().own[&h.owner].pending.is_some());
+    assert_eq!(
+        net.publish(&mut bob, &h.entries[1], |_, _| true)
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
+    wait_for(&log, "/checkpoint", 2).await;
+    // A metered download must leave the pending publication intact.
+    let mut allowance = 100;
+    let deferred = net
+        .freshen(
+            &mut alice,
+            &mut allowance,
+            || 99,
+            |change| {
+                matches!(
+                    change,
+                    Change::Deferred(Freshness::NotFresh(Reason::BudgetDeferred))
+                )
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        deferred.freshness,
+        Freshness::NotFresh(Reason::BudgetDeferred)
+    );
+    assert!(alice.snapshot().checkpoint.is_none());
+    assert!(alice.snapshot().own[&h.owner].pending.is_some());
+    assert!(
+        freshen(&mut alice, &net, 2)
+            .await
+            .confirmed
+            .contains(&h.owner)
+    );
+    let tile = get(&log, "/tile/entries/0.p/2").await;
+    assert!(
+        tile.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
     let old = get(&log, "/checkpoint").await;
     assert_eq!(old.headers()["cache-control"], "public, max-age=5");
     for w in &mut witnesses[1..] {
         w.child.kill().unwrap();
         w.child.wait().unwrap();
     }
-    assert_eq!(submit(5).await.status(), 200);
+    assert_eq!(
+        net.publish(&mut alice, &h.entries[5], |_, _| true)
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
     wait_for(&witnesses[0], &witness_path(), 3).await;
     let pending = || {
         LogStore::open(root.join("log.db"), &DATA.log, policy())
@@ -270,6 +349,15 @@ async fn restart_partial_round_and_converge() {
     .unwrap();
     let frozen = pending().snapshot().pending.unwrap().to_vec();
     assert_eq!(get(&log, "/checkpoint").await.body(), old.body());
+    let mut budget = u64::MAX;
+    let lag = net
+        .freshen(&mut alice, &mut budget, || 101, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(lag.freshness, Freshness::NotFresh(Reason::WitnessLag));
+    assert_eq!(lag.report.warnings.len(), 2);
+    assert_eq!(alice.snapshot().last_verified_sync_time, Some(100));
+    assert!(alice.snapshot().own[&h.owner].pending.is_some());
     drop(log);
     drop(witnesses);
 
@@ -278,10 +366,60 @@ async fn restart_partial_round_and_converge() {
     let cp = wait_for(&log, "/checkpoint", 3).await;
     assert_eq!(cp[..4763], frozen[..4763]);
     assert_eq!(cp[4765..frozen.len()], frozen[4765..]);
-    let mut fresh = new_client();
-    freshen(&mut returning, &log, &witnesses, 3).await;
-    freshen(&mut fresh, &log, &witnesses, 3).await;
-    assert_eq!(fresh.snapshot(), returning.snapshot());
+    let net = network(&log, &witnesses);
+    assert!(
+        freshen(&mut alice, &net, 3)
+            .await
+            .confirmed
+            .contains(&h.owner)
+    );
+    assert!(freshen(&mut bob, &net, 3).await.confirmed.contains(&h.peer));
+    assert_eq!(alice.snapshot().identities, bob.snapshot().identities);
+    assert_eq!(alice.snapshot().checkpoint, bob.snapshot().checkpoint);
+    assert_eq!(alice.snapshot().frontier, bob.snapshot().frontier);
+
+    let signer =
+        verified_garbage::mldsa87::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+    let messages = Vector(include_str!("../../vectors/client-messages.txt"));
+    let dk = DecapsulationKey1024::from_seed(&messages.bytes("peer_kem_seed")).unwrap();
+    let mut ciphertext = Vec::new();
+    let sent = Messages::new(&alice, [h.peer], [], Mode::Interactive, 100, 30)
+        .encrypt(
+            &signer,
+            &[h.peer],
+            b"offline delivery".as_slice(),
+            &mut ciphertext,
+        )
+        .unwrap();
+    assert_eq!(sent.report.signer, h.owner);
+    let mut clear = Vec::new();
+    let received = Messages::new(&bob, [h.owner], [(h.peer, &dk)], Mode::Interactive, 100, 30)
+        .decrypt(ciphertext.as_slice(), &mut clear)
+        .unwrap();
+    assert_eq!(received.report.receiver, Some((h.peer, KeyUse::Active)));
+    assert_eq!(clear, b"offline delivery");
+
+    assert_eq!(
+        net.revoke(&h.entries[8]).await.unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(bob.resolve_sender(h.owner), Sender::Valid);
+    wait_for(&log, "/checkpoint", 4).await;
+    assert!(
+        freshen(&mut alice, &net, 4)
+            .await
+            .own_alerts
+            .contains(&h.owner)
+    );
+    freshen(&mut bob, &net, 4).await;
+    assert_eq!(bob.resolve_sender(h.owner), Sender::Revoked);
+    drop(log);
+    drop(witnesses);
+    let mut blocked = Vec::new();
+    let result = Messages::new(&bob, [h.owner], [(h.peer, &dk)], Mode::Interactive, 100, 30)
+        .decrypt(ciphertext.as_slice(), &mut blocked);
+    assert!(matches!(result, Err(actual_trash_client::Error::Revoked(id)) if id == h.owner));
+    assert!(blocked.is_empty());
 }
 
 #[tokio::test]

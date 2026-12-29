@@ -154,7 +154,12 @@ fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
 
 fn doc() -> io::Result<()> {
     run(workspace(&["doc"])
-        .args(["--lib", "--no-deps"])
+        .args([
+            "--features",
+            "actual-trash-client/sync",
+            "--lib",
+            "--no-deps",
+        ])
         .env("RUSTDOCFLAGS", "-D warnings"))
 }
 

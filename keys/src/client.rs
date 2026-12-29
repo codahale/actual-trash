@@ -211,6 +211,16 @@ impl<'key> Client<'key> {
         &self.state
     }
 
+    /// The pinned log identity used in direct witness requests.
+    pub fn log_id(&self) -> Identity {
+        Identity::from(self.log)
+    }
+
+    /// The local policy against which the caller binds witness origins.
+    pub fn policy(&self) -> &WitnessPolicy<'key> {
+        &self.policy
+    }
+
     /// Register an own identity without replacing its history if already known.
     pub fn register_own(&mut self, id: Identity, active: Option<Box<EncapsulationKey1024>>) {
         self.state.own.entry(id).or_insert_with(|| OwnIdentity {

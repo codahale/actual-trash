@@ -1,0 +1,15 @@
+[package]
+name = "actual-trash-https"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+rustls-verified-garbage.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "time"] }
+tokio-rustls.workspace = true

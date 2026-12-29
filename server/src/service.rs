@@ -15,8 +15,8 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{
-        HeaderMap, Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE},
+        Method, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE},
     },
     middleware,
     response::{IntoResponse, Response},
@@ -26,17 +26,8 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 use verified_garbage::mldsa87::SigningKey87;
 
-pub(crate) const BINARY: &str = "application/octet-stream";
+use actual_trash_https::{BINARY, binary};
 const NO_STORE: &str = "no-store";
-
-pub(crate) fn binary(headers: &HeaderMap) -> bool {
-    let mut types = headers.get_all(CONTENT_TYPE).iter();
-    types
-        .next()
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(BINARY.as_bytes()))
-        && types.next().is_none()
-        && !headers.contains_key(CONTENT_ENCODING)
-}
 
 async fn payload(request: Request, max: usize) -> std::result::Result<Bytes, StatusCode> {
     if request.uri().query().is_some() || !binary(request.headers()) {

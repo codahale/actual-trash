@@ -2,8 +2,8 @@
 use crate::{
     Error, LogService, LogStore,
     https::{self, Endpoint},
-    service::{BINARY, binary},
 };
+use actual_trash_https::{BINARY, binary};
 use actual_trash_keys::{Identity, checkpoint::Signature, log};
 use axum::{
     body::Bytes,

@@ -21,9 +21,14 @@ name = "actual-trash-client"
 version = "0.1.0"
 dependencies = [
  "actual-trash",
+ "actual-trash-https",
  "actual-trash-keys",
+ "futures-util",
+ "http-body-util",
+ "hyper",
  "proptest",
  "tempfile",
+ "tokio",
  "verified-garbage",
 ]
 
@@ -36,12 +41,25 @@ dependencies = [
  "actual-trash-keys",
  "actual-trash-server",
  "axum",
+ "hyper",
  "libfuzzer-sys",
  "rayon",
  "tempfile",
  "tokio",
  "tower",
  "verified-garbage",
+]
+
+[[package]]
+name = "actual-trash-https"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls-verified-garbage",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -65,10 +83,11 @@ dependencies = [
 name = "actual-trash-server"
 version = "0.1.0"
 dependencies = [
+ "actual-trash-client",
+ "actual-trash-https",
  "actual-trash-keys",
  "axum",
  "clap",
- "http-body-util",
  "hyper",
  "hyper-util",
  "proptest",

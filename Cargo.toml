@@ -1,6 +1,6 @@
 [workspace]
-members = ["client", "fuzz", "identity", "keys", "server", "xtask"]
-default-members = [".", "client", "identity", "keys", "server"]
+members = ["client", "fuzz", "https", "identity", "keys", "server", "xtask"]
+default-members = [".", "client", "https", "identity", "keys", "server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,12 +10,19 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+actual-trash-https = { path = "https" }
 actual-trash-identity = { path = "identity" }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+rustls-verified-garbage = "=0.1.1"
 subtle = "2"
 tempfile = "3"
+tokio = "1"
+tokio-rustls = { git = "https://github.com/rustls/tokio-rustls", rev = "5d9bd291c1edcb145b8a89598c804415849ca1ff", default-features = false }
 verified-garbage = { version = "=0.1.1", default-features = false, features = ["std"] }
 zeroize = "1"
 

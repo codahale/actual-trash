@@ -825,6 +825,37 @@ def https_vectors(log, checkpoints):
                 cosign_reply=log["checkpoint_5"][-4627:])
 
 
+def sync_vectors(events, client, checkpoints):
+    # Stale log at size 2, two witnesses at 6, one at 2. See client.txt.
+    entries = [events["initial"], client["peer_publish"], events["initial"],
+               events["wrong_previous"], b"\xff", events["rotate"]]
+    frames = b"".join(u32(len(ev)) + ev for ev in entries)
+    hashes = b"".join(h(LABEL + b"hash:tlog:leaf" + ev) for ev in entries)
+    log_id = pkh_mldsa(checkpoints["log_vk"])
+    get = b"GET /checkpoint"
+    witness = get + b"/" + log_id.hex().encode() + b" no-store"
+    requests = [get, witness, witness, witness, get + b" no-cache",
+                b"GET /tile/0/0.p/6", b"GET /tile/entries/0.p/6"]
+    fields = dict(heal=b"\n".join(requests),
+                  fallback=b"\n".join(requests + [b"GET /tile/entries/0.p/2"]),
+                  hash_tile=hashes, event_bytes=u64(len(frames)), event_digest=h(frames),
+                  publish_leaf=hashes[:64], revoke_leaf=h(LABEL + b"hash:tlog:leaf" + events["revoke"]))
+
+    # A complete tile of unknown tags, followed by a valid registration.
+    nodes = [h(LABEL + b"hash:tlog:leaf\xff")] * 256
+    while len(nodes) > 1:
+        nodes = [h(LABEL + b"hash:tlog:node" + a + b)
+                 for a, b in zip(nodes[::2], nodes[1::2])]
+    root = h(LABEL + b"hash:tlog:node" + nodes[0] + hashes[:64])
+    body = log_id + u64(257) + root
+    _, log = mldsa_keypair(checkpoints["log_seed"])
+    signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, h(b"sync 257")[:32])
+    fields["checkpoint_257"] = signed + u16(0)
+    fields["full_then_partial"] = b"\n".join([get, b"GET /tile/entries/0",
+                                            b"GET /tile/entries/1.p/1"])
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -851,6 +882,7 @@ def generate(output):
     save("log-server.txt", log)
     save("storage-recovery.txt", recovery_vectors(log))
     save("https.txt", https_vectors(log, checkpoints))
+    save("client-sync.txt", sync_vectors(events, client, checkpoints))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

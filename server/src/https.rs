@@ -1,28 +1,18 @@
 //! TLS and bounded HTTP/1.1 connections for both server roles.
-use axum::{
-    Router,
-    body::Bytes,
-    http::{Request, Response, Uri, uri::Authority},
-};
-use http_body_util::{BodyExt, Full, Limited};
+pub use actual_trash_https::{Endpoint, Result, connector};
+use axum::Router;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use rustls_verified_garbage::DEFAULT_TLS13_PROVIDER;
-use std::{io, str::FromStr, sync::Arc, time::Duration};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    task::JoinSet,
-    time::timeout,
-};
+use std::{io, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_rustls::{
-    TlsAcceptor, TlsConnector,
+    TlsAcceptor,
     rustls::{
-        ClientConfig, RootCertStore, ServerConfig,
+        ServerConfig,
         crypto::{Credentials, Identity, SingleCredential},
-        pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
-
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub fn acceptor(chain: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
     let provider = Arc::new(DEFAULT_TLS13_PROVIDER);
@@ -37,114 +27,6 @@ pub fn acceptor(chain: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
         .with_no_client_auth()
         .with_server_credential_resolver(Arc::new(SingleCredential::from(credentials)))?;
     Ok(TlsAcceptor::from(Arc::new(config)))
-}
-
-/// Only the supplied trust anchors are used. TLS always verifies the URL host.
-pub fn connector(roots: &[u8]) -> Result<TlsConnector> {
-    let mut store = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(roots) {
-        store.add(cert?)?;
-    }
-    if store.is_empty() {
-        return Err("empty TLS trust store".into());
-    }
-    let config = ClientConfig::builder(Arc::new(DEFAULT_TLS13_PROVIDER))
-        .with_root_certificates(store)
-        .with_no_client_auth()?;
-    Ok(TlsConnector::from(Arc::new(config)))
-}
-
-/// One HTTPS base URL, optionally mounted under a path prefix.
-#[derive(Clone, Debug)]
-pub struct Endpoint {
-    authority: Authority,
-    name: ServerName<'static>,
-    prefix: String,
-}
-
-impl FromStr for Endpoint {
-    type Err = Box<dyn std::error::Error + Send + Sync>;
-
-    fn from_str(raw: &str) -> Result<Self> {
-        let uri: Uri = raw.parse()?;
-        let authority = uri.authority().ok_or("missing HTTPS authority")?;
-        if !raw.starts_with("https://")
-            || raw.ends_with('/')
-            || raw.contains(['?', '#'])
-            || authority.as_str().contains('@')
-            || (authority.as_str() != authority.host()
-                && !matches!(authority.port_u16(), Some(1..)))
-        {
-            return Err(
-                "expected an HTTPS base URL without userinfo, trailing slash, query or fragment"
-                    .into(),
-            );
-        }
-        let host = authority
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let name = ServerName::try_from(host.to_owned())?;
-        let prefix = uri.path().trim_end_matches('/').to_owned();
-        Ok(Self {
-            authority: authority.clone(),
-            name,
-            prefix,
-        })
-    }
-}
-
-impl Endpoint {
-    /// Make a single direct request with a bounded response. No redirects,
-    /// proxy discovery, shared cache, or connection reuse.
-    pub async fn exchange(
-        &self,
-        tls: &TlsConnector,
-        request: Request<Bytes>,
-        limit: usize,
-    ) -> Result<Response<Bytes>> {
-        timeout(Duration::from_secs(10), self.send(tls, request, limit)).await?
-    }
-
-    async fn send(
-        &self,
-        tls: &TlsConnector,
-        request: Request<Bytes>,
-        limit: usize,
-    ) -> Result<Response<Bytes>> {
-        let host = self
-            .authority
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let tcp = TcpStream::connect((host, self.authority.port_u16().unwrap_or(443))).await?;
-        let stream = tls.connect(self.name.clone(), tcp).await?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        let (mut parts, bytes) = request.into_parts();
-        parts.uri = format!("{}{}", self.prefix, parts.uri.path()).parse()?;
-        parts
-            .headers
-            .insert("host", self.authority.as_str().parse()?);
-        parts.headers.insert("connection", "close".parse()?);
-        let exchange = async {
-            let response = sender
-                .send_request(Request::from_parts(parts, Full::new(bytes)))
-                .await?;
-            let (parts, body) = response.into_parts();
-            let bytes = Limited::new(body, limit).collect().await?.to_bytes();
-            Ok(Response::from_parts(parts, bytes))
-        };
-        // Drive the connection in this task so cancellation drops the socket.
-        tokio::pin!(exchange);
-        tokio::select! {
-            result = &mut exchange => result,
-            result = connection => {
-                result?;
-                exchange.await
-            }
-        }
-    }
 }
 
 /// Serve one request per connection. Bound handshakes, slow peers and the
@@ -219,32 +101,6 @@ mod tests {
             } else {
                 assert!(client.is_err());
             }
-        }
-    }
-
-    #[test]
-    fn base_urls() {
-        for bad in [
-            "http://example.com",
-            "https://host/",
-            "https://host/a/",
-            "https://host?",
-            "https://host#fragment",
-            "https://host/path?x",
-            "https://user@host",
-            "https://host:bad",
-            "https://host:65536",
-            "https://host:0",
-            "https://host:",
-        ] {
-            assert!(bad.parse::<Endpoint>().is_err(), "{bad}");
-        }
-        for url in [
-            "https://example.com",
-            "https://[::1]:8443/a",
-            "https://127.0.0.1/keys",
-        ] {
-            url.parse::<Endpoint>().unwrap();
         }
     }
 }

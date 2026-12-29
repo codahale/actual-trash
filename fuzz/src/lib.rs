@@ -22,6 +22,9 @@ pub mod scheduled;
 pub mod signatures;
 #[path = "../../server/tests/support/storage.rs"]
 pub mod storage;
+use actual_trash_client::sync::driver;
+#[path = "../../client/tests/support/sync.rs"]
+pub mod sync;
 pub use key_events::log as tlog;
 
 /// Zero-defaulting byte reader so libFuzzer exercises every input length
