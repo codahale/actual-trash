@@ -75,8 +75,15 @@ fn cargo(args: &[&str]) -> Command {
     command
 }
 
+// Only cargo-fuzz should execute the libFuzzer binaries.
+fn workspace(args: &[&str]) -> Command {
+    let mut command = cargo(args);
+    command.args(["--locked", "--workspace", "--exclude", "actual-trash-fuzz"]);
+    command
+}
+
 fn tests(release: bool) -> Command {
-    let mut command = cargo(&["test", "--locked", "--workspace"]);
+    let mut command = workspace(&["test"]);
     if release {
         command.arg("--release");
     }
@@ -84,10 +91,7 @@ fn tests(release: bool) -> Command {
 }
 
 fn property_command(extra: &[&str], release: bool, iterations: Option<usize>) -> Command {
-    let mut command = cargo(&["test", "--locked"]);
-    if release {
-        command.arg("--release");
-    }
+    let mut command = tests(release);
     command.args(extra);
     if let Some(n) = iterations {
         command.env("PROPTEST_CASES", n.to_string());
@@ -121,39 +125,15 @@ fn vectors(output: Option<PathBuf>) -> io::Result<()> {
 }
 
 fn fmt() -> io::Result<()> {
-    run(&mut cargo(&["fmt", "--all", "--check"]))?;
-    run(&mut cargo(&[
-        "fmt",
-        "--manifest-path",
-        "fuzz/Cargo.toml",
-        "--all",
-        "--check",
-    ]))
+    run(&mut cargo(&["fmt", "--all", "--check"]))
 }
 
 fn clippy() -> io::Result<()> {
-    run(&mut cargo(&[
-        "clippy",
-        "--locked",
-        "--workspace",
-        "--all-targets",
-        "--",
-        "-D",
-        "warnings",
-    ]))?;
-    if !cfg!(windows) {
-        run(&mut cargo(&[
-            "clippy",
-            "--manifest-path",
-            "fuzz/Cargo.toml",
-            "--locked",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ]))?;
+    let mut command = cargo(&["clippy", "--locked", "--workspace", "--all-targets"]);
+    if cfg!(windows) {
+        command.args(["--exclude", "actual-trash-fuzz"]);
     }
-    Ok(())
+    run(command.args(["--", "-D", "warnings"]))
 }
 
 fn weekly_fuzz_tests() -> Command {
@@ -163,7 +143,7 @@ fn weekly_fuzz_tests() -> Command {
 }
 
 fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
-    let mut command = cargo(&["llvm-cov", "--locked", "--workspace"]);
+    let mut command = workspace(&["llvm-cov"]);
     if html {
         command.arg("--html");
     } else if let Some(path) = lcov {
@@ -173,10 +153,9 @@ fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
 }
 
 fn doc() -> io::Result<()> {
-    run(
-        cargo(&["doc", "--locked", "--workspace", "--lib", "--no-deps"])
-            .env("RUSTDOCFLAGS", "-D warnings"),
-    )
+    run(workspace(&["doc"])
+        .args(["--lib", "--no-deps"])
+        .env("RUSTDOCFLAGS", "-D warnings"))
 }
 
 fn execute(task: Task) -> io::Result<()> {
@@ -186,11 +165,8 @@ fn execute(task: Task) -> io::Result<()> {
             release,
             iterations,
         } => {
-            for extra in [
-                &["--workspace", "--lib", "properties::"][..],
-                &["--workspace", "--test", "properties"][..],
-            ] {
-                run(&mut property_command(extra, release, iterations))?;
+            for extra in [["--lib", "properties::"], ["--test", "properties"]] {
+                run(&mut property_command(&extra, release, iterations))?;
             }
             Ok(())
         }
@@ -199,13 +175,7 @@ fn execute(task: Task) -> io::Result<()> {
         Task::Fmt => fmt(),
         Task::Clippy => clippy(),
         Task::Doc => doc(),
-        Task::Msrv => run(&mut cargo(&[
-            "+1.95.0",
-            "test",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-        ])),
+        Task::Msrv => run(workspace(&["+1.95.0", "test"]).arg("--all-targets")),
         Task::Cov { html, lcov } => run(&mut cov_command(html, lcov.as_deref())),
         Task::Ci => {
             fmt()?;
@@ -231,21 +201,26 @@ mod test {
 
     #[test]
     fn release_tests() {
-        assert!(
-            tests(true)
-                .get_args()
-                .eq(["test", "--locked", "--workspace", "--release"])
-        );
+        assert!(tests(true).get_args().eq([
+            "test",
+            "--locked",
+            "--workspace",
+            "--exclude",
+            "actual-trash-fuzz",
+            "--release"
+        ]));
     }
 
     #[test]
     fn property_command_flags() {
-        let cmd = property_command(&["--workspace", "--test", "properties"], true, Some(128));
+        let cmd = property_command(&["--test", "properties"], true, Some(128));
         assert!(cmd.get_args().eq([
             "test",
             "--locked",
-            "--release",
             "--workspace",
+            "--exclude",
+            "actual-trash-fuzz",
+            "--release",
             "--test",
             "properties"
         ]));
@@ -268,15 +243,19 @@ mod test {
 
     #[test]
     fn cov_command_flags() {
-        assert!(
-            cov_command(false, None)
-                .get_args()
-                .eq(["llvm-cov", "--locked", "--workspace"])
-        );
+        assert!(cov_command(false, None).get_args().eq([
+            "llvm-cov",
+            "--locked",
+            "--workspace",
+            "--exclude",
+            "actual-trash-fuzz"
+        ]));
         assert!(cov_command(true, None).get_args().eq([
             "llvm-cov",
             "--locked",
             "--workspace",
+            "--exclude",
+            "actual-trash-fuzz",
             "--html"
         ]));
         assert!(
@@ -286,6 +265,8 @@ mod test {
                     "llvm-cov",
                     "--locked",
                     "--workspace",
+                    "--exclude",
+                    "actual-trash-fuzz",
                     "--lcov",
                     "--output-path",
                     "lcov.info",

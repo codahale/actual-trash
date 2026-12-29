@@ -787,6 +787,44 @@ def recovery_vectors(log):
     return fields
 
 
+def https_vectors(log, checkpoints):
+    # Public, deterministic Ed25519 test credentials for loopback HTTPS.
+    def key(label):
+        der = bytes.fromhex("302e020100300506032b657004220420") + h(label)[:32]
+        return ssl("pkey", "-inform", "DER", data=der)
+
+    def cert(serial, *args, data=b""):
+        return ssl("req", "-x509", "-config", os.devnull, "-set_serial", serial,
+                   "-not_before", "20200101000000Z", "-not_after", "20490101000000Z",
+                   *args, data=data)
+
+    with TemporaryDirectory() as tmp:
+        signer = Path(tmp) / "ca.key"
+        signer.write_bytes(key(b"test CA"))
+        ca = cert("1", "-new", "-key", str(signer), "-subj", "/CN=Actual Trash test CA",
+                  "-addext", "basicConstraints=critical,CA:TRUE",
+                  "-addext", "keyUsage=critical,keyCertSign")
+        root = Path(tmp) / "ca.pem"
+        root.write_bytes(ca)
+        secret = Path(tmp) / "tls.key"
+        secret.write_bytes(key(b"test TLS"))
+        csr = ssl("req", "-new", "-config", os.devnull, "-key", str(secret),
+                  "-subj", "/CN=localhost")
+        chain = cert("2", "-in", "-", "-copy_extensions", "none",
+                     "-CA", str(root), "-CAkey", str(signer),
+                     "-addext", "basicConstraints=critical,CA:FALSE",
+                     "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                     "-addext", "extendedKeyUsage=serverAuth", data=csr)
+        pem = secret.read_bytes()
+    log_id = pkh_mldsa(checkpoints["log_vk"]).hex()
+    return dict(ca=ca, chain=chain, key=pem,
+                witness_path=("/checkpoint/" + log_id).encode(),
+                cosign_request=u64(0) + u8(0) + log["checkpoint_2"][:4763],
+                stale_reply=log["stale_2"],
+                retry_request=log["cosign_2_5"],
+                cosign_reply=log["checkpoint_5"][-4627:])
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -812,6 +850,7 @@ def generate(output):
     log = log_vectors(events, client, checkpoints)
     save("log-server.txt", log)
     save("storage-recovery.txt", recovery_vectors(log))
+    save("https.txt", https_vectors(log, checkpoints))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

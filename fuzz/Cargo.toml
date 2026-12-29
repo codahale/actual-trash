@@ -1,23 +1,24 @@
 [package]
 name = "actual-trash-fuzz"
 version = "0.0.0"
-edition = "2024"
-publish = false
+edition.workspace = true
+publish.workspace = true
 
 [package.metadata]
 cargo-fuzz = true
-
-[workspace]
 
 [dependencies]
 actual-trash = { path = "..", features = ["fuzzing"] }
 actual-trash-client = { path = "../client" }
 actual-trash-keys = { path = "../keys" }
 actual-trash-server = { path = "../server" }
-tempfile = "3"
+axum = { version = "0.8", default-features = false }
+tokio = { version = "1", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+tempfile.workspace = true
 libfuzzer-sys = "0.4"
 rayon = "1"
-verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
+verified-garbage.workspace = true
 
 [lib]
 path = "src/lib.rs"
@@ -91,6 +92,20 @@ bench = false
 [[bin]]
 name = "fuzz_witness_recovery"
 path = "fuzz_targets/fuzz_witness_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http_requests"
+path = "fuzz_targets/fuzz_http_requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_witness_replies"
+path = "fuzz_targets/fuzz_witness_replies.rs"
 test = false
 doc = false
 bench = false

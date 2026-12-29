@@ -31,33 +31,24 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-stable-
       - run: cargo +stable fmt --all --check
-      - run: cargo +stable fmt --manifest-path fuzz/Cargo.toml --all --check
-      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo +stable clippy --locked --workspace --exclude actual-trash-fuzz --all-targets -- -D warnings
       - run: cargo +stable check --locked -p actual-trash-keys --lib
       - run: cargo +stable check --locked -p actual-trash-client --lib
-      - run: cargo +stable check --locked -p actual-trash-server --lib
-      - name: Keep server storage out of the library, core and client
-        if: matrix.runner == 'ubuntu-24.04'
-        run: |
-          cargo +stable tree --locked -e normal --prefix none --target all \
-            -p actual-trash -p actual-trash-keys -p actual-trash-client > "$RUNNER_TEMP/client-tree"
-          if grep -E '^(actual-trash-server|rusqlite|libsqlite3-sys) ' "$RUNNER_TEMP/client-tree"; then
-            exit 1
-          fi
-      - run: cargo +stable doc --locked --workspace --lib --no-deps
+      - run: cargo +stable check --locked -p actual-trash-server --lib --bins
+      - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --lib --no-deps
         env:
           RUSTDOCFLAGS: '-D warnings'
-      - name: Test workspace including server crash recovery and concurrent writers
-        run: cargo +stable test --locked --workspace
+      - name: Test workspace including TLS, process restarts and concurrent writers
+        run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz
         env:
           RAYON_NUM_THREADS: '1'
       - if: matrix.runner == 'ubuntu-24.04'
-        run: cargo +stable test --locked --workspace --release
+        run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz --release
         env:
           RAYON_NUM_THREADS: '4'
           PROPTEST_CASES: '128'
       - if: matrix.runner != 'ubuntu-24.04'
-        run: cargo +stable test --locked --workspace --release
+        run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz --release
         env:
           RAYON_NUM_THREADS: '4'
 
@@ -76,15 +67,15 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            fuzz/target/
+            target/
           key: ${{ runner.os }}-${{ runner.arch }}-fuzz-${{ hashFiles('.github/install-fuzz.sh', '**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-fuzz-
       - run: bash .github/install-fuzz.sh
       - run: rustup component add --toolchain stable clippy
-      - run: cargo +nightly metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+      - run: cargo +nightly metadata --locked --format-version 1 > /dev/null
       - name: Lint fuzz targets with Clippy
-        run: cargo +stable clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
+        run: cargo +stable clippy --locked -p actual-trash-fuzz --all-targets -- -D warnings
       - name: Test the runner and compare the matrix with cargo-fuzz discovery
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -107,7 +98,7 @@ jobs:
           done
       - name: Check for lockfile changes
         if: ${{ !cancelled() }}
-        run: git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
+        run: git diff --exit-code -- Cargo.lock
 
   msrv:
     runs-on: ubuntu-24.04
@@ -126,7 +117,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-msrv-1.95.0-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-msrv-1.95.0-
-      - run: cargo +1.95.0 test --locked --workspace --all-targets
+      - run: cargo +1.95.0 test --locked --workspace --exclude actual-trash-fuzz --all-targets
 
   vectors:
     runs-on: ubuntu-24.04

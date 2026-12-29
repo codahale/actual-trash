@@ -1,6 +1,5 @@
 [workspace]
-members = ["client", "identity", "keys", "server", "xtask"]
-exclude = ["fuzz"]
+members = ["client", "fuzz", "identity", "keys", "server", "xtask"]
 default-members = [".", "client", "identity", "keys", "server"]
 
 [workspace.package]
@@ -17,7 +16,7 @@ getrandom = "0.4"
 proptest = { version = "1", default-features = false, features = ["std"] }
 subtle = "2"
 tempfile = "3"
-verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76", default-features = false, features = ["std"] }
+verified-garbage = { version = "=0.1.1", default-features = false, features = ["std"] }
 zeroize = "1"
 
 [package]

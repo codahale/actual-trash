@@ -121,7 +121,17 @@ impl<'a> WitnessStore<'a> {
         raw: &[u8],
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
     ) -> Result<Signature> {
+        self.cosign_checked(raw, |_, _| Ok(()), sign)
+    }
+
+    pub(crate) fn cosign_checked(
+        &mut self,
+        raw: &[u8],
+        reserve: impl FnOnce(CheckpointBody, CheckpointBody) -> Result<()>,
+        sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
+    ) -> Result<Signature> {
         let request = CosignRequest::parse(raw)?.verify(self.log)?;
+        let next = request.signed().body();
         let log_sig = request.signed().signature();
         let guard = OpenOptions::new()
             .read(true)
@@ -131,6 +141,7 @@ impl<'a> WitnessStore<'a> {
             .open(&self.lock)?;
         guard.lock()?;
         let mut state = self.state()?;
+        let previous = state.last_body();
         let last = state.last_signed().map(|bytes| bytes.to_vec());
         let signing = match state.plan(request)? {
             Decision::Cached(signature) => return Ok(*signature),
@@ -139,6 +150,7 @@ impl<'a> WitnessStore<'a> {
                 advance.commit(|old, new| saved(self.advance(old, new, log_sig)))
             })?,
         };
+        reserve(previous, next)?;
         let sig = sign(signing.message(), signing.context()).ok_or(Error::Signing)?;
         db::persist(|saved| {
             signing.finish(&sig, |body, bytes| {

@@ -122,6 +122,16 @@ completes the round. `retry_N` covers the equal-size cosign request after
 an interrupted advance or lost reply. `get_wI_N` covers witness I's
 persisted GET response, which remains visible during the next advance.
 
+## HTTPS transport
+
+`https.txt` contains deterministic, public test credentials for localhost
+and 127.0.0.1. The PEM fields `ca`, `chain` and `key` are hex encoded.
+Never deploy them. `witness_path` is the exact ASCII GET path for the log
+in `checkpoints.txt`. `cosign_request` starts a witness at size two.
+`stale_reply` is the eight-byte binary 409 body for that size.
+`retry_request` advances it to size five. `cosign_reply` is the reference
+signature by witness 0 for that checkpoint. Live signers use fresh randomness.
+
 ## Client freshening
 
 `client.txt` uses the log and witnesses from `checkpoints.txt`. Entries in

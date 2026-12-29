@@ -429,17 +429,6 @@ class WeeklyFuzz(unittest.TestCase):
             summary = (run_dir / "report/summary.md").read_text()
             self.assertIn("| 40->75 | 80->130 | 96 |", summary)
 
-    def test_fuzz_manifest_pins_same_verified_garbage_rev(self):
-        import re
-
-        pattern = re.compile(r'verified-garbage\s*=\s*\{[^}]*rev\s*=\s*"([0-9a-f]+)"')
-        root = weekly.REPO_ROOT
-        workspace_rev = pattern.search((root / "Cargo.toml").read_text())
-        fuzz_rev = pattern.search((root / "fuzz/Cargo.toml").read_text())
-        self.assertIsNotNone(workspace_rev)
-        self.assertIsNotNone(fuzz_rev)
-        self.assertEqual(workspace_rev[1], fuzz_rev[1])
-
     def test_fuzz_bins_and_dicts_match_weekly_matrix(self):
         import re
 

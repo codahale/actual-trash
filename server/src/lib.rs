@@ -20,7 +20,12 @@
 #![forbid(unsafe_code)]
 
 mod db;
+pub mod https;
 mod log_store;
+pub mod publication;
+mod record;
+mod service;
+pub use service::{LogService, WitnessService};
 mod witness_store;
 
 pub use log_store::LogStore;
@@ -40,6 +45,8 @@ pub enum Error {
     Schema,
     Configuration,
     Corrupt,
+    /// The witness database disagrees with its independent signing record.
+    Rollback,
     /// A competing writer changed the expected records.
     Stale,
     Signing,
@@ -56,6 +63,7 @@ impl fmt::Display for Error {
             Self::Schema => "unsupported database schema",
             Self::Configuration => "database belongs to a different role, key or witness policy",
             Self::Corrupt => "inconsistent stored protocol state",
+            Self::Rollback => "witness checkpoint rollback or inconsistency, signing disabled",
             Self::Stale => "durable state changed",
             Self::Signing => "signer unavailable",
             Self::Log(e) => return e.fmt(f),

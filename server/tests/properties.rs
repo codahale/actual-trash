@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/http.rs"]
+mod http;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
 #[path = "../../tests/support/proptest.rs"]
@@ -11,6 +13,29 @@ use proptest::prelude::*;
 use storage::{check_log_storage, check_witness_recovery};
 
 #[test]
+fn http_boundaries_and_reference_replies() {
+    for (mode, bytes) in [
+        (6, &[][..]),
+        (7, &[]),
+        (6, &[1]),
+        (15, &[0]),
+        (7, &[0; 5000]),
+        (2, &[0; 8862]),
+        (3, &[0; 8933]),
+        (23, &[]),
+        (39, &[]),
+        (135, &[]),
+        (0, b"0/0.p/01"),
+        (0, b"%30/0"),
+    ] {
+        http::check_request(mode, bytes);
+    }
+    for mode in [4, 5, 132, 20, 36, 68] {
+        http::check_reply(mode, &[]);
+    }
+}
+
+#[test]
 fn reopen_at_every_boundary() {
     check_log_storage(&[0, 1, 12, 5, 13, 14, 8, 7, 12, 77, 78, 15].map(|op| op | 128));
     check_witness_recovery(&[0, 33, 1, 10, 66, 2, 2, 3, 1].map(|op| op | 128));
@@ -18,6 +43,22 @@ fn reopen_at_every_boundary() {
 
 proptest! {
     #![proptest_config(proptest_config::proptest_config(16, file!()))]
+
+    #[test]
+    fn http_framing(mode in any::<u8>(), data in prop::collection::vec(any::<u8>(), 0..200)) {
+        http::check_request(mode, &data);
+    }
+
+    #[test]
+    fn raw_tile_syntax(level in 0..=9u8, index in any::<u64>(), width in 0..=257u16,
+                       prefix in prop_oneof![Just(""), Just("0"), Just("+"), Just("%30")]) {
+        http::check_request(0, format!("{level}/{prefix}{index}.p/{width}").as_bytes());
+    }
+
+    #[test]
+    fn witness_response_classification(mode in any::<u8>(), data in prop::collection::vec(any::<u8>(), 0..80)) {
+        http::check_reply(mode, &data);
+    }
 
     #[test]
     fn log_matches_model(ops in prop::collection::vec(any::<u8>(), 1..=10)) {
