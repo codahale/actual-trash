@@ -1,5 +1,5 @@
 //! USB PIV only. Never select the first available token or replace a key.
-use super::{DeviceResult, SignError::Signing, Signature, StoredSigner, Token, VerifyingKey87};
+use super::{DeviceResult, SignError::Signing, Signature, VerifyingKey87};
 use yubikit::{
     core::{Transport, Version},
     keys::{MlDsaParameterSet, PublicKey},
@@ -175,29 +175,22 @@ fn generate<C: SmartCardConnection>(
     Ok(vk)
 }
 
-pub(super) fn key(token: Token, create: bool) -> DeviceResult<StoredSigner> {
-    let serial = token.serial.get();
-    let slot = slot(token.slot)?;
+pub(super) fn key(serial: u32, id: u8, create: bool) -> DeviceResult<Box<VerifyingKey87>> {
+    let slot = slot(id)?;
     let mut session = open(serial)?;
-    let vk = if create {
+    if create {
         generate(&mut session, slot, |s| {
             let kind = s.management_key_type();
             let hex = prompt(&format!(
-                "YubiKey {serial} slot {:02x} PIV management key ({kind}, hex): ",
-                token.slot
+                "YubiKey {serial} slot {id:02x} PIV management key ({kind}, hex): "
             ))?;
             let key = management_key(kind, &hex)?;
             s.authenticate(&key)
                 .map_err(|_| Signing("PIV management authentication failed"))
-        })?
+        })
     } else {
-        read_key(&mut session, slot)?
-    };
-    Ok(StoredSigner::YubiKey {
-        vk,
-        serial,
-        slot: token.slot,
-    })
+        read_key(&mut session, slot)
+    }
 }
 
 const INVALID_PIN: &str = "PIV PIN must contain 6 to 8 characters in at most 8 UTF-8 bytes";

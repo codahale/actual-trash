@@ -3,12 +3,11 @@ use crate::{
     Error, Result,
     args::{Provider, Token},
 };
-use actual_trash::{Error as SignError, Identity, Signer, VerifyingKey87};
+use actual_trash::{Error as SignError, Identity, Signer, SigningKey87, VerifyingKey87};
 use actual_trash_client::{
     Mode,
     store::{ClientStore, Error as StoreError, StoredSigner},
 };
-use std::io::{self, IsTerminal};
 
 pub(crate) mod prompt;
 
@@ -44,35 +43,50 @@ pub(crate) fn requires_approval(key: &StoredSigner) -> bool {
 pub(crate) fn resolve(
     key: &StoredSigner,
     mode: Mode,
-    reason: impl FnOnce() -> String,
+    _reason: impl FnOnce() -> String,
 ) -> Result<impl Signer + '_> {
     if requires_approval(key) {
         interactive(mode)?;
     }
-    #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
-    if matches!(key, StoredSigner::SecureEnclave(_)) {
-        return Err(Error::local(ENCLAVE_UNAVAILABLE));
-    }
-    #[cfg(not(feature = "yubikey"))]
-    if matches!(key, StoredSigner::YubiKey { .. }) {
-        return Err(Error::local(YUBIKEY_UNAVAILABLE));
-    }
-    let reason = match key {
+    match key {
+        StoredSigner::Software(sk) => Ok(Resolved::Software(sk)),
+        #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
         StoredSigner::SecureEnclave(key) => {
             let id = Identity::from(key.verifying_key()).to_string();
-            format!("{} (key {})", reason(), &id[..prompt::ID_PREFIX])
+            let reason = format!("{} (key {})", _reason(), &id[..prompt::ID_PREFIX]);
+            Ok(Resolved::SecureEnclave { key, reason })
         }
-        _ => String::new(),
-    };
-    Ok(Resolved { key, reason })
+        #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
+        StoredSigner::SecureEnclave(_) => Err(Error::local(ENCLAVE_UNAVAILABLE)),
+        #[cfg(feature = "yubikey")]
+        StoredSigner::YubiKey { vk, serial, slot } => Ok(Resolved::YubiKey {
+            vk,
+            serial: *serial,
+            slot: *slot,
+        }),
+        #[cfg(not(feature = "yubikey"))]
+        StoredSigner::YubiKey { .. } => Err(Error::local(YUBIKEY_UNAVAILABLE)),
+    }
 }
 
-struct Resolved<'a> {
-    key: &'a StoredSigner,
-    reason: String,
+enum Resolved<'a> {
+    Software(&'a SigningKey87),
+    #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+    SecureEnclave {
+        key: &'a actual_trash_client::store::SecureEnclaveKey,
+        reason: String,
+    },
+    #[cfg(feature = "yubikey")]
+    YubiKey {
+        vk: &'a VerifyingKey87,
+        serial: u32,
+        slot: u8,
+    },
 }
 
+#[cfg(all(target_os = "macos", feature = "secure-enclave"))]
 fn announce(reason: &str) {
+    use std::io::{self, IsTerminal};
     // Don't add file or contact names to redirected diagnostics.
     if io::stderr().is_terminal() {
         eprintln!("Secure Enclave request: {reason}");
@@ -81,29 +95,27 @@ fn announce(reason: &str) {
 
 impl Signer for Resolved<'_> {
     fn verifying_key(&self) -> &VerifyingKey87 {
-        match self.key {
-            StoredSigner::Software(sk) => sk.verifying_key(),
-            StoredSigner::YubiKey { vk, .. } => vk,
-            StoredSigner::SecureEnclave(key) => key.verifying_key(),
+        match self {
+            Self::Software(sk) => sk.verifying_key(),
+            #[cfg(feature = "yubikey")]
+            Self::YubiKey { vk, .. } => vk,
+            #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+            Self::SecureEnclave { key, .. } => key.verifying_key(),
         }
     }
 
     fn try_sign(&self, message: &[u8], context: &[u8]) -> DeviceResult<Signature> {
-        if !self.reason.is_empty() {
-            announce(&self.reason);
-        }
-        match self.key {
-            StoredSigner::Software(sk) => sk.try_sign(message, context),
+        match self {
+            Self::Software(sk) => sk.try_sign(message, context),
             #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
-            StoredSigner::SecureEnclave(key) => key.signer(&self.reason).try_sign(message, context),
-            #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
-            StoredSigner::SecureEnclave(_) => Err(SignError::Signing(ENCLAVE_UNAVAILABLE)),
+            Self::SecureEnclave { key, reason } => {
+                announce(reason);
+                key.signer(reason).try_sign(message, context)
+            }
             #[cfg(feature = "yubikey")]
-            StoredSigner::YubiKey { vk, serial, slot } => {
+            Self::YubiKey { vk, serial, slot } => {
                 yubikey::sign(vk, *serial, *slot, message, context)
             }
-            #[cfg(not(feature = "yubikey"))]
-            StoredSigner::YubiKey { .. } => Err(SignError::Signing(YUBIKEY_UNAVAILABLE)),
         }
     }
 }
@@ -141,8 +153,12 @@ pub(crate) fn attach(store: &mut ClientStore<'_>, mode: Mode, token: Token) -> R
 fn enroll_token(store: &mut ClientStore<'_>, token: Token, generate: bool) -> Result<Identity> {
     let serial = token.serial.get();
     let slot = token.slot;
-    let key = yubikey::key(token, generate).map_err(|e| Error::local(e.to_string()))?;
-    let signer = resolve(&key, Mode::Interactive, String::new)?;
+    let vk = yubikey::key(serial, slot, generate).map_err(|e| Error::local(e.to_string()))?;
+    let signer = Resolved::YubiKey {
+        vk: &vk,
+        serial,
+        slot,
+    };
     Ok(if generate {
         store.register_generated_yubikey(&signer, serial, slot)?
     } else {
@@ -158,7 +174,6 @@ fn enroll_token(_store: &mut ClientStore<'_>, _token: Token, _generate: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actual_trash::SigningKey87;
     use actual_trash_client::store::{Deployment, Publication};
     use std::cell::Cell;
 
@@ -188,6 +203,20 @@ mod tests {
                 Reply::Refuse(reason) => Err(SignError::Signing(reason)),
             }
         }
+    }
+
+    #[test]
+    fn software_resolution_skips_prompt_text() {
+        let stored = StoredSigner::Software(Box::new(SigningKey87::from_seed(&[1; 32]).unwrap()));
+        assert!(!requires_approval(&stored));
+        let signer = resolve(&stored, Mode::Automated, || {
+            panic!("unexpected prompt text")
+        })
+        .unwrap();
+        assert_eq!(
+            signer.verifying_key(),
+            stored.software().unwrap().verifying_key()
+        );
     }
 
     #[test]
@@ -231,7 +260,6 @@ mod tests {
         decrypt(&[(id, &dk)], &[id], ciphertext.as_slice(), &mut plain).unwrap();
         assert_eq!(plain, body);
         assert_eq!(device.calls.get(), 2);
-        assert!(!requires_approval(&StoredSigner::Software(Box::new(key))));
     }
 
     #[test]
@@ -261,14 +289,18 @@ mod tests {
         drop(store);
         let mut store = ClientStore::open(&path, pins).unwrap();
         let stored = store.signer(id).unwrap();
-        assert_eq!(
-            Resolved {
-                key: &stored,
-                reason: String::new()
-            }
-            .verifying_key(),
-            signer.verifying_key()
-        );
+        let StoredSigner::YubiKey { vk, .. } = &stored else {
+            panic!("expected a YubiKey")
+        };
+        assert_eq!(vk.as_ref(), signer.verifying_key());
+        let resolved = resolve(&stored, Mode::Interactive, || {
+            panic!("unexpected prompt text")
+        });
+        if cfg!(feature = "yubikey") {
+            assert_eq!(resolved.unwrap().verifying_key(), signer.verifying_key());
+        } else {
+            assert!(resolved.is_err());
+        }
         let body = b"test message".as_slice();
         let local = store.local().unwrap();
         let view = local.messages(Mode::Interactive, 0, 0);
