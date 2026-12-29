@@ -332,6 +332,48 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
 }
 
 #[test]
+fn empty_range_allows_incidental_ciphertext_and_padding_read_ahead() {
+    let (sk, dk) = generate_key();
+    let senders = [Identity::from(sk.verifying_key())];
+    // All ten slots are real. Try each identity to cover the last slot
+    // independently of the sender's random permutation.
+    let targets = (0..10)
+        .map(|i| (Identity::from_bytes([i; 64]), dk.encapsulation_key()))
+        .collect::<Vec<_>>();
+    let length = 8_287;
+    let mut msg = Vec::new();
+    encrypt(&sk, &targets, vec![42; length].as_slice(), &mut msg).unwrap();
+    assert_eq!(msg.len(), 38_912);
+    let padding = body_end(10, length);
+    assert_eq!(header_len(14), padding + 108);
+    msg[padding] ^= 1;
+    let mut last = 0;
+    for (id, _) in targets {
+        let keys = [(id, &dk)];
+        let mut input = Counted(Cursor::new(msg.clone()), 0);
+        let (_, mut reader) = decrypt_reader(&keys, &senders, &mut input).unwrap();
+        let opened = reader.get_ref().1;
+        reader.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert_eq!(reader.get_ref().1, opened);
+        if opened == header_len(14) + TRAILER {
+            last += 1;
+            // Padding read-ahead neither authenticates it nor changes the
+            // checks required when this chunk is later requested.
+            reader.rewind().unwrap();
+            assert_eq!(reader.fill_buf().unwrap(), vec![42; length]);
+            assert!(matches!(
+                authenticate(&keys, &senders, msg.as_slice()),
+                Err(Error::InvalidMessage)
+            ));
+        } else {
+            assert_eq!(opened, header_len(10) + TRAILER);
+        }
+    }
+    assert_eq!(last, 1);
+}
+
+#[test]
 fn decrypt_reader_caps_recipient_search_to_largest_fitting_count() {
     let (sk, dk) = generate_key();
     let (other_sk, other_dk) = generate_key();

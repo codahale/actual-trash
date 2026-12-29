@@ -172,9 +172,10 @@ pub struct DecryptReader<R> {
 /// encrypted message size, then returns the matched identities and a reader at
 /// the start of the original file.
 ///
-/// The reader verifies only the chunks and tree paths you read. It skips
-/// padding even if you read to the end. Use [`authenticate`] or [`decrypt`] to
-/// verify the entire message.
+/// Recipient discovery can read ahead into the body or padding. The reader
+/// verifies only requested chunks and their paths. It does not verify padding
+/// even if you read to the end. Use [`authenticate`] or [`decrypt`] to verify
+/// the entire message.
 ///
 /// # Errors
 /// Opening failures return [`Error::InvalidMessage`] or [`Error::Io`].
