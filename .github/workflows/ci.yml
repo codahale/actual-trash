@@ -35,10 +35,20 @@ jobs:
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable check --locked -p actual-trash-keys --lib
       - run: cargo +stable check --locked -p actual-trash-client --lib
+      - run: cargo +stable check --locked -p actual-trash-server --lib
+      - name: Keep server storage out of the library, core and client
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          cargo +stable tree --locked -e normal --prefix none --target all \
+            -p actual-trash -p actual-trash-keys -p actual-trash-client > "$RUNNER_TEMP/client-tree"
+          if grep -E '^(actual-trash-server|rusqlite|libsqlite3-sys) ' "$RUNNER_TEMP/client-tree"; then
+            exit 1
+          fi
       - run: cargo +stable doc --locked --workspace --lib --no-deps
         env:
           RUSTDOCFLAGS: '-D warnings'
-      - run: cargo +stable test --locked --workspace
+      - name: Test workspace including server crash recovery and concurrent writers
+        run: cargo +stable test --locked --workspace
         env:
           RAYON_NUM_THREADS: '1'
       - if: matrix.runner == 'ubuntu-24.04'

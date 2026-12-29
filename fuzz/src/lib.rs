@@ -18,6 +18,8 @@ pub mod offline;
 pub mod scheduled;
 #[path = "../../tests/support/signatures.rs"]
 pub mod signatures;
+#[path = "../../server/tests/support/storage.rs"]
+pub mod storage;
 pub use key_events::log as tlog;
 
 /// Zero-defaulting byte reader so libFuzzer exercises every input length

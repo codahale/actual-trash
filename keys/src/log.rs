@@ -14,7 +14,7 @@
 mod publication;
 mod read;
 
-pub use publication::{Publication, Publisher, Signing};
+pub use publication::{CosignPlan, Publication, Publisher, Signing};
 pub use read::{Read, Tile};
 
 use crate::{
@@ -103,11 +103,15 @@ impl<'a> Submission<'a> {
         lookup: impl FnOnce(Identity) -> Option<&'s State>,
     ) -> Result<Self, Error> {
         let event = Event::parse(raw)?;
-        let id = event.identity();
-        event.precheck(lookup(id))?;
+        Self::from_event(event, lookup(event.identity()))
+    }
+
+    /// Prepare a parsed event after a fallible lookup of its current state.
+    pub fn from_event(event: Event<'a>, current: Option<&State>) -> Result<Self, Error> {
+        event.precheck(current)?;
         Ok(Self {
-            raw,
-            id,
+            raw: event.as_bytes(),
+            id: event.identity(),
             verified: event.verify()?,
         })
     }

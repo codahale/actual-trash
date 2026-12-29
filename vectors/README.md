@@ -111,6 +111,17 @@ are complete published checkpoints with witness entries 2 and 0 in order.
 `stale_2` is the binary 409 response from a witness at size two, and
 `cosign_2_5` is the complete retry request for size five.
 
+## Storage recovery
+
+`storage-recovery.txt` follows the same two rounds across restarts.
+`body_N` is the exact checkpoint committed before witness signing. The
+other fields are SHA-512 digests of the protocol bytes at each boundary.
+`pending_N` has no replies and `partial_N` has only witness 2. The log
+continues to serve the previous published checkpoint until witness 0
+completes the round. `retry_N` covers the equal-size cosign request after
+an interrupted advance or lost reply. `get_wI_N` covers witness I's
+persisted GET response, which remains visible during the next advance.
+
 ## Client freshening
 
 `client.txt` uses the log and witnesses from `checkpoints.txt`. Entries in

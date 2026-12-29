@@ -31,6 +31,8 @@ jobs:
           - {target: "fuzz_cosign", seconds: 120, max_len: 9216}
           - {target: "fuzz_log_admission", seconds: 120, max_len: 16}
           - {target: "fuzz_checkpoint_publication", seconds: 120, max_len: 16}
+          - {target: "fuzz_log_storage", seconds: 120, max_len: 12}
+          - {target: "fuzz_witness_recovery", seconds: 120, max_len: 10}
           - {target: "fuzz_freshening", seconds: 120, max_len: 9}
           - {target: "fuzz_client_state", seconds: 120, max_len: 18}
           - {target: "fuzz_client_messages", seconds: 120, max_len: 9}

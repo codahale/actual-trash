@@ -241,6 +241,7 @@ impl CheckpointBuilder {
 
 /// Local trust configuration. For a common threshold, two quorums must
 /// intersect in more than `f` witnesses. Use `k = f = 0` to opt out.
+#[derive(Clone)]
 pub struct WitnessPolicy<'a> {
     trusted: BTreeMap<Identity, &'a VerifyingKey87>,
     k: usize,
@@ -252,7 +253,13 @@ impl<'a> WitnessPolicy<'a> {
         &self.trusted
     }
 
-    pub(crate) fn threshold(&self) -> usize {
+    /// Distinct configured identities in canonical order.
+    pub fn witness_ids(&self) -> impl Iterator<Item = Identity> + '_ {
+        self.trusted.keys().copied()
+    }
+
+    /// Required cosignatures, or zero for an explicit opt-out.
+    pub fn threshold(&self) -> usize {
         self.k
     }
 

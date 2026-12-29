@@ -770,6 +770,23 @@ def log_vectors(events, client, checkpoints):
     return fields
 
 
+def recovery_vectors(log):
+    # Use the authenticated bytes directly. A crash after the body commit
+    # leaves the previous response visible until the signer succeeds.
+    fields = {}
+    for n in (2, 5):
+        checkpoint = log[f"checkpoint_{n}"]
+        signed = checkpoint[:4763]
+        first = checkpoint[4765:4765 + 4691]
+        fields[f"pending_{n}"] = h(signed + u16(0))
+        fields[f"partial_{n}"] = h(signed + u16(1) + first)
+        fields[f"body_{n}"] = signed[:136]
+        fields[f"retry_{n}"] = h(u64(n) + u8(0) + signed)
+        fields[f"get_w2_{n}"] = h(signed + first[64:])
+        fields[f"get_w0_{n}"] = h(signed + checkpoint[-4627:])
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -792,7 +809,9 @@ def generate(output):
     save("checkpoints.txt", checkpoints)
     client = client_vectors(events, checkpoints)
     save("client.txt", client)
-    save("log-server.txt", log_vectors(events, client, checkpoints))
+    log = log_vectors(events, client, checkpoints)
+    save("log-server.txt", log)
+    save("storage-recovery.txt", recovery_vectors(log))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

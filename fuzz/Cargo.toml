@@ -13,6 +13,8 @@ cargo-fuzz = true
 actual-trash = { path = "..", features = ["fuzzing"] }
 actual-trash-client = { path = "../client" }
 actual-trash-keys = { path = "../keys" }
+actual-trash-server = { path = "../server" }
+tempfile = "3"
 libfuzzer-sys = "0.4"
 rayon = "1"
 verified-garbage = { git = "https://github.com/pyca/verified-garbage", rev = "0d7eae7efaa4f610f8a836280dc3ba18c36b1a76" }
@@ -75,6 +77,20 @@ bench = false
 [[bin]]
 name = "fuzz_checkpoint_publication"
 path = "fuzz_targets/fuzz_checkpoint_publication.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_log_storage"
+path = "fuzz_targets/fuzz_log_storage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_witness_recovery"
+path = "fuzz_targets/fuzz_witness_recovery.rs"
 test = false
 doc = false
 bench = false

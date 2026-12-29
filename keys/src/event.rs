@@ -153,6 +153,10 @@ impl<'a> Event<'a> {
         Ok(Self { bytes, id, publish })
     }
 
+    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     /// Index into the identity map.
     pub fn identity(&self) -> Identity {
         self.id

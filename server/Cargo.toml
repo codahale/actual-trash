@@ -1,0 +1,16 @@
+[package]
+name = "actual-trash-server"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+actual-trash-keys = { path = "../keys" }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+verified-garbage = { workspace = true, features = ["getrandom"] }

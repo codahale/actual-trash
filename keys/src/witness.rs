@@ -102,6 +102,13 @@ pub struct VerifiedRequest<'a> {
     signed: SignedCheckpoint<'a>,
 }
 
+impl<'a> VerifiedRequest<'a> {
+    /// Log-authenticated checkpoint to preserve with an unsigned advance.
+    pub fn signed(&self) -> SignedCheckpoint<'a> {
+        self.signed
+    }
+}
+
 /// Authenticated GET response. Freshness requires a direct, uncached origin
 /// response, which must be established by the transport separately.
 #[derive(Debug)]
