@@ -131,11 +131,6 @@ impl<'a> Ingestion<'a> {
         self.tile
     }
 
-    /// Witness diagnostics remain relevant even when ingestion is deferred.
-    pub fn warnings(&self) -> &BTreeMap<Identity, WitnessWarning> {
-        &self.report.warnings
-    }
-
     pub fn feed(&mut self, fragment: &[u8]) -> Result<(), Error> {
         let tile = self.tile.ok_or(Error::Incomplete)?;
         if self.decoder.is_none() {
@@ -174,8 +169,9 @@ impl<'a> Ingestion<'a> {
     }
 
     /// Persist only the budget warning. The prior checkpoint, map, alerts
-    /// and verified sync time remain unchanged.
-    pub fn defer(self, persist: impl FnOnce(Freshness) -> bool) -> Result<(), Error> {
+    /// and verified sync time remain unchanged. Return witness diagnostics
+    /// and discard all findings from the uncommitted event stream.
+    pub fn defer(self, persist: impl FnOnce(Freshness) -> bool) -> Result<Report, Error> {
         if self.tile.is_none() {
             return Err(Error::Incomplete);
         }
@@ -184,7 +180,10 @@ impl<'a> Ingestion<'a> {
             return Err(Error::CommitFailed);
         }
         self.state.freshness = Some(status);
-        Ok(())
+        Ok(Report {
+            warnings: self.report.warnings,
+            ..Report::default()
+        })
     }
 
     /// Supply the current local time. Persist the entire update in one

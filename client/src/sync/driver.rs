@@ -3,7 +3,7 @@ use actual_trash_https::{BINARY, binary};
 use actual_trash_keys::{
     Event, Identity,
     checkpoint::WitnessedCheckpoint,
-    client::{self, Client, Freshness, Pending, Reason, Reply, Report, Update},
+    client::{self, Client, Freshness, Pending, Reply, Report, Update},
     tlog::{MAX_TILE_ENTRY_SIZE, TILE_WIDTH},
     witness::RESPONSE_SIZE,
 };
@@ -238,13 +238,10 @@ async fn stream_tile(
     Ok(true)
 }
 
-pub async fn freshen(
+async fn checked_ingestion<'a>(
     io: &impl Transport,
-    client: &mut Client<'_>,
-    remaining: &mut u64,
-    now: impl FnOnce() -> u64,
-    persist: impl FnOnce(Change<'_>) -> bool,
-) -> Result<SyncReport> {
+    client: &'a mut Client<'_>,
+) -> Result<client::Ingestion<'a>> {
     let path = format!("/checkpoint/{}", client.log_id());
     let mut round = client.begin(&checkpoint(io, false).await?)?;
     let ids: Vec<_> = round.witnesses().collect();
@@ -285,10 +282,21 @@ pub async fn freshen(
             Err(e) => return Err(e),
         }
     }
-    let mut ingest = checks.verify(|tile| hashes.get(&tile).map(Bytes::as_ref))?;
-    drop(hashes);
+    Ok(checks.verify(|tile| hashes.get(&tile).map(Bytes::as_ref))?)
+}
 
-    while let Some(tile) = ingest.next_tile() {
+pub async fn freshen(
+    io: &impl Transport,
+    client: &mut Client<'_>,
+    remaining: &mut u64,
+    now: impl FnOnce() -> u64,
+    persist: impl FnOnce(Change<'_>) -> bool,
+) -> Result<SyncReport> {
+    let mut ingest = checked_ingestion(io, client).await?;
+    let report = loop {
+        let Some(tile) = ingest.next_tile() else {
+            break ingest.commit(now(), |update| persist(Change::Commit(update)))?;
+        };
         let path = tile_path("entries", tile.index(), tile.width());
         let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);
         let complete = if *remaining == 0 {
@@ -301,22 +309,11 @@ pub async fn freshen(
         };
         match complete {
             Ok(true) => ingest = ingest.finish_tile()?,
-            Ok(false) => {
-                let report = Report {
-                    warnings: ingest.warnings().clone(),
-                    ..Report::default()
-                };
-                ingest.defer(|status| persist(Change::Deferred(status)))?;
-                return Ok(SyncReport {
-                    freshness: Freshness::NotFresh(Reason::BudgetDeferred),
-                    report,
-                });
-            }
+            Ok(false) => break ingest.defer(|status| persist(Change::Deferred(status)))?,
             Err(e) if e.unavailable() => ingest = ingest.unavailable()?,
             Err(e) => return Err(e),
         }
-    }
-    let report = ingest.commit(now(), |update| persist(Change::Commit(update)))?;
+    };
     Ok(SyncReport {
         freshness: client.snapshot().freshness.expect("committed sync"),
         report,

@@ -346,20 +346,26 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
         }
         assert_eq!(client.snapshot(), &before);
     }
-    let ingest = client
+    let mut ingest = client
         .begin(&h.checkpoints[7])
         .unwrap()
         .checks(None)
         .unwrap()
         .verify(|_| None)
         .unwrap();
+    let tile = h.log.event_tile(ingest.next_tile().unwrap());
+    ingest.feed(&tile[..tile.len() - 1]).unwrap();
     let mut expected = before;
-    ingest
+    let report = ingest
         .defer(|status| {
             expected.freshness = Some(status);
             true
         })
         .unwrap();
+    assert_eq!(report.warnings.len(), 3);
+    assert!(report.invalid_entries.is_empty());
+    assert!(report.own_alerts.is_empty());
+    assert!(report.confirmed.is_empty());
     assert_eq!(client.snapshot(), &expected);
     assert_eq!(
         expected.freshness,
