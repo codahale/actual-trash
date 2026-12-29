@@ -12,6 +12,7 @@ actual-trash-keys = { path = "../keys" }
 axum = { version = "0.8", default-features = false, features = ["original-uri"] }
 clap.workspace = true
 getrandom.workspace = true
+httpdate = "1"
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["service"] }
 rusqlite.workspace = true
