@@ -1,12 +1,12 @@
 //! Private client records. Never expose SQLite seed buffers as owned Vecs.
 
 use super::{ClientStore, Error, Result, changed};
-use crate::{Messages, Mode};
+use crate::{KeyUse, Messages, Mode};
 use actual_trash::SigningKey87;
 use actual_trash_keys::{
     DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, Revocation,
     SigningRequest, VerifyingKey87,
-    client::{self, Client, OwnIdentity},
+    client::{self, Client},
 };
 use rusqlite::{Connection, Row, Transaction, params};
 use std::collections::BTreeMap;
@@ -89,11 +89,6 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(char::is_control)
 }
 
-fn current(own: &OwnIdentity, ek: &Key) -> bool {
-    own.active.as_deref() == Some(ek)
-        || own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek)
-}
-
 fn seed<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; N]> {
     row.get_ref(column)?
         .as_blob()
@@ -149,8 +144,9 @@ pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
         let own = client.snapshot().own.get(&id).ok_or(Error::Corrupt)?;
         let key = Receiver::from_seed(seed(row, 2)?).map_err(|_| Error::Corrupt)?;
         let ek = key.encapsulation_key();
+        let retired = row.get::<_, Option<i64>>(3)?.is_some();
         if ek.as_bytes() != seed(row, 1)?
-            || current(own, ek) != row.get::<_, Option<i64>>(3)?.is_none()
+            || retired != (KeyUse::classify(own, ek) == KeyUse::Retired)
         {
             return Err(Error::Corrupt);
         }
@@ -313,7 +309,7 @@ impl ClientStore<'_> {
             .own
             .get(&id)
             .ok_or(client::Error::UnknownOwner)?;
-        if !current(own, key.encapsulation_key()) {
+        if KeyUse::classify(own, key.encapsulation_key()) == KeyUse::Retired {
             return Err(Error::KeyMismatch);
         }
         self.db.write(|tx| save_receiver(tx, id, key))

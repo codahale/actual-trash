@@ -83,6 +83,13 @@ fn reference_restarts_keep_only_selected_receivers() {
             );
         }
     }
+    // Both retained keys still decrypt, but neither can be imported as current.
+    for key in &*KEYS_LOCAL {
+        assert!(matches!(
+            store.import_receiver(owner(), key),
+            Err(Error::KeyMismatch)
+        ));
+    }
     let hashes = LOCAL.bytes_vec("authorized");
     let own = &store.client().unwrap().snapshot().own[&owner()];
     assert_eq!(own.authorized.len(), 3);
