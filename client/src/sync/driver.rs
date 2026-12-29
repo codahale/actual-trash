@@ -1,7 +1,7 @@
 //! The same driver runs on direct HTTPS and deterministic test transcripts.
 use actual_trash_https::{BINARY, binary};
 use actual_trash_keys::{
-    Event, Identity,
+    Identity, Revocation,
     checkpoint::WitnessedCheckpoint,
     client::{self, Client, Freshness, Pending, Reply, Report, Update},
     tlog::{MAX_TILE_ENTRY_SIZE, TILE_WIDTH},
@@ -331,12 +331,8 @@ pub async fn publish(
 }
 
 pub async fn revoke(io: &impl Transport, raw: &[u8]) -> Result<Admission> {
-    let event = Event::parse(raw).map_err(client::Error::from)?;
-    if !event.is_revoke() {
-        return Err(client::Error::Event(actual_trash_keys::Error::Malformed).into());
-    }
-    event.verify().map_err(client::Error::from)?;
-    submit(io, raw).await
+    let certificate = Revocation::verify(raw).map_err(client::Error::from)?;
+    submit(io, certificate.as_bytes()).await
 }
 
 pub(crate) async fn submit(io: &impl Transport, raw: &[u8]) -> Result<Admission> {

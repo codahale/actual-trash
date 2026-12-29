@@ -82,8 +82,10 @@ fn sidewalk_revoke_from_seed() {
     assert_eq!(text.len(), 9627);
     assert_eq!(encode_revoke(&bytes).unwrap(), text);
     let decoded = decode_revoke(text).unwrap();
-    assert_eq!(decoded, bytes);
-    let event = Event::parse(&decoded).unwrap();
+    assert_eq!(decoded.as_bytes(), bytes);
+    assert_eq!(decoded.identity(), Identity::from(sk.verifying_key()));
+    assert_eq!(decoded.encode(), text);
+    let event = Event::parse(decoded.as_bytes()).unwrap();
     assert!(event.is_revoke());
     assert_eq!(event.verify().unwrap().transition(None), Ok(State::Revoked));
     assert_eq!(
@@ -107,6 +109,16 @@ fn standalone_rejections() {
     let bytes = EVENTS.bytes_vec("wrong_context");
     assert_eq!(encode_revoke(&bytes), Err(Error::InvalidSignature));
     let vk = actual_trash_keys::VerifyingKey87::from_bytes(&KEYS.bytes("vk"));
+    assert_eq!(
+        SigningRequest::revoke(&vk).finish_revoke(bytes.last_chunk().unwrap()),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(
+        SigningRequest::publish(&vk, None, None)
+            .unwrap()
+            .finish_revoke(bytes.last_chunk().unwrap()),
+        Err(Error::Malformed)
+    );
     assert_eq!(
         SigningRequest::revoke(&vk).finish(bytes.last_chunk().unwrap()),
         Err(Error::InvalidSignature)

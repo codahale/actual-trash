@@ -771,7 +771,12 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     assert_eq!(bob.prune_retired(b).unwrap(), 1);
     receive(&reopen(), &old, None);
     assert_eq!(
-        alice.network(&ca).unwrap().revoke(&revoke).await.unwrap(),
+        alice
+            .network(&ca)
+            .unwrap()
+            .submit_revoke(&revoke)
+            .await
+            .unwrap(),
         Admission::Admitted
     );
     wait_for(&log, "/checkpoint", 4).await;

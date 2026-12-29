@@ -182,7 +182,9 @@ proptest! {
         let bytes = request.finish(&signature).unwrap();
         let mut text = encode_revoke(&bytes).unwrap();
         prop_assert_eq!(text.len(), 9627);
-        prop_assert_eq!(decode_revoke(&text).unwrap(), bytes);
+        let decoded = decode_revoke(&text).unwrap();
+        prop_assert_eq!(decoded.as_bytes(), bytes.as_slice());
+        prop_assert_eq!(decoded.identity(), Identity::from(sk.verifying_key()));
         let replacement = if text.as_bytes()[pos] == b'A' { "B" } else { "A" };
         text.replace_range(pos..pos+1, replacement);
         prop_assert!(decode_revoke(&text).is_err());

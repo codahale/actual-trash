@@ -16,7 +16,7 @@ mod ingest;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    EncapsulationKey1024, Event, Identity, State, VerifyingKey87,
+    EncapsulationKey1024, Event, Identity, Revocation, State, VerifyingKey87,
     checkpoint::{self, WitnessPolicy, WitnessedCheckpoint},
     tlog::{self, Frontier, Hash},
 };
@@ -270,21 +270,16 @@ impl<'key> Client<'key> {
     }
 
     pub fn import_revoke(&mut self, raw: &[u8]) -> Result<Identity, Error> {
-        self.import_revoke_with(raw, |_| true)
+        self.import_revoke_with(&Revocation::verify(raw)?, |_| true)
     }
 
     /// Persist the verified identity before making its revocation visible.
     pub fn import_revoke_with(
         &mut self,
-        raw: &[u8],
+        certificate: &Revocation<'_>,
         persist: impl FnOnce(Identity) -> bool,
     ) -> Result<Identity, Error> {
-        let event = Event::parse(raw)?;
-        if !event.is_revoke() {
-            return Err(crate::Error::Malformed.into());
-        }
-        let id = event.identity();
-        event.verify()?;
+        let id = certificate.identity();
         if !persist(id) {
             return Err(Error::CommitFailed);
         }

@@ -57,7 +57,7 @@ mod restore;
 pub use local::{Local, Publication};
 
 use actual_trash_keys::{
-    EncapsulationKey1024, Identity, VerifyingKey87,
+    EncapsulationKey1024, Identity, Revocation, VerifyingKey87,
     checkpoint::WitnessPolicy,
     client::{self, Client, CrossCheck, Ingestion, Report},
     tlog::Hash,
@@ -385,8 +385,13 @@ impl<'a> ClientStore<'a> {
     /// An imported revocation survives log omissions and all later syncs.
     pub fn import_revoke(&mut self, raw: &[u8]) -> Result<Identity> {
         self.db.check()?;
+        self.import_certificate(&Revocation::verify(raw).map_err(client::Error::from)?)
+    }
+
+    /// Import a verified certificate locally without sending it to the log.
+    pub fn import_certificate(&mut self, certificate: &Revocation<'_>) -> Result<Identity> {
         let mut commit = Commit::default();
-        let result = self.client.import_revoke_with(raw, |id| {
+        let result = self.client.import_revoke_with(certificate, |id| {
             commit.save(self.db.write(|tx| {
                 changed(tx.execute(
                     "INSERT INTO imported VALUES(?) ON CONFLICT(id) DO UPDATE SET id=excluded.id",

@@ -13,7 +13,7 @@ use actual_trash_client::{
     KeyUse, Mode, Signers,
     store::{ClientStore, Error, Publication},
 };
-use actual_trash_keys::{Event, Identity, client, decode_revoke, encode_revoke, leaf_hash};
+use actual_trash_keys::{Event, Identity, client, decode_revoke, leaf_hash};
 use key_events::KEYS;
 use local::{
     KEYS_LOCAL, LOCAL, config, confirm, contact, create, event, owner, prepare, reopen, roles,
@@ -138,7 +138,8 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
     let b = store.generate_identity().unwrap();
     assert_ne!(a, b);
     let cert = store.revoke_certificate(a).unwrap();
-    let encoded = encode_revoke(&cert).unwrap();
+    let encoded = cert.encode();
+    assert_eq!(cert.identity(), a);
     assert_eq!(decode_revoke(&encoded).unwrap(), cert);
     let raw = store.prepare_publish(a, Publication::SigningOnly).unwrap();
     let encrypted = store.prepare_publish(b, Publication::Rotate).unwrap();
@@ -160,7 +161,7 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
         store.local().unwrap().receiver_keys().next(),
         Some((b, &ek.unwrap()))
     );
-    assert_eq!(store.import_revoke(&cert).unwrap(), a);
+    assert_eq!(store.import_certificate(&cert).unwrap(), a);
     drop(store);
     let mut store = reopen(&path);
     assert!(matches!(

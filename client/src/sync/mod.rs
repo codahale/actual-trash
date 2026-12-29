@@ -29,7 +29,7 @@ mod tests;
 pub use actual_trash_https::{Endpoint, SubmissionToken};
 use actual_trash_https::{TlsConnector, connector};
 use actual_trash_keys::{
-    Identity,
+    Identity, Revocation,
     client::{Client, Pending},
 };
 #[cfg(feature = "store")]
@@ -141,10 +141,14 @@ impl Network {
         driver::publish(self, client, raw, persist).await
     }
 
-    /// Submit a verified Revoke certificate, including one supplied offline.
-    /// This does not import it into local client state.
+    /// Verify and submit a raw Revoke without importing it locally.
     pub async fn revoke(&self, raw: &[u8]) -> Result<Admission> {
         driver::revoke(self, raw).await
+    }
+
+    /// Submit an already verified certificate without importing it locally.
+    pub async fn submit_revoke(&self, certificate: &Revocation<'_>) -> Result<Admission> {
+        driver::submit(self, certificate.as_bytes()).await
     }
 }
 

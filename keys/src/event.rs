@@ -2,6 +2,7 @@
 
 use actual_trash_identity::{pkh_kem, pkh_mldsa_bytes};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::borrow::Cow;
 
 use crate::{
     DecapsulationKey1024, EncapsulationKey1024, Error, Identity, State, VerifyingKey87, leaf_hash,
@@ -19,7 +20,6 @@ const SIG_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 const REVOKE_SIZE: usize = VK_END + SIG_SIZE;
 const PUBLISH_SIZE: usize = FLAG + 1 + SIG_SIZE;
 const WITH_KEY_SIZE: usize = PUBLISH_SIZE + EncapsulationKey1024::SIZE;
-const REVOKE_TEXT_SIZE: usize = (REVOKE_SIZE * 8).div_ceil(6);
 
 fn publish_message(
     id: Identity,
@@ -108,6 +108,18 @@ impl<'a> SigningRequest<'a> {
             .map_err(|_| Error::InvalidSignature)?;
         self.bytes.extend_from_slice(signature);
         Ok(self.bytes)
+    }
+
+    /// Finish a Revoke and retain the result of checking the signature.
+    pub fn finish_revoke(self, signature: &[u8; SIG_SIZE]) -> Result<Revocation<'static>, Error> {
+        if self.bytes[0] != REVOKE {
+            return Err(Error::Malformed);
+        }
+        let id = Identity::from(self.vk);
+        Ok(Revocation {
+            id,
+            bytes: Cow::Owned(self.finish(signature)?),
+        })
     }
 }
 
@@ -235,27 +247,56 @@ impl VerifiedEvent<'_> {
     }
 }
 
-fn verify_revoke(bytes: &[u8]) -> Result<(), Error> {
-    let event = Event::parse(bytes)?;
-    if !event.is_revoke() {
-        return Err(Error::Malformed);
+/// An authenticated Revoke certificate. Its identity and exact signed bytes
+/// stay together through local import and independent submission.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Revocation<'a> {
+    id: Identity,
+    bytes: Cow<'a, [u8]>,
+}
+
+impl<'a> Revocation<'a> {
+    /// Exact length of the unpadded Base64 certificate.
+    pub const TEXT_SIZE: usize = (REVOKE_SIZE * 8).div_ceil(6);
+
+    /// Check the event type and standalone signature before accepting raw bytes.
+    pub fn verify(bytes: impl Into<Cow<'a, [u8]>>) -> Result<Self, Error> {
+        let bytes = bytes.into();
+        let event = Event::parse(&bytes)?;
+        if !event.is_revoke() {
+            return Err(Error::Malformed);
+        }
+        event.verify()?;
+        Ok(Self {
+            id: event.identity(),
+            bytes,
+        })
     }
-    event.verify()?;
-    Ok(())
+
+    pub fn identity(&self) -> Identity {
+        self.id
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Canonical unpadded URL-safe Base64 (§4.3).
+    pub fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.as_bytes())
+    }
 }
 
 /// Encode a verified Revoke as canonical unpadded URL-safe Base64 (§4.3).
 pub fn encode_revoke(bytes: &[u8]) -> Result<String, Error> {
-    verify_revoke(bytes)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+    Ok(Revocation::verify(bytes)?.encode())
 }
 
 /// Strictly decode and verify an out-of-band Revoke before import (§§4.3, 8.1).
-pub fn decode_revoke(text: &str) -> Result<Vec<u8>, Error> {
-    if text.len() != REVOKE_TEXT_SIZE {
+pub fn decode_revoke(text: &str) -> Result<Revocation<'static>, Error> {
+    if text.len() != Revocation::TEXT_SIZE {
         return Err(Error::Malformed);
     }
     let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| Error::Malformed)?;
-    verify_revoke(&bytes)?;
-    Ok(bytes)
+    Revocation::verify(bytes)
 }

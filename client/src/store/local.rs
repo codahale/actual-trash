@@ -4,7 +4,8 @@ use super::{ClientStore, Error, Result, changed};
 use crate::{Messages, Mode};
 use actual_trash::SigningKey87;
 use actual_trash_keys::{
-    DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, SigningRequest,
+    DecapsulationKey1024 as Receiver, EncapsulationKey1024 as Key, Identity, Revocation,
+    SigningRequest, VerifyingKey87,
     client::{self, Client, OwnIdentity},
 };
 use rusqlite::{Connection, Row, Transaction, params};
@@ -261,9 +262,13 @@ impl ClientStore<'_> {
 
     /// Export a standalone signed Revoke for offline safekeeping. This does
     /// not revoke the identity locally or transmit the certificate.
-    pub fn revoke_certificate(&self, id: Identity) -> Result<Vec<u8>> {
+    pub fn revoke_certificate(&self, id: Identity) -> Result<Revocation<'static>> {
         let key = self.signing_key(id)?;
-        sign(&key, SigningRequest::revoke(key.verifying_key()))
+        let request = SigningRequest::revoke(key.verifying_key());
+        let signature = sign(&key, &request)?;
+        Ok(request
+            .finish_revoke(&signature)
+            .map_err(client::Error::from)?)
     }
 
     /// Sign and persist a Publish, including its new receiver seed if any,
@@ -287,7 +292,8 @@ impl ClientStore<'_> {
             receiver.as_ref(),
         )
         .map_err(client::Error::from)?;
-        let raw = sign(&key, request)?;
+        let signature = sign(&key, &request)?;
+        let raw = request.finish(&signature).map_err(client::Error::from)?;
         self.authorize(&raw, receiver.as_ref())?;
         Ok(raw)
     }
@@ -379,9 +385,10 @@ impl ClientStore<'_> {
     }
 }
 
-fn sign(key: &SigningKey87, request: SigningRequest<'_>) -> Result<Vec<u8>> {
-    let signature = key
-        .sign(request.message(), request.context())
-        .map_err(|_| Error::Cryptography)?;
-    Ok(request.finish(&signature).map_err(client::Error::from)?)
+fn sign(
+    key: &SigningKey87,
+    request: &SigningRequest<'_>,
+) -> Result<[u8; VerifyingKey87::SIGNATURE_SIZE]> {
+    key.sign(request.message(), request.context())
+        .map_err(|_| Error::Cryptography)
 }

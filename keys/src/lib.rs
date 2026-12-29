@@ -31,7 +31,7 @@ pub mod tlog;
 pub mod witness;
 
 pub use actual_trash_identity::{Identity, InvalidIdentity};
-pub use event::{Event, SigningRequest, VerifiedEvent, decode_revoke, encode_revoke};
+pub use event::{Event, Revocation, SigningRequest, VerifiedEvent, decode_revoke, encode_revoke};
 pub use state::State;
 pub use tlog::leaf_hash;
 pub use verified_garbage::{

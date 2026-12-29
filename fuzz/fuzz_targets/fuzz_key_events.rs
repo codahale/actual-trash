@@ -22,7 +22,9 @@ fn check_binary(bytes: &[u8]) {
     if event.is_revoke() {
         assert_eq!(result, Ok(State::Revoked));
         assert_eq!(
-            decode_revoke(&encode_revoke(bytes).unwrap()).unwrap(),
+            decode_revoke(&encode_revoke(bytes).unwrap())
+                .unwrap()
+                .as_bytes(),
             bytes
         );
     } else if bytes[2593..2601] == [0; 8] {
@@ -58,7 +60,8 @@ fn check_text(bytes: &[u8]) {
         assert_eq!(id.to_string(), text);
     }
     if let Ok(decoded) = decode_revoke(text) {
-        assert_eq!(encode_revoke(&decoded).unwrap(), text);
+        assert_eq!(decoded.encode(), text);
+        assert_eq!(encode_revoke(decoded.as_bytes()).unwrap(), text);
     }
 }
 

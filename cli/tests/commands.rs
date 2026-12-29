@@ -170,8 +170,15 @@ fn seed_and_certificate_pipes_are_exact() {
     let imported = cli(root, &["identity", "import"], &key, 0);
     assert_eq!(imported.stdout, format!("{id}\n").as_bytes());
     let cert = cli(root, &["revoke", "export", &id], &[], 0).stdout;
-    let raw = decode_revoke(std::str::from_utf8(&cert).unwrap()).unwrap();
-    assert_eq!(Event::parse(&raw).unwrap().identity().to_string(), id);
+    let decoded = decode_revoke(std::str::from_utf8(&cert).unwrap()).unwrap();
+    assert_eq!(decoded.identity().to_string(), id);
+    assert_eq!(
+        Event::parse(decoded.as_bytes())
+            .unwrap()
+            .identity()
+            .to_string(),
+        id
+    );
     for bad in [&cert[..cert.len() - 1], &[cert.as_slice(), b"\n"].concat()] {
         cli(root, &["revoke", "import"], bad, 3);
     }

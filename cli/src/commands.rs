@@ -10,9 +10,9 @@ use actual_trash_client::{
     sync::Admission,
 };
 use actual_trash_keys::{
-    Event, Identity, State,
+    Identity, Revocation, State,
     client::{Contact, Freshness, Reason},
-    decode_revoke, encode_revoke,
+    decode_revoke,
 };
 use std::{
     io::{self, Read, Write},
@@ -121,14 +121,13 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         Command::Revoke(Revocations::Export { id, output }) => {
             let store = open()?;
             files::output(&output, false, |out| {
-                let raw = store.revoke_certificate(id)?;
-                let text = encode_revoke(&raw).map_err(|e| Error::local(e.to_string()))?;
+                let text = store.revoke_certificate(id)?.encode();
                 out.write_all(text.as_bytes())?;
                 Ok(())
             })?;
         }
         Command::Revoke(Revocations::Import { input }) => {
-            let id = open()?.import_revoke(&certificate(&input)?)?;
+            let id = open()?.import_certificate(&certificate(&input)?)?;
             writeln!(stdout, "revoked locally {id}")?;
         }
         command @ (Command::Sync { .. }
@@ -235,9 +234,11 @@ fn alerts(store: &ClientStore<'_>, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn certificate(path: &Path) -> Result<Vec<u8>> {
+fn certificate(path: &Path) -> Result<Revocation<'static>> {
     let mut text = Vec::new();
-    files::input(path)?.take(9628).read_to_end(&mut text)?;
+    files::input(path)?
+        .take(Revocation::TEXT_SIZE as u64 + 1)
+        .read_to_end(&mut text)?;
     std::str::from_utf8(&text)
         .ok()
         .and_then(|s| decode_revoke(s).ok())
@@ -290,19 +291,16 @@ async fn online(
             return Ok(());
         }
         Command::Revoke(Revocations::Submit { input, .. }) => {
-            let raw = certificate(&input)?;
-            let id = Event::parse(&raw)
-                .map_err(|e| Error::reject(e.to_string()))?
-                .identity();
+            let certificate = certificate(&input)?;
             let mut network = store.network(&ca)?;
             if let Some(token) = token {
                 network = network.with_submission_token(token);
             }
             let result = network
-                .revoke(&raw)
+                .submit_revoke(&certificate)
                 .await
                 .map_err(|e| Error::online(e.to_string()))?;
-            return receipt(out, id, result);
+            return receipt(out, certificate.identity(), result);
         }
         Command::Publish {
             target,
