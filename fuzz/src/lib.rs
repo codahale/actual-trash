@@ -16,6 +16,8 @@ pub mod messages;
 pub mod scheduled;
 #[path = "../../tests/support/signatures.rs"]
 pub mod signatures;
+#[path = "../../keys/tests/support/log.rs"]
+pub mod tlog;
 
 /// Zero-defaulting byte reader so libFuzzer exercises every input length
 /// starting from 0 bytes instead of rejecting short inputs.

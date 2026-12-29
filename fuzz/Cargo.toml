@@ -37,6 +37,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_log_tiles"
+path = "fuzz_targets/fuzz_log_tiles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_consistency_proofs"
+path = "fuzz_targets/fuzz_consistency_proofs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_signature_parser"
 path = "fuzz_targets/fuzz_signature_parser.rs"
 test = false

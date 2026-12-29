@@ -2,10 +2,9 @@
 
 use actual_trash_identity::{pkh_kem, pkh_mldsa_bytes};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use verified_garbage::hashes::sha512::Sha512;
 
 use crate::{
-    DecapsulationKey1024, EncapsulationKey1024, Error, Identity, State, VerifyingKey87,
+    DecapsulationKey1024, EncapsulationKey1024, Error, Identity, State, VerifyingKey87, leaf_hash,
     state::next_publish,
 };
 
@@ -21,14 +20,6 @@ const REVOKE_SIZE: usize = VK_END + SIG_SIZE;
 const PUBLISH_SIZE: usize = FLAG + 1 + SIG_SIZE;
 const WITH_KEY_SIZE: usize = PUBLISH_SIZE + EncapsulationKey1024::SIZE;
 const REVOKE_TEXT_SIZE: usize = (REVOKE_SIZE * 8).div_ceil(6);
-
-/// Hash a raw log entry, including malformed entries, excluding tile framing (§5).
-pub fn leaf_hash(bytes: &[u8]) -> [u8; 64] {
-    let mut hash = Sha512::default();
-    hash.update(b"actual-trash-v1 hash:tlog:leaf");
-    hash.update(bytes);
-    hash.finalize()
-}
 
 fn publish_message(
     id: Identity,

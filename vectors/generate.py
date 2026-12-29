@@ -6,6 +6,7 @@ import ctypes as c
 import os
 import subprocess
 from ctypes.util import find_library
+from functools import cache
 from hashlib import sha512, shake_256
 from hmac import digest
 from pathlib import Path
@@ -578,6 +579,66 @@ def encrypt(name, body, vk_s, private_pem, slots):
     return fields, bytes(body_bytes), message
 
 
+def tlog_vectors():
+    # Compute roots directly from leaf ranges, without a frontier or tiles.
+    @cache
+    def root(start, size):
+        if size == 0:
+            return h(LABEL + b"hash:tlog:empty")
+        if size == 1:
+            raw = b"" if start is None else u64(start)
+            return h(LABEL + b"hash:tlog:leaf" + raw)
+        left = 1 << ((size - 1).bit_length() - 1)
+        mid = None if start is None else start + left
+        return h(LABEL + b"hash:tlog:node" + root(start, left) + root(mid, size - left))
+
+    def proof(old, new, start=0):
+        siblings = []
+        include_old = False
+        while old != new:
+            left = 1 << ((new - 1).bit_length() - 1)
+            mid = None if start is None else start + left
+            if old <= left:
+                siblings.append(root(mid, new - left))
+                new = left
+            else:
+                siblings.append(root(start, left))
+                old, new, start = old - left, new - left, mid
+                include_old = True
+        if include_old:
+            siblings.append(root(start, old))
+        return b"".join(reversed(siblings))
+
+    sizes = (1, 2, 3, 255, 256, 257, 513, 65535, 65536, 65537, 65538)
+    fields = {"root_0": root(0, 0)}
+    for n in sizes:
+        fields[f"root_{n}"] = root(0, n)
+        frontier = []
+        start = 0
+        while start < n:
+            length = 1 << ((n - start).bit_length() - 1)
+            frontier.append(root(start, length))
+            start += length
+        fields[f"frontier_{n}"] = b"".join(frontier)
+    for index, width in [(0, 256), (1, 1)]:
+        fields[f"events_{index}_{width}"] = b"".join(
+            u32(8) + u64(index * 256 + i) for i in range(width)
+        )
+    for level, index, width in [(0, 0, 256), (0, 1, 1), (1, 0, 2), (2, 0, 1)]:
+        length = 256**level
+        fields[f"hashes_{level}_{index}_{width}"] = b"".join(
+            root((index * 256 + i) * length, length) for i in range(width)
+        )
+    for old, new in zip(sizes, sizes[1:]):
+        fields[f"proof_{old}_{new}"] = proof(old, new)
+    # Identical empty leaves allow memoization by size alone.
+    maximum = 2**64 - 1
+    fields["uniform_root_3"] = root(None, 3)
+    fields["uniform_root_max"] = root(None, maximum)
+    fields["uniform_proof"] = proof(3, maximum, None)
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -593,6 +654,7 @@ def generate(output):
     material = keys(vk_s)
     save("keys.txt", material)
     save("key-events.txt", key_events(material, private_s))
+    save("tlog.txt", tlog_vectors())
     save("dem.txt", stream_vectors())
 
     ctx_detached = LABEL + b"sig:detached"

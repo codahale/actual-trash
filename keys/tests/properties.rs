@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/log.rs"]
+pub mod log;
 #[path = "../../tests/support/proptest.rs"]
 mod proptest_config;
 mod support;
+#[path = "properties/tlog.rs"]
+mod tlog;
 
 use actual_trash_keys::{
     DecapsulationKey1024, Error, Event, Identity, SigningRequest, State, decode_revoke,

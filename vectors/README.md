@@ -68,6 +68,20 @@ standalone events that fail the state transition check.
 initial predecessor and an out-of-range ML-KEM coefficient respectively.
 `wrong_context` signs the Revoke transcript under the Publish context.
 
+## Transparency log
+
+`tlog.txt` uses the eight bytes of `u64(i)` as raw entry `i` to exercise
+[KEYS.md §5](../KEYS.md#5-transparency-log) independently of event validity.
+The Python generator computes roots directly by recursively splitting ranges.
+`root_N` and `frontier_N` give the root and concatenated frontier hashes
+(largest subtree first) for size `N`. The empty frontier is implicit.
+`events_I_W` and `hashes_L_I_W` contain complete wire bytes at index `I`,
+width `W`, and hash level `L`. Only event tiles include length prefixes.
+`proof_M_N` concatenates the consistency hashes from size `M` to `N` in
+bottom-up order. The `uniform_*` fields use zero-length entries throughout
+so a 65-hash proof from 3 to 2^64 − 1 can be calculated by caching equal
+subtrees.
+
 ## Subkeys
 
 - `dem.txt` records the 32-byte stream key `k`, chunk header and body keys with

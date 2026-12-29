@@ -1,4 +1,8 @@
-//! Independent OpenSSL signatures, wire encodings, and state transitions.
+//! Independent OpenSSL signatures, wire encodings, state transitions, and log trees.
+#[path = "support/log.rs"]
+pub mod log;
+#[path = "vectors/tlog.rs"]
+mod tlog;
 #[path = "../../tests/support/vector.rs"]
 mod vector;
 
