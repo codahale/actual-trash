@@ -139,6 +139,32 @@ impl From<client::Error> for Error {
     }
 }
 
+#[cfg(feature = "sync")]
+impl From<crate::sync::Error> for Error {
+    fn from(e: crate::sync::Error) -> Self {
+        Self::Sync(e)
+    }
+}
+
+// The protocol calls its boolean persistence callback at most once. Preserve
+// the storage error, including an uncertain commit, across sync and async calls.
+#[derive(Default)]
+struct Commit(Option<Error>);
+
+impl Commit {
+    fn save(&mut self, write: Result<()>) -> bool {
+        self.0 = write.err();
+        self.0.is_none()
+    }
+
+    fn finish<T>(self, result: std::result::Result<T, impl Into<Error>>) -> Result<T> {
+        match self.0 {
+            Some(error) => Err(error),
+            None => result.map_err(Into::into),
+        }
+    }
+}
+
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         use rusqlite::{Error as Sql, ErrorCode};
@@ -292,13 +318,11 @@ impl<'a> ClientStore<'a> {
         key: Option<&actual_trash_keys::DecapsulationKey1024>,
     ) -> Result<()> {
         self.db.check()?;
-        let mut saved = Ok(());
+        let mut commit = Commit::default();
         let result = self.client.authorize_publish(raw, |id, pending| {
-            saved = self.db.authorize(id, pending, raw, key);
-            saved.is_ok()
+            commit.save(self.db.authorize(id, pending, raw, key))
         });
-        saved?;
-        Ok(result?)
+        commit.finish(result)
     }
 
     /// Retrieve the exact pending bytes. A retry can still receive a conflict
@@ -324,19 +348,17 @@ impl<'a> ClientStore<'a> {
     /// Merge an independently trusted backup before replay from genesis.
     pub fn import_authorizations(&mut self, id: Identity, backup: &[u8]) -> Result<usize> {
         self.db.check()?;
-        let mut saved = Ok(());
+        let mut commit = Commit::default();
         let result = self.client.import_authorizations(id, backup, |hashes| {
-            saved = self.db.write(|tx| {
+            commit.save(self.db.write(|tx| {
                 let mut insert = tx.prepare("INSERT INTO authorized VALUES(?, ?)")?;
                 for hash in hashes {
                     changed(insert.execute(params![id.as_bytes(), hash])?)?;
                 }
                 Ok(())
-            });
-            saved.is_ok()
+            }))
         });
-        saved?;
-        Ok(result?)
+        commit.finish(result)
     }
 
     /// Acknowledge only the specified event. This never authorizes its hash.
@@ -362,18 +384,16 @@ impl<'a> ClientStore<'a> {
     /// An imported revocation survives log omissions and all later syncs.
     pub fn import_revoke(&mut self, raw: &[u8]) -> Result<Identity> {
         self.db.check()?;
-        let mut saved = Ok(());
+        let mut commit = Commit::default();
         let result = self.client.import_revoke_with(raw, |id| {
-            saved = self.db.write(|tx| {
+            commit.save(self.db.write(|tx| {
                 changed(tx.execute(
                     "INSERT INTO imported VALUES(?) ON CONFLICT(id) DO UPDATE SET id=excluded.id",
                     [id.as_bytes()],
                 )?)
-            });
-            saved.is_ok()
+            }))
         });
-        saved?;
-        Ok(result?)
+        commit.finish(result)
     }
 
     /// Replay caller-supplied data through the sans-IO protocol and commit the
@@ -388,13 +408,11 @@ impl<'a> ClientStore<'a> {
     ) -> Result<Report> {
         let old_size = self.client()?.snapshot().frontier.size();
         let ingestion = prepare(self.client.begin(checkpoint)?)?;
-        let mut saved = Ok(());
+        let mut commit = Commit::default();
         let result = ingestion.commit(now, |update, report| {
-            saved = self.db.apply(old_size, update, report);
-            saved.is_ok()
+            commit.save(self.db.apply(old_size, update, report))
         });
-        saved?;
-        Ok(result?)
+        commit.finish(result)
     }
 }
 
@@ -416,7 +434,7 @@ impl ClientStore<'_> {
             .copied()
             .map(peer)
             .collect::<Result<Vec<_>>>()?;
-        Network::new(peer(config.log)?, peers, roots).map_err(Error::Sync)
+        Ok(Network::new(peer(config.log)?, peers, roots)?)
     }
 
     /// No SQLite transaction is held during HTTPS. Discard a stale sync
@@ -430,18 +448,16 @@ impl ClientStore<'_> {
         use crate::sync::Change;
         let old_size = self.client()?.snapshot().frontier.size();
         let network = self.network(roots)?;
-        let mut saved = Ok(());
+        let mut commit = Commit::default();
         let result = network
             .freshen(&mut self.client, remaining, now, |change| {
-                saved = match change {
+                commit.save(match change {
                     Change::Commit(update, report) => self.db.apply(old_size, update, report),
                     Change::Deferred(status) => self.db.defer(status),
-                };
-                saved.is_ok()
+                })
             })
             .await;
-        saved?;
-        result.map_err(Error::Sync)
+        commit.finish(result)
     }
 
     fn submission_network(
@@ -477,9 +493,7 @@ impl ClientStore<'_> {
             .map_err(client::Error::from)?;
         let network = self.submission_network(roots, token)?;
         self.db.check()?;
-        crate::sync::submit(&network, &raw)
-            .await
-            .map_err(Error::Sync)
+        Ok(crate::sync::submit(&network, &raw).await?)
     }
 
     /// Save the authorization and pending event before opening the connection.
@@ -498,14 +512,12 @@ impl ClientStore<'_> {
     ) -> Result<crate::sync::Admission> {
         self.db.check()?;
         let network = self.submission_network(roots, token)?;
-        let mut saved = Ok(());
+        let mut commit = Commit::default();
         let result = network
             .publish(&mut self.client, raw, |id, pending| {
-                saved = self.db.authorize(id, pending, raw, None);
-                saved.is_ok()
+                commit.save(self.db.authorize(id, pending, raw, None))
             })
             .await;
-        saved?;
-        result.map_err(Error::Sync)
+        commit.finish(result)
     }
 }
