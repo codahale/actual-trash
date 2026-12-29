@@ -336,3 +336,22 @@ fn matching_final_key_still_requires_review_of_each_rotation() {
     );
     assert!(view.sign(&SIGNER, io::empty()).is_ok());
 }
+
+#[cfg(feature = "store")]
+#[path = "support/store.rs"]
+pub mod store;
+
+#[cfg(feature = "store")]
+proptest! {
+    #![proptest_config(proptest_config(16, file!()))]
+
+    #[test]
+    fn stored_records(input in prop::collection::vec(any::<u8>(), 1..128)) {
+        store::check_records(&input);
+    }
+
+    #[test]
+    fn stored_recovery(ops in prop::collection::vec(any::<u8>(), 1..=12)) {
+        store::check_recovery(&ops);
+    }
+}

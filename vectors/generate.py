@@ -856,6 +856,33 @@ def sync_vectors(events, client, checkpoints):
     return fields
 
 
+def client_recovery_vectors(events, client):
+    # Restart with an authorized initial key at 2, authorize the rotation,
+    # then import the peer revocation before the log reports it at 8.
+    entries = [events["initial"], client["peer_publish"], events["initial"],
+               events["wrong_previous"], b"\xff", events["rotate"],
+               events["reuse"], client["peer_revoke"], events["revoke"]]
+    leaves = [h(LABEL + b"hash:tlog:leaf" + raw) for raw in entries]
+    fields = dict(authorized=leaves[0] + leaves[5], pending=h(entries[5]),
+                  imported=client["peer_id"])
+    for n in (2, 5, 6, 7, 9):
+        # Partition the prefix into perfect subtrees, largest first.
+        remaining = leaves[:n]
+        roots = []
+        while remaining:
+            width = 1 << (len(remaining).bit_length() - 1)
+            level, remaining = remaining[:width], remaining[width:]
+            while len(level) > 1:
+                level = [h(LABEL + b"hash:tlog:node" + left + right)
+                         for left, right in zip(level[::2], level[1::2])]
+            roots.append(level[0])
+        fields[f"frontier_{n}"] = b"".join(roots)
+        fields[f"checkpoint_{n}"] = h(client[f"checkpoint_{n}"])
+        fields[f"alerts_{n}"] = b"".join(u64(i) + leaves[i] for i in (3, 6) if i < n)
+        fields[f"active_{n}"] = h(entries[0 if n < 6 else 5][-4627-1568:-4627])
+    return fields
+
+
 def generate(output):
     def save(name, fields):
         data = "".join(
@@ -883,6 +910,7 @@ def generate(output):
     save("storage-recovery.txt", recovery_vectors(log))
     save("https.txt", https_vectors(log, checkpoints))
     save("client-sync.txt", sync_vectors(events, client, checkpoints))
+    save("client-recovery.txt", client_recovery_vectors(events, client))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)

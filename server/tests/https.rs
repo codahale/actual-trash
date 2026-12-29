@@ -518,3 +518,122 @@ async fn exact_cosign_wire_and_cached_response() {
         Err(actual_trash_server::Error::Rollback)
     ));
 }
+
+#[tokio::test]
+async fn durable_client_reopens_between_admission_and_confirmation() {
+    use actual_trash_client::store::{ClientStore, Deployment, Error as StoreError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    files(root);
+    for i in 0..3 {
+        assert!(witness_cmd(root, i).arg("init").status().unwrap().success());
+    }
+    let witnesses = start_witnesses(root);
+    assert!(
+        log_cmd(root, &witnesses)
+            .arg("init")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log = run(
+        &mut log_cmd(root, &witnesses),
+        &["--ca", "ca", "--interval-seconds", "1"],
+    );
+    wait_for(&log, "/checkpoint", 0).await;
+
+    let deployment = Deployment {
+        log: (&DATA.log, &log.url),
+        witnesses: DATA
+            .keys
+            .iter()
+            .zip(witnesses.iter().map(|w| w.url.as_str()))
+            .collect(),
+        threshold: 2,
+        faults: 0,
+    };
+    let path = root.join("client.db");
+    let reopen = || ClientStore::open(&path, deployment.clone()).unwrap();
+    let ca = TLS.bytes_vec("ca");
+    let h = &*HISTORY;
+    let mut store = ClientStore::create(&path, deployment.clone()).unwrap();
+    store.register_own(h.owner, None).unwrap();
+
+    // A local write failure must prevent submission.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(matches!(
+        store.publish(&ca, &h.entries[0]).await,
+        Err(StoreError::Sql(_))
+    ));
+    assert_eq!(
+        LogStore::open(root.join("log.db"), &DATA.log, policy())
+            .unwrap()
+            .frontier()
+            .unwrap()
+            .size(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER stop").unwrap();
+    drop(db);
+    assert_eq!(
+        store.publish(&ca, &h.entries[0]).await.unwrap(),
+        Admission::Admitted
+    );
+    drop(store);
+    wait_for(&log, "/checkpoint", 1).await;
+
+    let mut store = reopen();
+    let mut budget = 100;
+    let deferred = store.freshen(&ca, &mut budget, || 99).await.unwrap();
+    assert_eq!(
+        deferred.freshness,
+        Freshness::NotFresh(Reason::BudgetDeferred)
+    );
+    drop(store);
+    let mut store = reopen();
+    let state = store.client().unwrap().snapshot();
+    assert_eq!(state.freshness, Some(deferred.freshness));
+    assert!(state.checkpoint.is_none());
+    assert!(state.identities.is_empty());
+    assert_eq!(
+        store.pending_publish(h.owner).unwrap().as_ref(),
+        Some(&h.entries[0])
+    );
+
+    budget = u64::MAX;
+    let sync = store.freshen(&ca, &mut budget, || 100).await.unwrap();
+    assert_eq!(sync.freshness, Freshness::Verified);
+    assert!(sync.report.confirmed.contains(&h.owner));
+    drop(store);
+    let mut store = reopen();
+    assert!(store.pending_publish(h.owner).unwrap().is_none());
+    assert!(store.client().unwrap().own_state_matches(h.owner));
+    assert_eq!(
+        store
+            .network(&ca)
+            .unwrap()
+            .revoke(&h.entries[8])
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
+    wait_for(&log, "/checkpoint", 2).await;
+    let mut expected = store.client().unwrap().snapshot().clone();
+    budget = 100;
+    let deferred = store.freshen(&ca, &mut budget, || 101).await.unwrap();
+    assert_eq!(
+        deferred.freshness,
+        Freshness::NotFresh(Reason::BudgetDeferred)
+    );
+    expected.freshness = Some(deferred.freshness);
+    drop(store);
+    let mut store = reopen();
+    assert_eq!(store.client().unwrap().snapshot(), &expected);
+    budget = u64::MAX;
+    let sync = store.freshen(&ca, &mut budget, || 102).await.unwrap();
+    assert!(sync.report.own_alerts.contains(&h.owner));
+    drop(store);
+    assert!(reopen().client().unwrap().is_revoked(h.owner));
+}

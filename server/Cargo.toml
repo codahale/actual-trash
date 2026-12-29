@@ -13,7 +13,7 @@ axum = { version = "0.8", default-features = false, features = ["original-uri"] 
 clap.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["service"] }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+rusqlite.workspace = true
 rustls-verified-garbage.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync"] }
 tokio-rustls.workspace = true
@@ -21,7 +21,7 @@ verified-garbage = { workspace = true, features = ["getrandom"] }
 zeroize.workspace = true
 
 [dev-dependencies]
-actual-trash-client = { path = "../client", features = ["sync"] }
+actual-trash-client = { path = "../client", features = ["store", "sync"] }
 tokio = { workspace = true, features = ["io-util"] }
 proptest.workspace = true
 tempfile.workspace = true

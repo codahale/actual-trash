@@ -163,6 +163,21 @@ events to their exact wire bytes.
 `full_then_partial` fetches 256 one-byte entries with unknown tag `ff`
 followed by one `initial` event. Only the last entry changes identity state.
 
+## Client recovery
+
+`client-recovery.txt` records logical state across restarts at sizes 2, 5,
+6, 7 and 9 of the `client.txt` history. Authorize the initial Publish
+before the first sync. After size 2 authorize the rotation and import the
+peer's revocation. `authorized` lists both leaf hashes in authorization
+order. `pending` hashes the signed rotation awaiting confirmation at size 5.
+`imported` is the peer identity. The log catches up with this revocation at 8.
+
+`frontier_N` concatenates complete subtree roots largest first.
+`checkpoint_N` and `active_N` are SHA-512 digests of the signed checkpoint
+and the locally active public encryption key. `alerts_N` concatenates
+big-endian u64 indices and leaf hashes of unreviewed publications. The
+unauthorized reuse at index 6 never replaces the locally active key.
+
 ## Offline Messages policy
 
 `client-messages.txt` contains a complete encrypted `message` and 17-byte

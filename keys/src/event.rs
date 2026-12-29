@@ -214,6 +214,12 @@ pub struct VerifiedEvent<'a> {
 }
 
 impl VerifiedEvent<'_> {
+    /// The public encryption key in a verified Publish, if present. This
+    /// does not imply that the event was admitted or is still current.
+    pub fn encapsulation_key(&self) -> Option<&EncapsulationKey1024> {
+        self.ek.as_deref()
+    }
+
     /// Apply §4.2 to the current entry for this event's identity. The caller
     /// must commit the new state and append the event atomically (§7.3).
     pub fn transition(self, previous: Option<&State>) -> Result<State, Error> {

@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 actual-trash = { path = "..", features = ["fuzzing"] }
-actual-trash-client = { path = "../client", features = ["fuzzing"] }
+actual-trash-client = { path = "../client", features = ["fuzzing", "store"] }
 actual-trash-keys = { path = "../keys" }
 actual-trash-server = { path = "../server" }
 axum = { version = "0.8", default-features = false }
@@ -19,6 +19,7 @@ tower = { version = "0.5", features = ["util"] }
 tempfile.workspace = true
 libfuzzer-sys = "0.4"
 rayon = "1"
+rusqlite.workspace = true
 verified-garbage.workspace = true
 
 [lib]
@@ -128,6 +129,20 @@ bench = false
 [[bin]]
 name = "fuzz_freshening"
 path = "fuzz_targets/fuzz_freshening.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_client_records"
+path = "fuzz_targets/fuzz_client_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_client_recovery"
+path = "fuzz_targets/fuzz_client_recovery.rs"
 test = false
 doc = false
 bench = false

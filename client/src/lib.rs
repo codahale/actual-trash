@@ -6,6 +6,7 @@
 //! witness evidence and use of retired keys. Errors and reports are local.
 //! Enable the optional `sync` feature for explicit HTTPS freshening and
 //! event submission through `actual_trash_client::sync::Network`.
+//! The independent `store` feature provides a durable SQLite client snapshot.
 //!
 //! Whole-file output is staged in anonymous temporary files. Choose a trusted
 //! temporary directory with enough room for the plaintext. Dropping a file
@@ -33,6 +34,8 @@
 #![forbid(unsafe_code)]
 
 mod signatures;
+#[cfg(feature = "store")]
+pub mod store;
 #[cfg(feature = "sync")]
 pub mod sync;
 

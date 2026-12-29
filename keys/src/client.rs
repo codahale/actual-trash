@@ -265,12 +265,24 @@ impl<'key> Client<'key> {
     }
 
     pub fn import_revoke(&mut self, raw: &[u8]) -> Result<Identity, Error> {
+        self.import_revoke_with(raw, |_| true)
+    }
+
+    /// Persist the verified identity before making its revocation visible.
+    pub fn import_revoke_with(
+        &mut self,
+        raw: &[u8],
+        persist: impl FnOnce(Identity) -> bool,
+    ) -> Result<Identity, Error> {
         let event = Event::parse(raw)?;
         if !event.is_revoke() {
             return Err(crate::Error::Malformed.into());
         }
         let id = event.identity();
         event.verify()?;
+        if !persist(id) {
+            return Err(Error::CommitFailed);
+        }
         self.state.imported.insert(id);
         Ok(id)
     }
