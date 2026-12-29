@@ -47,6 +47,8 @@ pub enum Error {
     CommitUnknown(rusqlite::Error),
     Schema,
     Configuration,
+    /// Ordinary admission requires a valid submission credential.
+    Unauthorized,
     /// The admission window is full. Delay in seconds until the next window.
     RateLimited(u64),
     Corrupt,
@@ -69,6 +71,7 @@ impl fmt::Display for Error {
             Self::CommitUnknown(e) => return write!(f, "unconfirmed SQLite commit ({e})"),
             Self::Schema => "unsupported database schema",
             Self::Configuration => "database belongs to a different role, key or witness policy",
+            Self::Unauthorized => "submission credential required",
             Self::RateLimited(delay) => {
                 return write!(f, "admission limited, retry in {delay} seconds");
             }

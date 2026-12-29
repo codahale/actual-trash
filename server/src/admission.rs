@@ -124,7 +124,21 @@ impl Admission {
         }
     }
 
-    pub fn check_peer(&self, peer: Option<IpAddr>, class: Class, now: u64) -> Result<()> {
+    /// Count even an attempt with missing or invalid credentials.
+    pub fn check_submission(
+        &self,
+        peer: Option<IpAddr>,
+        class: Class,
+        ordinary_access: bool,
+    ) -> Result<()> {
+        self.check_peer(peer, class, now())?;
+        if !class.permitted(ordinary_access) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn check_peer(&self, peer: Option<IpAddr>, class: Class, now: u64) -> Result<()> {
         let Some(max) = self.per_ip else {
             return Ok(());
         };
@@ -140,6 +154,23 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_credentials_count_only_against_ordinary_attempts() {
+        let admission = Admission::new(Limits::default(), NonZeroU32::new(1));
+        let peer = Some("127.0.0.1".parse().unwrap());
+        assert!(matches!(
+            admission.check_submission(peer, Class::Publish, false),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            admission.check_submission(peer, Class::UnregisteredRevoke, true),
+            Err(Error::RateLimited(_))
+        ));
+        admission
+            .check_submission(peer, Class::ActiveRevoke, false)
+            .unwrap();
+    }
 
     #[test]
     fn peer_attempts_are_bounded_separate_and_rollback_safe() {

@@ -67,6 +67,13 @@ fn failure(error: Error) -> Response {
     use checkpoint::Error as W;
     use log::Error as L;
     let status = match error {
+        Error::Unauthorized => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, "Bearer"), (CACHE_CONTROL, NO_STORE)],
+            )
+                .into_response();
+        }
         Error::RateLimited(delay) => {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -103,17 +110,56 @@ static WORKERS: Semaphore = Semaphore::const_new(16);
 static LOOKUPS: Semaphore = Semaphore::const_new(2);
 static REVOCATIONS: Semaphore = Semaphore::const_new(2);
 
+enum Permit {
+    Worker(SemaphorePermit<'static>),
+    Lookup(SemaphorePermit<'static>),
+}
+
+impl Permit {
+    fn for_submission(raw: &[u8]) -> std::result::Result<Self, StatusCode> {
+        if let Ok(slot) = WORKERS.try_acquire() {
+            return Ok(Self::Worker(slot));
+        }
+        if !Event::parse(raw)
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .is_revoke()
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        LOOKUPS
+            .try_acquire()
+            .map(Self::Lookup)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    // Release the lookup slot before signature verification. Unregistered
+    // revocations can proceed only if an ordinary worker has become available.
+    fn into_worker(self, class: Class) -> Option<SemaphorePermit<'static>> {
+        match self {
+            Self::Worker(slot) => Some(slot),
+            Self::Lookup(_lookup) => {
+                let pool = if class == Class::ActiveRevoke {
+                    &REVOCATIONS
+                } else {
+                    &WORKERS
+                };
+                pool.try_acquire().ok()
+            }
+        }
+    }
+}
+
 async fn execute(run: impl FnOnce() -> Result<Response> + Send + 'static) -> Response {
     let Ok(permit) = WORKERS.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    execute_on(permit, move |_permit| run()).await
+    execute_on(Permit::Worker(permit), move |_permit| run()).await
 }
 
 // Keep the permit inside the blocking job even if its client disconnects.
 async fn execute_on(
-    permit: SemaphorePermit<'static>,
-    run: impl FnOnce(SemaphorePermit<'static>) -> Result<Response> + Send + 'static,
+    permit: Permit,
+    run: impl FnOnce(Permit) -> Result<Response> + Send + 'static,
 ) -> Response {
     match tokio::task::spawn_blocking(move || run(permit)).await {
         Ok(Ok(response)) => response,
@@ -232,64 +278,26 @@ async fn submit(
         .as_ref()
         .is_none_or(|key| key.accepts(req.headers()));
     let raw = payload(req, 8861).await?;
-    // Use the ordinary pool when it has capacity. Under saturation, check
-    // framing before reserving a lookup, then check state before verification.
-    let (permit, reserved) = match WORKERS.try_acquire() {
-        Ok(slot) => (slot, false),
-        Err(_) => {
-            if !Event::parse(&raw)
-                .map_err(|_| StatusCode::BAD_REQUEST)?
-                .is_revoke()
-            {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            (
-                LOOKUPS
-                    .try_acquire()
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-                true,
-            )
-        }
-    };
-    Ok(execute_on(permit, move |mut permit| {
+    let permit = Permit::for_submission(&raw)?;
+    Ok(execute_on(permit, move |permit| {
         let event = Event::parse(&raw).map_err(log::Error::Event)?;
-        let challenge = || {
-            (
-                StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, "Bearer"), (CACHE_CONTROL, NO_STORE)],
-            )
-                .into_response()
-        };
-        if !event.is_revoke() {
-            log.admission
-                .check_peer(peer, Class::Publish, admission::now())?;
-            if !Class::Publish.permitted(ordinary_access) {
-                return Ok(challenge());
-            }
+        let admit = |class| log.admission.check_submission(peer, class, ordinary_access);
+        let revoke = event.is_revoke();
+        // Publish needs no identity lookup to decide access.
+        if !revoke {
+            admit(Class::Publish)?;
         }
         let mut store = log.open()?;
         let current = store.identity(event.identity())?;
-        if event.is_revoke() {
-            let class = Class::classify(true, current.as_ref());
-            log.admission.check_peer(peer, class, admission::now())?;
-            if !class.permitted(ordinary_access) {
-                return Ok(challenge());
-            }
-            if reserved {
-                let workers = if class == Class::ActiveRevoke {
-                    &REVOCATIONS
-                } else {
-                    &WORKERS
-                };
-                let Ok(slot) = workers.try_acquire() else {
-                    return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
-                };
-                permit = slot;
-            }
+        let class = Class::classify(revoke, current.as_ref());
+        if revoke {
+            admit(class)?;
         }
+        let Some(_worker) = permit.into_worker(class) else {
+            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        };
         let submission = log::Submission::from_event(event, current.as_ref())?;
         store.commit_limited(submission, log.admission.limits, admission::now)?;
-        drop(permit);
         Ok(StatusCode::OK.into_response())
     })
     .await)
@@ -461,6 +469,19 @@ mod tests {
             );
         }
         let revoke = event(2, true);
+        let lookup = Permit::for_submission(&revoke).unwrap();
+        assert_eq!(LOOKUPS.available_permits(), 1);
+        let worker = lookup.into_worker(Class::ActiveRevoke).unwrap();
+        assert_eq!(LOOKUPS.available_permits(), 2);
+        assert_eq!(REVOCATIONS.available_permits(), 1);
+        drop(worker);
+        let busy = REVOCATIONS.try_acquire_many(2).unwrap();
+        assert_eq!(
+            send(revoke.clone()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(LOOKUPS.available_permits(), 2);
+        drop(busy);
         let mut invalid = revoke.clone();
         *invalid.last_mut().unwrap() ^= 1;
         assert_eq!(
@@ -468,6 +489,8 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(send(revoke).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(REVOCATIONS.available_permits(), 2);
+        assert_eq!(LOOKUPS.available_permits(), 2);
         assert_eq!(log.open().unwrap().frontier().unwrap().size(), 2);
     }
 }
