@@ -184,7 +184,7 @@ pub const CHUNK_SIZE: usize = 1 << 20;
 pub mod __fuzz;
 
 #[cfg(test)]
-#[path = "../tests/support/proptest.rs"]
+#[path = "../../test-support/proptest.rs"]
 mod proptest_support;
 #[cfg(test)]
 pub(crate) use proptest_support::proptest_config;

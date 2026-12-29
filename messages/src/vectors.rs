@@ -1,6 +1,6 @@
 //! Values computed outside the crate. See vectors/README.md.
 
-#[path = "../tests/support/vector.rs"]
+#[path = "../../test-support/vector.rs"]
 mod vector;
 pub use vector::Vector;
 use vector::mldsa_sign_with_rnd;

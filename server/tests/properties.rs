@@ -8,7 +8,7 @@ mod audit;
 mod http;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
-#[path = "../../messages/tests/support/proptest.rs"]
+#[path = "../../test-support/proptest.rs"]
 mod proptest_config;
 #[path = "support/provision.rs"]
 mod provision;

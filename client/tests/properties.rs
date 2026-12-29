@@ -10,7 +10,7 @@ mod layout;
 mod lifecycle;
 #[path = "support/offline.rs"]
 pub mod offline;
-#[path = "../../messages/tests/support/proptest.rs"]
+#[path = "../../test-support/proptest.rs"]
 mod proptest_config;
 
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Signers};

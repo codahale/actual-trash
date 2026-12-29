@@ -4,6 +4,7 @@ pub mod fixtures;
 pub mod keys;
 pub mod layout;
 pub mod messages;
+#[path = "../../../test-support/proptest.rs"]
 pub mod proptest;
 pub mod scheduled;
 pub mod signatures;
