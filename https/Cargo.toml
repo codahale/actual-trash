@@ -6,12 +6,21 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = ["transport"]
+transport = [
+    "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls-verified-garbage",
+    "dep:subtle", "dep:tokio", "dep:tokio-rustls", "dep:zeroize",
+]
+
 [dependencies]
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client"] }
-hyper-util.workspace = true
-rustls-verified-garbage.workspace = true
-subtle.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "time"] }
-tokio-rustls.workspace = true
-zeroize.workspace = true
+http = "1"
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["client"], optional = true }
+hyper-util = { workspace = true, optional = true }
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-verified-garbage = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "net", "time"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }

@@ -16,7 +16,7 @@ fuzzing = []
 [dependencies]
 actual-trash = { path = ".." }
 actual-trash-client = { path = "../client", features = ["store", "sync"] }
-actual-trash-https.workspace = true
+actual-trash-https = { workspace = true, features = ["transport"] }
 actual-trash-keys = { path = "../keys" }
 clap.workspace = true
 serde = { version = "1", features = ["derive"] }

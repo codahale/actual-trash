@@ -241,12 +241,27 @@ fn initialization_schema_and_local_pins() {
         Err(Error::Uninitialized)
     ));
     assert!(!path.exists());
-    let mut bad = pins();
-    bad.log.1 = "http://log.test";
-    assert!(matches!(
-        ClientStore::create(&path, bad),
-        Err(Error::Configuration)
-    ));
+    for url in [
+        "http://log.test",
+        "https://log.test:0",
+        "https://log.test:65536",
+        "https://bad..host",
+        "https://log.test/a b",
+    ] {
+        for log in [true, false] {
+            let mut bad = pins();
+            if log {
+                bad.log.1 = url;
+            } else {
+                bad.witnesses[0].1 = url;
+            }
+            assert!(
+                matches!(ClientStore::create(&path, bad), Err(Error::Configuration)),
+                "{url}"
+            );
+            assert!(!path.exists());
+        }
+    }
     drop(create(&path));
     assert!(matches!(
         ClientStore::create(&path, pins()),
@@ -255,13 +270,14 @@ fn initialization_schema_and_local_pins() {
     let mut config = pins();
     config.witnesses.reverse();
     ClientStore::open(&path, config).unwrap();
-    for change in 0..5 {
+    for change in 0..6 {
         let mut config = pins();
         match change {
             0 => config.log.0 = &DATA.keys[0],
             1 => config.log.1 = "https://replacement.test",
             2 => config.witnesses[0].1 = "https://other.test",
             3 => config.threshold = 0,
+            4 => config.log.1 = "https://log.test:443",
             _ => config.witnesses[0].0 = &DATA.log,
         }
         assert!(matches!(

@@ -220,18 +220,9 @@ impl<'a> Deployment<'a> {
             bytes.extend_from_slice(&(n as u64).to_be_bytes());
         }
         for (vk, url) in std::iter::once(self.log).chain(witnesses) {
-            let host = url
-                .strip_prefix("https://")
-                .and_then(|s| s.split('/').next())
-                .ok_or(Error::Configuration)?;
-            if host.is_empty()
-                || host.contains('@')
-                || url.ends_with('/')
-                || url.contains(['?', '#'])
-                || url.contains(char::is_whitespace)
-            {
-                return Err(Error::Configuration);
-            }
+            // Validate like the transport, but bind the exact configured bytes.
+            url.parse::<actual_trash_https::Endpoint>()
+                .map_err(|_| Error::Configuration)?;
             bytes.extend_from_slice(vk.as_bytes());
             bytes.extend_from_slice(&(url.len() as u64).to_be_bytes());
             bytes.extend_from_slice(url.as_bytes());

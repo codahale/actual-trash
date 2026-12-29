@@ -10,7 +10,7 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
-actual-trash-https = { path = "https" }
+actual-trash-https = { path = "https", default-features = false }
 actual-trash-identity = { path = "identity" }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"

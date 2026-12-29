@@ -7,8 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-store = ["dep:getrandom", "dep:rusqlite", "dep:zeroize"]
-sync = ["dep:actual-trash-https", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:tokio"]
+store = ["dep:actual-trash-https", "dep:getrandom", "dep:rusqlite", "dep:zeroize"]
+sync = ["actual-trash-https/transport", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:tokio"]
 fuzzing = ["sync"]
 
 [dependencies]
