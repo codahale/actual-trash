@@ -22,6 +22,9 @@ this binding in its root manifest.
   by native domain and code, including wrapped errors. Prefer a specific
   LocalAuthentication result over CryptoTokenKit and Security errors.
   Preserve the original failure category for unrecognized errors.
+- The raw ML-DSA generation and reopen calls with an authentication context
+  return a status and write the key handle through an output pointer. Only
+  the `_status` variants of those two calls are exported.
 
 When refreshing the dependency, verify the new archive, import it unchanged
 and reapply the local changes separately. Keep the [native checks](qa/main.swift)

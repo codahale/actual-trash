@@ -1031,20 +1031,6 @@ public func ck_secure_enclave_mldsa_private_key_generate(
     }
 }
 
-@_cdecl("ck_secure_enclave_mldsa_private_key_generate_with_options")
-public func ck_secure_enclave_mldsa_private_key_generate_with_options(
-    _ algorithm: Int32,
-    _ accessControl: UnsafeMutableRawPointer?,
-    _ authenticationContext: UnsafeMutableRawPointer?,
-    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
-) -> UnsafeMutableRawPointer? {
-    var handle: UnsafeMutableRawPointer?
-    _ = ck_secure_enclave_mldsa_private_key_generate_with_options_status(
-        algorithm, accessControl, authenticationContext, &handle, errorOut
-    )
-    return handle
-}
-
 @_cdecl("ck_secure_enclave_mldsa_private_key_generate_with_options_status")
 public func ck_secure_enclave_mldsa_private_key_generate_with_options_status(
     _ algorithm: Int32,
@@ -1104,21 +1090,6 @@ public func ck_secure_enclave_mldsa_private_key_from_data_representation(
         ckWriteError(errorOut, error.localizedDescription)
         return nil
     }
-}
-
-@_cdecl("ck_secure_enclave_mldsa_private_key_from_data_representation_with_context")
-public func ck_secure_enclave_mldsa_private_key_from_data_representation_with_context(
-    _ algorithm: Int32,
-    _ dataBytes: UnsafePointer<UInt8>?,
-    _ dataLen: UInt,
-    _ authenticationContext: UnsafeMutableRawPointer?,
-    _ errorOut: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
-) -> UnsafeMutableRawPointer? {
-    var handle: UnsafeMutableRawPointer?
-    _ = ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status(
-        algorithm, dataBytes, dataLen, authenticationContext, &handle, errorOut
-    )
-    return handle
 }
 
 @_cdecl("ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status")

@@ -1045,12 +1045,6 @@ extern "C" {
         algorithm: i32,
         error_out: *mut *mut c_char,
     ) -> *mut c_void;
-    pub fn ck_secure_enclave_mldsa_private_key_generate_with_options(
-        algorithm: i32,
-        access_control: *mut c_void,
-        authentication_context: *mut c_void,
-        error_out: *mut *mut c_char,
-    ) -> *mut c_void;
     pub fn ck_secure_enclave_mldsa_private_key_generate_with_options_status(
         algorithm: i32,
         access_control: *mut c_void,
@@ -1062,13 +1056,6 @@ extern "C" {
         algorithm: i32,
         data_bytes: *const u8,
         data_len: usize,
-        error_out: *mut *mut c_char,
-    ) -> *mut c_void;
-    pub fn ck_secure_enclave_mldsa_private_key_from_data_representation_with_context(
-        algorithm: i32,
-        data_bytes: *const u8,
-        data_len: usize,
-        authentication_context: *mut c_void,
         error_out: *mut *mut c_char,
     ) -> *mut c_void;
     pub fn ck_secure_enclave_mldsa_private_key_from_data_representation_with_context_status(
