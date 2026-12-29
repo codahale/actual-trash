@@ -169,6 +169,16 @@ pub(super) fn key(token: Token, create: bool) -> DeviceResult<StoredSigner> {
     ))
 }
 
+const INVALID_PIN: &str = "PIV PIN must contain 6 to 8 characters in at most 8 UTF-8 bytes";
+
+fn parse_pin(value: &str) -> DeviceResult<PivPin> {
+    // Firmware 5.7+ counts code points. The VERIFY field still holds eight bytes.
+    if value.len() > 8 || value.chars().count() < 6 {
+        return Err(Signing(INVALID_PIN));
+    }
+    PivPin::new(value).map_err(|_| Signing(INVALID_PIN))
+}
+
 pub(super) fn sign(
     vk: &VerifyingKey87,
     serial: u32,
@@ -179,10 +189,7 @@ pub(super) fn sign(
     let slot = slot(id)?;
     let mut session = open(serial)?;
     sign_on_card(&mut session, slot, vk, message, context, || {
-        let value = prompt(&format!("YubiKey {serial} slot {id:02x} PIV PIN: "))?;
-        let pin = PivPin::new(&value).map_err(|_| Signing("invalid PIV PIN length"))?;
-        eprintln!("Touch YubiKey {serial} to sign");
-        Ok(pin)
+        prompt(&format!("YubiKey {serial} slot {id:02x} PIV PIN: "))
     })
 }
 
@@ -192,16 +199,22 @@ fn sign_on_card<C: SmartCardConnection>(
     vk: &VerifyingKey87,
     message: &[u8],
     context: &[u8],
-    pin: impl FnOnce() -> DeviceResult<PivPin>,
+    prompt_pin: impl FnOnce() -> DeviceResult<Zeroizing<String>>,
 ) -> DeviceResult<Signature> {
     if read_key(session, slot)?.as_ref() != vk {
         return Err(Signing("PIV key differs from the enrolled identity"));
     }
-    session.verify_pin(&pin()?).map_err(|e| match e {
+    let pin = parse_pin(&prompt_pin()?)?;
+    session.verify_pin(&pin).map_err(|e| match e {
         PivError::InvalidPin(0) => Signing("PIV PIN blocked"),
-        PivError::InvalidPin(_) => Signing("incorrect PIV PIN, no retry attempted"),
+        PivError::InvalidPin(remaining) => {
+            eprintln!("YubiKey reports {remaining} PIV PIN attempts remaining");
+            Signing("incorrect PIV PIN, no retry attempted")
+        }
         _ => Signing("PIV PIN verification failed"),
     })?;
+    drop(pin);
+    eprintln!("Touch the YubiKey to sign");
     session
         .sign_with_context(slot, ALGORITHM, message, context)
         .map_err(|_| Signing("PIV signing failed or touch canceled"))?

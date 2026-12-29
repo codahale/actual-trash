@@ -187,8 +187,11 @@ actual-trash revoke export "$id" -o token.revoke
 Replace the serial with the device's decimal serial. The slot defaults
 to `9c`. Generation requires an empty slot and prompts on the controlling
 terminal for the hexadecimal PIV management key. Each signature requires
-the PIV PIN and a touch. The CLI makes one PIN attempt. A wrong PIN can
-consume a device retry. The CLI never resets a token or overwrites a key.
+the PIV PIN and a touch. The CLI checks the [PIN length](https://docs.yubico.com/software/yubikey/tools/authenticator/auth-guide/piv-certificates.html)
+locally (6–8 Unicode code points, at most 8 UTF-8 bytes). It makes one
+PIN attempt and reports the remaining count returned by the token on
+failure. A wrong PIN can consume a device retry. The CLI never resets
+a token or overwrites a key.
 
 To use a key already generated on the token, including after generation
 succeeded but local enrollment failed, run

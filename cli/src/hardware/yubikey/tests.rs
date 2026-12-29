@@ -163,8 +163,32 @@ fn check_origin_algorithm_policies_and_binding_before_pin() {
     }
 }
 
-fn pin() -> DeviceResult<PivPin> {
-    Ok(PivPin::new("123456").unwrap())
+fn pin() -> DeviceResult<Zeroizing<String>> {
+    Ok(Zeroizing::new("123456".into()))
+}
+
+#[test]
+fn invalid_pin_lengths_never_reach_the_card() {
+    let key = SigningKey87::from_seed(&[3; 32]).unwrap();
+    for value in ["", "1", "12345", "123456789", "££££", "é1234", "ééé123"] {
+        let mut card = Card::new(42);
+        card.reply(0xf7, metadata(key.verifying_key()));
+        // The scripted card fails the test if it receives VERIFY.
+        assert!(matches!(
+            sign_on_card(
+                &mut card.session(),
+                Slot::Signature,
+                key.verifying_key(),
+                b"m",
+                b"c",
+                || Ok(Zeroizing::new(value.into()))
+            ),
+            Err(Signing(INVALID_PIN))
+        ));
+    }
+    for value in ["123456", "a#%b789", "01234567", "éé1234"] {
+        assert!(parse_pin(value).is_ok());
+    }
 }
 
 #[test]
@@ -226,6 +250,14 @@ fn pure_signing_preserves_message_and_context() {
 }
 
 proptest! {
+    #[test]
+    fn pin_length_is_bounded_in_both_characters_and_bytes(
+        value in prop_oneof!["[a-z£]{4,10}", ".{0,12}"]
+    ) {
+        let allowed = (6..=8).contains(&value.chars().count()) && value.len() <= 8;
+        prop_assert_eq!(parse_pin(&value).is_ok(), allowed);
+    }
+
     #[test]
     fn only_valid_management_keys_are_accepted(text in prop_oneof!["[0-9a-fA-F]{64}", ".{0,70}"]) {
         let expected = text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
