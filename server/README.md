@@ -7,7 +7,7 @@ The examples assume `target/release` is on your PATH. Follow the
 See the [client CLI guide](../cli/README.md) for client profiles and a
 local exercise with one log and three witnesses.
 
-Each process takes a raw 32-byte ML-DSA-87 signing seed. Peers are pinned
+Initialization and serving take a raw 32-byte ML-DSA-87 signing seed. Peers are pinned
 by raw 2,592-byte ML-DSA-87 verifying keys. Protect the seed files and the
 separate PEM TLS private keys with operating system access controls.
 Use a different signer for each role. `actual-trash-keygen generate log.seed`
@@ -109,6 +109,50 @@ Busy workers return HTTP 503. The listener, TLS handshake capacity and
 SQLite writer remain shared. Public deployments still need appropriate
 network controls and any required authentication. See
 [KEYS.md §10.1](../KEYS.md#101-log-admission-abuse-controls-and-priority-revocation-lane).
+
+## Offline log audit
+
+Run a full audit periodically and on a restored backup **before starting
+the log**. Use a consistent SQLite backup or a stopped log with its WAL
+preserved. Keep the trusted public keys and a recent binary response from
+the log's `GET /checkpoint` independently of the backup. Keep previous
+checkpoints until the new one has passed verification.
+
+```sh
+actual-trash-log --db log.db --signing-vk log.vk --threshold 2 --faults 0 \
+  --witness w0.vk --witness w1.vk --witness w2.vk \
+  audit --checkpoint /records/log.checkpoint
+```
+
+Use the original pins and policy. Audit accepts public key files alone,
+rejects signing seeds and makes no network requests. It opens one read-only
+snapshot, checks SQLite integrity, verifies each signed event and transition
+from genesis, and compares all event slots, hash slots, identities and
+frontier roots. It checks the published, partially witnessed and retained
+checkpoints against their respective prefixes. It checks basic admission
+counter consistency. Signed events have no admission timestamps, so replay
+cannot reconstruct historical quota usage.
+
+On success, `size` and `root` describe the full committed tree. `active`
+includes signing-only identities. `revoked` counts permanent revocations.
+`published`, `pending` and `retained` give the corresponding checkpoint
+sizes or `none`. Events beyond `published` have passed replay but still
+await publication. On failure the command exits unsuccessfully with a
+diagnostic. Event indices start at zero. Tile slots start at one and
+level −1 holds events. Keep the service stopped, preserve the failed
+snapshot and investigate or audit another backup.
+
+The retained checkpoint must verify under the pinned policy and the saved
+publication must be at least that recent. Omitting `--checkpoint` permits
+an internally consistent older backup to pass. Even a successful anchored
+audit cannot detect loss of a later suffix without newer evidence. Reconcile
+the latest known state before resuming signing.
+
+Audit never migrates or repairs the database. It supports log schemas 1
+and 2. SQLite may need to create WAL and shared memory sidecars in the
+working directory. Use a separate working copy for read-only archival
+media. Replay retains one state per identity. A long read transaction on
+a live log can delay WAL reclamation.
 
 ## Restart and recovery
 

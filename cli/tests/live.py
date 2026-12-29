@@ -2,11 +2,13 @@
 
 import json
 import queue
+import ssl
 import subprocess
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from http.client import HTTPSConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -109,6 +111,23 @@ def services(stack, root, bins, previous=None):
 def exercise(stack, root, bins):
     cli = bins["actual-trash"]
     url, witnesses = services(stack, root, bins)
+
+    def published(size):
+        # Witness responses can reach the client before the log publishes.
+        endpoint = urlsplit(url)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(root / "ca"))
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with closing(HTTPSConnection(endpoint.netloc, timeout=5, context=context)) as conn:
+                conn.request("GET", endpoint.path + "/checkpoint")
+                reply = conn.getresponse()
+                data = reply.read()
+                if reply.status == 200 and int.from_bytes(data[64:72], "big") == size:
+                    return data
+            time.sleep(0.1)
+        raise RuntimeError(f"log did not publish size {size}")
+
     for user in ("alice", "bob", "monitor"):
         profile = (f"database='{user}.db'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
                    f"[log]\nkey='log.vk'\nurl='{url}'\n")
@@ -155,6 +174,7 @@ def exercise(stack, root, bins):
     run("alice", "publish", alice, "--signing-only")
     run("bob", "publish", bob)
     sync("alice", 2, confirm=alice)
+    (root / "retained").write_bytes(published(2))
     assert b"budget-deferred" in run("bob", "sync", "--budget", "1", expect=(4,))
     assert b"pending=true" in run("bob", "status")
     sync("bob", 2, confirm=bob)
@@ -212,6 +232,14 @@ def exercise(stack, root, bins):
     assert b"revoked" in run("bob", "contact", "list")
     run("bob", "decrypt", data=new, expect=(3,))
     run("bob", "verify", "--signature", "signature", data=b"hello", expect=(3,))
+    head = published(6)
+    stack.close()
+    audit = [bins["actual-trash-log"], "--db", "log.db", "--signing-vk", "log.vk",
+             "--threshold", "2", "--witness", "w0.vk", "--witness", "w1.vk",
+             "--witness", "w2.vk", "audit", "--checkpoint", "retained"]
+    report = subprocess.check_output(audit, cwd=root, timeout=15)
+    assert report == (f"size=6 root={head[72:136].hex()} active=1 revoked=1 "
+                      "published=6 pending=none retained=2\n").encode()
 
 
 if __name__ == "__main__":
@@ -220,4 +248,4 @@ if __name__ == "__main__":
         work = Path(directory)
         provision(work, binaries)
         exercise(cleanup, work, binaries)
-    print("Provisioning, HTTPS lifecycle, restart and priority revocation passed")
+    print("Provisioning, HTTPS lifecycle, restart, priority revocation and offline audit passed")

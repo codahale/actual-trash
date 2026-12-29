@@ -770,6 +770,38 @@ def log_vectors(events, client, checkpoints):
     return fields
 
 
+def audit_vectors(log):
+    # The admitted history in log-server.txt. Freeze the second round after
+    # one reply, then complete it and check the previously retained prefix.
+    leaves = [log["hashes"][i:i+64] for i in range(0, 320, 64)]
+    roots = [h(LABEL + b"hash:tlog:empty")]
+    roots.extend(log["roots"][i:i+64] for i in range(0, 320, 64))
+    counts = [(0, 0), (1, 0), (2, 0), (2, 0), (1, 1), (0, 2)]
+    fields = {}
+
+    def report(n, published="none", pending="none", retained="none"):
+        active, revoked = counts[n]
+        return (f"size={n} root={roots[n].hex()} active={active} revoked={revoked} "
+                f"published={published} pending={pending} retained={retained}\n").encode()
+
+    for n in range(6):
+        # Each set bit selects one perfect subtree in the compact frontier.
+        offset, frontier = 0, b""
+        for width in (4, 2, 1):
+            if n & width:
+                nodes = leaves[offset:offset + width]
+                while len(nodes) > 1:
+                    nodes = [h(LABEL + b"hash:tlog:node" + a + b)
+                             for a, b in zip(nodes[::2], nodes[1::2])]
+                frontier += nodes[0]
+                offset += width
+        if n:
+            fields[f"frontier_{n}"] = frontier
+        fields[f"report_{n}"] = report(n, 2 if n >= 2 else "none", 5 if n == 5 else "none")
+    fields["complete"] = report(5, published=5, retained=2)
+    return fields
+
+
 def admission_vectors():
     # Test identities A and B. These predecessor sets describe the signed
     # fixture events independently of the Rust transition implementation.
@@ -1017,6 +1049,7 @@ def generate(output):
     save("client.txt", client)
     log = log_vectors(events, client, checkpoints)
     save("log-server.txt", log)
+    save("audit.txt", audit_vectors(log))
     save("admission.txt", admission_vectors())
     save("storage-recovery.txt", recovery_vectors(log))
     save("https.txt", https_vectors(log, checkpoints))

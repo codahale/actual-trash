@@ -171,12 +171,31 @@ alice contact list
 
 ## Check recovery and offline delivery
 
-Stop the four services, exchange a message offline and restart the services
-with the same pins and stores. Run only `serve` on restart. Wait for the four
-listeners before syncing again.
+After both clients have synced, allow a publication interval for the log
+to collect the replies and save its published checkpoint. Keep this file
+independently of log backups in an operational deployment.
+
+```sh
+curl --fail --silent --show-error --cacert roots.pem \
+    https://127.0.0.1:9443/checkpoint -o retained.checkpoint
+```
+
+Stop the four services and audit the log using only the public keys.
 
 ```sh
 stop_services
+actual-trash-log --db log.db --signing-vk log.vk --threshold 2 --faults 0 \
+    --witness w0.vk --witness w1.vk --witness w2.vk \
+    audit --checkpoint retained.checkpoint
+```
+
+Expect `size=2`, `active=2`, `revoked=0`, `published=2` and `retained=2`. If the
+[audit](README.md#offline-log-audit) fails, leave the services stopped.
+After a successful audit, try offline delivery and restart with the same
+pins and stores. Run only `serve` on restart. Wait for the four listeners
+before syncing again.
+
+```sh
 printf 'hello Bob\n' > note
 alice encrypt --from "$alice_id" --to Bob note -o message
 bob decrypt message -o received

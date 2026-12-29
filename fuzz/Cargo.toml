@@ -114,6 +114,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_log_audit"
+path = "fuzz_targets/fuzz_log_audit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_audit_storage"
+path = "fuzz_targets/fuzz_audit_storage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_log_admission"
 path = "fuzz_targets/fuzz_log_admission.rs"
 test = false

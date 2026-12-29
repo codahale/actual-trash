@@ -8,31 +8,17 @@ use clap::Args;
 use std::{
     fs::{self, File},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::{net::TcpListener, signal};
 use verified_garbage::mldsa87::SigningKey87;
 use zeroize::Zeroizing;
 
-#[derive(Args)]
-pub struct Signer {
-    /// Path to the raw 32-byte ML-DSA-87 signing seed.
-    #[arg(long)]
-    signing_seed: PathBuf,
-    /// Require the seed to match this pinned raw verification key.
-    #[arg(long)]
-    signing_vk: Option<PathBuf>,
-}
-
-impl Signer {
-    pub fn load(&self) -> Result<SigningKey87> {
-        let pin = self
-            .signing_vk
-            .as_ref()
-            .map(|path| provision::verifying_key(File::open(path)?))
-            .transpose()?;
-        provision::signing_key(File::open(&self.signing_seed)?, pin.as_ref())
-    }
+pub fn signer(seed: &Path, pin: Option<&Path>) -> Result<SigningKey87> {
+    let pin = pin
+        .map(|path| provision::verifying_key(File::open(path)?))
+        .transpose()?;
+    provision::signing_key(File::open(seed)?, pin.as_ref())
 }
 
 pub fn binding(value: &str) -> Result<(VerifyingKey87, &str)> {

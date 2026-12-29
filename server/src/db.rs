@@ -43,8 +43,7 @@ pub fn create(
     Ok(db)
 }
 
-pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
-    let db = connect(path)?;
+pub fn validate(db: &Connection, role: &str, binding: &[u8]) -> Result<i64> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     if !matches!(version, 1 | 2) || mode != "wal" {
@@ -61,6 +60,12 @@ pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
     if version == 2 && role != "log" {
         return Err(Error::Schema);
     }
+    Ok(version)
+}
+
+pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
+    let db = connect(path)?;
+    let version = validate(&db, role, binding)?;
     if role == "log" && version == 1 {
         // Another opener may have completed the migration while we waited.
         let tx = write(&db)?;

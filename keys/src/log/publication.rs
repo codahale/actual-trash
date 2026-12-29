@@ -68,17 +68,36 @@ impl<'key> Publisher<'key> {
         policy: WitnessPolicy<'key>,
         saved: Publication<'_>,
     ) -> Result<Self, Error> {
+        Self::restore_records(log, policy, saved).map_err(|(_, e)| e)
+    }
+
+    pub(super) fn restore_records(
+        log: &'key VerifyingKey87,
+        policy: WitnessPolicy<'key>,
+        saved: Publication<'_>,
+    ) -> Result<Self, (&'static str, Error)> {
         let resume = |bytes| WitnessedCheckpoint::parse(bytes)?.resume(log, &policy);
-        let published = saved.published.map(resume).transpose()?;
-        let pending = saved.pending.map(resume).transpose()?;
+        let published = saved
+            .published
+            .map(resume)
+            .transpose()
+            .map_err(|e| ("published", e.into()))?;
+        let pending = saved
+            .pending
+            .map(resume)
+            .transpose()
+            .map_err(|e| ("pending", e.into()))?;
         if published
             .as_ref()
             .is_some_and(|p| p.witnesses().len() < policy.threshold())
-            || pending
-                .as_ref()
-                .is_some_and(|p| p.witnesses().len() >= policy.threshold())
         {
-            return Err(Error::InvalidPublication);
+            return Err(("published", Error::InvalidPublication));
+        }
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.witnesses().len() >= policy.threshold())
+        {
+            return Err(("pending", Error::InvalidPublication));
         }
         let publisher = Self {
             log,
@@ -87,7 +106,7 @@ impl<'key> Publisher<'key> {
             pending,
         };
         if let Some(body) = publisher.pending() {
-            publisher.check_growth(body)?;
+            publisher.check_growth(body).map_err(|e| ("pending", e))?;
         }
         Ok(publisher)
     }

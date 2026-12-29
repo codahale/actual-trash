@@ -1,5 +1,7 @@
 #[path = "../../server/tests/support/admission.rs"]
 pub mod admission;
+#[path = "../../server/tests/support/audit.rs"]
+pub mod audit;
 #[path = "../../tests/support/fail_read_after.rs"]
 pub mod fail_read_after;
 #[path = "../../tests/support/fault.rs"]

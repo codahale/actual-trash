@@ -1,3 +1,6 @@
+mod audit;
+pub use audit::audit_log;
+
 use crate::{Error, Result, db};
 use actual_trash_keys::{
     EncapsulationKey1024, Event, Identity, State, VerifyingKey87,

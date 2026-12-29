@@ -2,6 +2,8 @@
 
 #[path = "support/admission.rs"]
 mod admission;
+#[path = "support/audit.rs"]
+mod audit;
 #[path = "support/http.rs"]
 mod http;
 #[path = "../../keys/tests/support/mod.rs"]
@@ -71,6 +73,11 @@ fn reopen_at_every_boundary() {
 
 proptest! {
     #![proptest_config(proptest_config::proptest_config(16, file!()))]
+
+    #[test]
+    fn audit_storage(case in any::<[u8; 6]>()) {
+        audit::check_snapshot(case);
+    }
 
     #[test]
     fn admission_windows(

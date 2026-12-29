@@ -18,6 +18,13 @@ proptest! {
     #![proptest_config(proptest_config(64, file!()))]
 
     #[test]
+    fn audit_replay(ops in prop::collection::vec(
+        prop_oneof![3 => 0..16u8, 1 => any::<u8>()], 0..=16
+    )) {
+        super::support::audit::check_replay(&ops);
+    }
+
+    #[test]
     fn admission_transactions(ops in prop::collection::vec(any::<u8>(), 1..=16)) {
         check_admission(&ops);
     }

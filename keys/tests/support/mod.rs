@@ -1,5 +1,6 @@
 //! Reference histories shared with the transition fuzzer.
 
+pub mod audit;
 pub mod checkpoints;
 pub mod client;
 pub mod log;

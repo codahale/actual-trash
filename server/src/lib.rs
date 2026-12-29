@@ -12,7 +12,8 @@
 //! After [Error::CommitUnknown], close the handle and reopen the store.
 //! Inspect the recovered identity, publication or witness state before retrying.
 //! Reopening authenticates the stored checkpoints. It assumes trusted local
-//! storage for the identity index and event history.
+//! storage for the identity index and event history. Use [audit_log] for
+//! a read-only check of the entire history against trusted public pins.
 //!
 //! Signing callbacks take the message followed by the domain separation
 //! context. Supply a hedged ML-DSA-87 signer and return None on failure.
@@ -30,7 +31,7 @@ mod service;
 pub use service::{LogService, WitnessService};
 mod witness_store;
 
-pub use log_store::LogStore;
+pub use log_store::{LogStore, audit_log};
 pub use witness_store::WitnessStore;
 
 use actual_trash_keys::{checkpoint, log};
@@ -49,6 +50,8 @@ pub enum Error {
     /// The admission window is full. Delay in seconds until the next window.
     RateLimited(u64),
     Corrupt,
+    /// Location and cause of a failure during full log verification.
+    Audit(String),
     /// The witness database disagrees with its independent signing record.
     Rollback,
     /// A competing writer changed the expected records.
@@ -70,6 +73,7 @@ impl fmt::Display for Error {
                 return write!(f, "admission limited, retry in {delay} seconds");
             }
             Self::Corrupt => "inconsistent stored protocol state",
+            Self::Audit(message) => return write!(f, "log audit failed at {message}"),
             Self::Rollback => "witness checkpoint rollback or inconsistency, signing disabled",
             Self::Stale => "durable state changed",
             Self::Signing => "signer unavailable",

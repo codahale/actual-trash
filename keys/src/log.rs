@@ -12,6 +12,7 @@
 //! and serve [Read] requests against committed snapshots.
 
 pub mod admission;
+pub mod audit;
 mod publication;
 mod read;
 

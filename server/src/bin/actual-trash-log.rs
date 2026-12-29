@@ -1,24 +1,39 @@
 #![forbid(unsafe_code)]
 mod common;
 
-use actual_trash_keys::log::admission::Limits;
+use actual_trash_keys::{
+    checkpoint::{WitnessPolicy, WitnessedCheckpoint},
+    log::admission::Limits,
+};
 use actual_trash_server::{
-    LogService,
+    LogService, audit_log,
     https::{Result, connector},
+    provision,
     publication::Publisher,
 };
 use clap::{Parser, Subcommand};
-use std::{fs, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 /// Operate an Actual Trash transparency log.
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
     db: PathBuf,
-    #[command(flatten)]
-    signer: common::Signer,
-    /// Repeat for each pinned witness.
-    #[arg(long, value_name = "KEY_FILE=HTTPS_BASE_URL")]
+    /// Raw 32-byte ML-DSA-87 seed. Required for init and serve only.
+    #[arg(long)]
+    signing_seed: Option<PathBuf>,
+    /// Pinned raw log verification key. Required for audit.
+    #[arg(long)]
+    signing_vk: Option<PathBuf>,
+    /// Repeat for each pinned witness. Supply just the key file for audit.
+    #[arg(long, value_name = "KEY_FILE[=HTTPS_BASE_URL]")]
     witness: Vec<String>,
     /// Required cosignatures. Set to zero to explicitly disable witnessing.
     #[arg(long)]
@@ -33,6 +48,12 @@ struct Args {
 enum Command {
     /// Create an empty database, refusing to overwrite an existing file.
     Init,
+    /// Replay a read-only snapshot with public pins and no network access.
+    Audit {
+        /// Independently retained binary /checkpoint response.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
     /// Serve an existing database and resume outstanding publication.
     Serve {
         #[command(flatten)]
@@ -60,23 +81,69 @@ enum Command {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let peers = args
-        .witness
-        .iter()
-        .map(|binding| {
-            let (key, url) = common::binding(binding)?;
-            Ok((key, url.parse()?))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let log = LogService::new(
-        args.db,
-        args.signer.load()?,
-        peers,
-        args.threshold,
-        args.faults,
-    )?;
+    let service = || -> Result<LogService> {
+        let seed = args
+            .signing_seed
+            .as_deref()
+            .ok_or("init and serve require --signing-seed")?;
+        let peers = args
+            .witness
+            .iter()
+            .map(|binding| {
+                let (key, url) = common::binding(binding)?;
+                Ok((key, url.parse()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(LogService::new(
+            args.db.clone(),
+            common::signer(seed, args.signing_vk.as_deref())?,
+            peers,
+            args.threshold,
+            args.faults,
+        )?)
+    };
     match args.command {
-        Command::Init => Ok(log.initialize()?),
+        Command::Init => Ok(service()?.initialize()?),
+        Command::Audit { checkpoint } => {
+            if args.signing_seed.is_some() {
+                return Err("audit does not accept --signing-seed".into());
+            }
+            let pin = args.signing_vk.ok_or("audit requires --signing-vk")?;
+            let log = provision::verifying_key(File::open(pin)?)?;
+            let witnesses = args
+                .witness
+                .iter()
+                .map(|path| provision::verifying_key(File::open(path)?))
+                .collect::<Result<Vec<_>>>()?;
+            let policy = WitnessPolicy::new(&witnesses, args.threshold, args.faults)?;
+            let retained = checkpoint
+                .map(|path| {
+                    let mut bytes = Vec::new();
+                    File::open(path)?
+                        .take(WitnessedCheckpoint::MAX_SIZE as u64 + 1)
+                        .read_to_end(&mut bytes)?;
+                    Ok::<_, io::Error>(bytes)
+                })
+                .transpose()?;
+            let report =
+                audit_log(args.db, &log, policy, retained.as_deref()).map_err(|e| e.to_string())?;
+            let size = |n: Option<u64>| n.map_or_else(|| "none".into(), |n| n.to_string());
+            let mut out = io::stdout().lock();
+            write!(out, "size={} root=", report.size)?;
+            for byte in report.root {
+                write!(out, "{byte:02x}")?;
+            }
+            writeln!(
+                out,
+                " active={} revoked={} published={} pending={} retained={}",
+                report.active,
+                report.revoked,
+                size(report.published),
+                size(report.pending),
+                size(report.retained)
+            )?;
+            Ok(())
+        }
         Command::Serve {
             listen,
             ca,
@@ -91,7 +158,7 @@ async fn main() -> Result<()> {
                 publications: max_publications,
                 per_identity: max_per_identity,
             };
-            let log = Arc::new(log.with_admission(limits, max_per_ip));
+            let log = Arc::new(service()?.with_admission(limits, max_per_ip));
             let tls = ca.map(|file| connector(&fs::read(file)?)).transpose()?;
             let publisher = Publisher::new(log.clone(), tls)?;
             listen

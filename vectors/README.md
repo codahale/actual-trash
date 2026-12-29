@@ -127,6 +127,18 @@ or signing-only `register` (9). Bit 4 flips the final signature bit and
 bit 7 reopens the database before submitting. The histories cover both
 revocation classes, rejected attempts, window rollover and clock rollback.
 
+## Offline log audit
+
+`audit.txt` follows the five accepted events from `log-server.txt`.
+`frontier_N` concatenates the perfect subtree roots in descending order of
+subtree size for each nonempty prefix. `report_0` through `report_5` give
+the exact UTF-8 command output from genesis through the first witness
+reply at size five. Size two is published immediately and remains visible
+through the partial round at five. `complete` is the report after the
+second reply at five with the size-two checkpoint retained independently.
+The audit tests also use the independently signed conflicting prefixes
+in `client.txt`.
+
 ## Storage recovery
 
 `storage-recovery.txt` follows the same two rounds across restarts.
