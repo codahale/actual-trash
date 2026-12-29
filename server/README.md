@@ -41,7 +41,9 @@ origin and bypass shared caches.
 
 The example uses two signatures from three witnesses, tolerating zero
 compromised witnesses. The log pins the keys and threshold in SQLite.
-Use the same configuration on restart. The witness URLs are HTTPS base
+Use the same configuration on restart. Before planning a change, run
+[`actual-trash check-policy`](../cli/README.md#comparing-witness-policies)
+against all client profiles that may coexist. The witness URLs are HTTPS base
 URLs without a trailing slash, query or fragment. Supply the PEM trust
 anchors that authenticate their TLS certificates.
 

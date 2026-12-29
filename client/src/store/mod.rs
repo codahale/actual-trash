@@ -170,7 +170,8 @@ pub struct Deployment<'a> {
 }
 
 impl<'a> Deployment<'a> {
-    fn policy(&self) -> Result<WitnessPolicy<'a>> {
+    /// Validate the public witness pins without opening a database.
+    pub fn policy(&self) -> Result<WitnessPolicy<'a>> {
         let policy = WitnessPolicy::new(
             self.witnesses.iter().map(|p| p.0),
             self.threshold,

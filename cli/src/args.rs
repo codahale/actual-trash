@@ -20,6 +20,14 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Initialize a new private database. Seeds are stored in plaintext.
     Init,
+    /// Compare witness policies offline, including all supplied historical profiles.
+    CheckPolicy {
+        /// Maximum shared witnesses compromised or losing state across policies.
+        #[arg(long)]
+        shared_faults: usize,
+        #[arg(required = true, value_name = "PROFILE")]
+        profiles: Vec<PathBuf>,
+    },
     /// Show the local checkpoint, freshness and identity status.
     Status,
     /// Fetch and verify updates from the configured log and witnesses.

@@ -37,6 +37,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_policy_overlap"
+path = "fuzz_targets/fuzz_policy_overlap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_deployment"
 path = "fuzz_targets/fuzz_deployment.rs"
 test = false

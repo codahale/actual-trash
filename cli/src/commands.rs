@@ -23,6 +23,17 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
     let profile = Profile::load(&args.config)?;
     let config = &profile.config;
     let mut stdout = io::stdout().lock();
+    if let Command::CheckPolicy {
+        shared_faults,
+        profiles,
+    } = args.command
+    {
+        let mut all = vec![profile];
+        for path in profiles {
+            all.push(Profile::load(&path)?);
+        }
+        return check_policies(&all, shared_faults, &mut stdout);
+    }
     if matches!(args.command, Command::Init) {
         actual_trash_https::connector(&profile.roots()?)
             .map_err(|_| Error::usage("invalid PEM trust roots"))?;
@@ -121,6 +132,35 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             };
             messages::execute(&store.local()?, command, mode, config.stale_after_seconds)?;
         }
+    }
+    Ok(())
+}
+
+fn check_policies(profiles: &[Profile], bound: usize, out: &mut impl Write) -> Result<()> {
+    let log = profiles[0].deployment().log.0;
+    let mut policies = Vec::new();
+    for profile in profiles {
+        let deployment = profile.deployment();
+        if deployment.log.0.as_bytes() != log.as_bytes() {
+            return Err(Error::usage("profiles pin different log keys"));
+        }
+        policies.push(deployment.policy()?);
+    }
+    let mut accepted = true;
+    for (b, right) in policies.iter().enumerate() {
+        for (a, left) in policies[..b].iter().enumerate() {
+            let overlap = left.overlap(right);
+            let ok = overlap.tolerates(bound);
+            writeln!(
+                out,
+                "pair={a},{b} quorums={} responses_a_quorum_b={} responses_b_quorum_a={} shared_faults={bound} compatible={ok}",
+                overlap.quorums, overlap.responses_a_quorum_b, overlap.responses_b_quorum_a
+            )?;
+            accepted &= ok;
+        }
+    }
+    if !accepted {
+        return Err(Error::reject("insufficient witness overlap"));
     }
     Ok(())
 }

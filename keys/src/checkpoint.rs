@@ -250,7 +250,45 @@ pub struct WitnessPolicy<'a> {
     f: usize,
 }
 
+/// Minimum shared keys over all permitted choices of signers and fresh
+/// responders for two policies on the same log (§§6.1, 10.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyOverlap {
+    pub quorums: usize,
+    pub responses_a_quorum_b: usize,
+    pub responses_b_quorum_a: usize,
+}
+
+impl PolicyOverlap {
+    /// The bound covers shared witnesses compromised or losing state
+    /// across both policies. It must be supplied independently.
+    pub fn tolerates(self, shared_faults: usize) -> bool {
+        self.quorums > shared_faults
+            && self.responses_a_quorum_b > shared_faults
+            && self.responses_b_quorum_a > shared_faults
+    }
+}
+
 impl<'a> WitnessPolicy<'a> {
+    /// Compare pinned keys, counting replacement keys as distinct. The
+    /// caller must check the log identity and compare every pair of policies
+    /// that may coexist, including policies retained by offline clients.
+    pub fn overlap(&self, other: &WitnessPolicy<'_>) -> PolicyOverlap {
+        let union = self.trusted.len()
+            + other
+                .trusted
+                .keys()
+                .filter(|id| !self.trusted.contains_key(id))
+                .count();
+        // Sets of sizes x and y can be disjoint up to the union size.
+        let minimum = |x: usize, y: usize| (x + y).saturating_sub(union);
+        PolicyOverlap {
+            quorums: minimum(self.k, other.k),
+            responses_a_quorum_b: minimum(self.required_responses(), other.k),
+            responses_b_quorum_a: minimum(other.required_responses(), self.k),
+        }
+    }
+
     pub(crate) fn trusted(&self) -> &BTreeMap<Identity, &'a VerifyingKey87> {
         &self.trusted
     }

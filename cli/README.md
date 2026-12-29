@@ -66,6 +66,31 @@ for a publication, correct the file, sync and retry the pending publication.
 Use `revoke submit --without-token FILE` to submit an active identity's
 certificate even after losing access to the token.
 
+## Comparing witness policies
+
+Before changing witness keys or thresholds, collect every profile that
+may still be in use, including those of offline clients. Compare the
+current profile with proposed and historical profiles in one invocation.
+
+```sh
+actual-trash --config current.toml check-policy --shared-faults 1 proposed.toml old.toml
+```
+
+Supply a bound on the number of shared witnesses that could be compromised
+or lose their durable state across the transition. The same bound applies
+to every pair in this invocation. All profiles must pin the same log key.
+Profile 0 is the selected configuration. The remaining profiles are
+numbered from 1 in argument order.
+
+The command compares every pair of profiles. It reports the minimum number
+of shared keys between two signing quorums and between each profile's
+minimum fresh response set and the other's signing quorum. All three
+minima must exceed the bound. An incompatible pair or an unwitnessed
+policy gives exit code 3. Invalid pins or configuration give exit code 2.
+The command only reads profiles and public keys. It leaves stores and
+pins unchanged. It cannot establish that witnesses actually retained
+their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cdn-caching-and-witness-cross-check-retries).
+
 ## Operation and recovery
 
 - `init` creates a new store. `status` reports local log size, freshness,

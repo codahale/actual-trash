@@ -369,3 +369,61 @@ fn failed_submission_keeps_exact_retry_and_rejects_unintended_replacement() {
     );
     assert_ne!(pending(), signed);
 }
+
+#[test]
+fn check_every_coexisting_policy_without_opening_private_state() {
+    let dir = fixture();
+    let root = dir.path();
+    let folder = root.join("profile");
+    let make = |name: &str, ids: &[u8], k: usize, f: usize| {
+        let mut profile = CONFIG.replace("threshold=0", &format!("threshold={k}\nfaults={f}"));
+        for i in ids {
+            let key = format!("w{i}.vk");
+            fs::write(folder.join(&key), [*i; 2592]).unwrap();
+            profile.push_str(&format!(
+                "[[witnesses]]\nkey='{key}'\nurl='https://w{i}.test'\n"
+            ));
+        }
+        fs::write(folder.join(name), profile).unwrap();
+    };
+    make("profile.toml", &[1, 2, 3, 4], 4, 3);
+    make("a", &[2, 1], 2, 1);
+    make("b", &[3, 4], 2, 1);
+    let compare = |paths: &[&str], code| {
+        let args = [&["check-policy", "--shared-faults", "0"][..], paths].concat();
+        String::from_utf8(cli(root, &args, &[], code).stdout).unwrap()
+    };
+    // Both candidates intersect the initial policy but not each other.
+    let report = compare(&["profile/a", "profile/b"], 3);
+    assert_eq!(report.lines().count(), 3);
+    for (line, pair) in report.lines().zip(["0,1", "0,2", "1,2"]) {
+        assert!(line.starts_with(&format!("pair={pair} ")));
+        assert!(line.ends_with(if pair == "1,2" {
+            "compatible=false"
+        } else {
+            "compatible=true"
+        }));
+    }
+    make("profile.toml", &[1, 2, 3, 4], 3, 1);
+    make("new", &[1, 2, 3, 5], 3, 1);
+    assert!(compare(&["profile/new"], 0).contains("quorums=1 "));
+    cli(
+        root,
+        &["check-policy", "--shared-faults", "1", "profile/new"],
+        &[],
+        3,
+    );
+    make("profile.toml", &[1, 2], 2, 0);
+    make("new", &[1, 2, 3], 3, 0);
+    assert!(
+        compare(&["profile/new"], 3)
+            .contains("quorums=2 responses_a_quorum_b=1 responses_b_quorum_a=0")
+    );
+    make("unwitnessed", &[], 0, 0);
+    compare(&["profile/unwitnessed"], 3);
+    make("duplicate", &[1, 1], 2, 0);
+    compare(&["profile/duplicate"], 2);
+    fs::write(folder.join("other"), CONFIG.replace("log.vk", "w1.vk")).unwrap();
+    compare(&["profile/other"], 2);
+    assert!(!folder.join("client.db").exists());
+}

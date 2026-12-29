@@ -189,3 +189,49 @@ pub fn check_history(ops: &[u8]) {
         }
     }
 }
+
+/// Compare the closed form to every pair of permissible subsets over
+/// six distinct pins. A and B can have different thresholds and faults.
+pub fn check_overlap([a, b, ka, kb, fa, fb, bound]: [u8; 7]) {
+    let keys: Vec<_> = (0..6u8)
+        .map(|i| VerifyingKey87::from_bytes(&[i; VerifyingKey87::SIZE]))
+        .collect();
+    let policy = |mask: u8, choice: u8, faults: u8| {
+        let n = (mask & 63).count_ones() as usize;
+        let (k, f) = if n == 0 || choice == 0 {
+            (0, 0)
+        } else {
+            let k = n - usize::from(choice) % n.div_ceil(2);
+            (k, usize::from(faults) % (2 * k - n))
+        };
+        let pins = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| (mask & (1 << i) != 0).then_some(key));
+        let responses = if k == 0 { 0 } else { n - k + f + 1 };
+        (WitnessPolicy::new(pins, k, f).unwrap(), k, responses)
+    };
+    let (left, ka, ra) = policy(a, ka, fa);
+    let (right, kb, rb) = policy(b, kb, fb);
+    let minimum = |x: usize, y: usize| {
+        let sets = |mask: u8, size: usize| {
+            (0..64u8).filter(move |s| s & !mask == 0 && s.count_ones() as usize == size)
+        };
+        sets(a, x)
+            .flat_map(|l| sets(b, y).map(move |r| (l & r).count_ones() as usize))
+            .min()
+            .unwrap()
+    };
+    let got = left.overlap(&right);
+    assert_eq!(got.quorums, minimum(ka, kb));
+    assert_eq!(got.responses_a_quorum_b, minimum(ra, kb));
+    assert_eq!(got.responses_b_quorum_a, minimum(ka, rb));
+    let f = usize::from(bound % 7);
+    assert_eq!(
+        got.tolerates(f),
+        [minimum(ka, kb), minimum(ra, kb), minimum(ka, rb)]
+            .iter()
+            .all(|n| *n > f)
+    );
+    assert_eq!(right.overlap(&left).tolerates(f), got.tolerates(f));
+}

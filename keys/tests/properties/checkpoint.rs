@@ -10,6 +10,25 @@ use actual_trash_keys::{
 use proptest::prelude::*;
 
 #[test]
+fn replacement_and_asymmetric_policy_bounds() {
+    let keys: Vec<_> = (1..=5)
+        .map(|i| VerifyingKey87::from_bytes(&[i; VerifyingKey87::SIZE]))
+        .collect();
+    let a = WitnessPolicy::new(&keys[..4], 3, 1).unwrap();
+    let b = WitnessPolicy::new(&keys[1..], 3, 1).unwrap();
+    assert!(a.overlap(&a).tolerates(1));
+    assert_eq!(a.overlap(&b).quorums, 1);
+    assert!(!a.overlap(&b).tolerates(1));
+    assert!(a.overlap(&b).tolerates(0));
+    assert!(!b.overlap(&b).tolerates(usize::MAX));
+    // Within the same policy an extra compromise can break freshness
+    // even if two checkpoint quorums cannot be disjoint.
+    let strict = WitnessPolicy::new(&keys[..4], 4, 0).unwrap();
+    assert_eq!(strict.overlap(&strict).quorums, 4);
+    assert!(!strict.overlap(&strict).tolerates(1));
+}
+
+#[test]
 fn threshold_boundaries() {
     let keys = &DATA.keys;
     assert_eq!(
@@ -205,6 +224,11 @@ fn competing_proposals_require_durable_compare_and_swap() {
 
 proptest! {
     #![proptest_config(proptest_config(64, file!()))]
+
+    #[test]
+    fn policy_overlap(case in any::<[u8; 7]>()) {
+        super::support::checkpoints::check_overlap(case);
+    }
 
     #[test]
     fn threshold_model(n in 0usize..=10, k in 0usize..=11, f in 0usize..=10) {

@@ -39,6 +39,7 @@ jobs:
           - {target: "fuzz_witness_recovery", seconds: 120, max_len: 10}
           - {target: "fuzz_operator_keys", seconds: 120, max_len: 2594}
           - {target: "fuzz_deployment", seconds: 120, max_len: 18}
+          - {target: "fuzz_policy_overlap", seconds: 120, max_len: 7}
           - {target: "fuzz_http_requests", seconds: 120, max_len: 9216}
           - {target: "fuzz_submission_auth", seconds: 120, max_len: 97}
           - {target: "fuzz_witness_replies", seconds: 120, max_len: 4700}
