@@ -55,6 +55,7 @@ impl From<StoreError> for Error {
             StoreError::Protocol(_)
             | StoreError::NoPendingPublication
             | StoreError::ContactConflict
+            | StoreError::MissingReceiver
             | StoreError::KeyMismatch
             | StoreError::SigningKeyConflict
             | StoreError::OperatorKey => Self::reject(e.to_string()),

@@ -131,6 +131,12 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
 - `retention ID [COUNT]` reads or sets the retired key limit (default 2).
   Lowering the limit prunes immediately. `prune ID` discards all retired
   keys without changing the limit. Delayed messages may become unreadable.
+- `receiver-keys ID` lists the role and full public key hash of each local
+  decryption key. For suspected compromise, `discard-key ID HASH` immediately
+  removes that key from future local use and cancels any matching pending
+  retry. Messages to it may become unreadable. An earlier submission can
+  still appear in the log. Sync and rotate or retire the compromised key
+  promptly. Discarding a key does not change the log or revoke the identity.
 - `revoke export ID -o FILE` writes a permanent revocation certificate.
   Protect it offline. Anyone holding it can submit it. `revoke import FILE`
   applies it to this store immediately. `revoke submit FILE` sends it to

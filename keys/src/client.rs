@@ -314,6 +314,14 @@ impl<'key> Client<'key> {
         Ok(())
     }
 
+    /// After durably discarding a pending receiver, stop retrying its
+    /// publication. The event may already be logged, so retain its authorization.
+    pub fn cancel_pending(&mut self, id: Identity) {
+        if let Some(own) = self.state.own.get_mut(&id) {
+            own.pending = None;
+        }
+    }
+
     /// Acknowledge only the specified alert. This does not authorize its hash.
     pub fn review(&mut self, id: Identity, index: u64) -> Option<Hash> {
         self.state.own.get_mut(&id)?.unreviewed.remove(&index)

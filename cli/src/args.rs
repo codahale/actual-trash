@@ -65,6 +65,14 @@ pub(crate) enum Command {
     Review { id: Identity, index: u64 },
     /// Show or set a retired key limit. Lowering it prunes immediately.
     Retention { id: Identity, keep: Option<u8> },
+    /// List locally held decryption keys by role and full public key hash.
+    ReceiverKeys { id: Identity },
+    /// Immediately remove one local decryption key, including a pending retry.
+    DiscardKey {
+        id: Identity,
+        #[arg(value_parser = key_hash)]
+        hash: [u8; 64],
+    },
     /// Remove all retired decryption keys for an identity.
     Prune { id: Identity },
     /// Encrypt for pinned contacts using the cached state.
@@ -189,6 +197,13 @@ pub(crate) struct Token {
     /// Two hexadecimal digits identifying a PIV key slot.
     #[arg(long, default_value = "9c", value_parser = slot)]
     pub slot: u8,
+}
+
+fn key_hash(s: &str) -> Result<[u8; 64], &'static str> {
+    // The same canonical lowercase hex encoding as a participant ID.
+    s.parse::<Identity>()
+        .map(|value| *value.as_bytes())
+        .map_err(|_| "expected 128 lowercase hexadecimal characters")
 }
 
 pub(crate) fn slot(value: &str) -> Result<u8, &'static str> {

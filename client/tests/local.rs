@@ -37,6 +37,75 @@ fn check_frame(store: &ClientStore<'_>, ciphertext: &[u8], usage: Option<KeyUse>
 }
 
 #[test]
+fn discarded_pending_key_cannot_be_retried_or_promoted() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("local");
+    let mut store = create(&path);
+    prepare(&mut store, 0).unwrap();
+    confirm(&mut store, 0).unwrap();
+    prepare(&mut store, 1).unwrap();
+    let ek = KEYS_LOCAL[1].encapsulation_key();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(matches!(
+        store.discard_receiver(owner(), ek),
+        Err(Error::Sql(_))
+    ));
+    assert_eq!(roles(&store), [2, 1]);
+    assert!(store.pending_publish(owner()).unwrap().is_some());
+    db.execute_batch("DROP TRIGGER stop").unwrap();
+    store.discard_receiver(owner(), ek).unwrap();
+    drop(store);
+    let mut store = reopen(&path);
+    assert_eq!(roles(&store), [2, 0]);
+    assert!(store.pending_publish(owner()).unwrap().is_none());
+    // The log might already have accepted the discarded publication.
+    let mut log = key_events::log::Log::default();
+    log.append(event(0));
+    log.append(event(1));
+    let report = store
+        .ingest(&LOCAL.bytes_vec("checkpoint_2"), 11, |round| {
+            key_events::client::stream(round.checks(None)?.verify(|_| None)?, &log, 669)
+        })
+        .unwrap();
+    assert!(report.confirmed.is_empty());
+    assert!(report.own_alerts.contains(&owner()));
+    let own = &store.client().unwrap().snapshot().own[&owner()];
+    assert!(own.authorized.contains(&leaf_hash(event(1))));
+    assert!(own.unreviewed.is_empty());
+    assert_eq!(roles(&store), [2, 0]);
+    prepare(&mut store, 2).unwrap();
+    confirm(&mut store, 2).unwrap();
+    assert_eq!(roles(&store), [3, 0]);
+    store
+        .discard_receiver(owner(), KEYS_LOCAL[0].encapsulation_key())
+        .unwrap();
+    assert_eq!(roles(&reopen(&path)), [0, 0]);
+}
+
+#[test]
+fn discard_active_preserves_pending_rotation() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("local");
+    let mut store = create(&path);
+    prepare(&mut store, 0).unwrap();
+    confirm(&mut store, 0).unwrap();
+    prepare(&mut store, 1).unwrap();
+    store
+        .discard_receiver(owner(), KEYS_LOCAL[0].encapsulation_key())
+        .unwrap();
+    drop(store);
+    let mut store = reopen(&path);
+    assert_eq!(roles(&store), [0, 1]);
+    assert_eq!(
+        store.pending_publish(owner()).unwrap().as_deref(),
+        Some(event(1))
+    );
+    confirm(&mut store, 1).unwrap();
+    assert_eq!(roles(&store), [0, 2]);
+}
+
+#[test]
 fn reference_restarts_keep_only_selected_receivers() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("local");

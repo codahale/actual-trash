@@ -278,6 +278,26 @@ fn offline_signed_files_ranges_pipes_and_atomic_outputs() {
 }
 
 #[test]
+fn discard_by_full_public_key_hash_is_offline_and_prevents_self_delivery() {
+    let dir = fixture();
+    let root = dir.path();
+    published(root);
+    let id = owner();
+    let hash = KEYS.field("pkh_kem_0");
+    let keys = || cli(root, &["receiver-keys", &id], &[], 0).stdout;
+    assert_eq!(keys(), format!("Active {hash}\n").as_bytes());
+    let encrypt = ["encrypt", "--from", &id, "--self"];
+    let frame = cli(root, &encrypt, b"message", 0).stdout;
+    cli(root, &["discard-key", &id, &hash[..16]], &[], 2);
+    cli(root, &["discard-key", &id, KEYS.field("pkh_kem_1")], &[], 3);
+    cli(root, &["discard-key", &id, hash], &[], 0);
+    assert!(keys().is_empty());
+    cli(root, &["discard-key", &id, hash], &[], 3);
+    assert!(cli(root, &encrypt, b"message", 3).stdout.is_empty());
+    assert!(cli(root, &["decrypt"], &frame, 3).stdout.is_empty());
+}
+
+#[test]
 fn offline_encryption_range_and_authentication() {
     let dir = fixture();
     let root = dir.path();

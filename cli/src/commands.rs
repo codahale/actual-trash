@@ -9,6 +9,7 @@ use actual_trash_client::{
     store::{ClientStore, Publication},
     sync::Admission,
 };
+use actual_trash_identity::pkh_kem;
 use actual_trash_keys::{
     Identity, Revocation, State,
     client::{Contact, Freshness, Reason},
@@ -133,6 +134,30 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             } else {
                 writeln!(stdout, "retention={}", store.retention(id)?)?;
             }
+        }
+        Command::ReceiverKeys { id } => {
+            let store = open()?;
+            let local = store.local()?;
+            let own = local
+                .client()
+                .snapshot()
+                .own
+                .get(&id)
+                .ok_or_else(|| Error::reject("unknown local identity"))?;
+            for (_, ek) in local.receiver_keys().filter(|(owner, _)| *owner == id) {
+                writeln!(stdout, "{:?} {}", own.key_use(ek), hex(&pkh_kem(ek)))?;
+            }
+        }
+        Command::DiscardKey { id, hash } => {
+            let mut store = open()?;
+            let ek = store
+                .local()?
+                .receiver_keys()
+                .find(|(owner, ek)| *owner == id && pkh_kem(ek) == hash)
+                .map(|(_, ek)| ek.clone())
+                .ok_or_else(|| Error::reject("no matching local decryption key"))?;
+            store.discard_receiver(id, &ek)?;
+            writeln!(stdout, "discarded {id} {}", hex(&hash))?;
         }
         Command::Prune { id } => writeln!(stdout, "pruned={}", open()?.prune_retired(id)?)?,
         Command::Revoke(Revocations::Export { id, output }) => {

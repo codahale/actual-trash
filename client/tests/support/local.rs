@@ -97,6 +97,7 @@ pub fn check_lifecycle(ops: &[u8]) {
     let path = dir.path().join("client");
     let mut store = create(&path);
     let mut next = 0;
+    let mut active = None;
     let mut pending = None;
     let mut retired = Vec::new();
     let mut limit = 2;
@@ -110,9 +111,10 @@ pub fn check_lifecycle(ops: &[u8]) {
                 retired.retain(|&i| i != next);
                 if action == 2 || action == 3 {
                     confirm(&mut store, next).unwrap();
-                    if next > 0 {
-                        retired.push(next - 1);
+                    if let Some(i) = active {
+                        retired.push(i);
                     }
+                    active = (next < 2).then_some(next);
                     next += 1;
                     pending = None;
                 } else if action == 13 {
@@ -165,6 +167,19 @@ pub fn check_lifecycle(ops: &[u8]) {
                 }
                 pending = Some(raw);
             }
+            15 => {
+                let i = usize::from((op >> 4) & 1);
+                let result = store.discard_receiver(owner(), KEYS_LOCAL[i].encapsulation_key());
+                if active == Some(i) {
+                    active = None;
+                } else if pending == Some(event(i)) {
+                    pending = None;
+                } else if retired.contains(&i) {
+                    retired.retain(|&n| n != i);
+                } else {
+                    assert!(matches!(result, Err(Error::MissingReceiver)));
+                }
+            }
             _ => {}
         }
         if retired.len() > limit as usize {
@@ -178,8 +193,8 @@ pub fn check_lifecycle(ops: &[u8]) {
         for &i in &retired {
             expected[i] = 3;
         }
-        if (1..=2).contains(&next) {
-            expected[next - 1] = 2;
+        if let Some(i) = active {
+            expected[i] = 2;
         }
         if next < 2 && pending == Some(event(next)) {
             expected[next] = 1;

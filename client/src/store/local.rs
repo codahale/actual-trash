@@ -511,6 +511,40 @@ impl ClientStore<'_> {
         self.db.write(|tx| save_receiver(tx, id, key))
     }
 
+    /// Remove one locally stored decryption key from future views, even
+    /// before a rotation is confirmed. Keep the public active key and audit
+    /// history. Cancel a matching pending submission in the same transaction.
+    /// This cannot recall a submitted event or erase previously opened views.
+    pub fn discard_receiver(&mut self, id: Identity, ek: &Key) -> Result<()> {
+        let own = self
+            .client()?
+            .snapshot()
+            .own
+            .get(&id)
+            .ok_or(client::Error::UnknownOwner)?;
+        let cancel = own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek);
+        self.db.write(|tx| {
+            if tx.execute(
+                "DELETE FROM receivers WHERE owner=? AND ek=?",
+                params![id.as_bytes(), ek.as_bytes()],
+            )? == 0
+            {
+                return Err(Error::MissingReceiver);
+            }
+            if cancel {
+                changed(tx.execute(
+                    "UPDATE owners SET pending=NULL WHERE id=? AND pending IS NOT NULL",
+                    [id.as_bytes()],
+                )?)?;
+            }
+            Ok(())
+        })?;
+        if cancel {
+            self.client.cancel_pending(id);
+        }
+        Ok(())
+    }
+
     /// Maximum number of retired keys retained for this identity. Defaults to two.
     pub fn retention(&self, id: Identity) -> Result<u8> {
         let tx = self.db.read()?;
