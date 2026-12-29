@@ -38,8 +38,28 @@ pub(crate) fn seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     Ok(seed)
 }
 
-/// Files become visible only on success. Stage ranges sent to pipes as a
-/// later leaf can fail verification after an earlier leaf has been released.
+/// Stage output when a late failure (range verification or device refusal)
+/// must leave the pipe untouched.
+pub(crate) fn write_pipe<T>(
+    sink: impl Write,
+    stage: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<T>,
+) -> Result<T> {
+    let mut out = BufWriter::new(sink);
+    let result = if stage {
+        let mut pending = tempfile::tempfile()?;
+        let result = write(&mut pending)?;
+        pending.rewind()?;
+        io::copy(&mut pending, &mut out)?;
+        result
+    } else {
+        write(&mut out)?
+    };
+    out.flush()?;
+    Ok(result)
+}
+
+/// Files become visible only on success.
 pub(crate) fn output<T>(
     path: &Path,
     stage_pipe: bool,
@@ -51,18 +71,7 @@ pub(crate) fn output<T>(
                 "refusing binary or sensitive output to a terminal, use --output",
             ));
         }
-        let mut out = BufWriter::new(io::stdout().lock());
-        let result = if stage_pipe {
-            let mut pending = tempfile::tempfile()?;
-            let result = write(&mut pending)?;
-            pending.rewind()?;
-            io::copy(&mut pending, &mut out)?;
-            result
-        } else {
-            write(&mut out)?
-        };
-        out.flush()?;
-        return Ok(result);
+        return write_pipe(io::stdout().lock(), stage_pipe, write);
     }
     if path.try_exists()? {
         return Err(Error::local("output already exists"));

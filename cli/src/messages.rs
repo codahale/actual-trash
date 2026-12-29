@@ -71,10 +71,10 @@ pub(crate) fn execute(
             if include_self {
                 ids.push(from);
             }
-            let key = hardware::resolve(local.signer(from)?, mode, || {
-                prompt::encryption(from, &ids, &to)
-            })?;
-            output(&io.output, false, |out| {
+            let stored = local.signer(from)?;
+            let key = hardware::resolve(stored, mode, || prompt::encryption(from, &ids, &to))?;
+            // The device signs at EOF, after the encrypted body has been written.
+            output(&io.output, hardware::requires_approval(stored), |out| {
                 Ok(messages.encrypt(&key, &ids, input(&io.input)?, out)?.report)
             })?
         }

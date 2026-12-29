@@ -37,12 +37,16 @@ fn interactive(mode: Mode) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn requires_approval(key: &StoredSigner) -> bool {
+    !matches!(key, StoredSigner::Software(_))
+}
+
 pub(crate) fn resolve(
     key: &StoredSigner,
     mode: Mode,
     reason: impl FnOnce() -> String,
 ) -> Result<impl Signer + '_> {
-    if !matches!(key, StoredSigner::Software(_)) {
+    if requires_approval(key) {
         interactive(mode)?;
     }
     #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
@@ -184,6 +188,50 @@ mod tests {
                 Reply::Refuse(reason) => Err(SignError::Signing(reason)),
             }
         }
+    }
+
+    #[test]
+    fn hardware_encryption_withholds_the_entire_pipe_until_approval() {
+        use crate::files::write_pipe;
+        use actual_trash::{DecapsulationKey1024, decrypt, encrypt};
+
+        let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let device = Device {
+            key: &key,
+            calls: Cell::new(0),
+            reply: Cell::new(Reply::Refuse("canceled")),
+        };
+        let stored = StoredSigner::YubiKey {
+            vk: Box::new(key.verifying_key().clone()),
+            serial: 123,
+            slot: 0x9c,
+        };
+        let id = Identity::from(key.verifying_key());
+        let dk = DecapsulationKey1024::from_seed(&[2; 64]).unwrap();
+        let body = vec![42; 64 * 1024];
+        let send = |sink: &mut Vec<u8>| {
+            write_pipe(sink, requires_approval(&stored), |out| {
+                encrypt(
+                    &device,
+                    &[(id, dk.encapsulation_key())],
+                    body.as_slice(),
+                    out,
+                )
+                .map_err(actual_trash_client::Error::from)?;
+                Ok(())
+            })
+        };
+        let mut ciphertext = Vec::new();
+        let Error(code, reason) = send(&mut ciphertext).unwrap_err();
+        assert_eq!((code, reason.as_str()), (1, "canceled"));
+        assert!(ciphertext.is_empty());
+        device.reply.set(Reply::Sign);
+        send(&mut ciphertext).unwrap();
+        let mut plain = Vec::new();
+        decrypt(&[(id, &dk)], &[id], ciphertext.as_slice(), &mut plain).unwrap();
+        assert_eq!(plain, body);
+        assert_eq!(device.calls.get(), 2);
+        assert!(!requires_approval(&StoredSigner::Software(Box::new(key))));
     }
 
     #[test]

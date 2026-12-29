@@ -234,6 +234,10 @@ Use `--features secure-enclave,yubikey` to include both providers on macOS.
 Select an identity as usual with `--from ID` for `sign` and `encrypt`, or
 by ID for `publish`, `rotate`, `retire` and `revoke export`. A missing or
 mismatched device fails the operation. There is no software fallback.
+`encrypt` with either device stages ciphertext in a temporary file until
+the signature succeeds, including when writing to stdout. Allow enough
+disk space for the entire ciphertext. Canceling leaves stdout empty.
+Software encryption continues to stream to stdout.
 `--automated` rejects device enrollment and signing before any prompt.
 Verification, authentication, decryption, sync, retry and submission of
 an existing revocation certificate work without either provider.
