@@ -189,7 +189,7 @@ version = "0.2"
 version = ">=0.8, <0.9"
 
 [dependencies.zeroize]
-version = ">=1.6, <1.9"
+version = "1.6"
 
 [lints.clippy.cargo]
 level = "warn"

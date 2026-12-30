@@ -14,6 +14,8 @@ this binding in its root manifest.
 
 ## Local changes
 
+- Remove the `zeroize` upper bound of `<1.9` so the binding can share
+  `zeroize` 1.9 with the workspace. Keep the 1.6 minimum.
 - Expose `LAContext.localizedReason` and check that macOS retained it.
 - Check that macOS retained the interaction setting. Distinguish a denied
   request for UI and corrupted token data so QA can verify both failures.
