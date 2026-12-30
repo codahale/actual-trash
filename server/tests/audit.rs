@@ -242,10 +242,10 @@ fn never_creates_migrates_or_repairs_and_requires_the_configured_pins() {
     let bytes = fs::read(&path).unwrap();
     assert_eq!(audit(&path, None).unwrap().size, 3);
     let other = WitnessPolicy::new(&DATA.keys, 3, 0).unwrap();
-    assert!(matches!(
+    std::assert_matches!(
         audit_log(&path, &DATA.log, other, None),
         Err(Error::Configuration)
-    ));
+    );
     assert_eq!(bytes, fs::read(&path).unwrap());
     let sql = Connection::open(&path).unwrap();
     assert_eq!(

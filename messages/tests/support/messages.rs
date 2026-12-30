@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
+    assert_matches,
     io::{self, BufRead, Read, Seek, SeekFrom},
     sync::LazyLock,
 };
@@ -41,13 +42,11 @@ pub fn check_start_positions(body: &[u8], frame: &[u8], signature: &[u8], delta:
         assert!(out.is_empty());
         for result in [range.map(|_| ()), reader.map(|_| ())] {
             if delta > 0 {
-                assert!(
-                    matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
-                );
+                assert_matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput);
             } else if file_at_end && body.is_empty() {
                 result.unwrap();
             } else {
-                assert!(matches!(result, Err(Error::InvalidSignature)));
+                assert_matches!(result, Err(Error::InvalidSignature));
             }
         }
     }
@@ -233,8 +232,8 @@ pub fn check_damaged_message(
             assert_eq!(auth_in.pos, end);
             assert_eq!(dec_in.pos, end);
         } else {
-            assert!(matches!(auth, Err(Error::InvalidMessage)));
-            assert!(matches!(result, Err(Error::InvalidMessage)));
+            assert_matches!(auth, Err(Error::InvalidMessage));
+            assert_matches!(result, Err(Error::InvalidMessage));
             if first < header_len(s) {
                 assert!(
                     out.is_empty(),

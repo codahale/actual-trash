@@ -151,19 +151,20 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn rejected_credentials_count_only_against_ordinary_attempts() {
         let admission = Admission::new(Limits::default(), NonZeroU32::new(1));
         let peer = Some("127.0.0.1".parse().unwrap());
-        assert!(matches!(
+        assert_matches!(
             admission.check_submission(peer, Class::Publish, false),
             Err(Error::Unauthorized)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             admission.check_submission(peer, Class::UnregisteredRevoke, true),
             Err(Error::RateLimited(_))
-        ));
+        );
         admission
             .check_submission(peer, Class::ActiveRevoke, false)
             .unwrap();
@@ -182,17 +183,17 @@ mod tests {
         let mapped = Some("::ffff:127.0.0.1".parse().unwrap());
         assert!(admission.check_peer(None, Class::Publish, 11).is_err());
         admission.check_peer(Some(ip), Class::Publish, 11).unwrap();
-        assert!(matches!(
+        assert_matches!(
             admission.check_peer(mapped, Class::UnregisteredRevoke, 0),
             Err(Error::RateLimited(20))
-        ));
+        );
         admission
             .check_peer(Some(ip), Class::ActiveRevoke, 13)
             .unwrap();
-        assert!(matches!(
+        assert_matches!(
             admission.check_peer(Some(ip), Class::ActiveRevoke, 19),
             Err(Error::RateLimited(1))
-        ));
+        );
         admission.check_peer(Some(ip), Class::Publish, 20).unwrap();
         for i in 0..=PEERS {
             let peer = std::net::Ipv4Addr::from(i as u32);

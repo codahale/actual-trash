@@ -18,7 +18,7 @@ use key_events::{
     vector::Vector,
 };
 use rusqlite::{Connection, params};
-use std::{path::Path, process::Command, sync::Barrier, thread};
+use std::{assert_matches, path::Path, process::Command, sync::Barrier, thread};
 use tempfile::tempdir;
 use verified_garbage::{hashes::sha512::Sha512, mldsa87::SigningKey87};
 
@@ -238,7 +238,7 @@ fn concurrent_admission_and_stale_publisher() {
         other.submit(&HISTORY.entries[5]).unwrap();
         Some(log_signature(&cp))
     });
-    assert!(matches!(result, Err(Error::Stale)));
+    assert_matches!(result, Err(Error::Stale));
     let publisher = log.publisher().unwrap();
     digest(publisher.snapshot().pending.unwrap(), "partial_2");
     assert_eq!(log.frontier().unwrap().size(), 3);
@@ -298,10 +298,7 @@ fn failed_append_and_unconfirmed_commit_leave_no_partial_rows() {
         BEGIN SELECT RAISE(ABORT, 'append interrupted'); END;",
     )
     .unwrap();
-    assert!(matches!(
-        log.submit(&HISTORY.entries[0]),
-        Err(Error::Sql(_))
-    ));
+    assert_matches!(log.submit(&HISTORY.entries[0]), Err(Error::Sql(_)));
     assert_eq!(open_log(root).frontier().unwrap(), Frontier::default());
     assert!(log.identity(HISTORY.owner).unwrap().is_none());
     // Deferred constraint failure exercises SQLite's COMMIT error path.
@@ -312,10 +309,10 @@ fn failed_append_and_unconfirmed_commit_leave_no_partial_rows() {
         BEGIN INSERT INTO delayed VALUES(2); END;",
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         log.submit(&HISTORY.entries[0]),
         Err(Error::CommitUnknown(_))
-    ));
+    );
     drop(log);
     let mut log = open_log(root);
     assert_eq!(log.frontier().unwrap(), Frontier::default());
@@ -376,7 +373,7 @@ fn witness_checks_both_writes_and_never_returns_an_unsaved_signature() {
         .unwrap();
         Some(DATA.signatures[2].as_slice().try_into().unwrap())
     });
-    assert!(matches!(result, Err(Error::Stale)));
+    assert_matches!(result, Err(Error::Stale));
     assert_eq!(server.last_signed().unwrap(), previous);
     assert_eq!(server.state().unwrap().last_body(), DATA.bodies[3]);
 }
@@ -460,7 +457,7 @@ fn inconsistent_records_fail_closed() {
         assert!(matches!(log.get(path), Err(Error::Corrupt)));
     }
     assert!(matches!(log.request(witness(0), None), Err(Error::Corrupt)));
-    assert!(matches!(log.accept(witness(0), &[]), Err(Error::Corrupt)));
+    assert_matches!(log.accept(witness(0), &[]), Err(Error::Corrupt));
     assert!(matches!(
         LogStore::open(&path, &DATA.log, policy()),
         Err(Error::Corrupt)
@@ -535,19 +532,19 @@ fn unsigned_counters_and_tree_exhaustion() {
     .unwrap();
     let mut log = open_log(root);
     assert_eq!(log.frontier().unwrap(), frontier);
-    assert!(matches!(
+    assert_matches!(
         log.identity(HISTORY.owner).unwrap(),
         Some(State::Active { seq: u64::MAX, .. })
-    ));
+    );
     log.submit(&HISTORY.entries[8]).unwrap();
     frontier
         .append(tlog::leaf_hash(&HISTORY.entries[8]))
         .unwrap();
     assert_eq!(open_log(root).frontier().unwrap(), frontier);
-    assert!(matches!(
+    assert_matches!(
         log.submit(&HISTORY.entries[1]),
         Err(Error::Log(log::Error::Log(tlog::Error::TreeFull)))
-    ));
+    );
     assert!(log.identity(HISTORY.peer).unwrap().is_none());
     assert_eq!(log.identity(HISTORY.owner).unwrap(), Some(State::Revoked));
 }
@@ -655,10 +652,10 @@ fn recover_committed_log_after_process_exit_with_an_open_transaction() {
         HISTORY.entries[0]
     );
     for id in [HISTORY.owner, HISTORY.peer] {
-        assert!(matches!(
+        assert_matches!(
             log.identity(id).unwrap(),
             Some(State::Active { seq: 0, .. })
-        ));
+        );
     }
     let cp = LOG.bytes_vec("checkpoint_2");
     assert!(

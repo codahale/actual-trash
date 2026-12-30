@@ -88,7 +88,7 @@ fn check(
         assert_eq!(expected.file_len, actual.file_len);
         assert_eq!(out, file);
     } else {
-        assert!(matches!(stream, Err(Error::InvalidSignature)));
+        std::assert_matches!(stream, Err(Error::InvalidSignature));
         assert!(file.starts_with(&out));
     }
 

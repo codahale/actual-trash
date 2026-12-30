@@ -54,7 +54,7 @@ fn multi_identity_history() {
                     panic!()
                 };
                 assert_eq!(*leaf_hash, CLIENT.bytes("active_peer_leaf"));
-                assert!(matches!(client.contact(h.peer), Contact::Ready(_)));
+                std::assert_matches!(client.contact(h.peer), Contact::Ready(_));
             }
             _ => assert_eq!(client.resolve_sender(h.peer), Sender::Revoked),
         }

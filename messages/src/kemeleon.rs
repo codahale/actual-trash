@@ -593,10 +593,7 @@ mod tests {
         assert_eq!(out, [0xff; VECTOR_SIZE]);
 
         digits_q2[0] += 1;
-        assert!(matches!(
-            attempt(&digits_q2, &mut out),
-            Err(Error::Randomness)
-        ));
+        std::assert_matches!(attempt(&digits_q2, &mut out), Err(Error::Randomness));
 
         let mut enc_in = [[0u64; ENCODE_ROWS]; POLYS];
         for poly in &mut enc_in {

@@ -307,9 +307,6 @@ mod tests {
         let r1 = (id, dk1.encapsulation_key());
         let r2 = (id, dk2.encapsulation_key());
         assert!(assign(&[r1, r2], 2).is_ok());
-        assert!(matches!(
-            assign(&[r1, r1], 2),
-            Err(Error::InvalidRecipients)
-        ));
+        std::assert_matches!(assign(&[r1, r1], 2), Err(Error::InvalidRecipients));
     }
 }

@@ -17,7 +17,7 @@
 //! let bytes = request.finish(&signature)?;
 //! let event = Event::parse(&bytes)?;
 //! let state = event.verify()?.transition(None)?;
-//! assert!(matches!(state, State::Active { seq: 0, ek: None, .. }));
+//! std::assert_matches!(state, State::Active { seq: 0, ek: None, .. });
 //! # Ok::<(), actual_trash_keys::Error>(())
 //! ```
 #![forbid(unsafe_code)]

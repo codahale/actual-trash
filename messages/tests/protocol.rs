@@ -1,4 +1,7 @@
-use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
+use std::{
+    assert_matches,
+    io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
+};
 
 use actual_trash_messages::{
     DecapsulationKey1024, Error, Identity, SigningKey87, authenticate, decrypt, decrypt_reader,
@@ -165,10 +168,10 @@ fn reject_invalid_recipient_lists_before_output() {
         vec![target; actual_trash_messages::MAX_RECIPIENTS + 1],
     ] {
         let mut output = Vec::new();
-        assert!(matches!(
+        assert_matches!(
             encrypt(&sk, &list, io::empty(), &mut output),
             Err(Error::InvalidRecipients)
-        ));
+        );
         assert!(output.is_empty());
     }
 }
@@ -362,10 +365,10 @@ fn empty_range_allows_incidental_ciphertext_and_padding_read_ahead() {
             // checks required when this chunk is later requested.
             reader.rewind().unwrap();
             assert_eq!(reader.fill_buf().unwrap(), vec![42; length]);
-            assert!(matches!(
+            assert_matches!(
                 authenticate(&keys, &senders, msg.as_slice()),
                 Err(Error::InvalidMessage)
-            ));
+            );
         } else {
             assert_eq!(opened, header_len(10) + TRAILER);
         }
@@ -417,15 +420,15 @@ fn authentication_failures_are_opaque_and_release_nothing() {
                 decrypt_reader(keys, acceptable, Cursor::new(data)),
                 Err(Error::InvalidMessage)
             ));
-            assert!(matches!(
+            assert_matches!(
                 authenticate(keys, acceptable, data),
                 Err(Error::InvalidMessage)
-            ));
+            );
             let mut output = Vec::new();
-            assert!(matches!(
+            assert_matches!(
                 decrypt(keys, acceptable, data, &mut output),
                 Err(Error::InvalidMessage)
-            ));
+            );
             assert!(output.is_empty());
         };
     reject(&[], &senders, &msg);
@@ -462,15 +465,15 @@ fn authentication_failures_are_opaque_and_release_nothing() {
     }
     for i in [body, body + CHUNK_HEADER + 6] {
         msg[i] ^= 1;
-        assert!(matches!(
+        assert_matches!(
             authenticate(&receivers, &senders, msg.as_slice()),
             Err(Error::InvalidMessage)
-        ));
+        );
         let mut output = Vec::new();
-        assert!(matches!(
+        assert_matches!(
             decrypt(&receivers, &senders, msg.as_slice(), &mut output),
             Err(Error::InvalidMessage)
-        ));
+        );
         if i == body {
             assert!(output.is_empty());
         }
@@ -499,14 +502,14 @@ fn damaged_chunk_rejects_whole_message_and_isolates_range_reads() {
     let chunk1_byte = header_len(MIN_PADDED_RECIPIENTS) + CHUNK_HEADER + CHUNK + CHUNK_HEADER;
     msg[chunk1_byte] ^= 1;
     let mut output = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         decrypt(&keys, &senders, msg.as_slice(), &mut output),
         Err(Error::InvalidMessage)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         authenticate(&keys, &senders, msg.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
     let (_, mut reader) = decrypt_reader(&keys, &senders, Cursor::new(&msg)).unwrap();
     assert_eq!(reader.fill_buf().unwrap(), first);
     reader.seek(SeekFrom::End(-1)).unwrap();
@@ -537,10 +540,10 @@ fn padme_padding_and_exact_frame_boundaries() {
             // Corrupting trailing padding fails whole-message checks while DecryptReader skips it.
             let pad_pos = body_end(MIN_PADDED_RECIPIENTS, plain.len());
             msg[pad_pos] ^= 1;
-            assert!(matches!(
+            assert_matches!(
                 authenticate(&keys, &senders, msg.as_slice()),
                 Err(Error::InvalidMessage)
-            ));
+            );
             let (_, mut reader) = decrypt_reader(&keys, &senders, Cursor::new(&msg)).unwrap();
             let mut range_out = Vec::new();
             reader.read_to_end(&mut range_out).unwrap();
@@ -550,19 +553,19 @@ fn padme_padding_and_exact_frame_boundaries() {
         let end = msg.len() - 1;
         msg.push(0);
         for frame in [msg.as_slice(), &msg[..end]] {
-            assert!(matches!(
+            assert_matches!(
                 authenticate(&keys, &senders, frame),
                 Err(Error::InvalidMessage)
-            ));
+            );
             assert!(matches!(
                 decrypt_reader(&keys, &senders, Cursor::new(frame)),
                 Err(Error::InvalidMessage)
             ));
             let mut out = Vec::new();
-            assert!(matches!(
+            assert_matches!(
                 decrypt(&keys, &senders, frame, &mut out),
                 Err(Error::InvalidMessage)
-            ));
+            );
         }
     }
 
@@ -610,14 +613,14 @@ fn reader_errors_are_distinct_from_a_truncated_message() {
         bytes.len() - 1,
     ] {
         let prefix = &bytes[..n];
-        assert!(matches!(
+        assert_matches!(
             authenticate(&keys, &senders, prefix.chain(Fault)),
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             authenticate(&keys, &senders, prefix),
             Err(Error::InvalidMessage)
-        ));
+        );
     }
 }
 

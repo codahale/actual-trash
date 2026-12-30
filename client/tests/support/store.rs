@@ -79,10 +79,10 @@ pub fn check_recovery(ops: &[u8]) {
                         BEGIN SELECT RAISE(ABORT,'test'); END;",
                     )
                     .unwrap();
-                    assert!(matches!(
+                    std::assert_matches!(
                         store.ingest(cp, now, |r| replay(r, n, replies)),
                         Err(Error::Sql(_))
-                    ));
+                    );
                     db.execute_batch("DROP TRIGGER stop").unwrap();
                 } else {
                     let expected = replay(model.begin(cp).unwrap(), n, replies)

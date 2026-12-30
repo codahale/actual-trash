@@ -87,7 +87,7 @@ fn check<T>(result: &Result<Outcome<T>, Error>, ok: bool, status: Sender, automa
             assert_eq!(out.report.signer, HISTORY.owner);
             assert_eq!(out.report.status, status);
         }
-        Err(err) if automated => assert!(matches!(err, Error::Rejected)),
+        Err(err) if automated => std::assert_matches!(err, Error::Rejected),
         Err(err) => assert!(!matches!(err, Error::Rejected)),
     }
 }

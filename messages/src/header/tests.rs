@@ -1,4 +1,7 @@
-use std::io::{self, Cursor, Read};
+use std::{
+    assert_matches,
+    io::{self, Cursor, Read},
+};
 
 mod properties;
 
@@ -229,27 +232,27 @@ fn reject_context_exchange_and_inline_tree_vectors() {
         let mut bad = frame0.clone();
         let trailer_off = bad.len() - TRAILER_SIZE;
         bad[trailer_off..].copy_from_slice(&REJECT.bytes::<TRAILER_SIZE>(field));
-        assert!(matches!(
+        assert_matches!(
             crate::authenticate(&receivers, &senders, bad.as_slice()),
             Err(Error::InvalidMessage)
-        ));
+        );
         assert!(matches!(
             crate::decrypt_reader(&receivers, &senders, Cursor::new(bad.as_slice())),
             Err(Error::InvalidMessage)
         ));
         let mut out = Vec::new();
-        assert!(matches!(
+        assert_matches!(
             crate::decrypt(&receivers, &senders, bad.as_slice(), &mut out),
             Err(Error::InvalidMessage)
-        ));
+        );
     }
 
     // Identity misbinding: valid frame addressed to (id_B, ek_A) must fail for (id_A, dk_A).
     let misbound = REJECT.bytes_vec("misbound_frame");
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&receivers, &senders, misbound.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
 
     // Message 1048577 (2 chunks, 1 power-of-two inline node): corrupting node 0 rejects.
     let v1 = &ENCRYPTION[6];
@@ -257,15 +260,15 @@ fn reject_context_exchange_and_inline_tree_vectors() {
     let node0_off = v1.u64("node_offset_0") as usize;
     let mut bad_node = frame1.clone();
     bad_node[node0_off] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&receivers, &senders, bad_node.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
     let mut out = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         crate::decrypt(&receivers, &senders, bad_node.as_slice(), &mut out),
         Err(Error::InvalidMessage)
-    ));
+    );
     let (_, mut reader) =
         crate::decrypt_reader(&receivers, &senders, Cursor::new(bad_node.as_slice())).unwrap();
     assert_eq!(
@@ -285,10 +288,10 @@ fn reject_context_exchange_and_inline_tree_vectors() {
 
     let mut bad_n0 = frame2.clone();
     bad_n0[n0_off] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&rec2, &senders, bad_n0.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
     let (_, mut reader) =
         crate::decrypt_reader(&rec2, &senders, Cursor::new(bad_n0.as_slice())).unwrap();
     for chunk in [0u64, 1] {
@@ -305,10 +308,10 @@ fn reject_context_exchange_and_inline_tree_vectors() {
 
     let mut bad_n1 = frame2.clone();
     bad_n1[n1_off] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&rec2, &senders, bad_n1.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
     let (_, mut reader) =
         crate::decrypt_reader(&rec2, &senders, Cursor::new(bad_n1.as_slice())).unwrap();
     for chunk in [0u64, 1, 2] {
@@ -514,10 +517,10 @@ fn wire_order_precedes_identity_order() {
 
     // Mutating the dummy entry in R must fail H_R verification.
     header[PREFIX + RECIPIENT_ENTRY_SIZE] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&receivers, &senders, header.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
 }
 
 #[test]
@@ -587,10 +590,10 @@ fn rejected_openings_fail_immediately() {
     let senders = [sender_id];
     let header = reference_header(v);
     let reject = |bytes: &[u8]| {
-        assert!(matches!(
+        assert_matches!(
             crate::authenticate(&receivers, &senders, bytes),
             Err(Error::InvalidMessage)
-        ));
+        );
     };
     for end in [0, 63, PREFIX - 1, PREFIX, header.len() - 1] {
         reject(&header[..end]);
@@ -648,10 +651,10 @@ fn signed_padded_recipient_count_must_include_the_selected_recipient() {
         &h_r,
     ));
 
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&[(rec_id, &rec_dk)], &[sender_id], frame.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
 }
 
 #[test]
@@ -685,19 +688,19 @@ fn a_recipient_cannot_reseal_changed_metadata_without_the_senders_signature() {
     // Header opening alone cannot tell yet (no header signature), but EOF σ_end rejects.
     let opened = read(&mut frame.as_slice(), &receiver, &senders).unwrap();
     assert_eq!(opened.region_digest, new_h_r);
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&receiver, &senders, frame.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
     assert!(matches!(
         crate::decrypt_reader(&receiver, &senders, Cursor::new(frame.as_slice())),
         Err(Error::InvalidMessage)
     ));
     let mut output = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         crate::decrypt(&receiver, &senders, frame.as_slice(), &mut output),
         Err(Error::InvalidMessage)
-    ));
+    );
 
     // Re-signing `σ_end` with the real sender key over `new_h_r` makes the frame valid.
     let body_root = v.bytes("body_root");
@@ -738,10 +741,10 @@ fn invalid_recipients_do_not_write_a_header() {
     let targets = [rec, rec];
     for recipients in [&targets[..0], &targets[..]] {
         let mut frame = Vec::new();
-        assert!(matches!(
+        assert_matches!(
             crate::encrypt(&sender, recipients, io::empty(), &mut frame),
             Err(Error::InvalidRecipients)
-        ));
+        );
         assert!(frame.is_empty());
     }
 }
@@ -759,10 +762,10 @@ fn recipient_binding_allows_shared_ek_and_rejects_misbinding_and_duplicate_targe
     let mixed = (b_id, a_dk.encapsulation_key());
 
     // Exact duplicate `(id_R, ek_R)` targets must be rejected (§6.1).
-    assert!(matches!(
+    assert_matches!(
         recipients::assign(&[rec_a, rec_a], MIN_PADDED_RECIPIENTS),
         Err(Error::InvalidRecipients)
-    ));
+    );
 
     // The same `ek_R` under distinct identities is allowed (§§2.1, 6.1).
     let sender = SigningKey87::from_seed(&[3; 32]).unwrap();
@@ -783,20 +786,20 @@ fn recipient_binding_allows_shared_ek_and_rejects_misbinding_and_duplicate_targe
         assert_eq!(&matched.recipient.1, a_dk.encapsulation_key());
         assert_eq!(out, b"shared ek");
     }
-    assert!(matches!(
+    assert_matches!(
         crate::authenticate(&[(b_id, &b_dk)], &senders, shared_ek.as_slice()),
         Err(Error::InvalidMessage)
-    ));
+    );
 
     // Identity misbinding: a frame addressed only to `(id_B, ek_A)` must fail
     // for `(id_A, dk_A)` and `(id_B, dk_B)`.
     let mut mixed_only = Vec::new();
     crate::encrypt(&sender, &[mixed], io::empty(), &mut mixed_only).unwrap();
     for receiver in [(a_id, &a_dk), (b_id, &b_dk)] {
-        assert!(matches!(
+        assert_matches!(
             crate::authenticate(&[receiver], &senders, mixed_only.as_slice()),
             Err(Error::InvalidMessage)
-        ));
+        );
     }
 }
 
@@ -1000,10 +1003,10 @@ fn large_offset_seekable_reads_and_corruption_rejection() {
 
     // Corrupt chunk 64's header and verify reloading rejects it.
     stream.overlays[1].1[0] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         state.read_chunk(&mut stream, 64, &mut out),
         Err(Error::InvalidMessage)
-    ));
+    );
     stream.overlays[1].1[0] ^= 1;
     state.read_chunk(&mut stream, 64, &mut out).unwrap();
 
@@ -1017,10 +1020,10 @@ fn large_offset_seekable_reads_and_corruption_rejection() {
         .position(|(off, _)| *off == n64_off)
         .unwrap();
     stream.overlays[n64_idx].1[0] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         state.read_chunk(&mut stream, 64, &mut out),
         Err(Error::InvalidMessage)
-    ));
+    );
     state.read_chunk(&mut stream, 0, &mut out).unwrap();
     state.read_chunk(&mut stream, 4096, &mut out).unwrap();
 }

@@ -203,6 +203,7 @@ mod tests {
         vectors::{KEYS, SIGNATURES},
         verify,
     };
+    use std::assert_matches;
     use std::io::Cursor;
 
     #[test]
@@ -217,16 +218,16 @@ mod tests {
         let mut indexed = Vec::new();
         write(&flat, 0, &root, Cursor::new(Vec::new()), &mut indexed).unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             verify(&signers, io::empty(), &indexed),
             Err(Error::InvalidSignature)
-        ));
+        );
         let mut scratch = Cursor::new(Vec::new());
         scratch.set_position(1);
-        assert!(matches!(
+        assert_matches!(
             index_signature(indexed.as_slice(), io::empty(), &mut scratch, io::sink()),
             Err(Error::InvalidSignature)
-        ));
+        );
         assert_eq!(scratch.position(), 1);
     }
 
@@ -290,7 +291,7 @@ mod tests {
         .unwrap();
         assert_eq!(indexed, rebuilt);
 
-        assert!(matches!(
+        assert_matches!(
             index_signature(
                 flat.as_slice(),
                 file.as_slice(),
@@ -298,14 +299,14 @@ mod tests {
                 io::sink()
             ),
             Err(Error::Io(_))
-        ));
+        );
 
         let reject = |sig: &[u8], body: &[u8]| {
             let mut out = Vec::new();
-            assert!(matches!(
+            assert_matches!(
                 index_signature(sig, body, Cursor::new(Vec::new()), &mut out),
                 Err(Error::InvalidSignature)
-            ));
+            );
             assert!(out.is_empty());
         };
 

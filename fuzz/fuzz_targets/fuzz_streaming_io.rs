@@ -1,6 +1,7 @@
 #![no_main]
 
 use std::{
+    assert_matches,
     io::{self, Cursor as IoCursor, Read},
     sync::LazyLock,
 };
@@ -159,10 +160,10 @@ fn fuzz_encrypt_streaming(input: &mut Cursor<'_>) {
                 vec![target, recipient_pairs()[2], target]
             };
             let mut out = Vec::new();
-            assert!(matches!(
+            assert_matches!(
                 encrypt(sender, &empty_or_dup, body, &mut out),
                 Err(Error::InvalidRecipients)
-            ));
+            );
             assert!(out.is_empty());
         }
     });
@@ -183,20 +184,20 @@ fn check_encrypt_faults(
         0 => {
             let cut = fault_at % (body.len() + 1);
             let res = encrypt(sender, recs, FailReadAfter::new(body, cut), io::sink());
-            assert!(matches!(res, Err(Error::Io(_))));
+            assert_matches!(res, Err(Error::Io(_)));
         }
         1 => {
             let cut = fault_at % frame.len();
             let res = encrypt(sender, recs, body, Fail::new(Vec::new(), Fault::Write(cut)));
-            assert!(matches!(res, Err(Error::Io(_))));
+            assert_matches!(res, Err(Error::Io(_)));
         }
         2 => {
             let cut = fault_at % (frame.len() + 1);
             let res = authenticate(recvs, senders, FailReadAfter::new(frame, cut));
-            assert!(matches!(res, Err(Error::Io(_))));
+            assert_matches!(res, Err(Error::Io(_)));
             let mut out = Vec::new();
             let res = decrypt(recvs, senders, FailReadAfter::new(frame, cut), &mut out);
-            assert!(matches!(res, Err(Error::Io(_))));
+            assert_matches!(res, Err(Error::Io(_)));
             assert!(body.starts_with(&out));
         }
         _ => {
@@ -204,7 +205,7 @@ fn check_encrypt_faults(
                 let cut = fault_at % body.len();
                 let mut out = Fail::new(Vec::new(), Fault::Write(cut));
                 let res = decrypt(recvs, senders, frame, &mut out);
-                assert!(matches!(res, Err(Error::Io(_))));
+                assert_matches!(res, Err(Error::Io(_)));
                 assert_eq!(out.inner, body[..cut]);
             }
         }
@@ -254,10 +255,10 @@ fn fuzz_signature_streaming(input: &mut Cursor<'_>) {
 
             if inject_fault {
                 let cut = fault_at % (body.len() + 1);
-                assert!(matches!(
+                assert_matches!(
                     verify(&senders, FailReadAfter::new(body, cut), sig.as_slice()),
                     Err(Error::Io(_))
-                ));
+                );
             }
         } else {
             let mut sig = Vec::new();
@@ -317,7 +318,7 @@ fn fuzz_signature_streaming(input: &mut Cursor<'_>) {
             if inject_fault {
                 let cut = fault_at % (body.len() + 1);
                 let mut partial = Vec::new();
-                assert!(matches!(
+                assert_matches!(
                     verify_stream(
                         &senders,
                         FailReadAfter::new(body, cut),
@@ -325,12 +326,12 @@ fn fuzz_signature_streaming(input: &mut Cursor<'_>) {
                         &mut partial
                     ),
                     Err(Error::Io(_))
-                ));
+                );
                 assert!(body.starts_with(&partial));
 
                 let sig_cut = fault_at % (sig.len() + 1);
                 let mut rebuilt_fail = Vec::new();
-                assert!(matches!(
+                assert_matches!(
                     index_signature(
                         FailReadAfter::new(&sig, sig_cut),
                         body,
@@ -338,7 +339,7 @@ fn fuzz_signature_streaming(input: &mut Cursor<'_>) {
                         &mut rebuilt_fail
                     ),
                     Err(Error::Io(_))
-                ));
+                );
                 assert!(rebuilt_fail.is_empty());
             }
         }

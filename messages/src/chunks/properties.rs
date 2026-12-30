@@ -1,4 +1,7 @@
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::{
+    assert_matches,
+    io::{self, Cursor, Read, Seek, SeekFrom},
+};
 
 use super::{stream::read_chunk, *};
 use crate::{
@@ -195,7 +198,7 @@ fn check_chunk_meta(l_seen: u64, i: u64, len_i: u32, is_final_byte: u8) {
         assert_eq!(seen, l_seen + u64::from(len_i));
         assert_eq!(&*data, &ct);
     } else {
-        assert!(matches!(res, Err(Error::InvalidMessage)));
+        assert_matches!(res, Err(Error::InvalidMessage));
         assert_eq!(seen, l_seen);
         if !valid {
             assert!(data.is_empty());
@@ -284,7 +287,7 @@ fn check_seekable_chunk_mismatch(len_i: u32, is_final_byte: u8) {
         res.unwrap();
         assert_eq!(&*out, &vec![0x5au8; actual_len_1 as usize]);
     } else {
-        assert!(matches!(res, Err(Error::InvalidMessage)));
+        assert_matches!(res, Err(Error::InvalidMessage));
     }
 }
 

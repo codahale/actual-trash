@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    assert_matches,
     io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
     sync::LazyLock,
 };
@@ -206,10 +207,10 @@ fn first_acceptable_signer() {
                 .into_iter()
                 .map(|id| fixture_keys.identities[usize::from(id)])
                 .collect();
-            assert!(matches!(
+            assert_matches!(
                 verify(&signers, file, sig),
                 Err(Error::InvalidSignature)
-            ));
+            );
 
             signers.insert(i, fixture_keys.identities[0]);
             signers.insert(j, fixture_keys.identities[0]);
@@ -413,7 +414,7 @@ fn signcryption_propagates_io_failures() {
                         FailReadAfter::new(&bad, chunk2_start + 7),
                         &mut out,
                     );
-                    assert!(matches!(res, Err(Error::InvalidMessage)));
+                    assert_matches!(res, Err(Error::InvalidMessage));
                 }
             });
         }
@@ -524,29 +525,29 @@ fn padded_multirecipient_frames_match_an_independent_layout() {
                 assert_eq!(first, reordered);
 
                 if recipients < 9 {
-                    assert!(matches!(
+                    assert_matches!(
                         authenticate(&receiver_pairs()[9..10], &senders, frame.as_slice()),
                         Err(Error::InvalidMessage)
-                    ));
+                    );
                 }
                 let mut out = Vec::new();
-                assert!(matches!(
+                assert_matches!(
                     decrypt(&receivers[..1], &senders[..1], frame.as_slice(), &mut out),
                     Err(Error::InvalidMessage)
-                ));
+                );
                 assert!(out.is_empty());
 
                 // Trailing bytes after the padded frame must be rejected.
                 frame.extend_from_slice(suffix);
-                assert!(matches!(
+                assert_matches!(
                     authenticate(&receivers[..1], &senders, frame.as_slice()),
                     Err(Error::InvalidMessage)
-                ));
+                );
                 let mut out = Vec::new();
-                assert!(matches!(
+                assert_matches!(
                     decrypt(&receivers[..1], &senders, frame.as_slice(), &mut out),
                     Err(Error::InvalidMessage)
-                ));
+                );
             });
         }
     );

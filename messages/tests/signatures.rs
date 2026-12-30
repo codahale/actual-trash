@@ -1,4 +1,7 @@
-use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
+use std::{
+    assert_matches,
+    io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
+};
 
 use actual_trash_messages::{
     Error, Identity, SigningKey87, VerifiedReader, sign, strip_index, verify, verify_range,
@@ -54,19 +57,19 @@ fn verify_rejects_empty_signer_list() {
     let flat = sign(&key, file).unwrap();
     let idx = indexed(&key, file);
     let empty: &[Identity] = &[];
-    assert!(matches!(
+    assert_matches!(
         verify(empty, file, flat.as_slice()),
         Err(Error::InvalidSignature)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         verify_reader(empty, file, flat.as_slice(), io::sink()),
         Err(Error::InvalidSignature)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         verify_stream(empty, file, idx.as_slice(), io::sink()),
         Err(Error::InvalidSignature)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         verify_range(
             empty,
             Cursor::new(file),
@@ -76,7 +79,7 @@ fn verify_rejects_empty_signer_list() {
             io::sink()
         ),
         Err(Error::InvalidSignature)
-    ));
+    );
 }
 
 #[test]
@@ -119,7 +122,7 @@ fn a_signature_read_error_fails_the_whole_operation() {
     let sig = indexed(&key, &file);
     for at in [0, FLAT, OUTBOARD, sig.len()] {
         let reader = FailReadAfter::new(&sig, at);
-        assert!(matches!(
+        assert_matches!(
             verify_reader(
                 &[Identity::from(key.verifying_key())],
                 file.as_slice(),
@@ -127,7 +130,7 @@ fn a_signature_read_error_fails_the_whole_operation() {
                 io::sink()
             ),
             Err(Error::Io(_))
-        ));
+        );
     }
 }
 
@@ -139,29 +142,29 @@ fn release_precedes_later_read_and_end_checks() {
     let sig = indexed(&key, &data);
     let mut out = Vec::new();
     let file = FailReadAfter::new(&data, S);
-    assert!(matches!(
+    assert_matches!(
         verify_stream(&keys, file, sig.as_slice(), &mut out),
         Err(Error::Io(_))
-    ));
+    );
     assert_eq!(out, &data[..S]);
     // A failed first write must leave the next leaf unread, even on a pool.
     support::fixtures::pools().1.install(|| {
         let mut input = data.as_slice();
         let output = Fail::new(io::sink(), Fault::Write(0));
-        assert!(matches!(
+        assert_matches!(
             verify_stream(&keys, &mut input, sig.as_slice(), output),
             Err(Error::Io(_))
-        ));
+        );
         assert_eq!(input, &data[S..]);
     });
 
     let mut extra = sig.clone();
     extra.push(0);
     out.clear();
-    assert!(matches!(
+    assert_matches!(
         verify_stream(&keys, data.as_slice(), extra.as_slice(), &mut out),
         Err(Error::InvalidSignature)
-    ));
+    );
     assert_eq!(out, data);
     out.clear();
     let reader = Scheduled::new(sig.as_slice(), &[0, 131, 13]);
@@ -209,7 +212,7 @@ fn empty_reads_check_signature_and_length() {
             );
         }
         for (x, n) in [(data.len() as u64 + 1, 0), (0, u64::MAX)] {
-            assert!(matches!(
+            assert_matches!(
                 verify_range(
                     &keys,
                     Cursor::new(data),
@@ -219,7 +222,7 @@ fn empty_reads_check_signature_and_length() {
                     io::sink()
                 ),
                 Err(Error::InvalidLength)
-            ));
+            );
         }
     }
 }
@@ -267,7 +270,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
     .unwrap();
     assert_eq!(out, &file[6 * S..6 * S + 1]);
     file[6 * S + 36] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         verify_range(
             &keys,
             Cursor::new(&file),
@@ -277,7 +280,7 @@ fn ranges_check_only_required_paths_and_whole_intersecting_leaves() {
             io::sink()
         ),
         Err(Error::InvalidSignature)
-    ));
+    );
 }
 
 #[test]
@@ -299,16 +302,13 @@ fn range_read_failure_releases_all_complete_leaves() {
                 out,
             )
         };
-        assert!(matches!(verify(&file, &mut out), Err(Error::Io(_))));
+        assert_matches!(verify(&file, &mut out), Err(Error::Io(_)));
         assert!(out == file[start..6 * S]);
 
         // An earlier invalid leaf takes precedence over the later read error.
         file[5 * S] ^= 1;
         out.clear();
-        assert!(matches!(
-            verify(&file, &mut out),
-            Err(Error::InvalidSignature)
-        ));
+        assert_matches!(verify(&file, &mut out), Err(Error::InvalidSignature));
         assert!(out == file[start..5 * S]);
     });
 }
@@ -517,7 +517,7 @@ fn a_range_reuses_only_authenticated_hashes_within_one_call() {
     assert_eq!(out, [17, 17]);
     index.rewind().unwrap();
     out.clear();
-    assert!(matches!(
+    assert_matches!(
         verify_range(
             &signers,
             Cursor::new(&data),
@@ -527,13 +527,13 @@ fn a_range_reuses_only_authenticated_hashes_within_one_call() {
             &mut out
         ),
         Err(Error::InvalidSignature)
-    ));
+    );
     assert!(out.is_empty());
 
     // Changing the unread right pair or the unread file leaf (even outside
     // the requested slice) must stop output at the first verified byte.
     let changed_index = Changed(Cursor::new(sig.clone()), OUTBOARD, OUTBOARD + 2 * NODE);
-    assert!(matches!(
+    assert_matches!(
         verify_range(
             &signers,
             Cursor::new(&data),
@@ -543,11 +543,11 @@ fn a_range_reuses_only_authenticated_hashes_within_one_call() {
             &mut out
         ),
         Err(Error::InvalidSignature)
-    ));
+    );
     assert_eq!(out, [17]);
     out.clear();
     let changed_file = Changed(Cursor::new(data), S, 3 * S - 1);
-    assert!(matches!(
+    assert_matches!(
         verify_range(
             &signers,
             changed_file,
@@ -557,7 +557,7 @@ fn a_range_reuses_only_authenticated_hashes_within_one_call() {
             &mut out
         ),
         Err(Error::InvalidSignature)
-    ));
+    );
     assert_eq!(out, [17]);
 }
 
@@ -572,15 +572,15 @@ fn verification_propagates_staging_failures() {
         signature.as_slice(),
         Fail::new(Cursor::new(Vec::new()), Fault::Write(3)),
     );
-    assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+    assert_matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other);
 
     // A rejected flat signature must not flush the bytes already staged.
     let mut staging = Fail::new(Vec::new(), Fault::Flush);
     let wrong = b"different file".as_slice();
-    assert!(matches!(
+    assert_matches!(
         verify_reader(senders, wrong, signature.as_slice(), &mut staging),
         Err(Error::InvalidSignature)
-    ));
+    );
     assert_eq!(staging.inner, wrong);
 }
 

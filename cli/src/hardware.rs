@@ -412,7 +412,7 @@ mod tests {
         let error = store
             .register_generated_yubikey(&device, 123, 0x9c)
             .unwrap_err();
-        assert!(matches!(error, StoreError::Signing(reason) if reason == canceled));
+        std::assert_matches!(error, StoreError::Signing(reason) if reason == canceled);
         assert!(store.client().unwrap().snapshot().own.is_empty());
         device.reply.set(Reply::Sign);
         let id = store

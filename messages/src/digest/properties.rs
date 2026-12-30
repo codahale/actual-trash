@@ -1,5 +1,8 @@
-use std::io::{self, Read};
 use std::sync::LazyLock;
+use std::{
+    assert_matches,
+    io::{self, Read},
+};
 
 use super::build_detached;
 use crate::{CHUNK_SIZE, Error};
@@ -72,7 +75,7 @@ fn check_leaves(
     let result =
         pool.install(|| build_detached(&[0; 32], &mut input, &mut io::sink(), &mut staged));
     if let Some(at) = fail_at.filter(|&at| at <= len) {
-        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other));
+        assert_matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Other);
         // A failed probe still stages the preceding complete leaf. No partial
         // leaf is staged, independent of how far the workers progressed.
         assert!(staged == source[..at / CHUNK_SIZE * CHUNK_SIZE]);
@@ -153,7 +156,7 @@ fn staging_error_precedes_a_later_read_error() {
         };
         let mut full = &mut [][..];
         let result = build_detached(&[0; 32], &mut input, &mut io::sink(), &mut full);
-        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+        assert_matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero);
     }
 }
 

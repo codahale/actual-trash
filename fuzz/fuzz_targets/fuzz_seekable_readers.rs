@@ -1,6 +1,7 @@
 #![no_main]
 
 use std::{
+    assert_matches,
     io::{self, BufRead, Cursor as IoCursor, Read, Seek, SeekFrom},
     sync::LazyLock,
 };
@@ -362,10 +363,10 @@ fn check_range_and_damage(fixture: &Fixture, input: &mut Cursor<'_>) {
         let mut out = Vec::new();
         let res = verify_range(senders, file, index, start, len_opt, &mut out);
         if !valid {
-            assert!(matches!(res, Err(Error::InvalidLength)));
+            assert_matches!(res, Err(Error::InvalidLength));
             assert!(out.is_empty());
         } else if expected_fail {
-            assert!(matches!(res, Err(Error::InvalidSignature)));
+            assert_matches!(res, Err(Error::InvalidSignature));
             assert_eq!(out, fixture.body[start as usize..stop]);
         } else {
             let verified = res.unwrap();

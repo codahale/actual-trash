@@ -1,6 +1,7 @@
 #![no_main]
 
 use std::{
+    assert_matches,
     collections::HashMap,
     io::{self, Cursor as IoCursor, Read, Seek, SeekFrom, Write},
     sync::LazyLock,
@@ -339,7 +340,7 @@ fn fuzz_forged_chunk_meta(input: &mut Cursor<'_>) {
         assert_eq!(seen, l_seen + u64::from(len_i));
         assert_eq!(data, ct);
     } else {
-        assert!(matches!(res, Err(Error::InvalidMessage)));
+        assert_matches!(res, Err(Error::InvalidMessage));
         assert_eq!(seen, l_seen);
     }
 }
@@ -501,7 +502,7 @@ fn fuzz_seekable_trailer_and_chunk(input: &mut Cursor<'_>) {
         if len_i == actual_len_1 && is_final_byte == 1 {
             assert_eq!(res.unwrap(), vec![0x5au8; actual_len_1 as usize]);
         } else {
-            assert!(matches!(res, Err(Error::InvalidMessage)));
+            assert_matches!(res, Err(Error::InvalidMessage));
         }
     }
 }
@@ -663,7 +664,7 @@ fn fuzz_detached_pipeline(input: &mut Cursor<'_>) {
     let pool = if parallel { &pools().1 } else { &pools().0 };
     let res = pool.install(|| build_detached(&[0x33; 32], &mut reader, &mut scratch, &mut staged));
     if let Some(at) = fail_at {
-        assert!(matches!(res, Err(Error::Io(_))));
+        assert_matches!(res, Err(Error::Io(_)));
         assert_eq!(staged, source[..at / CHUNK_SIZE * CHUNK_SIZE]);
     } else {
         let (got_len, _) = res.unwrap();

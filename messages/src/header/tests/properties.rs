@@ -192,7 +192,7 @@ fn check_signed_fields(count: u16) {
         assert_eq!(matched.sender, *f.sender.verifying_key());
         assert_eq!(matched.recipient, f.expected_rec);
     } else {
-        assert!(matches!(dec, Err(Error::InvalidMessage)));
+        std::assert_matches!(dec, Err(Error::InvalidMessage));
     }
     assert!(out.is_empty());
 }

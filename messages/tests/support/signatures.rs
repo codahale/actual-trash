@@ -135,7 +135,7 @@ pub fn check_sig_mutation_with(
         if intact {
             check_metadata(result.unwrap());
         } else {
-            assert!(matches!(result, Err(Error::InvalidSignature)));
+            std::assert_matches!(result, Err(Error::InvalidSignature));
         }
     };
 

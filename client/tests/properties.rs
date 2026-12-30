@@ -24,7 +24,10 @@ use key_events::{
 use offline::{BODY, FILES, FRAME, PEER, STATES, check_message, check_signature, owner, signer};
 use proptest::prelude::*;
 use proptest_config::proptest_config;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::{
+    assert_matches,
+    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+};
 
 proptest! {
     #![proptest_config(proptest_config(64, file!()))]
@@ -176,16 +179,16 @@ fn revoked_index_is_checked_before_file_access_or_range_validation() {
             .err()
             .unwrap(),
     ] {
-        assert!(matches!(err, Error::Revoked(id) if id == HISTORY.owner));
+        assert_matches!(err, Error::Revoked(id) if id == HISTORY.owner);
     }
     let mut corrupt = sig.to_vec();
     corrupt[actual_trash_messages::FLAT_SIGNATURE_SIZE + 8] ^= 1;
-    assert!(matches!(
+    assert_matches!(
         messages.verify_stream(known, Untouched, corrupt.as_slice(), Untouched),
         Err(Error::Message(
             actual_trash_messages::Error::InvalidSignature
         ))
-    ));
+    );
 }
 
 #[test]
@@ -201,19 +204,19 @@ fn revoked_only_after_flat_or_trailer_verification() {
     let file = &FILES[1];
     let flat = file.flat.as_slice();
     let verified = messages.verify_reader(Signers::Known, file.body.as_slice(), flat, Untouched);
-    assert!(matches!(verified, Err(Error::Revoked(id)) if id == HISTORY.owner));
+    assert_matches!(verified, Err(Error::Revoked(id)) if id == HISTORY.owner);
     let invalid = messages.verify_reader(
         Signers::Known,
         &file.body[..file.body.len() - 1],
         flat,
         Untouched,
     );
-    assert!(matches!(
+    assert_matches!(
         invalid,
         Err(Error::Message(
             actual_trash_messages::Error::InvalidSignature
         ))
-    ));
+    );
     let mut frame = FRAME.clone();
     *frame.last_mut().unwrap() ^= 1;
     for err in [
@@ -221,15 +224,15 @@ fn revoked_only_after_flat_or_trailer_verification() {
         messages.decrypt(frame.as_slice(), Untouched).unwrap_err(),
         messages.decrypt_reader(Cursor::new(&frame)).unwrap_err(),
     ] {
-        assert!(matches!(
+        assert_matches!(
             err,
             Error::Message(actual_trash_messages::Error::InvalidMessage)
-        ));
+        );
     }
-    assert!(matches!(
+    assert_matches!(
         messages.decrypt(FRAME.as_slice(), Untouched),
         Err(Error::Revoked(_))
-    ));
+    );
 }
 
 #[test]
@@ -237,19 +240,20 @@ fn outgoing_policy_precedes_input_and_output() {
     let h = &*HISTORY;
     let mut alice = owner();
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 10, 5);
-    assert!(matches!(
+    assert_matches!(
         view.encrypt(signer(), &[h.peer], Untouched, Untouched),
         Err(Error::Policy(PolicyError::Unchecked))
-    ));
+    );
     sync(&mut alice, 2, 10, 401);
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 10, 5);
-    assert!(matches!(
+    assert_matches!(
         view.encrypt(signer(), &[h.owner], Untouched, Untouched),
         Err(Error::Policy(PolicyError::NoEncryptionKey))
-    ));
+    );
     let stranger = Identity::from_bytes([99; 64]);
-    assert!(
-        matches!(view.encrypt(signer(), &[stranger], Untouched, Untouched), Err(Error::UnknownContact(id)) if id == stranger)
+    assert_matches!(
+        view.encrypt(signer(), &[stranger], Untouched, Untouched),
+        Err(Error::UnknownContact(id)) if id == stranger
     );
     sync(&mut alice, 4, 11, 401);
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 11, 5);
@@ -260,15 +264,15 @@ fn outgoing_policy_precedes_input_and_output() {
         view.sign_indexed(signer(), Untouched, Untouched)
             .unwrap_err(),
     ] {
-        assert!(matches!(err, Error::Policy(PolicyError::OwnStateMismatch)));
+        assert_matches!(err, Error::Policy(PolicyError::OwnStateMismatch));
     }
     alice.review(h.owner, 3).unwrap();
     alice.import_revoke(&h.entries[7]).unwrap();
     let view = Messages::new(&alice, [h.peer], [], Mode::Interactive, 11, 5);
-    assert!(matches!(
+    assert_matches!(
         view.encrypt(signer(), &[h.peer], Untouched, Untouched),
         Err(Error::Policy(PolicyError::Revoked))
-    ));
+    );
 }
 
 #[test]
@@ -322,10 +326,10 @@ fn matching_final_key_still_requires_review_of_each_rotation() {
     for index in [5, 6] {
         let view = Messages::new(&alice, [h.peer], [(h.owner, &dk)], Mode::Interactive, 11, 5);
         for id in [h.owner, h.peer] {
-            assert!(matches!(
+            assert_matches!(
                 view.encrypt(signer(), &[id], Untouched, Untouched),
                 Err(Error::Policy(PolicyError::OwnStateMismatch))
-            ));
+            );
         }
         assert!(matches!(
             view.sign(signer(), Untouched),

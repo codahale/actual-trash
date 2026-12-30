@@ -20,7 +20,7 @@ use actual_trash_keys::{
 use key_events::{checkpoints::DATA, client::HISTORY, vector::Vector};
 use offline::{BODY, FRAME, PEER, signer};
 use rusqlite::Connection;
-use std::{path::Path, process::Command, sync::Barrier};
+use std::{assert_matches, path::Path, process::Command, sync::Barrier};
 use store::{advance, create, pins, replay};
 use tempfile::tempdir;
 use verified_garbage::hashes::sha512::Sha512;
@@ -101,21 +101,18 @@ async fn retry_rechecks_the_current_owner_before_connecting() {
     store.authorize_publish(raw).unwrap();
     let stale = reopen(&path);
     advance(&mut store, 2, 10);
-    assert!(matches!(
-        stale.submit_pending(&[], id, None).await,
-        Err(Error::Stale)
-    ));
-    assert!(matches!(
+    assert_matches!(stale.submit_pending(&[], id, None).await, Err(Error::Stale));
+    assert_matches!(
         store.submit_pending(&[], id, None).await,
         Err(Error::Protocol(Protocol::Event(
             actual_trash_keys::Error::Conflict
         )))
-    ));
+    );
     store.import_revoke(&HISTORY.entries[8]).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.submit_pending(&[], id, None).await,
         Err(Error::Protocol(Protocol::Revoked))
-    ));
+    );
     assert_eq!(store.pending_publish(id).unwrap().as_ref(), Some(raw));
 }
 
@@ -228,7 +225,7 @@ fn offline_messages_after_recovery() {
         let mut clear = Vec::new();
         let result = view.decrypt(FRAME.as_slice(), &mut clear);
         if revoked {
-            assert!(matches!(result, Err(actual_trash_client::Error::Rejected)));
+            assert_matches!(result, Err(actual_trash_client::Error::Rejected));
             assert!(clear.is_empty());
         } else {
             let report = result.unwrap().report;
@@ -269,10 +266,10 @@ fn returning_to_the_active_key_still_requires_review_after_restart() {
             view.sign(signer(), BODY.as_slice()),
             Err(Policy(OwnStateMismatch))
         ));
-        assert!(matches!(
+        assert_matches!(
             view.encrypt(signer(), &[h.peer], BODY.as_slice(), &mut output),
             Err(Policy(OwnStateMismatch))
-        ));
+        );
         assert!(output.is_empty());
         assert_eq!(
             store.review(h.owner, index).unwrap(),
@@ -397,14 +394,8 @@ fn write_failures_leave_the_previous_snapshot() {
         "CREATE TRIGGER stop_pending BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;
          CREATE TRIGGER stop_import BEFORE INSERT ON imported BEGIN SELECT RAISE(IGNORE); END;"
     ).unwrap();
-    assert!(matches!(
-        store.authorize_publish(&h.entries[0]),
-        Err(Error::Sql(_))
-    ));
-    assert!(matches!(
-        store.import_revoke(&h.entries[7]),
-        Err(Error::Corrupt)
-    ));
+    assert_matches!(store.authorize_publish(&h.entries[0]), Err(Error::Sql(_)));
+    assert_matches!(store.import_revoke(&h.entries[7]), Err(Error::Corrupt));
     assert_eq!(store.client().unwrap().snapshot(), &before);
     assert_eq!(reopen(&path).client().unwrap().snapshot(), &before);
     db.execute_batch("DROP TRIGGER stop_pending; DROP TRIGGER stop_import;")
@@ -416,10 +407,10 @@ fn write_failures_leave_the_previous_snapshot() {
     db.execute_batch(
         "CREATE TRIGGER stop_head BEFORE UPDATE OF checkpoint ON head BEGIN SELECT RAISE(ABORT,'test'); END;"
     ).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.ingest(&h.checkpoints[5], 10, |r| replay(r, 5, 3)),
         Err(Error::Sql(_))
-    ));
+    );
     assert_eq!(store.client().unwrap().snapshot(), &pending);
     assert_eq!(reopen(&path).client().unwrap().snapshot(), &pending);
     db.execute_batch(
@@ -427,12 +418,12 @@ fn write_failures_leave_the_previous_snapshot() {
          CREATE TABLE delayed (id INTEGER REFERENCES head(singleton) DEFERRABLE INITIALLY DEFERRED);
          CREATE TRIGGER stop_commit AFTER UPDATE OF checkpoint ON head BEGIN INSERT INTO delayed VALUES (2); END;"
     ).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.ingest(&h.checkpoints[5], 10, |r| replay(r, 5, 3)),
         Err(Error::CommitUnknown(_))
-    ));
+    );
     assert!(matches!(store.client(), Err(Error::Stale)));
-    assert!(matches!(store.review(h.owner, 3), Err(Error::Stale)));
+    assert_matches!(store.review(h.owner, 3), Err(Error::Stale));
     drop(store);
     db.execute_batch("DROP TRIGGER stop_commit; DROP TABLE delayed;")
         .unwrap();
@@ -458,7 +449,7 @@ fn concurrent_local_changes_win_over_in_flight_syncs() {
         other.import_revoke(&h.entries[7]).unwrap();
         replay(round, 6, 3)
     });
-    assert!(matches!(result, Err(Error::Stale)));
+    assert_matches!(result, Err(Error::Stale));
     assert!(matches!(first.client(), Err(Error::Stale)));
     assert!(matches!(first.pending_publish(h.owner), Err(Error::Stale)));
     let mut first = reopen(&path);
@@ -466,7 +457,7 @@ fn concurrent_local_changes_win_over_in_flight_syncs() {
         assert!(other.review(h.owner, 3).unwrap().is_some());
         replay(round, 5, 3)
     });
-    assert!(matches!(result, Err(Error::Stale)));
+    assert_matches!(result, Err(Error::Stale));
     let store = reopen(&path);
     let client = store.client().unwrap();
     assert!(client.is_revoked(h.peer));
@@ -598,10 +589,10 @@ fn restore_authorizations_before_replay_keeps_unexpected_rotations_visible() {
         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         target.import_authorizations(id, &backup),
         Err(Error::Sql(_))
-    ));
+    );
     db.execute_batch("DROP TRIGGER interrupt").unwrap();
     assert_eq!(export(&target), fixtures.bytes_vec("empty"));
     drop(target);
@@ -622,12 +613,12 @@ fn restore_authorizations_before_replay_keeps_unexpected_rotations_visible() {
     let owned = &target.client().unwrap().snapshot().own[&id];
     assert!(owned.active.is_none() && owned.pending.is_none());
     assert_eq!(owned.unreviewed.keys().copied().collect::<Vec<_>>(), [3, 6]);
-    assert!(matches!(
+    assert_matches!(
         target.import_authorizations(id, &backup),
         Err(Error::Protocol(
             actual_trash_keys::client::Error::AlreadyIngested
         ))
-    ));
+    );
     assert_eq!(
         reopen(&path).client().unwrap().snapshot().own[&id]
             .unreviewed

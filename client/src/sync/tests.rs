@@ -16,7 +16,10 @@ use actual_trash_keys::{
 use futures_util::FutureExt;
 use http_body_util::Full;
 use hyper::{Request, Response, body::Bytes};
-use std::cell::{Cell, RefCell};
+use std::{
+    assert_matches,
+    cell::{Cell, RefCell},
+};
 use verified_garbage::hashes::sha512::Sha512;
 
 fn direct(bytes: Vec<u8>) -> Response<Bytes> {
@@ -264,21 +267,19 @@ fn malformed_ranges_abort_without_retry_or_commit() {
             response
         });
         assert!(called.get());
-        assert!(
-            matches!(
-                result,
-                Err(Error::InvalidResponse | Error::Http { status: 416, .. })
-            ),
-            "{range}: {result:?}"
+        assert_matches!(
+            result,
+            Err(Error::InvalidResponse | Error::Http { status: 416, .. }),
+            "{range}"
         );
         assert_eq!(client.snapshot(), &old);
     }
     let mut cold = new_client();
     let mut budget = u64::MAX;
-    assert!(matches!(
+    assert_matches!(
         fetch_six(&mut cold, &mut budget, |_| partial(frames.clone(), 0)),
         Err(Error::InvalidResponse)
-    ));
+    );
     assert_eq!(cold.snapshot(), &Default::default());
 }
 
@@ -498,9 +499,10 @@ fn signed_conflicts_abort_even_when_another_quorum_agrees() {
             || 1,
             |_| panic!(),
         ));
-        assert!(
-            matches!(&result, Err(failure) if matches!(failure.error, Error::Protocol(e) if e == expected) && failure.warnings.is_empty()),
-            "{result:?}"
+        assert_matches!(
+            &result,
+            Err(failure) if matches!(failure.error, Error::Protocol(e) if e == expected)
+                && failure.warnings.is_empty()
         );
         assert_eq!(client.snapshot(), &Default::default());
     }
@@ -574,14 +576,14 @@ fn mismatched_origin_configuration_fails_before_authorization() {
     ));
     let net = Network::new((client.log_id(), endpoint()), [peer()], &ca).unwrap();
     let result = run(net.publish(&mut client, &HISTORY.entries[0], |_, _| panic!()));
-    assert!(matches!(result, Err(Error::Configuration)));
+    assert_matches!(result, Err(Error::Configuration));
     let wrong = Network::new(
         (Identity::from_bytes([0; 64]), endpoint()),
         (0..3).map(|i| (witness(i), endpoint())),
         &ca,
     )
     .unwrap();
-    assert!(matches!(wrong.check(&client), Err(Error::Configuration)));
+    assert_matches!(wrong.check(&client), Err(Error::Configuration));
 }
 
 #[test]
@@ -602,10 +604,7 @@ fn wrong_event_kind_and_invalid_signatures_never_reach_http() {
             } else {
                 run(driver::revoke(&io, raw))
             };
-            assert!(matches!(
-                result,
-                Err(Error::Protocol(client::Error::Event(_)))
-            ));
+            assert_matches!(result, Err(Error::Protocol(client::Error::Event(_))));
         }
     }
     assert_eq!(client.snapshot(), &old);

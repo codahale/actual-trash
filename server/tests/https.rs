@@ -32,7 +32,7 @@ use key_events::{
     vector::Vector,
 };
 use std::{
-    fs,
+    assert_matches, fs,
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
@@ -216,7 +216,7 @@ async fn wait_for(process: &Process, path: &str, size: u64) -> Bytes {
                 assert_eq!(reply.headers()["content-type"], "application/octet-stream");
                 return reply.into_body();
             }
-            assert!(matches!(reply.status().as_u16(), 200 | 404));
+            assert_matches!(reply.status().as_u16(), 200 | 404);
             sleep(Duration::from_millis(80)).await;
         }
     })
@@ -309,10 +309,10 @@ async fn restart_partial_round_and_converge() {
         net.publish(&mut alice, &h.entries[0], publish),
         post(&log, "/submit/event", &h.entries[0])
     );
-    assert!(matches!(
+    assert_matches!(
         (a, b.status().as_u16()),
         (Ok(Admission::Admitted), 409) | (Err(Error::Http { status: 409, .. }), 200)
-    ));
+    );
     assert!(b.body().is_empty());
     assert!(alice.snapshot().own[&h.owner].pending.is_some());
     assert_eq!(
@@ -494,7 +494,7 @@ async fn restart_partial_round_and_converge() {
     let mut blocked = Vec::new();
     let result = Messages::new(&bob, [h.owner], [(h.peer, &dk)], Mode::Interactive, 100, 30)
         .decrypt(ciphertext.as_slice(), &mut blocked);
-    assert!(matches!(result, Err(actual_trash_client::Error::Revoked(id)) if id == h.owner));
+    assert_matches!(result, Err(actual_trash_client::Error::Revoked(id)) if id == h.owner);
     assert!(blocked.is_empty());
 }
 
@@ -606,10 +606,10 @@ async fn exact_cosign_wire_and_cached_response() {
         root.join("records-0"),
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         Arc::new(old).router(),
         Err(actual_trash_server::Error::Rollback)
-    ));
+    );
 }
 
 // Recovery tests control when the log publishes. The process restart test
@@ -720,10 +720,10 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     // A local write failure must prevent submission.
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.publish(&ca, &h.entries[0]).await,
         Err(StoreError::Sql(_))
-    ));
+    );
     assert_eq!(
         LogStore::open(root.join("log.db"), &DATA.log, policy())
             .unwrap()
@@ -853,7 +853,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
             assert_eq!(report.receiver, Some((b, usage)));
             assert_eq!(output, b"hello");
         } else {
-            assert!(matches!(outcome, Err(actual_trash_client::Error::Rejected)));
+            assert_matches!(outcome, Err(actual_trash_client::Error::Rejected));
             assert!(output.is_empty());
         }
     };
@@ -899,10 +899,10 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     let mut bob = reopen();
     receive(&bob, &old, Some(KeyUse::Retired));
     receive(&bob, &new, Some(KeyUse::Active));
-    assert!(matches!(
+    assert_matches!(
         bob.submit_pending(&ca, b, None).await,
         Err(StoreError::NoPendingPublication)
-    ));
+    );
     assert_eq!(bob.prune_retired(b).unwrap(), 1);
     receive(&reopen(), &old, None);
     assert_eq!(

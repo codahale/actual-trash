@@ -19,7 +19,7 @@ use local::{
     KEYS_LOCAL, LOCAL, config, confirm, contact, create, event, owner, prepare, reopen, roles,
 };
 use rusqlite::Connection;
-use std::{path::Path, process::Command};
+use std::{assert_matches, path::Path, process::Command};
 use tempfile::tempdir;
 
 fn check_frame(store: &ClientStore<'_>, ciphertext: &[u8], usage: Option<KeyUse>) {
@@ -47,10 +47,7 @@ fn discarded_pending_key_cannot_be_retried_or_promoted() {
     let ek = KEYS_LOCAL[1].encapsulation_key();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
-    assert!(matches!(
-        store.discard_receiver(owner(), ek),
-        Err(Error::Sql(_))
-    ));
+    assert_matches!(store.discard_receiver(owner(), ek), Err(Error::Sql(_)));
     assert_eq!(roles(&store), [2, 1]);
     assert!(store.pending_publish(owner()).unwrap().is_some());
     db.execute_batch("DROP TRIGGER stop").unwrap();
@@ -154,10 +151,7 @@ fn reference_restarts_keep_only_selected_receivers() {
     }
     // Both retained keys still decrypt, but neither can be imported as current.
     for key in &*KEYS_LOCAL {
-        assert!(matches!(
-            store.import_receiver(owner(), key),
-            Err(Error::KeyMismatch)
-        ));
+        assert_matches!(store.import_receiver(owner(), key), Err(Error::KeyMismatch));
     }
     let hashes = LOCAL.bytes_vec("authorized");
     let own = &store.client().unwrap().snapshot().own[&owner()];
@@ -314,22 +308,22 @@ fn nicknames_are_local_exact_and_generation_checked() {
     let path = dir.path().join("local");
     let mut store = create(&path);
     for name in ["", "\n", "a\0b", "x ", " y", "a\tb"] {
-        assert!(matches!(
+        assert_matches!(
             store.pin_contact(name, contact()),
             Err(Error::InvalidNickname)
-        ));
+        );
     }
     store.pin_contact("alice", contact()).unwrap();
     store.pin_contact("alice", contact()).unwrap();
     store.pin_contact("Alice", owner()).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.pin_contact("alice", owner()),
         Err(Error::ContactConflict)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.remove_contact("alice", owner()),
         Err(Error::ContactConflict)
-    ));
+    );
     let mut other = reopen(&path);
     assert_eq!(other.local().unwrap().contacts().len(), 2);
     store.remove_contact("alice", contact()).unwrap();
@@ -341,10 +335,7 @@ fn nicknames_are_local_exact_and_generation_checked() {
         ),
         Err(Error::Stale)
     ));
-    assert!(matches!(
-        other.pin_contact("alice", owner()),
-        Err(Error::Stale)
-    ));
+    assert_matches!(other.pin_contact("alice", owner()), Err(Error::Stale));
     let local = store.local().unwrap();
     assert!(!local.contacts().contains_key("alice"));
     assert_eq!(local.contacts()["Alice"], owner());
@@ -420,10 +411,10 @@ fn publication_and_pruning_are_atomic() {
     alternate[63] ^= 1;
     let other = DecapsulationKey1024::from_seed(&alternate).unwrap();
     assert_eq!(other.encapsulation_key(), KEYS_LOCAL[0].encapsulation_key());
-    assert!(matches!(
+    assert_matches!(
         store.import_receiver(owner(), &other),
         Err(Error::KeyMismatch)
-    ));
+    );
     confirm(&mut store, 0).unwrap();
     store.set_retention(owner(), 0).unwrap();
     prepare(&mut store, 1).unwrap();
@@ -432,7 +423,7 @@ fn publication_and_pruning_are_atomic() {
         BEGIN SELECT RAISE(ABORT,'test'); END;",
     )
     .unwrap();
-    assert!(matches!(confirm(&mut store, 1), Err(Error::Sql(_))));
+    assert_matches!(confirm(&mut store, 1), Err(Error::Sql(_)));
     assert_eq!(roles(&store), [2, 1]);
     assert_eq!(roles(&reopen(&path)), [2, 1]);
     db.execute_batch("DROP TRIGGER stop").unwrap();
@@ -515,10 +506,7 @@ fn recovery_requires_tracking_from_the_first_event() {
         // Absence from the reduced map cannot rule out a signed invalid transition.
         store.import_identity(&[97; 32]),
     ] {
-        assert!(matches!(
-            result,
-            Err(Error::Protocol(client::Error::AlreadyIngested))
-        ));
+        assert_matches!(result, Err(Error::Protocol(client::Error::AlreadyIngested)));
     }
     drop(store);
     let mut store = ClientStore::open(&path, store::pins()).unwrap();
@@ -529,10 +517,10 @@ fn recovery_requires_tracking_from_the_first_event() {
     ));
     let id = store.generate_identity().unwrap();
     assert!(store.signer(id).unwrap().software().is_ok());
-    assert!(matches!(
+    assert_matches!(
         store.register_generated_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
-    ));
+    );
     let fresh = actual_trash_messages::SigningKey87::from_seed(&[98; 32]).unwrap();
     let id = store.register_generated_yubikey(&fresh, 42, 0x9c).unwrap();
     assert_eq!(store.attach_yubikey(&fresh, 42, 0x9c).unwrap(), id);
@@ -553,28 +541,28 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
             &key_events::checkpoints::VECTORS.bytes(name),
         )
         .unwrap();
-        assert!(matches!(
+        assert_matches!(
             store.attach_yubikey(&operator, u32::MAX, 0x9c),
             Err(Error::OperatorKey)
-        ));
+        );
     }
     for (serial, slot) in [(0, 0x9c), (42, 0xf9)] {
-        assert!(matches!(
+        assert_matches!(
             store.attach_yubikey(&key, serial, slot),
             Err(Error::InvalidHardwareKey)
-        ));
+        );
     }
     for _ in 0..2 {
         assert_eq!(store.attach_yubikey(&key, u32::MAX, 0x9c).unwrap(), owner());
     }
-    assert!(matches!(
+    assert_matches!(
         store.attach_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.import_identity(&KEYS.bytes("mldsa_seed")),
         Err(Error::SigningKeyConflict)
-    ));
+    );
     drop(store);
     let store = ClientStore::open(&path, store::pins()).unwrap();
     assert_eq!(store.client().unwrap().snapshot(), &snapshot);
@@ -595,10 +583,10 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
 
     let other = dir.path().join("other");
     let mut software = create(&other);
-    assert!(matches!(
+    assert_matches!(
         software.attach_yubikey(&key, u32::MAX, 0x9c),
         Err(Error::SigningKeyConflict)
-    ));
+    );
     // Simulate a trusted restored database. Opaque handles cannot be
     // supplied through the public provisioning API.
     drop(software);
@@ -619,10 +607,10 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
     .unwrap();
     drop(db);
     let mut store = reopen(&other);
-    assert!(matches!(
+    assert_matches!(
         store.attach_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
-    ));
+    );
     let local = store.local().unwrap();
     let StoredSigner::SecureEnclave(enclave) = local.signer(owner()).unwrap() else {
         panic!()
@@ -726,10 +714,7 @@ fn concurrent_change_during_signing_aborts_publication() {
     );
     // Enrollment also signs and must leave no binding if a concurrent
     // update wins before its commit.
-    assert!(matches!(
-        store.attach_yubikey(&device, 42, 0x9c),
-        Err(Error::Stale)
-    ));
+    assert_matches!(store.attach_yubikey(&device, 42, 0x9c), Err(Error::Stale));
     let mut store = reopen(&path);
     assert!(store.client().unwrap().snapshot().own.is_empty());
     store.attach_yubikey(&device.1, 42, 0x9c).unwrap();

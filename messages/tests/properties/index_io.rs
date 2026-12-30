@@ -314,10 +314,10 @@ fn indexed_rebuild_stops_at_the_first_extra_byte() {
             )
         };
         assert_io_error(rebuild(file.len(), &mut output));
-        assert!(matches!(
+        std::assert_matches!(
             rebuild(file.len() + 1, &mut output),
             Err(Error::InvalidSignature)
-        ));
+        );
         assert!(output.is_empty());
     }
 }

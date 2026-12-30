@@ -39,7 +39,7 @@ pub fn check_replay(ops: &[u8]) {
         let index = frontier.size();
         let step = audit.push(&frame);
         if (1..=5).contains(&fault) || !allowed(name, last[who]) {
-            assert!(matches!(step, Err(Error::Event { index: i, .. }) if i == index));
+            std::assert_matches!(step, Err(Error::Event { index: i, .. }) if i == index);
         } else {
             last[who] = Some(name);
             let hash = leaf_hash(raw);

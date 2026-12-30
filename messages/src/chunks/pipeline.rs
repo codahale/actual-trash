@@ -287,7 +287,7 @@ mod tests {
                 let mut second = pipe.acquire_buf().unwrap();
                 second.push(1);
                 pipe.submit(1, move || Ok(second)).unwrap();
-                assert!(matches!(rayon::yield_now(), Some(rayon::Yield::Executed)));
+                std::assert_matches!(rayon::yield_now(), Some(rayon::Yield::Executed));
                 pipe.submit(0, move || Ok(first)).unwrap();
 
                 // Neither buffer is reusable until acquire_buf drives chunk 0.

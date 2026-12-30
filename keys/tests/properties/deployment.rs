@@ -12,6 +12,7 @@ use actual_trash_keys::{
     tlog::TILE_WIDTH,
     witness::{CosignRequest, Decision, WitnessState},
 };
+use std::assert_matches;
 use verified_garbage::mldsa87::SigningKey87;
 
 fn start(store: &Store, publisher: &mut Publisher<'_>, journal: &mut Journal) {
@@ -155,21 +156,21 @@ fn clients_converge_across_restarts_and_concurrent_appends() {
         }
         match size {
             2 => {
-                assert!(matches!(bob.contact(h.owner), Contact::Ready(_)));
+                assert_matches!(bob.contact(h.owner), Contact::Ready(_));
                 alice.authorize_publish(&h.entries[5], |_, _| true).unwrap();
                 store.submit(&h.entries[5]).unwrap();
             }
             3 => {
                 assert!(alice.own_state_matches(h.owner));
                 assert!(alice.snapshot().own[&h.owner].pending.is_none());
-                assert!(matches!(alice.contact(h.peer), Contact::Ready(_)));
+                assert_matches!(alice.contact(h.peer), Contact::Ready(_));
             }
             4 => {
                 assert_eq!(bob.resolve_sender(h.peer), Sender::Revoked);
-                assert!(matches!(
+                assert_matches!(
                     bob.snapshot().identities[&h.owner],
                     State::Active { seq: 1, .. }
-                ));
+                );
                 store.submit(&h.entries[8]).unwrap();
             }
             5 => assert_eq!(bob.resolve_sender(h.owner), Sender::Revoked),

@@ -156,7 +156,7 @@ fn discovery(op: &str) {
     measure(|| {
         let result = authenticate(&receivers, &senders, frame.as_slice());
         if miss {
-            assert!(matches!(result, Err(Error::InvalidMessage)));
+            std::assert_matches!(result, Err(Error::InvalidMessage));
         } else {
             black_box(result.unwrap());
         }

@@ -398,10 +398,10 @@ fn check_signed_range(
         &mut out,
     );
     if !valid {
-        assert!(matches!(result, Err(Error::InvalidLength)));
+        assert_matches!(result, Err(Error::InvalidLength));
         assert!(out.is_empty());
     } else if expected_fail {
-        assert!(matches!(result, Err(Error::InvalidSignature)));
+        assert_matches!(result, Err(Error::InvalidSignature));
         assert!(out == body[start as usize..stop]);
     } else {
         let verified = result.unwrap();

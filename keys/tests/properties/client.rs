@@ -8,6 +8,7 @@ use actual_trash_keys::{
     tlog,
 };
 use proptest::prelude::*;
+use std::assert_matches;
 
 proptest! {
     #![proptest_config(proptest_config(64, file!()))]
@@ -163,10 +164,10 @@ fn offline_decisions() {
         client.recipients(h.owner, [h.peer], |_| true),
         Err(Error::Revoked)
     );
-    assert!(matches!(
+    assert_matches!(
         client.snapshot().identities[&h.peer],
         actual_trash_keys::State::Active { .. }
-    ));
+    );
     assert!(client.own_state_matches(h.owner));
     client.import_revoke(&h.entries[8]).unwrap();
     assert!(!client.own_state_matches(h.owner));
@@ -224,7 +225,7 @@ fn cold_boot_and_opt_out() {
         Some(Freshness::NotFresh(Reason::NoWitnesses))
     );
     assert_eq!(client.snapshot().last_verified_sync_time, None);
-    assert!(matches!(client.contact(h.peer), Contact::Ready(_)));
+    assert_matches!(client.contact(h.peer), Contact::Ready(_));
 }
 
 #[test]

@@ -383,7 +383,7 @@ pub fn check_authorizations(mode: u8, data: &[u8]) {
         _ => (),
     }
     let result = target.import_authorizations(id, &backup, |leaves| {
-        assert!(matches!(action, 0 | 7));
+        std::assert_matches!(action, 0 | 7);
         assert!(leaves.iter().copied().eq(records.iter().copied()));
         action != 7
     });

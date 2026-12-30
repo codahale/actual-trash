@@ -178,6 +178,7 @@ mod tests {
     use super::*;
     use crate::SigningKey87;
     use crate::vectors::{KEYS, REJECT, SIGNATURES};
+    use std::assert_matches;
 
     #[test]
     fn detached_vectors() {
@@ -198,16 +199,16 @@ mod tests {
             assert!(std::ptr::eq(matched.signer, &signers[1]));
             assert_eq!(matched.verifying_key, *key.verifying_key());
             assert_eq!(matched.file_len, file.len() as u64);
-            assert!(matches!(
+            assert_matches!(
                 verify(&signers[..1], file.as_slice(), &sig),
                 Err(Error::InvalidSignature)
-            ));
+            );
         }
         let wrong_context = REJECT.bytes::<FLAT_SIGNATURE_SIZE>("flat_message_ctx");
-        assert!(matches!(
+        assert_matches!(
             verify(&signers, std::io::empty(), &wrong_context),
             Err(Error::InvalidSignature)
-        ));
+        );
     }
 
     #[test]
@@ -220,15 +221,9 @@ mod tests {
 
         // Non-zero tag on flat-length signature must fail.
         sig[0] = 2;
-        assert!(matches!(
-            verify(&[id], file, &*sig),
-            Err(Error::InvalidSignature)
-        ));
+        assert_matches!(verify(&[id], file, &*sig), Err(Error::InvalidSignature));
         sig[0] = TAG_INDEXED;
-        assert!(matches!(
-            verify(&[id], file, &*sig),
-            Err(Error::InvalidSignature)
-        ));
+        assert_matches!(verify(&[id], file, &*sig), Err(Error::InvalidSignature));
         sig[0] = TAG_FLAT;
 
         // Wrong ML-DSA signing context must fail.
@@ -240,9 +235,6 @@ mod tests {
         );
         sig[SIG_OFFSET..]
             .copy_from_slice(&*sign_bytes(&key, &message, b"actual-trash-v1 sig:message").unwrap());
-        assert!(matches!(
-            verify(&[id], file, &*sig),
-            Err(Error::InvalidSignature)
-        ));
+        assert_matches!(verify(&[id], file, &*sig), Err(Error::InvalidSignature));
     }
 }

@@ -69,10 +69,10 @@ fn budget_deferral_preserves_lag_across_reopen_until_catch_up() {
             assert_eq!(result, Err(Error::CommitFailed));
         } else {
             result.unwrap();
-            assert!(matches!(
+            std::assert_matches!(
                 store.client.recipients(sender, [recipient], |_| false),
                 Err(Error::WitnessLag)
-            ));
+            );
             expected.freshness = Some(Freshness::NotFresh(Reason::WitnessLagDeferred));
         }
         assert_eq!(store.client.snapshot(), &expected);

@@ -12,7 +12,10 @@ use actual_trash_keys::{
     client::{Client, Error as PolicyError, Freshness, Reason, Reply, Sender},
 };
 use actual_trash_messages::{DecapsulationKey1024, SigningKey87};
-use std::io::{self, Cursor, Read};
+use std::{
+    assert_matches,
+    io::{self, Cursor, Read},
+};
 
 fn advance(client: &mut Client<'_>, log: &mut Log, event: &str) {
     let raw = EVENTS.bytes_vec(event);
@@ -92,10 +95,10 @@ fn pending_rotation_and_retained_keys() {
     check(&client, &first, KeyUse::Active);
     check(&client, &second, KeyUse::Pending);
     let pending_only = Messages::new(&client, [], [keys[1]], Mode::Interactive, 100, 1);
-    assert!(matches!(
+    assert_matches!(
         pending_only.encrypt(signer(), &[id], Untouched, Untouched),
         Err(Error::Policy(PolicyError::NoEncryptionKey))
-    ));
+    );
 
     advance(&mut client, &mut log, "rotate");
     check(&client, &first, KeyUse::Retired);
@@ -104,10 +107,10 @@ fn pending_rotation_and_retained_keys() {
     check(&client, &first, KeyUse::Retired);
     check(&client, &second, KeyUse::Retired);
     let view = Messages::new(&client, [], keys, Mode::Interactive, 100, 1);
-    assert!(matches!(
+    assert_matches!(
         view.encrypt(signer(), &[id], Untouched, Untouched),
         Err(Error::Policy(PolicyError::NoEncryptionKey))
-    ));
+    );
     assert!(view.sign(signer(), io::empty()).is_ok());
 }
 
@@ -141,10 +144,10 @@ fn shortfall_and_lag_preserve_last_verified_time() {
         view.authenticate(FRAME.as_slice()).unwrap().report.status,
         Sender::Unchecked
     );
-    assert!(matches!(
+    assert_matches!(
         view.encrypt(signer(), &[h.peer], Untouched, Untouched),
         Err(Error::Policy(PolicyError::Unchecked))
-    ));
+    );
     sync(&mut client, 2, 50, 4096);
     for reason in [Reason::WitnessShortfall, Reason::WitnessLag] {
         observe(&mut client, reason == Reason::WitnessLag);
@@ -160,10 +163,10 @@ fn shortfall_and_lag_preserve_last_verified_time() {
         assert_eq!(verified.report.freshness, report.freshness);
         assert!(verified.report.stale);
         if reason == Reason::WitnessLag {
-            assert!(matches!(
+            assert_matches!(
                 view.encrypt(signer(), &[h.peer], Untouched, Untouched),
                 Err(Error::Policy(PolicyError::WitnessLag))
-            ));
+            );
         } else {
             let sent = view
                 .encrypt(signer(), &[h.peer], io::empty(), io::sink())
@@ -197,7 +200,7 @@ fn direct_signer_absent_from_log_and_local_signing_only() {
     assert_eq!(check(&verifier).unwrap().report.status, Sender::Valid);
     verifier.import_revoke(&HISTORY.entries[8]).unwrap();
     sync(&mut verifier, 1, 15, 401);
-    assert!(matches!(check(&verifier), Err(Error::Revoked(id)) if id == HISTORY.owner));
+    assert_matches!(check(&verifier), Err(Error::Revoked(id)) if id == HISTORY.owner);
     alice.import_revoke(&HISTORY.entries[8]).unwrap();
     let view = Messages::new(&alice, [], [], Mode::Interactive, 10, 5);
     assert!(matches!(

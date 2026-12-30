@@ -6,7 +6,7 @@ use crate::{
 use actual_trash_client::store::{ClientStore, Deployment, Error, Result, StoredSigner};
 use actual_trash_messages::{DecapsulationKey1024 as Receiver, Identity};
 use rusqlite::Connection;
-use std::{fs, path::Path, sync::LazyLock};
+use std::{assert_matches, fs, path::Path, sync::LazyLock};
 use tempfile::tempdir;
 
 pub const LOCAL: Vector = Vector(include_str!("../../../vectors/client-local.txt"));
@@ -124,7 +124,7 @@ pub fn check_lifecycle(ops: &[u8]) {
                         BEGIN SELECT RAISE(ABORT, 'test'); END;",
                     )
                     .unwrap();
-                    assert!(matches!(confirm(&mut store, next), Err(Error::Sql(_))));
+                    assert_matches!(confirm(&mut store, next), Err(Error::Sql(_)));
                     conn.execute_batch("DROP TRIGGER interrupt").unwrap();
                 }
             }
@@ -144,15 +144,15 @@ pub fn check_lifecycle(ops: &[u8]) {
                 assert_eq!(store.remove_contact("peer", contact()).is_ok(), pinned);
                 pinned = false;
             }
-            10 if pinned => assert!(matches!(
+            10 if pinned => assert_matches!(
                 store.pin_contact("peer", owner()),
                 Err(Error::ContactConflict)
-            )),
+            ),
             11 if next < 2 => {
-                assert!(matches!(
+                assert_matches!(
                     store.authorize_with_key(event(next), &KEYS_LOCAL[1 - next]),
                     Err(Error::KeyMismatch)
-                ));
+                );
             }
             12 => assert_eq!(
                 store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap(),
@@ -177,7 +177,7 @@ pub fn check_lifecycle(ops: &[u8]) {
                 } else if retired.contains(&i) {
                     retired.retain(|&n| n != i);
                 } else {
-                    assert!(matches!(result, Err(Error::MissingReceiver)));
+                    assert_matches!(result, Err(Error::MissingReceiver));
                 }
             }
             _ => {}

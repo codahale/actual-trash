@@ -13,7 +13,7 @@ use key_events::{
     vector::Vector,
 };
 use rusqlite::Connection;
-use std::{num::NonZeroU32, path::Path, sync::Barrier, thread};
+use std::{assert_matches, num::NonZeroU32, path::Path, sync::Barrier, thread};
 
 fn create(path: &Path) -> LogStore<'static> {
     LogStore::create(path, &DATA.log, policy()).unwrap()
@@ -59,10 +59,10 @@ fn competing_writers_share_the_last_slot() {
     let loser = usize::from(results[0].is_err());
     let mut db = open(&path);
     let prepared = db.prepare(&HISTORY.entries[loser]).unwrap();
-    assert!(matches!(
+    assert_matches!(
         db.commit_limited(prepared, one(), || 0),
         Err(Error::RateLimited(20))
-    ));
+    );
     db.commit_limited(db.prepare(&HISTORY.entries[loser]).unwrap(), one(), || 20)
         .unwrap();
     assert_eq!(db.frontier().unwrap().size(), 2);
@@ -80,10 +80,10 @@ fn failed_append_rolls_back_both_charges() {
     )
     .unwrap();
     let event = &HISTORY.entries[0];
-    assert!(matches!(
+    assert_matches!(
         db.commit_limited(db.prepare(event).unwrap(), one(), || 1),
         Err(Error::Sql(_))
-    ));
+    );
     sql.execute_batch("DROP TRIGGER fail").unwrap();
     drop(db);
     let mut db = open(&path);
@@ -141,8 +141,8 @@ fn upgrade_preserves_existing_events_and_resumes_with_empty_counters() {
     drop(db);
     let mut db = open(&path);
     let rotation = db.prepare(&HISTORY.entries[6]).unwrap();
-    assert!(matches!(
+    assert_matches!(
         db.commit_limited(rotation, one(), || 1),
         Err(Error::RateLimited(9))
-    ));
+    );
 }
