@@ -35,9 +35,11 @@ actual-trash-witness --signing-seed w0.seed --checkpoint-dir /records/w0 \
 ```
 
 Repeat `--log KEY_FILE=STATE` at serve time to witness additional provisioned
-logs. Each log must have a distinct public key. Clients must reach the
-witness over direct, end-to-end HTTPS. Terminate TLS at the witness
-origin and bypass shared caches.
+logs. Each log must have a distinct public key. Serve every checkpoint
+read from current witness state, bypassing all caches. A trusted TLS
+terminator is part of the witness origin. If several witnesses share one,
+its compromise can allow stale replays for all of them
+([KEYS.md §7.1](../KEYS.md#71-transport-and-encoding-conventions)).
 
 ### Witness storage
 
