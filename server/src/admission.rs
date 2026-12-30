@@ -1,12 +1,11 @@
 //! The append transaction owns durable quotas. Peer attempt limits are
 //! deliberately local to the running listener and never store IPs on disk.
 
-use crate::{Error, Result, db};
+use crate::{Error, Result};
 use actual_trash_keys::{
     Identity,
     log::admission::{Class, Counts, Limits},
 };
-use rusqlite::{OptionalExtension, Transaction, params};
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
@@ -22,57 +21,73 @@ pub(crate) fn now() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn charge(
-    tx: &Transaction<'_>,
-    limits: Limits,
-    class: Class,
-    id: Identity,
-    clock: impl FnOnce() -> u64,
-) -> Result<()> {
-    if !limits.enabled() || class == Class::ActiveRevoke {
-        return Ok(());
+pub(crate) const CHARGE_SIZE: usize = 1 + size_of::<u64>();
+pub(crate) type Charge = [u8; CHARGE_SIZE];
+
+/// Only the decision is journaled. Limits may change between restarts.
+#[derive(Default)]
+pub(crate) struct Quota {
+    through: u64,
+    total: u32,
+    used: HashMap<Identity, u32>,
+}
+
+impl Quota {
+    pub fn charge(
+        &self,
+        limits: Limits,
+        class: Class,
+        id: Identity,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Charge> {
+        if !limits.enabled() || class == Class::ActiveRevoke {
+            return Ok([0; CHARGE_SIZE]);
+        }
+        let counts = limits
+            .admit(
+                class,
+                clock(),
+                Counts {
+                    through: self.through,
+                    total: self.total,
+                    identity: self.used.get(&id).copied().unwrap_or(0),
+                },
+            )
+            .map_err(Error::RateLimited)?;
+        let mut charge = [0; CHARGE_SIZE];
+        charge[0] = if limits.per_identity.is_some() { 2 } else { 1 };
+        charge[1..].copy_from_slice(&counts.through.to_be_bytes());
+        Ok(charge)
     }
-    let now = clock();
-    let (through, total) = tx.query_row(
-        "SELECT through, total FROM admission WHERE singleton = 1",
-        [],
-        |r| Ok((u64::from_be_bytes(r.get(0)?), r.get(1)?)),
-    )?;
-    let identity = if limits.per_identity.is_some() && now <= through {
-        tx.query_row(
-            "SELECT used FROM admission_id WHERE id = ?",
-            [id.as_bytes()],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    let counts = limits
-        .admit(
-            class,
-            now,
-            Counts {
-                through,
-                total,
-                identity,
-            },
-        )
-        .map_err(Error::RateLimited)?;
-    if counts.through != through {
-        tx.execute("DELETE FROM admission_id", [])?;
+
+    pub fn validate(&self, charge: &Charge, class: Class) -> Result<()> {
+        if *charge == [0; CHARGE_SIZE] {
+            return Ok(());
+        }
+        let through = u64::from_be_bytes(*charge.last_chunk().unwrap());
+        if !matches!(charge[0], 1 | 2) || class == Class::ActiveRevoke || through < self.through {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
     }
-    db::changed(tx.execute(
-        "UPDATE admission SET through = ?, total = ? WHERE singleton = 1",
-        params![counts.through.to_be_bytes(), counts.total],
-    )?)?;
-    if limits.per_identity.is_some() {
-        db::changed(tx.execute(
-            "INSERT INTO admission_id VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET used = excluded.used",
-            params![id.as_bytes(), counts.identity])?)?;
+
+    // Only accept a locally computed charge or one validated during replay.
+    pub fn apply(&mut self, charge: &Charge, id: Identity) {
+        if charge[0] == 0 {
+            return;
+        }
+        let through = u64::from_be_bytes(*charge.last_chunk().unwrap());
+        if through != self.through {
+            self.through = through;
+            self.total = 0;
+            self.used.clear();
+        }
+        self.total = self.total.saturating_add(1);
+        if charge[0] == 2 {
+            let used = self.used.entry(id).or_default();
+            *used = used.saturating_add(1);
+        }
     }
-    Ok(())
 }
 
 const PEERS: usize = 4096;

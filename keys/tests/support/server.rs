@@ -13,6 +13,24 @@ use actual_trash_keys::{
 };
 use std::{collections::BTreeMap, sync::LazyLock};
 
+/// Supply the tile from the same snapshot used to parse the request.
+/// Missing or corrupt storage for a committed tile is an internal error.
+pub fn serve<'a>(
+    read: Read,
+    publisher: &'a Publisher<'_>,
+    lookup: impl FnOnce(Tile) -> Option<&'a [u8]>,
+) -> Result<&'a [u8], Error> {
+    let Read::Prefix { tile, width } = read else {
+        return publisher.snapshot().published.ok_or(Error::NotFound);
+    };
+    let bytes = lookup(tile).ok_or(tlog::Error::InvalidTile)?;
+    Ok(match tile {
+        Tile::Hash(t) => t.prefix(bytes, width)?,
+        Tile::Events(t) => t.prefix(bytes, width)?,
+    })
+}
+
+/// Keep complete tiles for comparison with journal-backed prefix reads.
 #[derive(Default)]
 pub struct Store {
     pub frontier: Frontier,
@@ -28,41 +46,44 @@ impl Store {
     }
 
     pub fn commit(&mut self, submission: Submission<'_>, success: bool) -> Result<(), Error> {
-        let current = self.identities.get(&submission.identity()).cloned();
-        let mut frontier = self.frontier.clone();
-        let result = submission.commit(&mut frontier, current.as_ref(), |old, append| {
-            success && self.replace(old, append)
-        });
-        assert_eq!(frontier, self.frontier);
-        result
+        let current = self.identities.get(&submission.identity());
+        let old = self.frontier.clone();
+        let append = submission.stage(&old, current)?;
+        if !success {
+            return Err(Error::CommitFailed);
+        }
+        self.replace(&old, append)
     }
 
-    pub fn replace(&mut self, old: &Frontier, append: &Append) -> bool {
+    pub fn replace(&mut self, old: &Frontier, append: Append<'_>) -> Result<(), Error> {
         if *old != self.frontier {
-            return false;
+            return Err(Error::CommitFailed);
         }
         assert_eq!(append.frontier.size(), old.size() + 1);
         assert_eq!(append.tile.index(), old.size() / 256);
         assert_eq!(append.tile.width(), (old.size() % 256) as usize + 1);
-        self.events
-            .entry(append.tile.index())
-            .or_default()
-            .extend_from_slice(&append.frame);
+        let frames = self.events.entry(append.tile.index()).or_default();
+        frames.extend_from_slice(&(append.raw.len() as u32).to_be_bytes());
+        frames.extend_from_slice(append.raw);
         for &(tile, hash) in &append.hashes {
             let bytes = self.hashes.entry((tile.level(), tile.index())).or_default();
             assert_eq!(tile.width(), bytes.len() / 64 + 1);
             bytes.extend_from_slice(&hash);
         }
-        self.identities.insert(append.id, append.state.clone());
-        self.frontier = append.frontier.clone();
-        true
+        self.identities.insert(append.id, append.state);
+        self.frontier = append.frontier;
+        Ok(())
     }
 
     pub fn get<'a>(&'a self, publisher: &'a Publisher<'_>, path: &str) -> Result<&'a [u8], Error> {
-        Read::parse(path, self.frontier.size())?.serve(publisher, |tile| match tile {
-            Tile::Hash(t) => self.hashes.get(&(t.level(), t.index())).map(Vec::as_slice),
-            Tile::Events(t) => self.events.get(&t.index()).map(Vec::as_slice),
-        })
+        serve(
+            Read::parse(path, self.frontier.size())?,
+            publisher,
+            |tile| match tile {
+                Tile::Hash(t) => self.hashes.get(&(t.level(), t.index())).map(Vec::as_slice),
+                Tile::Events(t) => self.events.get(&t.index()).map(Vec::as_slice),
+            },
+        )
     }
 
     pub fn hash_tile(&self, t: HashTile) -> Option<&[u8]> {
@@ -73,14 +94,14 @@ impl Store {
     }
 }
 
-/// Save both publication records in one compare-and-swap.
+/// Expected publication state across restarts, independent of the on-disk format.
 #[derive(Default)]
-pub struct Journal {
+pub struct SavedPublication {
     pub published: Option<Vec<u8>>,
     pub pending: Option<Vec<u8>>,
 }
 
-impl Journal {
+impl SavedPublication {
     pub fn snapshot(&self) -> Publication<'_> {
         Publication {
             published: self.published.as_deref(),
@@ -183,13 +204,13 @@ static ROUND: LazyLock<Round> = LazyLock::new(|| {
 /// Interleave valid, damaged and duplicate replies, proof retries, commit
 /// failures and restarts. Track the expected quorum independently.
 pub fn check_publication(ops: &[u8]) {
-    let mut journal = Journal::default();
-    let mut publisher = journal.recover();
+    let mut saved = SavedPublication::default();
+    let mut publisher = saved.recover();
     let fixture = &*ROUND;
     let start = publisher.begin(&fixture.log.frontier).unwrap();
     assert!(
         !start
-            .commit(&fixture.signature, |a, b| journal.replace(a, b))
+            .commit(&fixture.signature, |a, b| saved.replace(a, b))
             .unwrap()
     );
     let mut seen = [false; 3];
@@ -221,7 +242,7 @@ pub fn check_publication(ops: &[u8]) {
                 let mut writes = 0;
                 let result = publisher.accept(id, &reply, |a, b| {
                     writes += 1;
-                    !fail && journal.replace(a, b)
+                    !fail && saved.replace(a, b)
                 });
                 assert_eq!(writes, usize::from(unavailable.is_none() && !damage));
                 if let Some(error) = unavailable {
@@ -255,7 +276,7 @@ pub fn check_publication(ops: &[u8]) {
                     assert_eq!(result.unwrap(), DATA.request(old, 3));
                 }
             }
-            6 => publisher = journal.recover(),
+            6 => publisher = saved.recover(),
             _ => {
                 let error = publisher.begin(&fixture.log.frontier).err().unwrap();
                 assert_eq!(
@@ -269,8 +290,8 @@ pub fn check_publication(ops: &[u8]) {
             }
         }
         let count = seen.iter().filter(|&&v| v).count();
-        assert_eq!(publisher.snapshot(), journal.snapshot());
-        assert_eq!(journal.published.is_some(), count == 2);
+        assert_eq!(publisher.snapshot(), saved.snapshot());
+        assert_eq!(saved.published.is_some(), count == 2);
         assert_eq!(publisher.pending().is_some(), count < 2);
         for (i, &accepted) in seen.iter().enumerate() {
             assert_eq!(
@@ -279,7 +300,7 @@ pub fn check_publication(ops: &[u8]) {
             );
         }
     }
-    if let Some(bytes) = journal.published {
+    if let Some(bytes) = saved.published {
         let cp = WitnessedCheckpoint::parse(&bytes)
             .unwrap()
             .verify(&DATA.log, &policy(), None)

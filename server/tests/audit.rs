@@ -1,4 +1,4 @@
-//! Offline operator checks, including history that ordinary startup trusts.
+//! Strict read-only audit of complete and damaged journals.
 #![forbid(unsafe_code)]
 
 #[path = "../../keys/tests/support/mod.rs"]
@@ -7,21 +7,20 @@ pub mod key_events;
 use actual_trash_keys::{
     SigningRequest,
     checkpoint::{WitnessPolicy, WitnessedCheckpoint},
-    log::audit::Report,
 };
-use actual_trash_server::{Error, LogStore, audit_log};
+use actual_trash_server::{Error, LogStore, Report, audit_log};
 use key_events::{
     checkpoints::DATA,
     client::{HISTORY, witness},
     server::policy,
     vector::{Vector, mldsa_sign_with_rnd},
 };
-use rusqlite::Connection;
 use std::{
     fs,
     path::Path,
     process::{Command, Output},
 };
+use verified_garbage::hashes::sha512::Sha512;
 use verified_garbage::mldsa87::SigningKey87;
 
 const LOG: Vector = Vector(include_str!("../../vectors/log-server.txt"));
@@ -79,7 +78,7 @@ fn check_report(root: &Path, args: &[&str], field: &str) {
 }
 
 #[test]
-fn public_only_cli_sees_committed_wal_and_matches_every_reference_prefix() {
+fn public_only_cli_sees_committed_journal_and_matches_every_reference_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let path = root.join("log.db");
@@ -144,9 +143,8 @@ fn older_backup_and_publication_rollback_require_independent_evidence() {
     let cp2 = LOG.bytes_vec("checkpoint_2");
     let cp5 = LOG.bytes_vec("checkpoint_5");
     let mut db = create(&path, 2);
-    let sql = Connection::open(&path).unwrap();
     fails(&path, Some(&cp2), "missing published");
-    sql.execute("UPDATE head SET published=?", [&cp2]).unwrap();
+    publish(&mut db, &cp2);
     assert_eq!(audit(&path, None).unwrap().size, 2);
     fails(&path, Some(&cp5), "rollback");
     for &i in &ORDER[2..] {
@@ -154,7 +152,7 @@ fn older_backup_and_publication_rollback_require_independent_evidence() {
     }
     assert_eq!(audit(&path, Some(&cp2)).unwrap().size, 5);
     fails(&path, Some(&cp5), "rollback");
-    sql.execute("UPDATE head SET published=?", [&cp5]).unwrap();
+    publish(&mut db, &cp5);
     // A different witness subset signed the same body at size two.
     assert_eq!(
         audit(&path, Some(&HISTORY.checkpoints[2]))
@@ -182,50 +180,60 @@ fn older_backup_and_publication_rollback_require_independent_evidence() {
     );
 }
 
+fn publish(db: &mut LogStore<'_>, cp: &[u8]) {
+    assert!(
+        !db.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
+            .unwrap()
+    );
+    assert!(!db.accept(witness(2), &cp[4829..9456]).unwrap());
+    assert!(
+        db.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+            .unwrap()
+    );
+}
+
+// Recompute the last checksum so invalid signed content and invalid transitions
+// reach semantic replay, including in the final record.
+fn damage(path: &Path, start: usize, change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut data = fs::read(path).unwrap();
+    let end = data.len() - 64;
+    change(&mut data[start..end]);
+    let hash = Sha512::digest(&data[start - 64..end]);
+    data[end..].copy_from_slice(&hash);
+    fs::write(path, &data).unwrap();
+    data
+}
+
 #[test]
 fn checks_log_and_witness_signatures_and_pending_prefix_before_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let _db = create(&path, 4);
-    let sql = Connection::open(&path).unwrap();
+    let mut db = create(&path, 2);
+    let len = || fs::metadata(&path).unwrap().len() as usize;
     let cp = LOG.bytes_vec("checkpoint_2");
-    let mut partial = [&cp[..4763], &[0, 1], &cp[4765..9456]].concat();
-    sql.execute("UPDATE head SET pending=?", [&partial])
+    let checkpoint = len();
+    db.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
         .unwrap();
+    let signed = fs::read(&path).unwrap();
+    let witness_start = len();
+    db.accept(witness(2), &cp[4829..9456]).unwrap();
+    let partial = fs::read(&path).unwrap();
+    db.submit(&HISTORY.entries[5]).unwrap();
+    db.submit(&HISTORY.entries[8]).unwrap();
+    drop(db);
     assert_eq!(audit(&path, None).unwrap().pending, Some(2));
-    *partial.last_mut().unwrap() ^= 1;
-    sql.execute("UPDATE head SET pending=?", [&partial])
-        .unwrap();
-    fails(&path, None, "pending");
-    let wrong = &HISTORY.checkpoints[3];
-    sql.execute(
-        "UPDATE head SET pending=?",
-        [[&wrong[..4763], &[0, 0]].concat()],
-    )
-    .unwrap();
-    fails(&path, None, "pending checkpoint root mismatch at size 3");
-    sql.execute("UPDATE head SET pending=?", [&cp]).unwrap();
-    fails(&path, None, "pending");
-    sql.execute("UPDATE head SET pending=NULL, published=?", [wrong])
-        .unwrap();
-    fails(&path, None, "published checkpoint root mismatch at size 3");
-    sql.execute(
-        "UPDATE head SET published=?",
-        [LOG.bytes_vec("checkpoint_5")],
-    )
-    .unwrap();
-    fails(&path, None, "exceeds head 4");
-    let mut damaged = cp.clone();
-    damaged[136] ^= 1;
-    sql.execute("UPDATE head SET published=?", [&damaged])
-        .unwrap();
-    fails(&path, None, "published");
-    sql.execute(
-        "UPDATE head SET published=?, pending=?",
-        rusqlite::params![cp, [&cp[..4763], &[0, 0]].concat()],
-    )
-    .unwrap();
-    fails(&path, None, "pending");
+    for (start, bytes) in [(checkpoint, &signed), (witness_start, &partial)] {
+        fs::write(&path, bytes).unwrap();
+        let broken = damage(&path, start, |data| *data.last_mut().unwrap() ^= 1);
+        fails(&path, None, "signature");
+        assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), broken);
+    }
+    fs::write(&path, &signed).unwrap();
+    damage(&path, checkpoint, |data| {
+        data[11..].copy_from_slice(&HISTORY.checkpoints[3][..4763])
+    });
+    fails(&path, None, "record 3");
 }
 
 #[test]
@@ -235,101 +243,43 @@ fn never_creates_migrates_or_repairs_and_requires_the_configured_pins() {
     assert!(audit(&path, None).is_err());
     assert!(!path.exists());
     drop(create(&path, 3));
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP TABLE admission_id; DROP TABLE admission; PRAGMA user_version = 1;")
-        .unwrap();
     let bytes = fs::read(&path).unwrap();
-    assert_eq!(audit(&path, None).unwrap().size, 3);
     let other = WitnessPolicy::new(&DATA.keys, 3, 0).unwrap();
     std::assert_matches!(
         audit_log(&path, &DATA.log, other, None),
         Err(Error::Configuration)
     );
     assert_eq!(bytes, fs::read(&path).unwrap());
-    let sql = Connection::open(&path).unwrap();
-    assert_eq!(
-        sql.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    sql.execute(
-        "UPDATE identities SET leaf=zeroblob(64) WHERE id=?",
-        [HISTORY.owner.as_bytes()],
-    )
-    .unwrap();
-    drop(sql);
-    let bytes = fs::read(&path).unwrap();
-    fails(&path, None, &HISTORY.owner.to_string());
-    assert_eq!(bytes, fs::read(&path).unwrap());
+    let mut broken = bytes.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    for n in [0, 4, 132, bytes.len() - 1, bytes.len()] {
+        fs::write(&path, &broken[..n]).unwrap();
+        assert!(audit(&path, None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), &broken[..n]);
+    }
 }
 
 #[test]
-fn pinpoints_damaged_frames_hashes_frontier_and_index_records() {
+fn rejects_invalid_counts_framing_sequence_and_signed_event_transitions() {
     let dir = tempfile::tempdir().unwrap();
-    let original = dir.path().join("original");
-    drop(create(&original, 3));
-    let cases = [
-        (
-            "DELETE FROM tiles WHERE level=-1 AND slot=2",
-            "tile -1/0 slot 2",
-        ),
-        (
-            "INSERT INTO tiles SELECT level,idx,4,data FROM tiles WHERE level=-1 AND slot=1",
-            "extra tile -1/0 slot 4",
-        ),
-        (
-            "UPDATE tiles SET data=zeroblob(4) WHERE level=-1 AND slot=3",
-            "event 2",
-        ),
-        (
-            "UPDATE tiles SET data=(SELECT data FROM tiles WHERE level=-1 AND slot=1) WHERE level=-1 AND slot=3",
-            "event 2 (key event conflicts",
-        ),
-        (
-            "UPDATE tiles SET data=zeroblob(64) WHERE level=0 AND slot=1",
-            "hash tile 0/0 slot 1",
-        ),
-        (
-            "DELETE FROM tiles WHERE level=0 AND slot=3",
-            "tile 0/0 slot 3",
-        ),
-        (
-            "INSERT INTO tiles VALUES(7,zeroblob(8),256,zeroblob(64))",
-            "extra tile 7/0 slot 256",
-        ),
-        ("UPDATE head SET roots=zeroblob(128)", "head frontier"),
-        ("UPDATE identities SET seq=zeroblob(8)", "identity"),
-        ("UPDATE identities SET ek=NULL", "identity"),
-        ("DELETE FROM identities", "missing identity"),
-        (
-            "INSERT INTO identities VALUES(zeroblob(64),NULL,NULL,NULL)",
-            "extra identity",
-        ),
-        ("UPDATE admission SET total=4", "admission counters"),
-        (
-            "INSERT INTO admission_id VALUES(zeroblob(64),1)",
-            "admission counters",
-        ),
-        ("DELETE FROM admission", "admission counters"),
-    ];
-    for (i, (mutation, location)) in cases.into_iter().enumerate() {
-        let path = dir.path().join(i.to_string());
-        fs::copy(&original, &path).unwrap();
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(mutation)
-            .unwrap();
-        fails(&path, None, location);
+    let path = dir.path().join("log");
+    let mut db = create(&path, 1);
+    let start = fs::metadata(&path).unwrap().len() as usize;
+    db.submit(&HISTORY.entries[1]).unwrap();
+    drop(db);
+    let valid = fs::read(&path).unwrap();
+    for pos in [2, 10, 11, 12, 20, valid.len() - 65 - start] {
+        fs::write(&path, &valid).unwrap();
+        let broken = damage(&path, start, |data| data[pos] ^= 128);
+        assert!(audit(&path, None).is_err());
+        assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), broken);
     }
-    // Changing both fields to a self-consistent compact tree passes
-    // ordinary startup, but disagrees with the leaves.
-    let sql = Connection::open(&original).unwrap();
-    let fake = actual_trash_keys::tlog::Frontier::restore(3, &[[0; 64]; 2]).unwrap();
-    sql.execute("UPDATE head SET roots=zeroblob(128),root=?", [fake.root()])
-        .unwrap();
-    LogStore::open(&original, &DATA.log, policy()).unwrap();
-    fails(&original, None, "frontier mismatch");
+    fs::write(&path, &valid).unwrap();
+    damage(&path, start, |data| {
+        data[24..].copy_from_slice(&HISTORY.entries[0])
+    });
+    fails(&path, None, "conflict");
 }
 
 #[test]
@@ -347,10 +297,8 @@ fn complete_tile_and_first_slot_of_next_tile() {
     }
     let report = audit(&path, None).unwrap();
     assert_eq!((report.size, report.active, report.revoked), (257, 0, 257));
-    let sql = Connection::open(&path).unwrap();
-    sql.execute("UPDATE tiles SET data=zeroblob(64) WHERE level=1", [])
-        .unwrap();
-    fails(&path, None, "hash tile 1/0 slot 1");
+    assert_eq!(db.frontier().unwrap().root(), report.root);
+    assert_eq!(db.get("/tile/1/0.p/1").unwrap().len(), 64);
 }
 
 #[test]
@@ -374,19 +322,20 @@ fn unpublished_suffix_and_explicit_zero_threshold() {
 }
 
 #[test]
-fn reads_the_committed_snapshot_while_a_writer_has_uncommitted_changes() {
+fn live_audit_observes_a_consistent_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    drop(create(&path, 2));
-    let mut sql = Connection::open(&path).unwrap();
-    let tx = sql.transaction().unwrap();
-    let raw = &HISTORY.entries[0];
-    let mut frame = (raw.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(raw);
-    *frame.last_mut().unwrap() ^= 1;
-    tx.execute("UPDATE tiles SET data=? WHERE level=-1 AND slot=1", [frame])
-        .unwrap();
-    assert_eq!(audit(&path, None).unwrap().size, 2);
-    tx.commit().unwrap();
-    fails(&path, None, "event 0 (invalid key event signature)");
+    let mut writer = create(&path, 2);
+    let old = writer.frontier().unwrap();
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| audit(&path, None).unwrap());
+        writer.submit(&HISTORY.entries[5]).unwrap();
+        let new = writer.frontier().unwrap();
+        let report = reader.join().unwrap();
+        assert!(
+            [old, new]
+                .into_iter()
+                .any(|f| report.size == f.size() && report.root == f.root())
+        );
+    });
 }

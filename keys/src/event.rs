@@ -139,6 +139,10 @@ pub struct Event<'a> {
 }
 
 impl<'a> Event<'a> {
+    /// Supported raw event lengths, from shortest to longest.
+    pub const SIZES: [usize; 3] = [REVOKE_SIZE, PUBLISH_SIZE, WITH_KEY_SIZE];
+    pub const MAX_SIZE: usize = WITH_KEY_SIZE;
+
     /// Check the tag, flag and exact length before looking up identity state (§7.3).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let publish = match (bytes.first(), bytes.len()) {

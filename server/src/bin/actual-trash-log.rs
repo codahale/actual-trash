@@ -24,7 +24,8 @@ use std::{
 /// Operate an Actual Trash transparency log.
 #[derive(Parser)]
 struct Args {
-    #[arg(long)]
+    /// Path to the append-only log journal.
+    #[arg(long, value_name = "JOURNAL")]
     db: PathBuf,
     /// Raw 32-byte ML-DSA-87 seed. Required for init and serve only.
     #[arg(long)]
@@ -46,7 +47,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create an empty database, refusing to overwrite an existing file.
+    /// Create an empty journal, refusing to overwrite an existing file.
     Init,
     /// Replay a read-only snapshot with public pins and no network access.
     Audit {
@@ -54,7 +55,7 @@ enum Command {
         #[arg(long)]
         checkpoint: Option<PathBuf>,
     },
-    /// Serve an existing database and resume outstanding publication.
+    /// Serve an existing journal and resume outstanding publication.
     Serve {
         #[command(flatten)]
         listen: common::Listen,

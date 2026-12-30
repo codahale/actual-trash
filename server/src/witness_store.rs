@@ -172,7 +172,7 @@ impl<'a> WitnessStore<'a> {
         let signing = match state.plan(request)? {
             Decision::Cached(signature) => return Ok(*signature),
             Decision::Sign(signing) => signing,
-            Decision::Advance(advance) => db::persist(|saved| {
+            Decision::Advance(advance) => crate::persist(|saved| {
                 advance.commit(|old, new| saved(self.advance(old, new, log_sig)))
             })?,
         };
@@ -180,7 +180,7 @@ impl<'a> WitnessStore<'a> {
             record.reserve(previous, next)?;
         }
         let sig = sign(signing.message(), signing.context()).ok_or(Error::Signing)?;
-        db::persist(|saved| {
+        crate::persist(|saved| {
             signing.finish(&sig, |body, bytes| {
                 saved(self.save(body, last.as_deref(), bytes))
             })

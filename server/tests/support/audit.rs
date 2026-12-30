@@ -1,24 +1,26 @@
-//! Valid committed prefixes with independently selected publication state,
-//! retained evidence and a single damaged or missing storage record.
 use crate::{
-    key_events::{checkpoints::DATA, client::HISTORY, server::policy},
+    key_events::{
+        HISTORY as EVENTS, NAMES, allowed,
+        checkpoints::DATA,
+        client::{HISTORY, witness},
+        server::policy,
+    },
     storage::ROUNDS,
 };
-use actual_trash_server::{LogStore, audit_log};
-use rusqlite::{Connection, params};
+use actual_trash_keys::{
+    State,
+    tlog::{Frontier, HashTile, leaf_hash},
+};
+use actual_trash_server::{LogStore, Replay, audit_log};
+use std::fs;
 
+/// Valid prefixes with independently selected publication state, retained
+/// evidence and a damaged or missing journal record.
 pub fn check_snapshot([prefix, round, evidence, fault, hi, lo]: [u8; 6]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
     let mut log = LogStore::create(&path, &DATA.log, policy()).unwrap();
     let n = 2 + usize::from(prefix % 4);
-    for &event in &[0, 1, 5, 8, 7][..n] {
-        log.submit(&HISTORY.entries[event]).unwrap();
-    }
-    let frontier = log.frontier().unwrap();
-    drop(log);
-
-    // At size five a newer round can be partial or fully published.
     let (published, pending) = match round % 5 {
         0 => (None, None),
         1 => (None, Some(2)),
@@ -26,74 +28,49 @@ pub fn check_snapshot([prefix, round, evidence, fault, hi, lo]: [u8; 6]) {
         3 if n == 5 => (Some(5), None),
         _ => (Some(2), None),
     };
-    let checkpoint = |n| &ROUNDS[usize::from(n == 5)];
-    let mut saved = published.map(checkpoint).cloned();
-    let mut partial = pending.map(|n| {
-        let cp = checkpoint(n);
-        [&cp[..4763], &[0, 1], &cp[4765..9456]].concat()
-    });
-    let db = Connection::open(&path).unwrap();
-    let offset = usize::from(u16::from_be_bytes([hi, lo]));
-    let flip = |blob: &mut Vec<u8>| {
-        let at = offset % blob.len();
-        blob[at] ^= 1 << (hi & 7);
-    };
-    let slot = 1 + i64::from(lo) % n as i64;
-    let damage = fault % 12;
-    match damage {
-        0..=2 => {}
-        3 | 4 => {
-            let level = i64::from(damage) - 4;
-            let mut data: Vec<u8> = db
-                .query_row(
-                    "SELECT data FROM tiles WHERE level=? AND slot=?",
-                    params![level, slot],
-                    |r| r.get(0),
-                )
+    let len = || fs::metadata(&path).unwrap().len() as usize;
+    let mut boundaries = vec![len()];
+    for (i, &event) in [0, 1, 5, 8, 7][..n].iter().enumerate() {
+        log.submit(&HISTORY.entries[event]).unwrap();
+        boundaries.push(len());
+        let size = Some(i as u64 + 1);
+        if size == published || size == pending {
+            let cp = &ROUNDS[usize::from(i == 4)];
+            log.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
                 .unwrap();
-            flip(&mut data);
-            db.execute(
-                "UPDATE tiles SET data=? WHERE level=? AND slot=?",
-                params![data, level, slot],
-            )
-            .unwrap();
+            boundaries.push(len());
+            log.accept(witness(2), &cp[4829..9456]).unwrap();
+            boundaries.push(len());
+            if size == published {
+                log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+                    .unwrap();
+                boundaries.push(len());
+            }
         }
-        5 | 6 => {
-            db.execute(
-                "DELETE FROM tiles WHERE level=? AND slot=?",
-                params![i64::from(damage) - 6, slot],
-            )
-            .unwrap();
-        }
-        7 => {
-            let id = if lo & 1 == 0 {
-                HISTORY.owner
-            } else {
-                HISTORY.peer
-            };
-            db.execute("DELETE FROM identities WHERE id=?", [id.as_bytes()])
-                .unwrap();
-        }
-        8 => db
-            .execute_batch("INSERT INTO identities VALUES(zeroblob(64),NULL,NULL,NULL)")
-            .unwrap(),
-        9 => db
-            .execute_batch("INSERT INTO tiles VALUES(1,zeroblob(8),1,zeroblob(64))")
-            .unwrap(),
-        10 => db
-            .execute_batch("UPDATE head SET root=zeroblob(64)")
-            .unwrap(),
-        _ => match partial.as_mut().or(saved.as_mut()) {
-            Some(cp) => flip(cp),
-            None => saved = Some(vec![0]),
-        },
     }
-    db.execute(
-        "UPDATE head SET published=?, pending=?",
-        params![saved, partial],
-    )
-    .unwrap();
-    drop(db);
+    let frontier = log.frontier().unwrap();
+    drop(log);
+    let offset = usize::from(u16::from_be_bytes([hi, lo]));
+    let damage = fault % 12;
+    let mut bytes = fs::read(&path).unwrap();
+    let index = usize::from(lo) % (boundaries.len() - 1);
+    let start = boundaries[index];
+    let end = boundaries[index + 1];
+    match damage {
+        0..=2 => (),
+        3 => bytes[offset % boundaries[0]] ^= 1,
+        4 => bytes[start + offset % (end - start)] ^= 1 << (hi & 7),
+        5 => {
+            bytes.drain(start..end - 1);
+        }
+        6 => bytes.extend_from_within(start..end),
+        7 => bytes[start] ^= 128,
+        8 => bytes[start + 2] = 0,
+        9 => bytes[start + 10] ^= 1,
+        10 => bytes.truncate(start + 1 + offset % (end - start - 1)),
+        _ => *bytes.last_mut().unwrap() ^= 1,
+    }
+    fs::write(&path, &bytes).unwrap();
     let (retained, valid) = match if damage <= 2 { evidence % 7 } else { 0 } {
         0 => (None, true),
         i @ 1..=3 => (
@@ -105,6 +82,7 @@ pub fn check_snapshot([prefix, round, evidence, fault, hi, lo]: [u8; 6]) {
         _ => (Some(&ROUNDS[0][..offset % ROUNDS[0].len()]), false),
     };
     let result = audit_log(&path, &DATA.log, policy(), retained);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
     if damage > 2 || !valid {
         assert!(
             result.is_err(),
@@ -119,4 +97,64 @@ pub fn check_snapshot([prefix, round, evidence, fault, hi, lo]: [u8; 6]) {
         assert_eq!(report.revoked, n.saturating_sub(3));
         assert_eq!(report.active, 2 - report.revoked);
     }
+}
+
+/// The low nibble selects an event. The next three bits select a fault.
+/// A failed step must leave the replay at its previous verified prefix.
+pub fn check_replay(ops: &[u8]) {
+    let mut audit = Replay::new(&DATA.log, policy(), None).unwrap();
+    let mut frontier = Frontier::default();
+    let mut last = [None; 2];
+    let mut offset = 133;
+    for &op in ops {
+        let (who, name, raw) = match usize::from(op & 15) {
+            i @ 0..12 => (0, NAMES[i], &EVENTS[i]),
+            12 => (1, "register", &HISTORY.entries[1]),
+            13 => (1, "revoke", &HISTORY.entries[7]),
+            14 => (0, "initial", &EVENTS[1]),
+            _ => (0, "revoke", &EVENTS[11]),
+        };
+        let mut frame = (raw.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(raw);
+        let fault = (op >> 4) & 7;
+        match fault {
+            1 => *frame.last_mut().unwrap() ^= 1,
+            2 => frame[3] ^= 1,
+            3 => frame.push(0),
+            4 => frame.truncate(usize::from(op >> 7) * 3),
+            5 => frame[4] = 255,
+            _ => {}
+        }
+        let index = frontier.size();
+        // The event payload starts with a nine-byte exempt quota charge.
+        let payload = [&[0; 9][..], &frame].concat();
+        let step = audit.push_event(offset, &payload);
+        if (1..=5).contains(&fault) || !allowed(name, last[who]) {
+            std::assert_matches!(step, Err(actual_trash_server::Error::Audit(message))
+                if message.starts_with(&format!("event {index} (")));
+            assert_eq!(audit.size(), index);
+        } else {
+            offset += 11 + payload.len() as u64 + 64;
+            last[who] = Some(name);
+            let hash = leaf_hash(raw);
+            frontier.append(hash).unwrap();
+            let tile = HashTile::for_size(index + 1, 0, 0).unwrap();
+            assert_eq!(step.unwrap(), [(tile, hash)]);
+            let id = [HISTORY.owner, HISTORY.peer][who];
+            match &audit.identities()[&id] {
+                State::Active { leaf_hash, .. } => {
+                    assert_ne!(name, "revoke");
+                    assert_eq!(*leaf_hash, hash);
+                }
+                State::Revoked => assert_eq!(name, "revoke"),
+            }
+        }
+        assert_eq!(audit.identities().len(), last.iter().flatten().count());
+    }
+    let report = audit.report().unwrap();
+    let revoked = last.iter().filter(|&&s| s == Some("revoke")).count();
+    assert_eq!(report.size, frontier.size());
+    assert_eq!(report.root, frontier.root());
+    assert_eq!(report.revoked, revoked);
+    assert_eq!(report.active, last.iter().flatten().count() - revoked);
 }

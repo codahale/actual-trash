@@ -4,7 +4,7 @@ use super::support::{
     checkpoints::{DATA, VECTORS},
     client::witness,
     log::{Log, UniformLog},
-    server::{Journal, Store, check_admission, check_publication, policy},
+    server::{SavedPublication, Store, check_admission, check_publication, policy, serve},
 };
 use actual_trash_keys::{
     Error as EventError, State,
@@ -16,13 +16,6 @@ use proptest::prelude::*;
 
 proptest! {
     #![proptest_config(proptest_config(64, file!()))]
-
-    #[test]
-    fn audit_replay(ops in prop::collection::vec(
-        prop_oneof![3 => 0..16u8, 1 => any::<u8>()], 0..=16
-    )) {
-        super::support::audit::check_replay(&ops);
-    }
 
     #[test]
     fn admission_transactions(ops in prop::collection::vec(any::<u8>(), 1..=16)) {
@@ -59,22 +52,20 @@ proptest! {
     #[test]
     fn append_emits_every_completed_level(height in 0u32..64, prefix in 1u64..=255) {
         let next = (prefix | 1) << height;
-        let mut frontier = UniformLog::default().frontier(next - 1);
+        let old = UniformLog::default().frontier(next - 1);
         let event = Submission::prepare(&HISTORY[1], |_| None).unwrap();
-        event.commit(&mut frontier, None, |old, write| {
-            assert_eq!(old.size(), next - 1);
-            assert_eq!(write.tile.index(), (next - 1) / 256);
-            assert_eq!(write.tile.width(), ((next - 1) % 256 + 1) as usize);
-            assert_eq!(write.hashes.len(), 1 + (height / 8) as usize);
-            for (level, (tile, _)) in write.hashes.iter().enumerate() {
-                let last = (next >> (8 * level)) - 1;
-                assert_eq!(tile.level(), level as u64);
-                assert_eq!(tile.index(), last / 256);
-                assert_eq!(tile.width(), (last % 256 + 1) as usize);
-            }
-            true
-        }).unwrap();
-        prop_assert_eq!(frontier.size(), next);
+        let write = event.stage(&old, None).unwrap();
+        assert_eq!(old.size(), next - 1);
+        assert_eq!(write.tile.index(), (next - 1) / 256);
+        assert_eq!(write.tile.width(), ((next - 1) % 256 + 1) as usize);
+        assert_eq!(write.hashes.len(), 1 + (height / 8) as usize);
+        for (level, (tile, _)) in write.hashes.iter().enumerate() {
+            let last = (next >> (8 * level)) - 1;
+            assert_eq!(tile.level(), level as u64);
+            assert_eq!(tile.index(), last / 256);
+            assert_eq!(tile.width(), (last % 256 + 1) as usize);
+        }
+        prop_assert_eq!(write.frontier.size(), next);
     }
 
     #[test]
@@ -114,7 +105,7 @@ proptest! {
         let mut log = Log::default();
         log.grow_to(width as u64 + growth);
         let size = log.frontier.size();
-        let publisher = Journal::default().recover();
+        let publisher = SavedPublication::default().recover();
         for kind in ["0", "entries"] {
             let path = format!("/tile/{kind}/0.p/{width}");
             let Read::Prefix { tile: original, .. } = Read::parse(&path, width as u64).unwrap() else { unreachable!() };
@@ -125,10 +116,10 @@ proptest! {
                 Tile::Events(t) => (log.event_tile(t), log.event_tile(tlog::EventTile::for_size(width as u64, 0).unwrap())),
                 Tile::Hash(t) => (log.hash_tile(t).unwrap().to_vec(), log.hash_tile(tlog::HashTile::for_size(width as u64, 0, 0).unwrap()).unwrap().to_vec()),
             };
-            let served = plan.serve(&publisher, |_| Some(&current)).unwrap();
+            let served = serve(plan, &publisher, |_| Some(&current)).unwrap();
             prop_assert_eq!(served, expected);
-            prop_assert_eq!(plan.serve(&publisher, |_| Some(&current[1..])), Err(Error::Log(tlog::Error::InvalidTile)));
-            prop_assert_eq!(plan.serve(&publisher, |_| None), Err(Error::Log(tlog::Error::InvalidTile)));
+            prop_assert_eq!(serve(plan, &publisher, |_| Some(&current[1..])), Err(Error::Log(tlog::Error::InvalidTile)));
+            prop_assert_eq!(serve(plan, &publisher, |_| None), Err(Error::Log(tlog::Error::InvalidTile)));
             let full = Read::parse(&format!("/tile/{kind}/0"), size);
             prop_assert_eq!(full.is_ok(), size >= 256);
         }
@@ -137,12 +128,12 @@ proptest! {
     #[test]
     fn checkpoint_monotonicity(sizes in prop::collection::vec(0usize..4, 1..=12),
         failures in any::<u16>()) {
-        let mut journal = Journal::default();
+        let mut saved = SavedPublication::default();
         let mut published = None;
         for (i, size) in sizes.into_iter().enumerate() {
             let mut log = Log::default();
             log.grow_to(size as u64);
-            let mut publisher = Publisher::restore(&DATA.log, WitnessPolicy::new([], 0, 0).unwrap(), journal.snapshot()).unwrap();
+            let mut publisher = Publisher::restore(&DATA.log, WitnessPolicy::new([], 0, 0).unwrap(), saved.snapshot()).unwrap();
             let result = publisher.begin(&log.frontier);
             if published.is_some_and(|n| size < n) {
                 prop_assert_eq!(result.err(), Some(Error::Checkpoint(checkpoint::Error::Rollback)));
@@ -151,7 +142,7 @@ proptest! {
             } else {
                 let sig = VECTORS.bytes(&format!("log_{size}"));
                 let fail = (failures >> i) & 1 == 1;
-                let committed = result.unwrap().commit(&sig, |a,b| !fail && journal.replace(a,b));
+                let committed = result.unwrap().commit(&sig, |a,b| !fail && saved.replace(a,b));
                 if fail {
                     prop_assert_eq!(committed, Err(Error::CommitFailed));
                 } else {
@@ -159,9 +150,9 @@ proptest! {
                     published = Some(size);
                 }
             }
-            prop_assert_eq!(publisher.snapshot(), journal.snapshot());
+            prop_assert_eq!(publisher.snapshot(), saved.snapshot());
             prop_assert_eq!(publisher.pending(), None);
-            let served = journal.published.as_ref().map(|bytes| DATA.verify(bytes, 0, 0).unwrap().tree_size() as usize);
+            let served = saved.published.as_ref().map(|bytes| DATA.verify(bytes, 0, 0).unwrap().tree_size() as usize);
             prop_assert_eq!(served, published);
         }
     }
@@ -204,10 +195,10 @@ fn path_syntax_and_overflow() {
         assert_eq!(Read::parse(path, u64::MAX), Err(Error::NotFound));
     }
     assert!(Read::parse("/tile/7/0.p/255", u64::MAX).is_ok());
-    let mut full = UniformLog::default().frontier(u64::MAX);
+    let full = UniformLog::default().frontier(u64::MAX);
     let event = Submission::prepare(&HISTORY[0], |_| None).unwrap();
-    assert_eq!(
-        event.commit(&mut full, None, |_, _| panic!("cannot persist overflow")),
+    std::assert_matches!(
+        event.stage(&full, None),
         Err(Error::Log(tlog::Error::TreeFull))
     );
 }
@@ -215,55 +206,55 @@ fn path_syntax_and_overflow() {
 #[test]
 fn stale_append_and_publication_writers_cannot_replace_committed_state() {
     let mut store = Store::default();
-    let mut stale = Frontier::default();
+    let stale = Frontier::default();
     let event = Submission::prepare(&HISTORY[0], |_| None).unwrap();
     store.submit(&HISTORY[1]).unwrap();
-    let result = event.commit(&mut stale, None, |a, b| store.replace(a, b));
+    let result = store.replace(&stale, event.stage(&stale, None).unwrap());
     assert_eq!(result, Err(Error::CommitFailed));
     assert_eq!(stale.size(), 0);
     assert_eq!(store.frontier.size(), 1);
 
     let mut log = Log::default();
     log.grow_to(3);
-    let mut journal = Journal::default();
-    let mut first = journal.recover();
-    let mut second = journal.recover();
+    let mut saved = SavedPublication::default();
+    let mut first = saved.recover();
+    let mut second = saved.recover();
     let sig: Signature = VECTORS.bytes("log_3");
     first
         .begin(&log.frontier)
         .unwrap()
-        .commit(&sig, |a, b| journal.replace(a, b))
+        .commit(&sig, |a, b| saved.replace(a, b))
         .unwrap();
     assert_eq!(
         second
             .begin(&log.frontier)
             .unwrap()
-            .commit(&sig, |a, b| journal.replace(a, b)),
+            .commit(&sig, |a, b| saved.replace(a, b)),
         Err(Error::CommitFailed)
     );
     assert_eq!(
         second.request(witness(0), None, |_| None),
         Err(Error::NoPendingRound)
     );
-    second = journal.recover();
+    second = saved.recover();
     let reply = |i| VECTORS.bytes_vec(&format!("w{i}_3"));
     first
-        .accept(witness(0), &reply(0), |a, b| journal.replace(a, b))
+        .accept(witness(0), &reply(0), |a, b| saved.replace(a, b))
         .unwrap();
     assert_eq!(
-        second.accept(witness(1), &reply(1), |a, b| journal.replace(a, b)),
+        second.accept(witness(1), &reply(1), |a, b| saved.replace(a, b)),
         Err(Error::CommitFailed)
     );
     // The durable store committed before its acknowledgement was lost.
     assert_eq!(
         first.accept(witness(1), &reply(1), |a, b| {
-            assert!(journal.replace(a, b));
+            assert!(saved.replace(a, b));
             false
         }),
         Err(Error::CommitFailed)
     );
     assert!(first.snapshot().published.is_none());
-    assert!(journal.recover().snapshot().published.is_some());
+    assert!(saved.recover().snapshot().published.is_some());
 }
 
 #[test]
@@ -313,7 +304,7 @@ fn recovery_checks_signatures_threshold_and_order() {
 fn invalid_signatures_and_incomplete_proofs_leave_the_round_intact() {
     let mut log = Log::default();
     log.grow_to(3);
-    let mut journal = Journal::default();
+    let mut saved = SavedPublication::default();
     let mut publisher = Publisher::new(&DATA.log, policy());
     let bad = VECTORS.bytes("log_2");
     let attempt = publisher.begin(&log.frontier).unwrap();
@@ -326,7 +317,7 @@ fn invalid_signatures_and_incomplete_proofs_leave_the_round_intact() {
     publisher
         .begin(&log.frontier)
         .unwrap()
-        .commit(&valid, |a, b| journal.replace(a, b))
+        .commit(&valid, |a, b| saved.replace(a, b))
         .unwrap();
     let stale = 2u64.to_be_bytes();
     for wrong in [&stale[..7], &[0; 9]] {
@@ -360,7 +351,7 @@ fn invalid_signatures_and_incomplete_proofs_leave_the_round_intact() {
         });
         assert_eq!(result, Err(Error::Checkpoint(error)));
     }
-    assert_eq!(publisher.snapshot(), journal.snapshot());
+    assert_eq!(publisher.snapshot(), saved.snapshot());
     assert_eq!(publisher.outstanding().count(), 3);
     assert_eq!(
         publisher
@@ -373,7 +364,7 @@ fn invalid_signatures_and_incomplete_proofs_leave_the_round_intact() {
 #[test]
 fn full_paths_serve_only_complete_tiles() {
     let mut log = Log::default();
-    let publisher = Journal::default().recover();
+    let publisher = SavedPublication::default().recover();
     for size in [255, 256, 257] {
         log.grow_to(size);
         for kind in ["entries", "0"] {
@@ -392,9 +383,9 @@ fn full_paths_serve_only_complete_tiles() {
                 Tile::Events(t) => log.event_tile(t),
                 Tile::Hash(t) => log.hash_tile(t).unwrap().to_vec(),
             };
-            assert_eq!(plan.serve(&publisher, |_| Some(&bytes)).unwrap(), bytes);
+            assert_eq!(serve(plan, &publisher, |_| Some(&bytes)).unwrap(), bytes);
             assert_eq!(
-                plan.serve(&publisher, |_| Some(&bytes[..bytes.len() - 1])),
+                serve(plan, &publisher, |_| Some(&bytes[..bytes.len() - 1])),
                 Err(Error::Log(tlog::Error::InvalidTile))
             );
         }

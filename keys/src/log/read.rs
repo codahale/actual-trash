@@ -1,4 +1,4 @@
-use super::{Error, Publisher};
+use super::Error;
 use crate::tlog::{EventTile, HashTile, TILE_WIDTH};
 
 /// The storage coordinate and exact width in the current snapshot.
@@ -71,22 +71,5 @@ impl Read {
             Tile::Hash(tile.ok_or(Error::NotFound)?)
         };
         Ok(Self::Prefix { tile, width })
-    }
-
-    /// Supply the tile from the same snapshot used to parse the request.
-    /// Missing or corrupt storage for a committed tile is an internal error.
-    pub fn serve<'a>(
-        self,
-        publisher: &'a Publisher<'_>,
-        lookup: impl FnOnce(Tile) -> Option<&'a [u8]>,
-    ) -> Result<&'a [u8], Error> {
-        let Self::Prefix { tile, width } = self else {
-            return publisher.snapshot().published.ok_or(Error::NotFound);
-        };
-        let bytes = lookup(tile).ok_or(crate::tlog::Error::InvalidTile)?;
-        Ok(match tile {
-            Tile::Hash(t) => t.prefix(bytes, width)?,
-            Tile::Events(t) => t.prefix(bytes, width)?,
-        })
     }
 }

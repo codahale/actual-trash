@@ -158,7 +158,7 @@ pub fn check_recovery(policy_limits: Limits, steps: &[(u8, u8)]) -> Vec<(u16, u6
             Ok(()) => (200, 0),
             Err(Error::RateLimited(delay)) => (429, delay),
             Err(Error::Log(e)) => status(e),
-            Err(e) => panic!("unexpected database error: {e}"),
+            Err(e) => panic!("unexpected log storage error: {e}"),
         };
         assert_eq!(actual, expected);
         let head = disk.frontier().unwrap();

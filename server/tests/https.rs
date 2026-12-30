@@ -291,6 +291,8 @@ async fn restart_partial_round_and_converge() {
     };
     let log = start(&witnesses);
     wait_for(&log, "/checkpoint", 0).await;
+    // The serving process owns the writer lock even between appends.
+    assert!(LogStore::open(root.join("log.db"), &DATA.log, policy()).is_err());
     let net = network(&log, &witnesses);
     let h = &*HISTORY;
     let mut alice = new_client();
@@ -369,7 +371,13 @@ async fn restart_partial_round_and_converge() {
     );
     wait_for(&witnesses[0], &witness_path(), 3).await;
     let pending = || {
-        LogStore::open(root.join("log.db"), &DATA.log, policy())
+        // Inspect a consistent copy without acquiring a second writer.
+        let mut input = fs::File::open(root.join("log.db")).unwrap();
+        input.lock_shared().unwrap();
+        let copy = root.join("inspection");
+        std::io::copy(&mut input, &mut fs::File::create(&copy).unwrap()).unwrap();
+        drop(input);
+        LogStore::open(copy, &DATA.log, policy())
             .unwrap()
             .publisher()
             .unwrap()
@@ -725,11 +733,9 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
         Err(StoreError::Sql(_))
     );
     assert_eq!(
-        LogStore::open(root.join("log.db"), &DATA.log, policy())
+        actual_trash_server::audit_log(root.join("log.db"), &DATA.log, policy(), None)
             .unwrap()
-            .frontier()
-            .unwrap()
-            .size(),
+            .size,
         0
     );
     db.execute_batch("DROP TRIGGER stop").unwrap();

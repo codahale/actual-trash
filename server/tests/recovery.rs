@@ -211,7 +211,7 @@ fn concurrent_admission_and_stale_publisher() {
     let mut log = LogStore::create(root.join("log"), &DATA.log, policy()).unwrap();
     let barrier = Barrier::new(2);
     let append = || {
-        let mut writer = open_log(root);
+        let mut writer = log.clone();
         let proposal = writer.prepare(&HISTORY.entries[0]).unwrap();
         barrier.wait();
         writer.commit(proposal)
@@ -230,9 +230,9 @@ fn concurrent_admission_and_stale_publisher() {
     assert_eq!(log.frontier().unwrap().size(), 1);
     log.submit(&HISTORY.entries[1]).unwrap();
     let cp = LOG.bytes_vec("checkpoint_2");
+    let mut other = log.clone();
     let result = log.begin(|_, _| {
-        // A second process wins the race while the first signer is busy.
-        let mut other = open_log(root);
+        // A second publisher wins while the first signer is busy.
         other.begin(|_, _| Some(log_signature(&cp))).unwrap();
         other.accept(witness(2), &cp[4829..9456]).unwrap();
         other.submit(&HISTORY.entries[5]).unwrap();
@@ -246,7 +246,44 @@ fn concurrent_admission_and_stale_publisher() {
         log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
             .unwrap()
     );
+    drop(other);
+    drop(log);
     assert_eq!(open_log(root).get("/checkpoint").unwrap(), cp);
+}
+
+#[test]
+fn admission_during_signing_preserves_the_frozen_prefix() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("log");
+    let mut log = LogStore::create(&path, &DATA.log, policy()).unwrap();
+    log.submit(&HISTORY.entries[0]).unwrap();
+    log.submit(&HISTORY.entries[1]).unwrap();
+    let cp = LOG.bytes_vec("checkpoint_2");
+    let mut writer = log.clone();
+    let published = log
+        .begin(|msg, _| {
+            assert_eq!(msg, &cp[..136]);
+            writer.submit(&HISTORY.entries[5]).unwrap();
+            Some(log_signature(&cp))
+        })
+        .unwrap();
+    assert!(!published);
+    drop(writer);
+    drop(log);
+
+    let mut log = open_log(dir.path());
+    assert_eq!(log.frontier().unwrap().size(), 3);
+    digest(
+        log.publisher().unwrap().snapshot().pending.unwrap(),
+        "pending_2",
+    );
+    assert!(!log.accept(witness(2), &cp[4829..9456]).unwrap());
+    assert!(
+        log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+            .unwrap()
+    );
+    drop(log);
+    assert_eq!(open_log(dir.path()).get("/checkpoint").unwrap(), cp);
 }
 
 #[test]
@@ -287,44 +324,32 @@ fn concurrent_witnesses_return_one_committed_signature() {
 }
 
 #[test]
-fn failed_append_and_unconfirmed_commit_leave_no_partial_rows() {
+fn ownership_and_incomplete_final_append() {
     let dir = tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("log");
+    let path = dir.path().join("log");
     let mut log = LogStore::create(&path, &DATA.log, policy()).unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER interrupt BEFORE UPDATE OF size ON head
-        BEGIN SELECT RAISE(ABORT, 'append interrupted'); END;",
-    )
-    .unwrap();
-    assert_matches!(log.submit(&HISTORY.entries[0]), Err(Error::Sql(_)));
-    assert_eq!(open_log(root).frontier().unwrap(), Frontier::default());
-    assert!(log.identity(HISTORY.owner).unwrap().is_none());
-    // Deferred constraint failure exercises SQLite's COMMIT error path.
-    db.execute_batch(
-        "DROP TRIGGER interrupt;
-        CREATE TABLE delayed (id INTEGER REFERENCES head(singleton) DEFERRABLE INITIALLY DEFERRED);
-        CREATE TRIGGER interrupt AFTER UPDATE OF size ON head
-        BEGIN INSERT INTO delayed VALUES(2); END;",
-    )
-    .unwrap();
-    assert_matches!(
-        log.submit(&HISTORY.entries[0]),
-        Err(Error::CommitUnknown(_))
-    );
-    drop(log);
-    let mut log = open_log(root);
-    assert_eq!(log.frontier().unwrap(), Frontier::default());
-    assert!(log.identity(HISTORY.owner).unwrap().is_none());
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM tiles", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
     log.submit(&HISTORY.entries[0]).unwrap();
-    assert_eq!(open_log(root).frontier().unwrap().size(), 1);
+    let prefix = std::fs::read(&path).unwrap();
+    log.submit(&HISTORY.entries[1]).unwrap();
+    drop(log);
+    let full = std::fs::read(&path).unwrap();
+    for end in [
+        prefix.len() + 1,
+        prefix.len() + 11,
+        full.len() - 1,
+        full.len(),
+    ] {
+        let mut broken = full[..end].to_vec();
+        *broken.last_mut().unwrap() ^= 128;
+        std::fs::write(&path, broken).unwrap();
+        let mut log = open_log(dir.path());
+        assert_eq!(std::fs::read(&path).unwrap(), prefix);
+        assert_eq!(log.frontier().unwrap().size(), 1);
+        assert!(log.identity(HISTORY.peer).unwrap().is_none());
+        log.submit(&HISTORY.entries[1]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), full);
+    }
 }
 
 #[test]
@@ -406,12 +431,10 @@ fn initialization_binds_role_keys_policy_and_schema() {
         LogStore::open(&path, &DATA.keys[0], policy()),
         Err(Error::Configuration)
     ));
-    assert!(matches!(
-        WitnessStore::open(&path, &DATA.log, &DATA.keys[0]),
-        Err(Error::Configuration)
-    ));
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA user_version = 3").unwrap();
+    assert!(WitnessStore::open(&path, &DATA.log, &DATA.keys[0]).is_err());
+    let mut header = std::fs::read(&path).unwrap();
+    header[4] += 1;
+    std::fs::write(&path, header).unwrap();
     assert!(matches!(
         LogStore::open(&path, &DATA.log, policy()),
         Err(Error::Schema)
@@ -435,6 +458,12 @@ fn initialization_binds_role_keys_policy_and_schema() {
         WitnessStore::open(&path, &DATA.log, &DATA.keys[0]),
         Err(Error::Schema)
     ));
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        LogStore::open(&path, &DATA.log, policy()),
+        Err(Error::Schema)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     let path = dir.path().join("truncated");
     std::fs::File::create_new(&path).unwrap();
     assert!(WitnessStore::open(&path, &DATA.log, &DATA.keys[0]).is_err());
@@ -448,38 +477,25 @@ fn inconsistent_records_fail_closed() {
     let mut log = LogStore::create(&path, &DATA.log, policy()).unwrap();
     log.submit(&HISTORY.entries[0]).unwrap();
     log.submit(&HISTORY.entries[1]).unwrap();
-    let db = Connection::open(&path).unwrap();
-    // A valid log signature over a different two-leaf tree cannot be resumed.
-    let fork = [&DATA.request(0, 2)[9..], &[0, 0]].concat();
-    db.execute("UPDATE head SET pending = ?", [&fork]).unwrap();
-    assert_eq!(log.publisher().unwrap().pending(), Some(DATA.bodies[2]));
-    for path in ["/checkpoint", "/tile/entries/0.p/2", "/tile/0.p/2"] {
-        assert!(matches!(log.get(path), Err(Error::Corrupt)));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(64)
+        .position(|w| w == &HISTORY.entries[0][..64])
+        .unwrap();
+    drop(log);
+    // Test the framing and body independently. Only the body enters the leaf hash.
+    for pos in [at - 1, at] {
+        std::fs::write(&path, &bytes).unwrap();
+        let log = open_log(dir.path());
+        bytes[pos] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_matches!(log.get("/tile/entries/0.p/2"), Err(Error::Corrupt));
+        assert_matches!(log.frontier(), Err(Error::JournalStopped));
+        drop(log);
+        assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        bytes[pos] ^= 1;
     }
-    assert!(matches!(log.request(witness(0), None), Err(Error::Corrupt)));
-    assert_matches!(log.accept(witness(0), &[]), Err(Error::Corrupt));
-    assert!(matches!(
-        LogStore::open(&path, &DATA.log, policy()),
-        Err(Error::Corrupt)
-    ));
-    db.execute_batch("UPDATE head SET published = NULL, pending = zeroblob(4765)")
-        .unwrap();
-    assert!(matches!(log.publisher(), Err(Error::Corrupt)));
-    db.execute_batch(
-        "UPDATE head SET pending = NULL;
-        DELETE FROM tiles WHERE level = -1 AND slot = 1",
-    )
-    .unwrap();
-    assert!(matches!(
-        log.get("/tile/entries/0.p/2"),
-        Err(Error::Corrupt)
-    ));
-    db.execute_batch("UPDATE head SET roots = zeroblob(64)")
-        .unwrap();
-    assert!(matches!(
-        LogStore::open(&path, &DATA.log, policy()),
-        Err(Error::Corrupt)
-    ));
 
     let path = dir.path().join("w0");
     let mut writer = WitnessStore::create(&path, &DATA.log, &DATA.keys[0]).unwrap();
@@ -508,45 +524,27 @@ fn inconsistent_records_fail_closed() {
 
 #[test]
 fn unsigned_counters_and_tree_exhaustion() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("log");
-    LogStore::create(&path, &DATA.log, policy()).unwrap();
-    let db = Connection::open(&path).unwrap();
-    // Synthesize the frontier immediately before the final available slot.
-    let size = u64::MAX - 1;
-    let mut frontier = Frontier::restore(size, &[[7; 64]; 63]).unwrap();
-    db.execute(
-        "UPDATE head SET size = ?, roots = ?, root = ?",
-        params![
-            size.to_be_bytes(),
-            frontier.roots().as_flattened(),
-            frontier.root()
-        ],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO identities VALUES(?, ?, NULL, ?)",
-        params![HISTORY.owner.as_bytes(), u64::MAX.to_be_bytes(), [3u8; 64]],
-    )
-    .unwrap();
-    let mut log = open_log(root);
-    assert_eq!(log.frontier().unwrap(), frontier);
-    assert_matches!(
-        log.identity(HISTORY.owner).unwrap(),
-        Some(State::Active { seq: u64::MAX, .. })
-    );
-    log.submit(&HISTORY.entries[8]).unwrap();
-    frontier
-        .append(tlog::leaf_hash(&HISTORY.entries[8]))
+    // Exercise a full tree without constructing a journal of that size.
+    let frontier = Frontier::restore(u64::MAX - 1, &[[7; 64]; 63]).unwrap();
+    let old = State::Active {
+        seq: u64::MAX,
+        ek: None,
+        leaf_hash: [3; 64],
+    };
+    let append = log::Submission::prepare(&HISTORY.entries[8], |_| Some(&old))
+        .unwrap()
+        .stage(&frontier, Some(&old))
         .unwrap();
-    assert_eq!(open_log(root).frontier().unwrap(), frontier);
+    assert_eq!(append.state, State::Revoked);
+    let frontier = append.frontier;
+    assert_eq!(frontier.size(), u64::MAX);
     assert_matches!(
-        log.submit(&HISTORY.entries[1]),
-        Err(Error::Log(log::Error::Log(tlog::Error::TreeFull)))
+        log::Submission::prepare(&HISTORY.entries[1], |_| None)
+            .unwrap()
+            .stage(&frontier, None),
+        Err(log::Error::Log(tlog::Error::TreeFull))
     );
-    assert!(log.identity(HISTORY.peer).unwrap().is_none());
-    assert_eq!(log.identity(HISTORY.owner).unwrap(), Some(State::Revoked));
+    assert_eq!(frontier.size(), u64::MAX);
 }
 
 #[test]
@@ -594,6 +592,7 @@ fn complete_tile_and_immediate_publication() {
     assert_eq!(log.get("/tile/entries/0.p/1").unwrap(), &events[..7224]);
     assert_eq!(log.get("/tile/1/0.p/1").unwrap(), head.root());
     assert!(log.begin(sign).unwrap());
+    drop(log);
     let cp = LogStore::open(&path, &DATA.log, disabled)
         .unwrap()
         .get("/checkpoint")
@@ -602,7 +601,7 @@ fn complete_tile_and_immediate_publication() {
 }
 
 #[test]
-fn recover_committed_log_after_process_exit_with_an_open_transaction() {
+fn recover_committed_prefix_after_exit_during_append() {
     const TEST_DIR: &str = "ACTUAL_TRASH_TEST_LOG_DIR";
     if let Some(root) = std::env::var_os(TEST_DIR) {
         let root = Path::new(&root);
@@ -612,17 +611,13 @@ fn recover_committed_log_after_process_exit_with_an_open_transaction() {
         let cp = LOG.bytes_vec("checkpoint_2");
         log.begin(|_, _| Some(log_signature(&cp))).unwrap();
         log.accept(witness(2), &cp[4829..9456]).unwrap();
-        // Leave dirty pages behind in a subsequent, uncommitted transaction.
-        let writer = Connection::open(root.join("log")).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA cache_size = 1;
-            BEGIN IMMEDIATE;
-            DELETE FROM identities;
-            DELETE FROM tiles;
-            UPDATE head SET pending = NULL;",
-            )
+        // Exit without destructors in the middle of a subsequent append.
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("log"))
             .unwrap();
+        file.write_all(&[0x12, 0x53, 3, 0, 0]).unwrap();
         std::process::exit(74);
     }
     let dir = tempdir().unwrap();
@@ -631,7 +626,7 @@ fn recover_committed_log_after_process_exit_with_an_open_transaction() {
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "recover_committed_log_after_process_exit_with_an_open_transaction",
+            "recover_committed_prefix_after_exit_during_append",
         ])
         .env(TEST_DIR, root)
         .status()

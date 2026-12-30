@@ -40,7 +40,11 @@ origin and bypass shared caches.
 ## Log
 
 The example uses two signatures from three witnesses, tolerating zero
-compromised witnesses. The log pins the keys and threshold in SQLite.
+compromised witnesses. The journal header binds the log key and witness
+policy. The `--db` argument names this journal. Existing SQLite log files
+are incompatible and are rejected. Witness and client databases still use
+SQLite.
+
 Use the same configuration on restart. Before planning a change, run
 [`actual-trash check-policy`](../cli/README.md#comparing-witness-policies)
 against all client profiles that may coexist. The witness URLs are HTTPS base
@@ -110,11 +114,9 @@ windows allow bursts on either side of a boundary. Size the identity cap
 to leave room for emergency rotation after a routine update.
 
 The log verifies the signature, rechecks the transition under the append
-lock and commits the counters with the event. Rejections and rolled-back
-appends consume no durable quota. Existing log databases upgrade in place
-to schema version 2 with empty counters. Back up the database before
-upgrading. Use the same flags on every restart and for all writers to the
-same log. Limits are runtime settings. Changing them cannot retroactively
+lock and commits the counters with the event. Rejected submissions consume
+no durable quota. Use the same flags on every restart.
+Limits are runtime settings. Changing them cannot retroactively
 count events accepted while a limit was off. An open window keeps its
 stored end across restarts and clock regression.
 
@@ -128,15 +130,42 @@ saturation. An unregistered identity cannot use reserved verification.
 
 An exhausted limit returns HTTP 429 with a `Retry-After` delay in seconds.
 Busy workers return HTTP 503. The listener, TLS handshake capacity and
-SQLite writer remain shared. Public deployments still need appropriate
+journal writer remain shared. Public deployments still need appropriate
 network controls. See
 [KEYS.md §10.1](../KEYS.md#101-log-admission-abuse-controls-and-priority-revocation-lane).
+
+## Journal and backups
+
+Run one writer in a private, trusted local directory. Prepare the directory
+on durable storage before initialization. Use a single canonical path
+without hard links. The adjacent `.lock` file is empty and coordinates
+writer ownership. Leave both names in place while the log is open.
+`init` creates a new journal exclusively. It never resets an existing file.
+
+Each admission appends the framed event and its quota charge together.
+The log appends a signed checkpoint before contacting witnesses and a
+separate record for each accepted reply. The reply that reaches quorum
+publishes the checkpoint. The writer synchronizes each record before
+exposing the change or starting another append. Use storage that honors
+flushes and protects previously written bytes during interrupted appends.
+
+Startup replays the entire history, including signatures. The log keeps the
+identity map, event offsets and lengths, and hash tiles in memory. Event
+bodies stay on disk.
+All checkpoint rounds remain in the journal. For an 8,865-byte framed event
+the journal uses 8,949 bytes plus 4,838 bytes per signed checkpoint and
+4,766 bytes per cosignature. A round covering many events pays that
+publication cost once.
+
+To back up the log, stop the writer and copy the journal at `--db`.
+The ownership lock contains no backup state. Keep the public pins and
+recent verified checkpoint evidence separately. Use the witness and
+client procedures for their SQLite files.
 
 ## Offline log audit
 
 Run a full audit periodically and on a restored backup **before starting
-the log**. Use a consistent SQLite backup or a stopped log with its WAL
-preserved. Keep the trusted public keys and a recent binary response from
+the log**. Keep the trusted public keys and a recent binary response from
 the log's `GET /checkpoint` independently of the backup. Keep previous
 checkpoints until the new one has passed verification.
 
@@ -147,22 +176,21 @@ actual-trash-log --db log.db --signing-vk log.vk --threshold 2 --faults 0 \
 ```
 
 Use the original pins and policy. Audit accepts public key files alone,
-rejects signing seeds and makes no network requests. It opens one read-only
-snapshot, checks SQLite integrity, verifies each signed event and transition
-from genesis, and compares all event slots, hash slots, identities and
-frontier roots. It checks the published, partially witnessed and retained
-checkpoints against their respective prefixes. It checks basic admission
-counter consistency. Signed events have no admission timestamps, so replay
-cannot reconstruct historical quota usage.
+rejects signing seeds and makes no network requests. It captures a read-only
+prefix under the journal lock, validates the checksum chain, and replays
+events, identity transitions, quota charges, checkpoint bodies and
+cosignatures from genesis. It checks the retained checkpoint against
+its exact prefix. A live audit can overlap appends on Unix. On Windows
+it holds a shared journal lock during replay, which delays appends.
 
 On success, `size` and `root` describe the full committed tree. `active`
 includes signing-only identities. `revoked` counts permanent revocations.
 `published`, `pending` and `retained` give the corresponding checkpoint
 sizes or `none`. Events beyond `published` have passed replay but still
 await publication. On failure the command exits unsuccessfully with a
-diagnostic. Event indices start at zero. Tile slots start at one and
-level −1 holds events. Keep the service stopped, preserve the failed
-snapshot and investigate or audit another backup.
+diagnostic. Journal record numbers start at one, byte offsets at zero.
+Keep the service stopped, preserve the failed snapshot and investigate
+or audit another backup.
 
 The retained checkpoint must verify under the pinned policy and the saved
 publication must be at least that recent. Omitting `--checkpoint` permits
@@ -170,17 +198,31 @@ an internally consistent older backup to pass. Even a successful anchored
 audit cannot detect loss of a later suffix without newer evidence. Reconcile
 the latest known state before resuming signing.
 
-Audit never migrates or repairs the database. It supports log schemas 1
-and 2. SQLite may need to create WAL and shared memory sidecars in the
-working directory. Use a separate working copy for read-only archival
-media. Replay retains one state per identity. A long read transaction on
-a live log can delay WAL reclamation.
+Audit never repairs a file. It reports a damaged tail even when normal
+writer recovery could discard it.
 
 ## Restart and recovery
 
-Stop with Ctrl-C or SIGTERM on Unix. Restart with `serve`. Use one canonical
-local path per store, preserve SQLite WAL files and locks, and take consistent
-backups. The log reopens any incomplete round before signing another checkpoint.
+Stop with Ctrl-C or SIGTERM on Unix. Restart with `serve`. Before listening,
+the writer verifies the journal and synchronizes the recovered prefix.
+It resumes any incomplete round before signing another checkpoint.
+
+Only one append can be in flight. On startup a short or checksum-invalid
+suffix of at most one maximum record (8,949 bytes) is treated as an
+interrupted append. The writer reports and truncates it. Bad headers,
+longer damaged suffixes, invalid checksummed records and read failures
+prevent startup. A complete valid record is retained even if a client
+never received the response.
+
+A failed write or synchronization stops the writer. Preserve the journal
+and establish storage health before attempting recovery. A damaged final
+committed record can look like an interrupted append if storage loses
+synchronized bytes. A clean truncation at a record boundary can also go
+undetected. If loss is suspected, reconcile independent evidence before
+resuming signing. Never recreate a missing journal under the same log key.
+
+Keep SQLite WAL files and locks with the active witness stores and use
+consistent backups for those stores.
 
 A witness commits the new body to its main database, records it independently
 in the checkpoint directory, signs, then commits the response. An interrupted

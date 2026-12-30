@@ -58,8 +58,7 @@ pub struct Publisher {
 }
 
 impl LogService {
-    // Each operation reopens the durable snapshot. No transaction or database
-    // handle is held across a network round trip.
+    // No journal mutex is held across a network round trip.
     async fn update<T: Send + 'static>(
         self: &Arc<Self>,
         f: impl FnOnce(&mut LogStore<'_>) -> crate::Result<T> + Send + 'static,
@@ -76,6 +75,7 @@ impl Publisher {
         if !log.peers.is_empty() && tls.is_none() {
             return Err("missing witness trust anchors".into());
         }
+        log.connect()?;
         Ok(Self {
             log,
             tls,
@@ -144,8 +144,16 @@ impl Publisher {
     }
 
     /// Publish immediately on startup. Back off incomplete rounds separately
-    /// from the normal cadence, and retry after transient storage failures.
+    /// from the normal cadence. Stop the server on uncertain journal writes.
     pub async fn run(mut self, interval: Duration) {
+        let log = self.log.clone();
+        tokio::select! {
+            _ = log.failed() => eprintln!("journal stopped, shutting down"),
+            _ = self.publish_loop(interval) => (),
+        }
+    }
+
+    async fn publish_loop(&mut self, interval: Duration) {
         let mut failures = 0;
         loop {
             let outcome = self.step().await.unwrap_or_else(|e| {
@@ -336,6 +344,29 @@ mod tests {
         let mut publisher = Publisher::new(log, None).unwrap();
         assert_eq!(publisher.step().await.unwrap(), Outcome::Published);
         assert_eq!(publisher.step().await.unwrap(), Outcome::NoGrowth);
+    }
+
+    #[tokio::test]
+    async fn uncertain_append_stops_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let log = Arc::new(LogService::new(path.clone(), key, vec![], 0, 0).unwrap());
+        log.initialize().unwrap();
+        let publisher = Publisher::new(log.clone(), None).unwrap();
+        // An unexpected length makes the first checkpoint append fail.
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() + 1).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            publisher.run(Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            log.connect().unwrap().frontier(),
+            Err(Error::JournalStopped)
+        ));
     }
 
     proptest! {

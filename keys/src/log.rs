@@ -7,16 +7,15 @@
 //!
 //! For POST /submit/event, call [Submission::prepare] before acquiring the
 //! append lock. Re-read the identity and frontier under the lock and call
-//! [Submission::commit]. A successful append is still awaiting inclusion
+//! [Submission::stage]. A successful append is still awaiting inclusion
 //! in a published checkpoint. Start or resume a [Publisher] independently
 //! and serve [Read] requests against committed snapshots.
 
 pub mod admission;
-pub mod audit;
 mod publication;
 mod read;
 
-pub use publication::{CosignPlan, Publication, Publisher, Signing};
+pub use publication::{Publication, Publisher, Signing};
 pub use read::{Read, Tile};
 
 use crate::{
@@ -86,13 +85,15 @@ pub struct Submission<'a> {
     verified: VerifiedEvent<'a>,
 }
 
-/// Write all fields in one transaction. The event frame and each hash are
-/// increments to the indicated tiles, whose widths include the new entry.
-pub struct Append {
+/// A proposed transition. Install it only after durable admission. Tile
+/// widths include the new entry.
+#[must_use]
+#[derive(Debug)]
+pub struct Append<'a> {
     pub id: Identity,
     pub state: State,
     pub tile: EventTile,
-    pub frame: Vec<u8>,
+    pub raw: &'a [u8],
     pub hashes: Vec<(HashTile, Hash)>,
     pub frontier: Frontier,
 }
@@ -122,16 +123,9 @@ impl<'a> Submission<'a> {
         self.id
     }
 
-    /// Under the append lock, supply the current frontier and current record
-    /// for [Self::identity]. Check that storage still has the expected frontier
-    /// in the transaction and return true only after committing the entire
-    /// append. A failed write leaves the caller's frontier unchanged.
-    pub fn commit(
-        self,
-        frontier: &mut Frontier,
-        current: Option<&State>,
-        persist: impl FnOnce(&Frontier, &Append) -> bool,
-    ) -> Result<(), Error> {
+    /// Recheck the transition under the append lock and stage its effects.
+    /// A failed admission leaves the current state and frontier untouched.
+    pub fn stage(self, frontier: &Frontier, current: Option<&State>) -> Result<Append<'a>, Error> {
         let state = self.verified.transition(current)?;
         let leaf = match &state {
             State::Active { leaf_hash, .. } => *leaf_hash,
@@ -141,21 +135,13 @@ impl<'a> Submission<'a> {
         let mut hashes = Vec::new();
         next.append_with(leaf, |tile, hash| hashes.push((tile, hash)))?;
         let tile = EventTile::for_size(next.size(), frontier.size() / TILE_WIDTH as u64).unwrap();
-        let mut frame = Vec::with_capacity(4 + self.raw.len());
-        frame.extend_from_slice(&(self.raw.len() as u32).to_be_bytes());
-        frame.extend_from_slice(self.raw);
-        let append = Append {
+        Ok(Append {
             id: self.id,
             state,
             tile,
-            frame,
+            raw: self.raw,
             hashes,
             frontier: next,
-        };
-        if !persist(frontier, &append) {
-            return Err(Error::CommitFailed);
-        }
-        *frontier = append.frontier;
-        Ok(())
+        })
     }
 }

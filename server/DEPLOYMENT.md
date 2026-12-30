@@ -58,7 +58,10 @@ against the configured peer pins.
 
 ## Initialize durable state once
 
-Use a separate directory for each witness's independent signing records.
+The log uses one [journal](README.md#journal-and-backups) at `log.db`
+and an empty writer lock at `log.db.lock`. Run only one log process.
+Each witness uses SQLite and a separate directory for its independent
+signing records.
 These two small launch scripts keep the pins the same for initialization
 and restart.
 

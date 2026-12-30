@@ -1,6 +1,5 @@
 //! Reference histories shared with the transition fuzzer.
 
-pub mod audit;
 pub mod checkpoints;
 pub mod client;
 pub mod log;
@@ -18,7 +17,7 @@ pub const KEYS: Vector = Vector(include_str!("../../../vectors/keys.txt"));
 
 // An independent finite model of the fixture histories. A predecessor names
 // the last accepted event, not the last event attempted.
-const NAMES: [&str; 12] = [
+pub(crate) const NAMES: [&str; 12] = [
     "register",
     "initial",
     "enable",
@@ -36,7 +35,7 @@ pub const REVOKE: usize = NAMES.len() - 1;
 pub static HISTORY: LazyLock<[Vec<u8>; NAMES.len()]> =
     LazyLock::new(|| NAMES.map(|name| EVENTS.bytes_vec(name)));
 
-fn allowed(name: &str, last: Option<&str>) -> bool {
+pub(crate) fn allowed(name: &str, last: Option<&str>) -> bool {
     match name {
         "register" | "initial" => last.is_none(),
         "enable" => last == Some("register"),

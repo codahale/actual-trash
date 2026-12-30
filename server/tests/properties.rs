@@ -79,6 +79,17 @@ fn reopen_at_every_boundary() {
 }
 
 proptest! {
+    #![proptest_config(proptest_config::proptest_config(64, file!()))]
+
+    #[test]
+    fn audit_replay(ops in prop::collection::vec(
+        prop_oneof![3 => 0..16u8, 1 => any::<u8>()], 0..=16
+    )) {
+        audit::check_replay(&ops);
+    }
+}
+
+proptest! {
     #![proptest_config(proptest_config::proptest_config(16, file!()))]
 
     #[test]

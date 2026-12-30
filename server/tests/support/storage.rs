@@ -3,7 +3,7 @@ use crate::key_events::{
     HISTORY,
     checkpoints::DATA,
     client::{HISTORY as CLIENT, witness},
-    server::{Journal, Store, policy},
+    server::{SavedPublication, Store, policy},
     vector::Vector,
 };
 use actual_trash_keys::{
@@ -26,14 +26,14 @@ fn protocol(error: Error) -> log::Error {
 }
 
 /// Low nibble selects an event, checkpoint operation or historical read.
-/// Bit 4 damages a signature. Bit 7 closes and reopens the database.
+/// Bit 4 damages a signature. Bit 7 closes and reopens the log journal.
 pub fn check_log_storage(ops: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
     let mut disk = LogStore::create(&path, &DATA.log, policy()).unwrap();
     let mut model = Store::default();
-    let mut journal = Journal::default();
-    let mut publisher = journal.recover();
+    let mut saved = SavedPublication::default();
+    let mut publisher = saved.recover();
     for &op in ops {
         let action = usize::from(op & 15);
         let damage = |bytes: &mut [u8]| {
@@ -57,7 +57,7 @@ pub fn check_log_storage(ops: &[u8]) {
                 damage(&mut sig);
                 let expected = publisher
                     .begin(&model.frontier)
-                    .and_then(|r| r.commit(&sig, |a, b| journal.replace(a, b)));
+                    .and_then(|r| r.commit(&sig, |a, b| saved.replace(a, b)));
                 assert_eq!(disk.begin(|_, _| Some(sig)).map_err(protocol), expected);
             }
             13 | 14 => {
@@ -74,7 +74,7 @@ pub fn check_log_storage(ops: &[u8]) {
                 );
                 assert_eq!(
                     disk.accept(id, &sig).map_err(protocol),
-                    publisher.accept(id, &sig, |a, b| journal.replace(a, b))
+                    publisher.accept(id, &sig, |a, b| saved.replace(a, b))
                 );
             }
             _ => {
@@ -91,7 +91,7 @@ pub fn check_log_storage(ops: &[u8]) {
         if op & 128 != 0 {
             drop(disk);
             disk = LogStore::open(&path, &DATA.log, policy()).unwrap();
-            publisher = journal.recover();
+            publisher = saved.recover();
         }
         assert_eq!(disk.frontier().unwrap(), model.frontier);
         for id in [CLIENT.owner, CLIENT.peer] {
@@ -100,10 +100,10 @@ pub fn check_log_storage(ops: &[u8]) {
                 model.identities.get(&id)
             );
         }
-        assert_eq!(disk.publisher().unwrap().snapshot(), journal.snapshot());
+        assert_eq!(disk.publisher().unwrap().snapshot(), saved.snapshot());
         assert_eq!(
             disk.get("/checkpoint").map_err(protocol).as_deref(),
-            journal.published.as_deref().ok_or(&log::Error::NotFound)
+            saved.published.as_deref().ok_or(&log::Error::NotFound)
         );
         let size = model.frontier.size();
         if size != 0 {

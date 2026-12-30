@@ -2,8 +2,8 @@ use super::Error;
 use crate::{
     Identity, VerifyingKey87,
     checkpoint::{
-        self, CheckpointBody, CheckpointBuilder, LogSigningRequest, Signature, SignedCheckpoint,
-        WitnessPolicy, WitnessedCheckpoint,
+        self, CheckpointBody, CheckpointBuilder, LogSigningRequest, Signature, WitnessPolicy,
+        WitnessedCheckpoint,
     },
     tlog::{Frontier, HashTile, ProofPlan},
     witness::CosignRequest,
@@ -15,28 +15,6 @@ use crate::{
 pub struct Publication<'a> {
     pub published: Option<&'a [u8]>,
     pub pending: Option<&'a [u8]>,
-}
-
-/// A request bound to one pending checkpoint. Storage can fetch the proof
-/// tiles before encoding the request, without repeating the planning step.
-pub struct CosignPlan<'a> {
-    old: u64,
-    signed: SignedCheckpoint<'a>,
-    proof: ProofPlan,
-}
-
-impl CosignPlan<'_> {
-    pub fn tiles(&self) -> &[HashTile] {
-        self.proof.tiles()
-    }
-
-    pub fn encode<'a>(
-        &self,
-        lookup: impl FnMut(HashTile) -> Option<&'a [u8]>,
-    ) -> Result<Vec<u8>, Error> {
-        let proof = self.proof.build(lookup)?;
-        Ok(CosignRequest::new(self.old, &proof, self.signed)?.encode())
-    }
 }
 
 /// Serializes checkpoint rounds independently of event admission. Each
@@ -68,36 +46,20 @@ impl<'key> Publisher<'key> {
         policy: WitnessPolicy<'key>,
         saved: Publication<'_>,
     ) -> Result<Self, Error> {
-        Self::restore_records(log, policy, saved).map_err(|(_, e)| e)
-    }
-
-    pub(super) fn restore_records(
-        log: &'key VerifyingKey87,
-        policy: WitnessPolicy<'key>,
-        saved: Publication<'_>,
-    ) -> Result<Self, (&'static str, Error)> {
         let resume = |bytes| WitnessedCheckpoint::parse(bytes)?.resume(log, &policy);
-        let published = saved
-            .published
-            .map(resume)
-            .transpose()
-            .map_err(|e| ("published", e.into()))?;
-        let pending = saved
-            .pending
-            .map(resume)
-            .transpose()
-            .map_err(|e| ("pending", e.into()))?;
+        let published = saved.published.map(resume).transpose()?;
+        let pending = saved.pending.map(resume).transpose()?;
         if published
             .as_ref()
             .is_some_and(|p| p.witnesses().len() < policy.threshold())
         {
-            return Err(("published", Error::InvalidPublication));
+            return Err(Error::InvalidPublication);
         }
         if pending
             .as_ref()
             .is_some_and(|p| p.witnesses().len() >= policy.threshold())
         {
-            return Err(("pending", Error::InvalidPublication));
+            return Err(Error::InvalidPublication);
         }
         let publisher = Self {
             log,
@@ -106,7 +68,7 @@ impl<'key> Publisher<'key> {
             pending,
         };
         if let Some(body) = publisher.pending() {
-            publisher.check_growth(body).map_err(|e| ("pending", e))?;
+            publisher.check_growth(body)?;
         }
         Ok(publisher)
     }
@@ -181,26 +143,6 @@ impl<'key> Publisher<'key> {
         Ok((pending, key))
     }
 
-    /// Validate the target and plan the exact tiles for [Self::request].
-    pub fn request_plan(
-        &self,
-        id: Identity,
-        stale: Option<&[u8]>,
-    ) -> Result<CosignPlan<'_>, Error> {
-        let signed = self.target(id)?.0.signed();
-        let old = match stale {
-            None => 0,
-            Some(bytes) => {
-                u64::from_be_bytes(bytes.try_into().map_err(|_| checkpoint::Error::Malformed)?)
-            }
-        };
-        Ok(CosignPlan {
-            old,
-            signed,
-            proof: ProofPlan::new(old, signed.body().tree_size())?,
-        })
-    }
-
     /// Construct a POST /cosign body. Start with None. Retry only for a
     /// binary 409 response, supplying its entire body. Use the exact tile
     /// widths requested by [ProofPlan], even if the log has since grown.
@@ -211,7 +153,15 @@ impl<'key> Publisher<'key> {
         stale: Option<&[u8]>,
         lookup: impl FnMut(HashTile) -> Option<&'a [u8]>,
     ) -> Result<Vec<u8>, Error> {
-        self.request_plan(id, stale)?.encode(lookup)
+        let signed = self.target(id)?.0.signed();
+        let old = match stale {
+            None => 0,
+            Some(bytes) => {
+                u64::from_be_bytes(bytes.try_into().map_err(|_| checkpoint::Error::Malformed)?)
+            }
+        };
+        let proof = ProofPlan::new(old, signed.body().tree_size())?.build(lookup)?;
+        Ok(CosignRequest::new(old, &proof, signed)?.encode())
     }
 
     /// Verify a 200 response against the requested witness and the pending

@@ -1,24 +1,104 @@
 mod audit;
-pub use audit::audit_log;
+mod journal;
+pub use audit::{Replay, Report, audit_log};
 
-use crate::{Error, Result, db};
+use crate::{
+    Error, Result,
+    admission::{Charge, Quota},
+    persist,
+};
 use actual_trash_keys::{
-    EncapsulationKey1024, Event, Identity, State, VerifyingKey87,
+    Event, Identity, State, VerifyingKey87,
     checkpoint::{Signature, WitnessPolicy},
     log::{
         self, Append, Publication, Publisher, Read, Submission, Tile,
         admission::{Class, Limits},
     },
-    tlog::{Frontier, Hash, HashTile, ProofPlan, verify_consistency},
+    tlog::{Frontier, Hash, HashTile, MAX_TILE_LEVEL, TILE_WIDTH},
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::{collections::BTreeMap, path::Path};
+use journal::{CHECKPOINT, COSIGNATURE, EVENT, Frame, Journal};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::sync::Notify;
 
-/// A single append-only log with one pinned publication policy.
+#[derive(Default)]
+struct Index {
+    head: Frontier,
+    identities: BTreeMap<Identity, State>,
+    hashes: [Vec<Hash>; MAX_TILE_LEVEL as usize + 1],
+    frames: Vec<Frame>,
+    quota: Quota,
+    published: Option<Vec<u8>>,
+    pending: Option<Vec<u8>>,
+}
+
+impl Index {
+    fn snapshot(&self) -> Publication<'_> {
+        Publication {
+            published: self.published.as_deref(),
+            pending: self.pending.as_deref(),
+        }
+    }
+
+    fn save(&mut self, new: Publication<'_>) {
+        if new.published != self.published.as_deref() {
+            self.published = new.published.map(<[u8]>::to_vec);
+        }
+        self.pending = new.pending.map(<[u8]>::to_vec);
+    }
+
+    // Live admission persists the charge and event together. Replay validates
+    // the stored charge instead. Only a successful decision advances the index.
+    fn admit(
+        &mut self,
+        submission: Submission<'_>,
+        offset: u64,
+        decide: impl FnOnce(&Quota, Class, &Append<'_>) -> Result<Charge>,
+    ) -> Result<Vec<(HashTile, Hash)>> {
+        let current = self.identities.get(&submission.identity());
+        let append = submission.stage(&self.head, current)?;
+        let class = Class::classify(matches!(append.state, State::Revoked), current);
+        let frame = Frame::new(offset, append.raw.len())?;
+        let charge = decide(&self.quota, class, &append)?;
+        self.quota.apply(&charge, append.id);
+        self.frames.push(frame);
+        for (tile, hash) in &append.hashes {
+            self.hashes[tile.level() as usize].push(*hash);
+        }
+        self.identities.insert(append.id, append.state);
+        self.head = append.frontier;
+        Ok(append.hashes)
+    }
+
+    fn hashes(&self, tile: HashTile) -> Option<&[u8]> {
+        let start = usize::try_from(tile.index())
+            .ok()?
+            .checked_mul(TILE_WIDTH)?;
+        let hashes =
+            self.hashes[tile.level() as usize].get(start..start.checked_add(tile.width())?)?;
+        Some(hashes.as_flattened())
+    }
+}
+
+struct Store {
+    journal: Journal,
+    index: Index,
+}
+
+pub(crate) struct Shared {
+    inner: Mutex<Store>,
+    pub failed: Notify,
+}
+
+/// A single writer for a local journal. Clones share its lock and committed state.
+#[derive(Clone)]
 pub struct LogStore<'a> {
-    db: Connection,
-    log: &'a VerifyingKey87,
-    policy: WitnessPolicy<'a>,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) log: &'a VerifyingKey87,
+    pub(crate) policy: WitnessPolicy<'a>,
 }
 
 pub(crate) struct PendingRound {
@@ -26,263 +106,113 @@ pub(crate) struct PendingRound {
     pub request: Vec<u8>,
 }
 
-fn binding(log: &VerifyingKey87, policy: &WitnessPolicy<'_>) -> Result<Vec<u8>> {
-    policy.check_log(log).map_err(|_| Error::Configuration)?;
+fn binding(log: &VerifyingKey87, policy: &WitnessPolicy<'_>) -> Vec<u8> {
     let mut bytes = Identity::from(log).as_bytes().to_vec();
     bytes.extend_from_slice(&(policy.threshold() as u64).to_be_bytes());
     bytes.extend_from_slice(&(policy.required_responses() as u64).to_be_bytes());
     for id in policy.witness_ids() {
         bytes.extend_from_slice(id.as_bytes());
     }
-    Ok(bytes)
+    bytes
 }
 
 impl<'a> LogStore<'a> {
-    /// Initialize an empty log. Never overwrite an existing database.
+    /// Provision a new log. Never overwrite an existing file.
     pub fn create(
         path: impl AsRef<Path>,
         log: &'a VerifyingKey87,
         policy: WitnessPolicy<'a>,
     ) -> Result<Self> {
-        let db = db::create(path.as_ref(), "log", &binding(log, &policy)?, |tx| {
-            tx.execute_batch(include_str!("log.sql"))?;
-            tx.execute_batch(include_str!("admission.sql"))?;
-            tx.execute(
-                "INSERT INTO head VALUES(1, ?, ?, ?, NULL, NULL)",
-                params![0u64.to_be_bytes(), &[] as &[u8], Frontier::default().root()],
-            )?;
-            Ok(())
-        })?;
-        Ok(Self { db, log, policy })
+        Self::load(path.as_ref(), log, policy, true)
     }
 
-    /// Authenticate both saved rounds and check their consistency with the
-    /// current frontier. This does not replay the entire event history.
+    /// Acquire exclusive writer ownership, verify the history and repair an interrupted append.
     pub fn open(
         path: impl AsRef<Path>,
         log: &'a VerifyingKey87,
         policy: WitnessPolicy<'a>,
     ) -> Result<Self> {
-        let store = Self::connect(path.as_ref(), log, policy)?;
-        store.checked_head()?;
-        Ok(store)
+        Self::load(path.as_ref(), log, policy, false)
     }
 
-    // Reads and publication operations authenticate the head in their own snapshot.
-    pub(crate) fn connect(
+    fn load(
         path: &Path,
         log: &'a VerifyingKey87,
         policy: WitnessPolicy<'a>,
+        create: bool,
     ) -> Result<Self> {
-        let db = db::open(path, "log", &binding(log, &policy)?)?;
-        Ok(Self { db, log, policy })
-    }
-
-    fn checked_head(&self) -> Result<(Frontier, Publisher<'a>)> {
-        let _snapshot = self.db.unchecked_transaction()?;
-        self.read_head()
-    }
-
-    // The caller holds a read transaction for the frontier and proof tiles.
-    fn read_head(&self) -> Result<(Frontier, Publisher<'a>)> {
-        let head = self.frontier()?;
-        let publisher = self.publisher()?;
-        for body in [publisher.published(), publisher.pending()]
-            .into_iter()
-            .flatten()
-        {
-            let plan = ProofPlan::new(body.tree_size(), head.size()).map_err(|_| Error::Corrupt)?;
-            let tiles = self.proof_tiles(plan.tiles())?;
-            let proof = plan
-                .build(|t| tiles.get(&t).map(Vec::as_slice))
-                .map_err(|_| Error::Corrupt)?;
-            verify_consistency(
-                body.tree_size(),
-                head.size(),
-                body.root(),
-                &head.root(),
-                &proof,
-            )
-            .map_err(|_| Error::Corrupt)?;
-        }
-        Ok((head, publisher))
-    }
-
-    pub fn frontier(&self) -> Result<Frontier> {
-        let (size, roots, root) = self.db.query_row(
-            "SELECT size, roots, root FROM head WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Hash>(2)?)),
-        )?;
-        let (roots, tail) = roots.as_chunks();
-        let frontier =
-            Frontier::restore(u64::from_be_bytes(size), roots).map_err(|_| Error::Corrupt)?;
-        if !tail.is_empty() || frontier.root() != root {
-            return Err(Error::Corrupt);
-        }
-        Ok(frontier)
-    }
-
-    pub fn identity(&self, id: Identity) -> Result<Option<State>> {
-        let row = self
-            .db
-            .query_row(
-                "SELECT seq, ek, leaf FROM identities WHERE id = ?",
-                [id.as_bytes()],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<_>>(0)?,
-                        r.get::<_, Option<[u8; EncapsulationKey1024::SIZE]>>(1)?,
-                        r.get::<_, Option<Hash>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(match row {
-            None => None,
-            Some((None, None, None)) => Some(State::Revoked),
-            Some((Some(seq), ek, Some(leaf_hash))) => Some(State::Active {
-                seq: u64::from_be_bytes(seq),
-                ek: ek
-                    .as_ref()
-                    .map(EncapsulationKey1024::from_bytes)
-                    .transpose()
-                    .map_err(|_| Error::Corrupt)?
-                    .map(Box::new),
-                leaf_hash,
+        let mut replay = audit::Replay::new(log, policy.clone(), None)?;
+        let journal = Journal::open(path, &binding(log, &policy), create, |at, tag, bytes| {
+            replay.push(at, tag, bytes)
+        })?;
+        let index = replay.finish();
+        Ok(Self {
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Store { journal, index }),
+                failed: Notify::new(),
             }),
-            _ => return Err(Error::Corrupt),
+            log,
+            policy,
         })
     }
 
-    /// Precheck and verify without holding the SQLite writer lock.
+    pub fn frontier(&self) -> Result<Frontier> {
+        Ok(self.shared.lock()?.index.head.clone())
+    }
+
+    pub fn identity(&self, id: Identity) -> Result<Option<State>> {
+        self.shared.identity(id)
+    }
+
+    /// Precheck against a snapshot, then verify outside the append lock.
     pub fn prepare<'b>(&self, raw: &'b [u8]) -> Result<Submission<'b>> {
         let event = Event::parse(raw).map_err(log::Error::Event)?;
         let existing = self.identity(event.identity())?;
         Ok(Submission::from_event(event, existing.as_ref())?)
     }
 
-    /// Recheck the transition against the latest state under the append lock.
     pub fn commit(&mut self, submission: Submission<'_>) -> Result<()> {
         self.commit_limited(submission, Limits::default(), || 0)
     }
 
-    /// Reclassify and charge a verified submission only after the transition
-    /// succeeds under the append lock. Read the clock while holding that lock.
+    /// Recheck and charge under the same lock that serializes appends.
     pub fn commit_limited(
         &mut self,
         submission: Submission<'_>,
         limits: Limits,
         now: impl FnOnce() -> u64,
     ) -> Result<()> {
-        let tx = db::write(&self.db)?;
-        let mut head = self.frontier()?;
-        let current = self.identity(submission.identity())?;
-        db::persist(|saved| {
-            submission.commit(&mut head, current.as_ref(), |old, append| {
-                let class =
-                    Class::classify(matches!(append.state, State::Revoked), current.as_ref());
-                saved(
-                    crate::admission::charge(&tx, limits, class, append.id, now)
-                        .and_then(|()| append_tx(tx, old, append)),
-                )
-            })
-        })
+        self.shared.commit_limited(submission, limits, now)
     }
 
     pub fn submit(&mut self, raw: &[u8]) -> Result<()> {
         self.commit(self.prepare(raw)?)
     }
 
-    /// Serve a published checkpoint or an exact historical tile prefix from
-    /// a single read transaction. Pending signatures are never exposed.
+    /// Read only committed prefixes. Publication records never enter event tiles.
     pub fn get(&self, path: &str) -> Result<Vec<u8>> {
-        let _snapshot = self.db.unchecked_transaction()?;
-        let (head, publisher) = self.read_head()?;
-        let read = Read::parse(path, head.size())?;
-        match read {
-            Read::Checkpoint => Ok(read.serve(&publisher, |_| None)?.to_vec()),
-            Read::Prefix { tile, .. } => {
-                let mut bytes = self.tile(tile)?;
-                let prefix = read
-                    .serve(&publisher, |_| Some(&bytes))
-                    .map_err(|_| Error::Corrupt)?;
-                bytes.truncate(prefix.len());
-                Ok(bytes)
-            }
-        }
+        self.shared.get(path)
     }
 
-    fn tile(&self, tile: Tile) -> Result<Vec<u8>> {
-        let (level, index, width) = coordinate(tile);
-        let mut query = self.db.prepare(
-            "SELECT slot, data FROM tiles WHERE level = ? AND idx = ? AND slot <= ? ORDER BY slot",
-        )?;
-        let mut rows = query.query(params![level, index, width])?;
-        let mut bytes = Vec::new();
-        for slot in 1..=width {
-            let row = rows.next()?.ok_or(Error::Corrupt)?;
-            if row.get::<_, i64>(0)? != slot {
-                return Err(Error::Corrupt);
-            }
-            bytes.extend_from_slice(row.get_ref(1)?.as_blob().map_err(|_| Error::Corrupt)?);
-        }
-        Ok(bytes)
+    fn restore(&self, index: &Index) -> Result<Publisher<'a>> {
+        Publisher::restore(self.log, self.policy.clone(), index.snapshot())
+            .map_err(|_| Error::Corrupt)
     }
 
-    fn proof_tiles(&self, tiles: &[HashTile]) -> Result<BTreeMap<HashTile, Vec<u8>>> {
-        tiles
-            .iter()
-            .map(|&t| Ok((t, self.tile(Tile::Hash(t))?)))
-            .collect()
-    }
-
-    // Borrow both records directly from SQLite until validation finishes.
-    fn with_publication<T>(&self, read: impl FnOnce(Publication<'_>) -> Result<T>) -> Result<T> {
-        let mut query = self
-            .db
-            .prepare("SELECT published, pending FROM head WHERE singleton = 1")?;
-        let mut rows = query.query([])?;
-        let row = rows.next()?.ok_or(Error::Corrupt)?;
-        let blob = |i: usize| {
-            row.get_ref(i)?
-                .as_blob_or_null()
-                .map_err(|_| Error::Corrupt)
-        };
-        read(Publication {
-            published: blob(0)?,
-            pending: blob(1)?,
-        })
-    }
-
-    /// Reverify the publication records, including partial witness sets.
     pub fn publisher(&self) -> Result<Publisher<'a>> {
-        self.with_publication(|saved| {
-            Publisher::restore(self.log, self.policy.clone(), saved).map_err(|_| Error::Corrupt)
-        })
+        self.restore(&self.shared.lock()?.index)
     }
 
-    /// Freeze a committed prefix, then release the snapshot before signing.
-    /// Returns true for immediate publication under a zero threshold.
+    fn round(&self) -> Result<(Frontier, Publisher<'a>)> {
+        let store = self.shared.lock()?;
+        Ok((store.index.head.clone(), self.restore(&store.index)?))
+    }
+
+    /// Freeze a prefix without holding the lock over the signing callback.
+    /// Only a competing publication can make this attempt stale.
     pub fn begin(&mut self, sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>) -> Result<bool> {
-        let (head, mut publisher) = self.checked_head()?;
+        let (head, mut publisher) = self.round()?;
         self.sign(&head, &mut publisher, sign)
-    }
-
-    /// Resume the durable round or sign the latest prefix. None means the
-    /// zero-threshold policy published the checkpoint immediately.
-    pub(crate) fn start_or_resume(
-        &mut self,
-        sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
-    ) -> Result<Option<PendingRound>> {
-        let (head, mut publisher) = self.checked_head()?;
-        if publisher.pending().is_none() && self.sign(&head, &mut publisher, sign)? {
-            return Ok(None);
-        }
-        Ok(Some(PendingRound {
-            witnesses: publisher.outstanding().collect(),
-            request: publisher.initial_request()?,
-        }))
     }
 
     fn sign(
@@ -293,71 +223,122 @@ impl<'a> LogStore<'a> {
     ) -> Result<bool> {
         let request = publisher.begin(head)?;
         let signature = sign(request.message(), request.context()).ok_or(Error::Signing)?;
-        db::persist(|saved| request.commit(&signature, |old, new| saved(self.save(old, new))))
+        let body = request.message().to_vec();
+        let mut store = self.shared.lock()?;
+        persist(|saved| {
+            request.commit(&signature, |old, new| {
+                if old != store.index.snapshot() {
+                    return saved(Err(Error::Stale));
+                }
+                saved(
+                    self.shared
+                        .io(&mut store.journal, |journal| {
+                            journal.append(CHECKPOINT, &body, &signature)
+                        })
+                        .map(|()| store.index.save(new)),
+                )
+            })
+        })
     }
 
-    /// Build a cosign request for a pending round, optionally retrying a 409.
+    pub(crate) fn start_or_resume(
+        &mut self,
+        sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
+    ) -> Result<Option<PendingRound>> {
+        let (head, mut publisher) = self.round()?;
+        if publisher.pending().is_none() && self.sign(&head, &mut publisher, sign)? {
+            return Ok(None);
+        }
+        Ok(Some(PendingRound {
+            witnesses: publisher.outstanding().collect(),
+            request: publisher.initial_request()?,
+        }))
+    }
+
     pub fn request(&self, id: Identity, stale: Option<&[u8]>) -> Result<Vec<u8>> {
-        let _snapshot = self.db.unchecked_transaction()?;
-        let (_, publisher) = self.read_head()?;
-        let plan = publisher.request_plan(id, stale)?;
-        let tiles = self.proof_tiles(plan.tiles())?;
-        Ok(plan.encode(|tile| tiles.get(&tile).map(Vec::as_slice))?)
+        let store = self.shared.lock()?;
+        let publisher = self.restore(&store.index)?;
+        Ok(publisher.request(id, stale, |t| store.index.hashes(t))?)
     }
 
-    /// Persist a verified witness reply. Returns true on publication.
     pub fn accept(&mut self, id: Identity, signature: &[u8]) -> Result<bool> {
-        let (_, mut publisher) = self.checked_head()?;
-        db::persist(|saved| publisher.accept(id, signature, |old, new| saved(self.save(old, new))))
-    }
-
-    fn save(&self, old: Publication<'_>, new: Publication<'_>) -> Result<()> {
-        let tx = db::write(&self.db)?;
-        db::changed(tx.execute(
-            "UPDATE head SET published = ?, pending = ?
-             WHERE singleton = 1 AND published IS ? AND pending IS ?",
-            params![new.published, new.pending, old.published, old.pending],
-        )?)?;
-        db::commit(tx)
-    }
-}
-
-fn coordinate(tile: Tile) -> (i64, [u8; 8], i64) {
-    match tile {
-        Tile::Events(t) => (-1, t.index().to_be_bytes(), t.width() as i64),
-        Tile::Hash(t) => (t.level() as i64, t.index().to_be_bytes(), t.width() as i64),
+        let mut store = self.shared.lock()?;
+        let mut publisher = self.restore(&store.index)?;
+        persist(|saved| {
+            publisher.accept(id, signature, |_, new| {
+                saved(
+                    self.shared
+                        .io(&mut store.journal, |journal| {
+                            journal.append(COSIGNATURE, id.as_bytes(), signature)
+                        })
+                        .map(|()| store.index.save(new)),
+                )
+            })
+        })
     }
 }
 
-fn append_tx(tx: Transaction<'_>, old: &Frontier, append: &Append) -> Result<()> {
-    {
-        let mut insert = tx.prepare("INSERT INTO tiles VALUES(?, ?, ?, ?)")?;
-        let mut write = |tile, data: &[u8]| -> Result<()> {
-            let (level, index, slot) = coordinate(tile);
-            db::changed(insert.execute(params![level, index, slot, data])?)
-        };
-        write(Tile::Events(append.tile), &append.frame)?;
-        for &(tile, ref hash) in &append.hashes {
-            write(Tile::Hash(tile), hash)?;
+impl Shared {
+    fn lock(&self) -> Result<MutexGuard<'_, Store>> {
+        match self.inner.lock() {
+            Ok(store) if !store.journal.failed => Ok(store),
+            _ => {
+                self.failed.notify_one();
+                Err(Error::JournalStopped)
+            }
         }
     }
-    let (seq, ek, leaf) = match &append.state {
-        State::Revoked => (None, None, None),
-        State::Active { seq, ek, leaf_hash } => (
-            Some(seq.to_be_bytes()),
-            ek.as_deref().map(EncapsulationKey1024::as_bytes),
-            Some(leaf_hash),
-        ),
-    };
-    db::changed(tx.execute(
-        "INSERT INTO identities VALUES(?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, ek = excluded.ek, leaf = excluded.leaf",
-        params![append.id.as_bytes(), seq, ek, leaf],
-    )?)?;
-    let next = &append.frontier;
-    db::changed(tx.execute(
-        "UPDATE head SET size = ?, roots = ?, root = ? WHERE singleton = 1 AND size = ? AND roots = ?",
-        params![next.size().to_be_bytes(), next.roots().as_flattened(), next.root(),
-            old.size().to_be_bytes(), old.roots().as_flattened()])?)?;
-    db::commit(tx)
+
+    fn io<T>(
+        &self,
+        journal: &mut Journal,
+        op: impl FnOnce(&mut Journal) -> Result<T>,
+    ) -> Result<T> {
+        op(journal).inspect_err(|_| {
+            journal.failed = true;
+            self.failed.notify_one();
+        })
+    }
+
+    pub fn identity(&self, id: Identity) -> Result<Option<State>> {
+        Ok(self.lock()?.index.identities.get(&id).cloned())
+    }
+
+    pub fn commit_limited(
+        &self,
+        submission: Submission<'_>,
+        limits: Limits,
+        now: impl FnOnce() -> u64,
+    ) -> Result<()> {
+        let mut store = self.lock()?;
+        let Store { journal, index } = &mut *store;
+        index.admit(submission, journal.cursor.end, |quota, class, append| {
+            let charge = quota.charge(limits, class, append.id, now)?;
+            self.io(journal, |j| j.append_event(&charge, append.raw))?;
+            Ok(charge)
+        })?;
+        Ok(())
+    }
+
+    pub fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let mut store = self.lock()?;
+        let Store { journal, index } = &mut *store;
+        match Read::parse(path, index.head.size())? {
+            Read::Checkpoint => index.published.clone().ok_or(log::Error::NotFound.into()),
+            Read::Prefix {
+                tile: Tile::Hash(tile),
+                width,
+            } => Ok(index.hashes(tile).ok_or(Error::Corrupt)?[..width * 64].to_vec()),
+            Read::Prefix {
+                tile: Tile::Events(tile),
+                width,
+            } => {
+                let start = tile.index() as usize * TILE_WIDTH;
+                let range = start..start + width;
+                self.io(journal, |j| {
+                    j.read_tile(&index.frames[range.clone()], &index.hashes[0][range])
+                })
+            }
+        }
+    }
 }

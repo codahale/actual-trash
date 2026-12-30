@@ -43,10 +43,11 @@ pub fn create(
     Ok(db)
 }
 
-pub fn validate(db: &Connection, role: &str, binding: &[u8]) -> Result<i64> {
+pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
+    let db = connect(path)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if !matches!(version, 1 | 2) || mode != "wal" {
+    if version != 1 || mode != "wal" {
         return Err(Error::Schema);
     }
     let matches: bool = db.query_row(
@@ -56,25 +57,6 @@ pub fn validate(db: &Connection, role: &str, binding: &[u8]) -> Result<i64> {
     )?;
     if !matches {
         return Err(Error::Configuration);
-    }
-    if version == 2 && role != "log" {
-        return Err(Error::Schema);
-    }
-    Ok(version)
-}
-
-pub fn open(path: &Path, role: &str, binding: &[u8]) -> Result<Connection> {
-    let db = connect(path)?;
-    let version = validate(&db, role, binding)?;
-    if role == "log" && version == 1 {
-        // Another opener may have completed the migration while we waited.
-        let tx = write(&db)?;
-        match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
-            1 => tx.execute_batch(include_str!("admission.sql"))?,
-            2 => {}
-            _ => return Err(Error::Schema),
-        }
-        commit(tx)?;
     }
     Ok(db)
 }
@@ -92,19 +74,4 @@ pub fn commit(tx: Transaction<'_>) -> Result<()> {
 
 pub fn changed(count: usize) -> Result<()> {
     (count == 1).ok_or(Error::Stale)
-}
-
-// Keep the underlying storage error across the core's boolean commit callbacks.
-pub fn persist<T, E: Into<Error>>(
-    run: impl FnOnce(&mut dyn FnMut(Result<()>) -> bool) -> std::result::Result<T, E>,
-) -> Result<T> {
-    let mut failure = None;
-    let result = run(&mut |write| {
-        failure = write.err();
-        failure.is_none()
-    });
-    match failure {
-        Some(e) => Err(e),
-        None => result.map_err(Into::into),
-    }
 }

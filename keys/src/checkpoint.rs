@@ -15,9 +15,11 @@ pub const MAX_WITNESSES: usize = 256;
 /// A pure-mode ML-DSA-87 signature.
 pub type Signature = [u8; VerifyingKey87::SIGNATURE_SIZE];
 pub(crate) const SIG_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
-pub(crate) const SIGNED_SIZE: usize = CheckpointBody::SIZE + SIG_SIZE;
+/// Checkpoint body and log signature, before the witness count.
+pub const SIGNED_SIZE: usize = CheckpointBody::SIZE + SIG_SIZE;
 const HEADER: usize = SIGNED_SIZE + 2;
-const ENTRY: usize = Identity::SIZE + SIG_SIZE;
+/// One witness identity and its signature.
+pub const COSIGNATURE_SIZE: usize = Identity::SIZE + SIG_SIZE;
 const LOG_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:checkpoint";
 pub(crate) const WITNESS_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:witness";
 
@@ -352,7 +354,7 @@ pub struct WitnessedCheckpoint<'a> {
 
 impl<'a> WitnessedCheckpoint<'a> {
     /// Upper bound for a checkpoint response including untrusted signatures.
-    pub const MAX_SIZE: usize = HEADER + MAX_WITNESSES * ENTRY;
+    pub const MAX_SIZE: usize = HEADER + MAX_WITNESSES * COSIGNATURE_SIZE;
 
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let header = bytes.get(..HEADER).ok_or(Error::Malformed)?;
@@ -360,7 +362,7 @@ impl<'a> WitnessedCheckpoint<'a> {
         if count > MAX_WITNESSES {
             return Err(Error::TooManyWitnesses);
         }
-        if bytes.len() != HEADER + count * ENTRY {
+        if bytes.len() != HEADER + count * COSIGNATURE_SIZE {
             return Err(Error::Malformed);
         }
         let body = CheckpointBody::parse(&header[..CheckpointBody::SIZE])?;
@@ -380,7 +382,7 @@ impl<'a> WitnessedCheckpoint<'a> {
 
     fn entries(&self) -> impl Iterator<Item = (Identity, &'a Signature)> {
         self.bytes[HEADER..]
-            .as_chunks::<ENTRY>()
+            .as_chunks::<COSIGNATURE_SIZE>()
             .0
             .iter()
             .map(|entry| {

@@ -275,6 +275,7 @@ pub fn check_submission_auth(mode: u8, data: &[u8]) {
         _ => db.submit(&HISTORY.entries[8]).unwrap(),
     }
     let old = db.frontier().unwrap();
+    drop(db);
     let event = (mode >> 2) & 3;
     let mut raw = HISTORY.entries[[0, 5, 8, 8][event as usize]].clone();
     if mode & 16 != 0 {
@@ -333,13 +334,27 @@ pub fn check_submission_auth(mode: u8, data: &[u8]) {
         assert_eq!(reply.headers()["www-authenticate"], "Bearer");
         assert_eq!(reply.headers()["cache-control"], "no-store");
     }
+    let mut db = LogStore::open(&path, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
     assert_eq!(
         db.frontier().unwrap().size(),
         old.size() + u64::from(status == 200)
     );
-    let charged: u32 = rusqlite::Connection::open(&path)
-        .unwrap()
-        .query_row("SELECT total FROM admission", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(charged, u32::from(status == 200 && !emergency));
+    // A second identity can use the only slot iff the first request wasn't charged.
+    let probe = db.prepare(&HISTORY.entries[1]).unwrap();
+    let result = db.commit_limited(
+        probe,
+        Limits {
+            publications: NonZeroU32::new(1),
+            ..Limits::default()
+        },
+        || 0,
+    );
+    if status == 200 && !emergency {
+        assert!(matches!(
+            result,
+            Err(actual_trash_server::Error::RateLimited(_))
+        ));
+    } else {
+        result.unwrap();
+    }
 }

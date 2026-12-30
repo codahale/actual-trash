@@ -124,7 +124,7 @@ time in seconds, a big-endian u16 HTTP status, retry delay in seconds (zero
 when absent), and committed tree size. The low nibble indexes `initial` (0),
 `peer_publish` (1), `rotate` (5), `reuse` (6), `peer_revoke` (7), `revoke` (8)
 or signing-only `register` (9). Bit 4 flips the final signature bit and
-bit 7 reopens the database before submitting. The histories cover both
+bit 7 reopens the log journal before submitting. The histories cover both
 revocation classes, rejected attempts, window rollover and clock rollback.
 
 ## Offline log audit

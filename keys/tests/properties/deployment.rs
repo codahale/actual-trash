@@ -2,7 +2,7 @@
 use super::support::{
     checkpoints::{DATA, VECTORS},
     client::{HISTORY, new_client, witness},
-    server::{Journal, Store},
+    server::{SavedPublication, Store},
 };
 use actual_trash_keys::{
     State,
@@ -15,11 +15,11 @@ use actual_trash_keys::{
 use std::assert_matches;
 use verified_garbage::mldsa87::SigningKey87;
 
-fn start(store: &Store, publisher: &mut Publisher<'_>, journal: &mut Journal) {
+fn start(store: &Store, publisher: &mut Publisher<'_>, saved: &mut SavedPublication) {
     let signing = publisher.begin(&store.frontier).unwrap();
     let log = SigningKey87::from_seed(&VECTORS.bytes("log_seed")).unwrap();
     let sig = log.sign(signing.message(), signing.context()).unwrap();
-    assert!(!signing.commit(&sig, |a, b| journal.replace(a, b)).unwrap());
+    assert!(!signing.commit(&sig, |a, b| saved.replace(a, b)).unwrap());
 }
 
 fn cosign(
@@ -104,8 +104,8 @@ fn freshen(
 fn clients_converge_across_restarts_and_concurrent_appends() {
     let h = &*HISTORY;
     let mut store = Store::default();
-    let mut journal = Journal::default();
-    let mut publisher = journal.recover();
+    let mut saved = SavedPublication::default();
+    let mut publisher = saved.recover();
     let mut witnesses = DATA
         .keys
         .each_ref()
@@ -119,8 +119,8 @@ fn clients_converge_across_restarts_and_concurrent_appends() {
 
     for (size, quorum) in [(2, [0, 1]), (3, [0, 2]), (4, [1, 2]), (5, [0, 1])] {
         assert_eq!(store.frontier.size(), size);
-        let previous = journal.published.clone();
-        start(&store, &mut publisher, &mut journal);
+        let previous = saved.published.clone();
+        start(&store, &mut publisher, &mut saved);
         if size == 3 {
             // Advance the actual log while the checkpoint and proof target stay fixed.
             store.submit(&h.entries[7]).unwrap();
@@ -138,16 +138,16 @@ fn clients_converge_across_restarts_and_concurrent_appends() {
             if n == 0 {
                 // Lose a response after the witness commits. The retry must
                 // recover the same bytes, even with a fresh log process.
-                publisher = journal.recover();
+                publisher = saved.recover();
                 assert_eq!(reply(&store, &publisher, i, &mut witnesses[i]), sig);
             }
             assert_eq!(
                 publisher
-                    .accept(witness(i), sig.as_slice(), |a, b| journal.replace(a, b))
+                    .accept(witness(i), sig.as_slice(), |a, b| saved.replace(a, b))
                     .unwrap(),
                 n == 1
             );
-            publisher = journal.recover();
+            publisher = saved.recover();
         }
         freshen(&mut alice, &store, &publisher, &witnesses);
         assert_eq!(alice.snapshot().frontier.size(), size);

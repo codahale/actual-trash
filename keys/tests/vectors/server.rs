@@ -3,7 +3,7 @@ use super::{
     checkpoints::{DATA, VECTORS},
     client_support::{CLIENT, witness},
     mldsa_sign_with_rnd,
-    support::server::{Journal, Store, policy},
+    support::server::{SavedPublication, Store, policy},
 };
 use actual_trash_keys::{
     Error as EventError,
@@ -34,8 +34,8 @@ fn admission_and_published_prefixes() {
     let roots = SERVER.bytes::<320>("roots");
     let hashes = SERVER.bytes::<320>("hashes");
     let mut store = Store::default();
-    let mut journal = Journal::default();
-    let mut publisher = journal.recover();
+    let mut saved = SavedPublication::default();
+    let mut publisher = saved.recover();
     let mut frames = Vec::new();
     let mut count = 0;
     for (raw, expected) in attempts.iter().zip(statuses.as_chunks::<2>().0) {
@@ -45,7 +45,7 @@ fn admission_and_published_prefixes() {
                 frames.extend_from_slice(&(raw.len() as u32).to_be_bytes());
                 frames.extend_from_slice(raw);
                 if count == 2 || count == 5 {
-                    publish(&store, &mut journal, &mut publisher, count);
+                    publish(&store, &mut saved, &mut publisher, count);
                 }
                 200
             }
@@ -79,9 +79,14 @@ fn admission_and_published_prefixes() {
     );
 }
 
-fn publish(store: &Store, journal: &mut Journal, publisher: &mut Publisher<'static>, size: usize) {
+fn publish(
+    store: &Store,
+    saved: &mut SavedPublication,
+    publisher: &mut Publisher<'static>,
+    size: usize,
+) {
     let expected = SERVER.bytes_vec(&format!("checkpoint_{size}"));
-    let old = journal.published.clone();
+    let old = saved.published.clone();
     let operator = SigningKey87::from_seed(&VECTORS.bytes("log_seed")).unwrap();
     let request = publisher.begin(&store.frontier).unwrap();
     let sig = mldsa_sign_with_rnd(
@@ -92,9 +97,9 @@ fn publish(store: &Store, journal: &mut Journal, publisher: &mut Publisher<'stat
     );
     assert_eq!(&expected[..136], request.message());
     assert_eq!(&expected[136..4763], sig.as_slice());
-    assert!(!request.commit(&sig, |a, b| journal.replace(a, b)).unwrap());
+    assert!(!request.commit(&sig, |a, b| saved.replace(a, b)).unwrap());
     for (entry, i) in expected[4765..].as_chunks::<4691>().0.iter().zip([2, 0]) {
-        *publisher = journal.recover();
+        *publisher = saved.recover();
         assert_eq!(
             store.get(publisher, "/checkpoint"),
             old.as_deref().ok_or(Error::NotFound)
@@ -116,12 +121,12 @@ fn publish(store: &Store, journal: &mut Journal, publisher: &mut Publisher<'stat
         assert_eq!(id.as_bytes(), &entry[..64]);
         assert_eq!(
             publisher
-                .accept(id, &entry[64..], |a, b| journal.replace(a, b))
+                .accept(id, &entry[64..], |a, b| saved.replace(a, b))
                 .unwrap(),
             i == 0
         );
     }
-    *publisher = journal.recover();
+    *publisher = saved.recover();
     let bytes = store.get(publisher, "/checkpoint").unwrap();
     assert_eq!(bytes, expected);
     let cp = WitnessedCheckpoint::parse(bytes)

@@ -30,7 +30,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use std::{collections::BTreeMap, net::IpAddr, num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use verified_garbage::mldsa87::SigningKey87;
 
@@ -178,6 +184,7 @@ async fn execute_on(
 /// Immutable configuration shared by the HTTP handlers and publisher.
 pub struct LogService {
     path: PathBuf,
+    shared: OnceLock<Arc<crate::log_store::Shared>>,
     pub(crate) key: SigningKey87,
     pub(crate) peers: BTreeMap<Identity, (VerifyingKey87, Endpoint)>,
     threshold: usize,
@@ -202,6 +209,7 @@ impl LogService {
             .collect();
         Ok(Self {
             path,
+            shared: OnceLock::new(),
             key,
             peers,
             threshold,
@@ -237,16 +245,36 @@ impl LogService {
         Ok(())
     }
 
-    fn open(&self) -> Result<LogStore<'_>> {
-        LogStore::open(&self.path, self.key.verifying_key(), self.policy()?)
+    // Startup opens exactly one writer before spawning HTTP or publication jobs.
+    pub(crate) fn connect(&self) -> Result<LogStore<'_>> {
+        let log = self.key.verifying_key();
+        let policy = self.policy()?;
+        if let Some(shared) = self.shared.get() {
+            return Ok(LogStore {
+                shared: shared.clone(),
+                log,
+                policy,
+            });
+        }
+        let store = LogStore::open(&self.path, log, policy)?;
+        self.shared
+            .set(store.shared.clone())
+            .map_err(|_| Error::Stale)?;
+        Ok(store)
     }
 
-    pub(crate) fn connect(&self) -> Result<LogStore<'_>> {
-        LogStore::connect(&self.path, self.key.verifying_key(), self.policy()?)
+    fn store(&self) -> &crate::log_store::Shared {
+        self.shared
+            .get()
+            .expect("the router or publisher opened the log")
+    }
+
+    pub(crate) async fn failed(&self) {
+        self.store().failed.notified().await;
     }
 
     pub fn router(self: &Arc<Self>) -> Result<Router> {
-        self.open()?;
+        self.connect()?;
         Ok(Router::new()
             .route("/checkpoint", get(log_get))
             .route("/tile/", get(log_get))
@@ -311,7 +339,7 @@ async fn log_get(
         } else {
             "public, max-age=31536000, immutable"
         };
-        let data = log.connect()?.get(&path)?;
+        let data = log.store().get(&path)?;
         if path.starts_with("/tile/entries/") {
             return Ok(event_response(cache, data.into(), start));
         }
@@ -329,7 +357,7 @@ async fn submit(
         .token
         .as_ref()
         .is_none_or(|key| key.accepts(req.headers()));
-    let raw = payload(req, 8861).await?;
+    let raw = payload(req, Event::MAX_SIZE).await?;
     let permit = Permit::for_submission(&raw)?;
     Ok(execute_on(permit, move |permit| {
         let event = Event::parse(&raw).map_err(log::Error::Event)?;
@@ -339,7 +367,7 @@ async fn submit(
         if !revoke {
             admit(Class::Publish)?;
         }
-        let mut store = log.open()?;
+        let store = log.store();
         let current = store.identity(event.identity())?;
         let class = Class::classify(revoke, current.as_ref());
         if revoke {
@@ -543,6 +571,6 @@ mod tests {
         assert_eq!(send(revoke).await.unwrap().status(), StatusCode::OK);
         assert_eq!(REVOCATIONS.available_permits(), 2);
         assert_eq!(LOOKUPS.available_permits(), 2);
-        assert_eq!(log.open().unwrap().frontier().unwrap().size(), 2);
+        assert_eq!(log.connect().unwrap().frontier().unwrap().size(), 2);
     }
 }
