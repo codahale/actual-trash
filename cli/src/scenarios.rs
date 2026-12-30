@@ -99,8 +99,8 @@ pub fn token_selector(serial: u32, slot: Option<u8>, generate: bool) {
 pub fn config(data: &[u8]) {
     let raw = String::from_utf8_lossy(data);
     if let Ok(profile) = Config::parse(&raw) {
-        assert!(!profile.database.as_os_str().is_empty());
-        assert!(!profile.ca.as_os_str().is_empty());
+        assert_ne!(profile.database, Path::new(""));
+        assert_ne!(profile.ca, Path::new(""));
     }
     // Inject a quoted path into an otherwise valid document to exercise
     // escapes, duplicate keys, table boundaries and unknown settings.

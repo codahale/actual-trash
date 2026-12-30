@@ -25,7 +25,7 @@ enum Command {
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !p.is_empty())
         .unwrap_or(Path::new("."));
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;

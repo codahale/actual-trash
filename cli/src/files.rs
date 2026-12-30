@@ -78,7 +78,7 @@ pub(crate) fn output<T>(
     }
     let dir = path
         .parent()
-        .filter(|d| !d.as_os_str().is_empty())
+        .filter(|d| !d.is_empty())
         .unwrap_or(Path::new("."));
     let mut pending = NamedTempFile::new_in(dir)?;
     let result = {

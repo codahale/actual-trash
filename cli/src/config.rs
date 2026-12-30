@@ -39,16 +39,16 @@ impl Config {
             peer.url
                 .parse::<Endpoint>()
                 .map_err(|_| Error::usage("invalid HTTPS base URL"))?;
-            if peer.key.as_os_str().is_empty() {
+            if peer.key.is_empty() {
                 return Err(Error::usage("empty verifying key path"));
             }
         }
-        if config.database.as_os_str().is_empty()
-            || config.ca.as_os_str().is_empty()
+        if config.database.is_empty()
+            || config.ca.is_empty()
             || config
                 .submission_token
-                .as_ref()
-                .is_some_and(|path| path.as_os_str().is_empty())
+                .as_deref()
+                .is_some_and(Path::is_empty)
         {
             return Err(Error::usage("empty database, CA or submission token path"));
         }
