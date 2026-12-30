@@ -22,7 +22,7 @@ actual-trash-keys = { path = "../keys" }
 actual-trash-messages.workspace = true
 asn1 = { version = "0.25", optional = true, default-features = false }
 clap.workspace = true
-rpassword = { version = "7", optional = true }
+rpassword = { version = "8", optional = true }
 serde = { version = "1", features = ["derive"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
