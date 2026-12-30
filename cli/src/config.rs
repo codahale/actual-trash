@@ -17,7 +17,7 @@ struct Peer {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
-    pub database: PathBuf,
+    pub store: PathBuf,
     pub ca: PathBuf,
     submission_token: Option<PathBuf>,
     log: Peer,
@@ -43,14 +43,14 @@ impl Config {
                 return Err(Error::usage("empty verifying key path"));
             }
         }
-        if config.database.is_empty()
+        if config.store.is_empty()
             || config.ca.is_empty()
             || config
                 .submission_token
                 .as_deref()
                 .is_some_and(Path::is_empty)
         {
-            return Err(Error::usage("empty database, CA or submission token path"));
+            return Err(Error::usage("empty store, CA or submission token path"));
         }
         Ok(config)
     }
@@ -68,7 +68,7 @@ impl Profile {
             .map_err(|e| Error::local(format!("cannot read profile {}: {e}", path.display())))?;
         let mut config = Config::parse(&text)?;
         let dir = path.parent().unwrap_or(Path::new("."));
-        config.database = dir.join(&config.database);
+        config.store = dir.join(&config.store);
         config.ca = dir.join(&config.ca);
         config.submission_token = config.submission_token.map(|p| dir.join(p));
         let key = |peer: &Peer| -> Result<VerifyingKey87> {

@@ -1,12 +1,14 @@
-//! Real SQLite databases driven by the same operations as a memory-only client.
+//! Four-file client stores driven by the same operations as a memory-only client.
 use crate::key_events::{
     checkpoints::DATA,
     client::{HISTORY, new_client, response, stream, witness},
 };
 use actual_trash_client::store::{ClientStore, Deployment, Error};
 use actual_trash_keys::client::{self, CrossCheck, Ingestion, Reply, Snapshot};
-use rusqlite::Connection;
-use std::{fs, path::Path, sync::LazyLock};
+#[path = "../../../test-support/client_store.rs"]
+pub mod files;
+use files::Fixture;
+use std::{path::Path, sync::LazyLock};
 use tempfile::tempdir;
 
 pub fn pins() -> Deployment<'static> {
@@ -73,17 +75,11 @@ pub fn check_recovery(ops: &[u8]) {
                 let cp = &h.checkpoints[n];
                 if op & 64 != 0 {
                     // Fail the last write, after staging promotions and alerts.
-                    let db = Connection::open(&path).unwrap();
-                    db.execute_batch(
-                        "CREATE TRIGGER stop BEFORE UPDATE OF checkpoint ON head
-                        BEGIN SELECT RAISE(ABORT,'test'); END;",
-                    )
-                    .unwrap();
+                    let _block = files::Block::new(&path);
                     std::assert_matches!(
                         store.ingest(cp, now, |r| replay(r, n, replies)),
-                        Err(Error::Sql(_))
+                        Err(Error::Io(_))
                     );
-                    db.execute_batch("DROP TRIGGER stop").unwrap();
                 } else {
                     let expected = replay(model.begin(cp).unwrap(), n, replies)
                         .unwrap()
@@ -144,8 +140,7 @@ pub fn check_recovery(ops: &[u8]) {
     }
 }
 
-// Close the last connection before copying this small WAL database.
-static TEMPLATE: LazyLock<(Vec<u8>, Snapshot)> = LazyLock::new(|| {
+static TEMPLATE: LazyLock<(Fixture, Snapshot)> = LazyLock::new(|| {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
     let mut store = create(&path);
@@ -155,96 +150,75 @@ static TEMPLATE: LazyLock<(Vec<u8>, Snapshot)> = LazyLock::new(|| {
     advance(&mut store, 5, 11);
     let snapshot = store.client().unwrap().snapshot().clone();
     drop(store);
-    (fs::read(path).unwrap(), snapshot)
+    (Fixture::read(&path), snapshot)
 });
 
-/// Change logical records through SQLite, keeping the file format intact.
+/// Recompute both checksums so malformed records reach the protocol checks.
 pub fn check_records(input: &[u8]) {
     let (&op, data) = input.split_first().unwrap_or((&0, &[]));
     let (template, expected) = &*TEMPLATE;
+    let mut f = template.clone();
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    fs::write(&path, template).unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA ignore_check_constraints=ON; PRAGMA foreign_keys=OFF")
-        .unwrap();
     let value = data
         .iter()
         .take(8)
         .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
-    let changed = |sql: &str, bytes: &[u8], range: std::ops::Range<usize>| {
-        let mut bytes = bytes.to_vec();
-        let pos = range.start + value as usize % range.len();
-        for (byte, mask) in bytes[pos..range.end]
-            .iter_mut()
-            .zip(data.iter().copied().chain([1]))
-        {
+    let change = |bytes: &mut [u8]| {
+        let pos = value as usize % bytes.len();
+        for (byte, mask) in bytes[pos..].iter_mut().zip(data.iter().copied().chain([1])) {
             *byte ^= mask.max(1);
         }
-        db.execute(sql, [bytes]).unwrap()
     };
     let mode = op % 16;
-    let count = match mode {
-        0 => db.execute("UPDATE head SET checkpoint=?", [data]).unwrap(),
+    const SIZE: usize = 5 + 16 + 8;
+    const ROOTS: usize = SIZE + 8;
+    let end = ROOTS + expected.frontier.roots().as_flattened().len();
+    match mode {
+        0 => *f.field(1) = data.to_vec(),
         1 => {
-            // Unknown witness IDs can legally be ignored. Mutate signed
-            // bytes or a trusted signature, keeping witness IDs intact.
-            let cp = expected.checkpoint.as_ref().unwrap();
-            let range = if op & 16 == 0 {
-                0..4763
+            let cp = f.field(1);
+            let last = cp.len() - 4627;
+            change(if op & 16 == 0 {
+                &mut cp[..4763]
             } else {
-                cp.len() - 4627..cp.len()
-            };
-            changed("UPDATE head SET checkpoint=?", cp, range)
+                &mut cp[last..]
+            });
         }
-        2 => changed(
-            "UPDATE head SET roots=?",
-            expected.frontier.roots().as_flattened(),
-            0..expected.frontier.roots().as_flattened().len(),
-        ),
-        3 => changed(
-            "UPDATE owners SET pending=?",
-            &HISTORY.entries[5],
-            0..HISTORY.entries[5].len(),
-        ),
-        4 => db
-            .execute("UPDATE identities SET seq=?", [value.max(5).to_be_bytes()])
-            .unwrap(),
-        5 => db
-            .execute("UPDATE alerts SET idx=?", [value.max(5).to_be_bytes()])
-            .unwrap(),
-        6 => {
-            let mut key = data.to_vec();
-            key.resize(1568, 0);
-            key[..2].fill(255);
-            db.execute("UPDATE owners SET active=?", [key]).unwrap()
+        2 => change(&mut f.view[ROOTS..end]),
+        3 => change(&mut f.field(6)[64..]),
+        4 => {
+            let start = end + 64;
+            assert_ne!(f.view[start], 0);
+            f.view[start + 1..start + 9].copy_from_slice(&value.max(5).to_be_bytes());
         }
-        7 => db.execute("DELETE FROM authorized", []).unwrap(),
-        8 => db.execute("UPDATE head SET verified_at=NULL", []).unwrap(),
-        9 => db
-            .execute("UPDATE alerts SET owner=zeroblob(64)", [])
-            .unwrap(),
-        10 => db
-            .execute("UPDATE head SET freshness='unwitnessed'", [])
-            .unwrap(),
-        11 => db
-            .execute("UPDATE head SET size=?", [value.max(6).to_be_bytes()])
-            .unwrap(),
-        12 => db
-            .execute("UPDATE owners SET pending=?", [&HISTORY.entries[1]])
-            .unwrap(),
-        13 => db
-            .execute("UPDATE owners SET pending=?", [&HISTORY.entries[0]])
-            .unwrap(),
-        14 => db.execute("UPDATE owners SET pending=?", [data]).unwrap(),
-        _ => 1,
-    };
-    assert!(count > 0);
-    drop(db);
+        5 => f.field(8)[64..72].copy_from_slice(&value.max(5).to_be_bytes()),
+        6 => f.field(5)[65..67].fill(255),
+        7 => f.fields.retain(|(t, _)| *t != 7),
+        8 => f.fields.retain(|(t, _)| *t != 3),
+        9 => f.field(8)[..64].fill(0),
+        10 => f.field(2)[0] = 5,
+        11 => f.view[SIZE..ROOTS].copy_from_slice(&value.max(6).to_be_bytes()),
+        12..=14 => {
+            let field = f.field(6);
+            field.truncate(64);
+            field.extend_from_slice(match mode {
+                12 => &HISTORY.entries[1],
+                13 => &HISTORY.entries[0],
+                _ => data,
+            });
+        }
+        _ => (),
+    }
+    f.save(&path);
     let reopened = ClientStore::open(&path, pins());
     if mode == 15 {
         assert_eq!(reopened.unwrap().client().unwrap().snapshot(), expected);
     } else {
-        assert!(matches!(reopened, Err(Error::Corrupt)), "record {mode}");
+        assert!(
+            matches!(reopened, Err(Error::Corrupt)),
+            "record {mode} {:?}",
+            reopened.err()
+        );
     }
 }

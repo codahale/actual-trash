@@ -18,8 +18,8 @@ use key_events::KEYS;
 use local::{
     KEYS_LOCAL, LOCAL, config, confirm, contact, create, event, owner, prepare, reopen, roles,
 };
-use rusqlite::Connection;
 use std::{assert_matches, path::Path, process::Command};
+use store::files::{self, Block, Fixture};
 use tempfile::tempdir;
 
 fn check_frame(store: &ClientStore<'_>, ciphertext: &[u8], usage: Option<KeyUse>) {
@@ -45,12 +45,11 @@ fn discarded_pending_key_cannot_be_retried_or_promoted() {
     confirm(&mut store, 0).unwrap();
     prepare(&mut store, 1).unwrap();
     let ek = KEYS_LOCAL[1].encapsulation_key();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
-    assert_matches!(store.discard_receiver(owner(), ek), Err(Error::Sql(_)));
+    let block = Block::new(&path);
+    assert_matches!(store.discard_receiver(owner(), ek), Err(Error::Io(_)));
+    drop(block);
     assert_eq!(roles(&store), [2, 1]);
     assert!(store.pending_publish(owner()).unwrap().is_some());
-    db.execute_batch("DROP TRIGGER stop").unwrap();
     store.discard_receiver(owner(), ek).unwrap();
     drop(store);
     let mut store = reopen(&path);
@@ -191,13 +190,13 @@ fn reference_restarts_keep_only_selected_receivers() {
 
 #[test]
 #[cfg(unix)]
-fn database_and_wal_are_private_when_created() {
+fn store_and_snapshots_are_private_when_created() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let path = dir.path().join("local");
     let _store = create(&path);
-    for file in ["local", "local-wal", "local-shm"] {
-        let metadata = dir.path().join(file).metadata().unwrap();
+    for file in ["", "profile.0", "profile.1", "view.0", "view.1"] {
+        let metadata = path.join(file).metadata().unwrap();
         assert_eq!(metadata.permissions().mode() & 0o077, 0);
     }
 }
@@ -269,7 +268,7 @@ fn generate_signing_only_identity_and_export_offline_revocation() {
 }
 
 #[test]
-fn offline_open_uses_one_generation_and_releases_the_read_transaction() {
+fn offline_open_uses_one_generation_and_releases_the_read_lock() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("local");
     let mut writer = create(&path);
@@ -277,12 +276,13 @@ fn offline_open_uses_one_generation_and_releases_the_read_transaction() {
     prepare(&mut writer, 0).unwrap();
     ClientStore::with_local(&path, config(), |local| {
         writer.remove_contact("alice", contact()).unwrap();
-        let db = Connection::open(&path).unwrap();
-        db.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let busy: i64 = db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path.join("profile.0"))
             .unwrap();
-        assert_eq!(busy, 0);
+        file.try_lock().unwrap();
+        file.unlock().unwrap();
         assert_eq!(local.contacts()["alice"], contact());
         assert_eq!(
             Identity::from(
@@ -386,26 +386,19 @@ fn publication_and_pruning_are_atomic() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
     let mut store = create(&path);
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners
-        BEGIN SELECT RAISE(ABORT,'test'); END;",
-    )
-    .unwrap();
+    let key = store.signer(owner()).unwrap();
+    let block = Block::new(&path);
     assert!(matches!(
-        store.prepare_publish(
-            store.signer(owner()).unwrap().software().unwrap(),
-            Publication::Rotate
-        ),
-        Err(Error::Sql(_))
+        store.prepare_publish(key.software().unwrap(), Publication::Rotate),
+        Err(Error::Io(_))
     ));
+    drop(block);
     assert!(
         reopen(&path).client().unwrap().snapshot().own[&owner()]
             .authorized
             .is_empty()
     );
     assert_eq!(roles(&store), [0, 0]);
-    db.execute_batch("DROP TRIGGER stop").unwrap();
     prepare(&mut store, 0).unwrap();
     let mut alternate: [u8; 64] = KEYS.bytes("kem_seed_0");
     alternate[63] ^= 1;
@@ -418,37 +411,26 @@ fn publication_and_pruning_are_atomic() {
     confirm(&mut store, 0).unwrap();
     store.set_retention(owner(), 0).unwrap();
     prepare(&mut store, 1).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER stop BEFORE DELETE ON receivers
-        BEGIN SELECT RAISE(ABORT,'test'); END;",
-    )
-    .unwrap();
-    assert_matches!(confirm(&mut store, 1), Err(Error::Sql(_)));
+    let block = Block::new(&path);
+    assert_matches!(confirm(&mut store, 1), Err(Error::Io(_)));
+    drop(block);
     assert_eq!(roles(&store), [2, 1]);
     assert_eq!(roles(&reopen(&path)), [2, 1]);
-    db.execute_batch("DROP TRIGGER stop").unwrap();
     confirm(&mut store, 1).unwrap();
     assert_eq!(roles(&reopen(&path)), [0, 2]);
 }
 
 #[test]
 fn recover_private_keys_after_exit() {
-    const DB: &str = "ACTUAL_TRASH_TEST_PRIVATE_DB";
-    if let Some(path) = std::env::var_os(DB) {
+    const STORE: &str = "ACTUAL_TRASH_TEST_PRIVATE_STORE";
+    if let Some(path) = std::env::var_os(STORE) {
         let path = Path::new(&path);
         let mut store = reopen(path);
         store.pin_contact("peer", contact()).unwrap();
         prepare(&mut store, 0).unwrap();
         confirm(&mut store, 0).unwrap();
         prepare(&mut store, 1).unwrap();
-        let writer = Connection::open(path).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA cache_size=1; BEGIN IMMEDIATE;
-            UPDATE owners SET signing_seed=NULL,pending=NULL;
-            DELETE FROM receivers; DELETE FROM contacts;",
-            )
-            .unwrap();
+        files::interrupt(path);
         std::process::exit(75);
     }
     let dir = tempdir().unwrap();
@@ -456,7 +438,7 @@ fn recover_private_keys_after_exit() {
     drop(create(&path));
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "recover_private_keys_after_exit"])
-        .env(DB, &path)
+        .env(STORE, &path)
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(75));
@@ -587,25 +569,26 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
         software.attach_yubikey(&key, u32::MAX, 0x9c),
         Err(Error::SigningKeyConflict)
     );
-    // Simulate a trusted restored database. Opaque handles cannot be
+    // Simulate a trusted restored profile. Opaque handles cannot be
     // supplied through the public provisioning API.
     drop(software);
-    let db = Connection::open(&other).unwrap();
-    for data in [vec![], vec![1u8; 65537]] {
-        assert!(
-            db.execute(
-                "UPDATE owners SET signing_seed=NULL, signing_vk=?, enclave_key=?",
-                rusqlite::params![key.verifying_key().as_bytes(), data]
-            )
-            .is_err()
-        );
+    let mut fixture = Fixture::read(&other);
+    for data in [vec![], vec![1u8; 65537], vec![1, 2, 3]] {
+        *fixture.field(9) = [
+            &owner().as_bytes()[..],
+            &[2],
+            key.verifying_key().as_bytes(),
+            &data,
+        ]
+        .concat();
+        fixture.save(&other);
+        if data.len() != 3 {
+            assert!(matches!(
+                ClientStore::open(&other, config()),
+                Err(Error::Corrupt)
+            ));
+        }
     }
-    db.execute(
-        "UPDATE owners SET signing_seed=NULL, signing_vk=?, enclave_key=x'010203'",
-        [key.verifying_key().as_bytes()],
-    )
-    .unwrap();
-    drop(db);
     let mut store = reopen(&other);
     assert_matches!(
         store.attach_yubikey(&key, 42, 0x9c),

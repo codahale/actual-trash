@@ -20,7 +20,6 @@ tower = { version = "0.5", features = ["util"] }
 tempfile.workspace = true
 libfuzzer-sys = "0.4"
 rayon = "1"
-rusqlite.workspace = true
 verified-garbage.workspace = true
 
 [lib]

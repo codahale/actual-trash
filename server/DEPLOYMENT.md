@@ -28,7 +28,7 @@ from the protocol signing seeds.
 
 Run the remaining blocks in a single `sh` or Bash session in an empty
 private directory. The examples use ports 9443–9446. The seeds, client
-databases, WAL files and backups can contain **plaintext private keys**.
+stores and backups can contain **plaintext private keys**.
 
 ## Create the protocol keys once
 
@@ -128,7 +128,7 @@ cp "$TLS/roots.pem" roots.pem
 for user in alice bob
 do
     cat > "$user.toml" <<EOF
-database = "$user.db"
+store = "$user.store"
 ca = "roots.pem"
 threshold = 2
 faults = 0

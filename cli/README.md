@@ -7,22 +7,42 @@ The examples assume `target/release` is on your PATH. The CLI uses the
 offline APIs. Only `sync`, `publish`, `rotate`, `retire`, `retry` and
 `revoke submit` contact the [services](../server/README.md).
 
-**Experimental plaintext storage.** The SQLite database, write-ahead log
-and backups can contain private signing and decryption seeds. Keep the
-whole directory private. New databases use mode 0600 on Unix. Use
-consistent backups, including the audit history. Restoring an older copy
-can silently undo revocations and alerts. Pruning does not securely erase
-old pages, backups or copies in other processes.
+## Client storage
+
+**Experimental plaintext storage.** A client store is a private directory.
+Its profiles and backups can contain signing seeds, decryption seeds and
+contact names. On Unix the directory is created with mode 0700 and files
+with mode 0600. On Windows provision a private parent directory. Use local
+storage that honors flushes. Never link, rename or replace individual files.
+
+The store has four permanent files. Each commit writes a complete profile
+to the empty one of `profile.0` and `profile.1`, synchronizes it, then
+truncates and synchronizes the old profile. Readers and writers lock
+`profile.0`, even when it is empty. The profile selects one of `view.0`
+and `view.1` by generation, length and digest. A sync that advances the
+log first writes and synchronizes the inactive view. Local changes reuse
+the committed view. The view holds the reduced identity map and Merkle
+frontier, followed by a disposable partial tile cache.
+
+Back up all four files together with the client idle. A complete newer
+profile may survive an interrupted update. On restart, the client checks
+the selected profile and its view before clearing the other profile.
+A missing file, incompatible format or damaged committed view prevents
+opening the store. After a storage error, stop all users of the store,
+establish storage health, then reopen and inspect pending publications
+before retrying. Never combine files from different backups. Restoring
+an older backup can silently undo revocations or alerts. Truncation and
+key pruning cannot securely erase prior copies or storage blocks.
 
 ## Local profile
 
 Create `actual-trash.toml` in the working directory or pass
 `--config PATH`. Paths inside the profile resolve relative to that file.
 Command arguments resolve relative to the working directory. Use a
-separate database for each profile.
+separate store for each profile.
 
 ```toml
-database = "client.db"
+store = "client.store"
 ca = "roots.pem"
 threshold = 2
 faults = 0
@@ -49,7 +69,7 @@ key = "w2.vk"
 
 Obtain the raw 2,592-byte ML-DSA-87 verification keys and the PEM TLS trust
 roots through a trusted channel. Use HTTPS base URLs without a trailing
-slash. The database binds each key to its URL and records the witness
+slash. The store binds each key to its URL and records the witness
 policy. Changing those pins requires a separate policy transition. The CLI
 reads the public keys on every invocation. It loads TLS roots separately
 at initialization and for network operations.
@@ -147,9 +167,8 @@ their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cd
 
 Hardware support is experimental and opt-in. It covers participant
 ML-DSA-87 signatures. All ML-KEM-1024 decryption keys remain in software,
-including those belonging to a hardware signing identity. The database
-schema applies to new stores. The CLI rejects incompatible stores and
-does not migrate them.
+including those belonging to a hardware signing identity. The CLI rejects
+incompatible store formats.
 
 Both providers sign the protocol message with its exact FIPS 204 context.
 The client verifies the result against the enrolled public key before
@@ -176,11 +195,11 @@ private operation, including the enrollment challenge. Its public API
 does not accept externally generated Secure Enclave keys. The store
 contains the public key and an
 opaque [CryptoKit key representation](https://developer.apple.com/documentation/cryptokit/secureenclave/mldsa87/privatekey).
-Protect that representation and back up the database. Restore only trusted
+Protect that representation and back up the store. Restore only trusted
 backups. CryptoKit's ML-DSA API exposes no way to inspect the original
 access policy when reopening a key. Recovery requires
 the original Secure Enclave and its usable device-bound data. A new Mac
-cannot recover the identity from a database copy.
+cannot recover the identity from a store copy.
 
 The [vendored CryptoKit binding](../vendor/cryptokit-rs/LOCAL.md) supplies
 the operation description to the macOS authentication dialog. The CLI
@@ -348,7 +367,7 @@ Keep user signing seeds separate from the pinned log and witness keys.
 The client refuses to import those operator keys as user identities.
 
 For a running deployment, prepare `alice.toml` and `bob.toml` with the
-same pins and different database paths. Run in a private directory.
+same pins and different store paths. Run in a private directory.
 
 ```sh
 alice() { actual-trash --config alice.toml "$@"; }

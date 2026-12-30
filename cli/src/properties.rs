@@ -65,7 +65,7 @@ proptest! {
 
     #[test]
     fn profile_values(seconds in 0..=i64::MAX, budget in 0..=i64::MAX, port in 1..=u16::MAX) {
-        let profile = format!("database='db'\nca='ca'\nstale_after_seconds={seconds}\n\
+        let profile = format!("store='client.store'\nca='ca'\nstale_after_seconds={seconds}\n\
             budget_bytes={budget}\nthreshold=0\n[log]\nurl='https://localhost:{port}'\nkey='key'\n");
         let config = Config::parse(&profile).unwrap();
         prop_assert_eq!(config.budget_bytes, Some(budget as u64));

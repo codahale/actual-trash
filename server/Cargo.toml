@@ -23,7 +23,6 @@ verified-garbage = { workspace = true, features = ["getrandom"] }
 zeroize.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
 actual-trash-client = { path = "../client", features = ["store", "sync"] }
 tokio = { workspace = true, features = ["io-util"] }
 proptest.workspace = true

@@ -87,8 +87,9 @@ impl Update {
 }
 
 /// Staged event replay. Feed each [Self::next_tile] in arbitrary fragments
-/// and call [Self::finish_tile] at its exact end. Only [Self::commit] exposes
-/// the staged changes, after authenticating the entire prefix.
+/// and call [Self::finish_tile] at its exact end. [Self::commit] and
+/// [Self::commit_with_snapshot] expose the staged changes only after
+/// authenticating the entire prefix.
 pub struct Ingestion<'a> {
     state: &'a mut Snapshot,
     target: CheckpointBody,
@@ -233,10 +234,16 @@ impl<'a> Ingestion<'a> {
 
     /// Supply the current local time. Persist the entire update in one
     /// transaction before returning true. Retain old secrets per local policy.
-    pub fn commit(
+    pub fn commit(self, now: u64, persist: impl FnOnce(&Update) -> bool) -> Result<Report, Error> {
+        self.commit_with_snapshot(now, |_, update| persist(update))
+    }
+
+    /// Like [Self::commit], also borrowing the previous snapshot so that
+    /// storage can merge a complete view without copying the identity map.
+    pub fn commit_with_snapshot(
         mut self,
         now: u64,
-        persist: impl FnOnce(&Update) -> bool,
+        persist: impl FnOnce(&Snapshot, &Update) -> bool,
     ) -> Result<Report, Error> {
         if self.tile.is_some() || self.update.frontier.size() != self.target.tree_size() {
             return Err(Error::Incomplete);
@@ -248,7 +255,7 @@ impl<'a> Ingestion<'a> {
         if self.update.freshness == Freshness::Verified {
             self.update.last_verified_sync_time = Some(now);
         }
-        if !persist(&self.update) {
+        if !persist(self.state, &self.update) {
             return Err(Error::CommitFailed);
         }
         self.state.checkpoint = Some(self.update.checkpoint);
@@ -256,7 +263,12 @@ impl<'a> Ingestion<'a> {
         if let Some(bytes) = self.update.partial_tile {
             self.state.partial_tile = bytes;
         }
-        self.state.identities.extend(self.update.identities);
+        if self.state.identities.is_empty() {
+            // Initial sync already built the entire map during replay.
+            self.state.identities = self.update.identities;
+        } else {
+            self.state.identities.extend(self.update.identities);
+        }
         for (id, change) in self.update.own {
             let own = self.state.own.get_mut(&id).expect("registered owner");
             if let Some(promotion) = change.promotion {

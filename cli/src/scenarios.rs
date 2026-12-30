@@ -99,13 +99,13 @@ pub fn token_selector(serial: u32, slot: Option<u8>, generate: bool) {
 pub fn config(data: &[u8]) {
     let raw = String::from_utf8_lossy(data);
     if let Ok(profile) = Config::parse(&raw) {
-        assert_ne!(profile.database, Path::new(""));
+        assert_ne!(profile.store, Path::new(""));
         assert_ne!(profile.ca, Path::new(""));
     }
     // Inject a quoted path into an otherwise valid document to exercise
     // escapes, duplicate keys, table boundaries and unknown settings.
     let text = format!(
-        "database = \"{raw}\"\nca='roots'\nstale_after_seconds=42\nthreshold=0\n[log]\nurl='https://log.test'\nkey='log.vk'\n"
+        "store = \"{raw}\"\nca='roots'\nstale_after_seconds=42\nthreshold=0\n[log]\nurl='https://log.test'\nkey='log.vk'\n"
     );
     if let Ok(profile) = Config::parse(&text) {
         assert_eq!(profile.stale_after_seconds, 42);

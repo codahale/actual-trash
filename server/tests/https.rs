@@ -1,6 +1,8 @@
 //! A log, three witnesses and two clients, all protocol I/O over HTTPS.
 #![forbid(unsafe_code)]
 
+#[path = "../../test-support/client_store.rs"]
+mod client_store;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
 #[path = "support/slots.rs"]
@@ -255,7 +257,7 @@ async fn freshen(client: &mut Client<'_>, net: &Network, n: u64) -> Report {
             &mut budget,
             || 100,
             |change| {
-                let Change::Commit(update) = change else {
+                let Change::Commit(_, update) = change else {
                     panic!("unexpected deferral")
                 };
                 assert_eq!(update.frontier.size(), n);
@@ -721,7 +723,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     let root = dir.path();
     let (cluster, mut publisher) = start_cluster(root).await;
     let deployment = cluster.pins();
-    let path = root.join("client.db");
+    let path = root.join("client.store");
     let reopen = || ClientStore::open(&path, deployment.clone()).unwrap();
     let ca = TLS.bytes_vec("ca");
     let h = &*HISTORY;
@@ -729,11 +731,10 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     store.register_own(h.owner, None).unwrap();
 
     // A local write failure must prevent submission.
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    let block = client_store::Block::new(&path);
     assert_matches!(
         store.publish(&ca, &h.entries[0]).await,
-        Err(StoreError::Sql(_))
+        Err(StoreError::Io(_))
     );
     assert_eq!(
         actual_trash_server::audit_log(root.join("log.db"), &DATA.log, policy(), None)
@@ -741,8 +742,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
             .size,
         0
     );
-    db.execute_batch("DROP TRIGGER stop").unwrap();
-    drop(db);
+    drop(block);
     assert_eq!(
         store.publish(&ca, &h.entries[0]).await.unwrap(),
         Admission::Admitted

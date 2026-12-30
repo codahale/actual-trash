@@ -1,4 +1,4 @@
-database='client.db'
+store='client.store'
 ca='ca.pem'
 threshold=0
 stale_after_seconds=3600

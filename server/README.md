@@ -71,7 +71,7 @@ record separately and keep it current. The locks contain no backup state.
 The example uses two signatures from three witnesses, tolerating zero
 compromised witnesses. The journal header binds the log key and witness
 policy. The `--db` argument names this journal. Existing SQLite log files
-are incompatible and are rejected. Client databases still use SQLite.
+are incompatible and are rejected. Clients use [four-file stores](../cli/README.md#client-storage).
 
 Use the same configuration on restart. Before planning a change, run
 [`actual-trash check-policy`](../cli/README.md#comparing-witness-policies)

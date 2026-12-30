@@ -1,12 +1,12 @@
 //! Shared offline key histories for recovery tests, properties and fuzzing.
+use crate::store::files::{Block, Fixture};
 use crate::{
     key_events::{HISTORY, KEYS, client::stream, log::Log, vector::Vector},
     store::pins,
 };
 use actual_trash_client::store::{ClientStore, Deployment, Error, Result, StoredSigner};
 use actual_trash_messages::{DecapsulationKey1024 as Receiver, Identity};
-use rusqlite::Connection;
-use std::{assert_matches, fs, path::Path, sync::LazyLock};
+use std::{assert_matches, path::Path, sync::LazyLock};
 use tempfile::tempdir;
 
 pub const LOCAL: Vector = Vector(include_str!("../../../vectors/client-local.txt"));
@@ -118,14 +118,8 @@ pub fn check_lifecycle(ops: &[u8]) {
                     next += 1;
                     pending = None;
                 } else if action == 13 {
-                    let conn = Connection::open(&path).unwrap();
-                    conn.execute_batch(
-                        "CREATE TRIGGER interrupt BEFORE UPDATE OF checkpoint ON head
-                        BEGIN SELECT RAISE(ABORT, 'test'); END;",
-                    )
-                    .unwrap();
-                    assert_matches!(confirm(&mut store, next), Err(Error::Sql(_)));
-                    conn.execute_batch("DROP TRIGGER interrupt").unwrap();
+                    let _block = Block::new(&path);
+                    assert_matches!(confirm(&mut store, next), Err(Error::Io(_)));
                 }
             }
             4..=6 => {
@@ -222,7 +216,7 @@ pub fn check_lifecycle(ops: &[u8]) {
     }
 }
 
-static TEMPLATE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+static TEMPLATE: LazyLock<Fixture> = LazyLock::new(|| {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
     let mut store = create(&path);
@@ -231,89 +225,73 @@ static TEMPLATE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     confirm(&mut store, 0).unwrap();
     prepare(&mut store, 1).unwrap();
     drop(store);
-    fs::read(path).unwrap()
+    Fixture::read(&path)
 });
 
-/// Exercise SQLite row decoding without feeding arbitrary SQL or database pages.
+/// Edit private records independently of the production codec.
 pub fn check_records(input: &[u8]) {
     let (&op, data) = input.split_first().unwrap_or((&0, &[]));
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    fs::write(&path, &*TEMPLATE).unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("PRAGMA ignore_check_constraints=ON; PRAGMA foreign_keys=OFF")
-        .unwrap();
-    let mut sk: [u8; 32] = KEYS.bytes("mldsa_seed");
-    let mut dk: [u8; 64] = KEYS.bytes("kem_seed_0");
+    let mut f = TEMPLATE.clone();
     let pos = usize::from(data.first().copied().unwrap_or(0)) % 32;
     let mask = data.last().copied().unwrap_or(1).max(1);
-    sk[pos] ^= mask;
-    dk[pos] ^= mask;
     let mode = op % 20;
-    let count = match mode {
-        0 => db.execute("UPDATE owners SET signing_seed=?", [sk]),
-        1 => db.execute("UPDATE receivers SET seed=?", [dk]),
-        2 => db.execute("UPDATE receivers SET seed=?", [data]),
-        3 => db.execute(
-            "UPDATE owners SET signing_seed=?",
-            [&data[..data.len().min(31)]],
-        ),
-        4 => db.execute(
-            "UPDATE receivers SET retired=1 WHERE ek=(SELECT active FROM owners)",
-            [],
-        ),
-        5 => db.execute("UPDATE receivers SET owner=zeroblob(64)", []),
-        6 => db.execute("UPDATE owners SET retention=256", []),
-        7 => db.execute(
-            "UPDATE contacts SET nickname=CAST(? AS TEXT) || char(0)",
-            [data],
-        ),
-        8 => db.execute("UPDATE contacts SET id=?", [&data[..data.len().min(63)]]),
-        9 => db.execute(
-            "UPDATE receivers SET ek=? WHERE ek=(SELECT active FROM owners)",
-            [data],
-        ),
-        10 => db.execute(
-            "UPDATE contacts SET nickname=?",
-            [format!("name-{data:x?}")],
-        ),
-        11 => Ok(1),
-        12 => db.execute(
-            "UPDATE owners SET signing_vk=zeroblob(2592), enclave_key=x'01'",
-            [],
-        ),
-        13 => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=zeroblob(2592),enclave_key=x'01'",
-            [],
-        ),
-        14 => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=?,enclave_key=x''",
-            [KEYS.bytes::<2592>("vk")],
-        ),
-        15 => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_slot=156",
-            [KEYS.bytes::<2592>("vk")],
-        ),
-        16 => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_serial=1,yubikey_slot=0",
-            [KEYS.bytes::<2592>("vk")],
-        ),
-        17 => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_serial=0,yubikey_slot=156",
-            [KEYS.bytes::<2592>("vk")],
-        ),
-        18 => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=?,enclave_key=?",
-            rusqlite::params![KEYS.bytes::<2592>("vk"), data],
-        ),
-        _ => db.execute(
-            "UPDATE owners SET signing_seed=NULL,signing_vk=?,yubikey_serial=1,yubikey_slot=?",
-            rusqlite::params![KEYS.bytes::<2592>("vk"), mask],
-        ),
+    const SEED: usize = 64 + 1568 + 8;
+    let replace = |bytes: &mut Vec<u8>, prefix: usize, value: &[u8]| {
+        bytes.truncate(prefix);
+        bytes.extend_from_slice(value);
+    };
+    match mode {
+        0 => f.field(9)[65 + pos] ^= mask,
+        1 => f.field(10)[SEED + pos] ^= mask,
+        2 => replace(f.field(10), SEED, data),
+        3 => replace(f.field(9), 65, &data[..data.len().min(31)]),
+        4 => f.field(10)[SEED - 1] = 1,
+        5 => f.field(10)[..64].fill(0),
+        6 => f.field(5).push(0),
+        7 => {
+            replace(f.field(11), 64, data);
+            f.field(11).push(0);
+        }
+        8 => f.field(11).truncate(data.len().min(63)),
+        9 => {
+            let r = f.field(10);
+            r.splice(64..64 + 1568, data.iter().copied());
+        }
+        10 => replace(f.field(11), 64, format!("name-{data:x?}").as_bytes()),
+        11 => (),
+        12 => {
+            let record = f.field(9).clone();
+            f.fields.push((9, record));
+        }
+        _ => {
+            let r = f.field(9);
+            r.truncate(64);
+            let enclave = matches!(mode, 13 | 14 | 18);
+            r.push(if enclave { 2 } else { 1 });
+            let vk = KEYS.bytes::<2592>("vk");
+            r.extend_from_slice(if mode == 13 { &[0; 2592] } else { &vk });
+            if enclave {
+                if mode == 13 {
+                    r.push(1);
+                }
+                if mode == 18 {
+                    r.extend_from_slice(data);
+                }
+            } else {
+                if mode != 15 {
+                    r.extend_from_slice(&u32::from(mode != 17).to_be_bytes());
+                }
+                r.push(match mode {
+                    16 => 0,
+                    19 => mask,
+                    _ => 0x9c,
+                });
+            }
+        }
     }
-    .unwrap();
-    assert!(count > 0);
-    drop(db);
+    f.save(&path);
     let result = ClientStore::open(&path, config());
     let valid = match mode {
         10 | 11 => true,

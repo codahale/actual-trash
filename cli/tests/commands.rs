@@ -25,7 +25,7 @@ const TLS: Vector = Vector(include_str!("../../vectors/https.txt"));
 const CLI: Vector = Vector(include_str!("../../vectors/cli.txt"));
 const LOCAL: Vector = Vector(include_str!("../../vectors/client-local.txt"));
 const EMPTY: Vector = Vector(include_str!("../../vectors/sign-0.txt"));
-const CONFIG: &str = "database='client.db'
+const CONFIG: &str = "store='client.store'
 ca='roots.pem'
 stale_after_seconds=3600
 threshold=0
@@ -112,11 +112,11 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
     ] {
         fs::write(&profile, invalid).unwrap();
         cli(root, &["init"], &[], 2);
-        assert!(!root.join("profile/client.db").exists());
+        assert!(!root.join("profile/client.store").exists());
     }
     fs::write(&profile, CONFIG).unwrap();
     cli(root, &["init"], &[], 0);
-    assert!(!root.join("client.db").exists());
+    assert!(!root.join("client.store").exists());
     fs::write(&profile, CONFIG.replace(":1'", ":2'")).unwrap();
     cli(root, &["status"], &[], 2);
     fs::write(&profile, CONFIG).unwrap();
@@ -135,7 +135,7 @@ fn deployment_keys_cannot_double_as_user_identities() {
     let witness = root.join("profile/witness.vk");
     fs::write(&witness, VECTORS.bytes_vec("log_vk")).unwrap();
     cli(root, &["init"], &[], 2);
-    assert!(!root.join("profile/client.db").exists());
+    assert!(!root.join("profile/client.store").exists());
 
     fs::write(&witness, VECTORS.bytes_vec("w0_vk")).unwrap();
     cli(root, &["init"], &[], 0);
@@ -211,7 +211,7 @@ fn deployment() -> Deployment<'static> {
 // Restore the published local key without a network, then take even
 // the PEM trust roots away for all Messages commands.
 fn published(root: &Path) {
-    let path = root.join("profile/client.db");
+    let path = root.join("profile/client.store");
     let mut store = ClientStore::create(path, deployment()).unwrap();
     store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
     let key = DecapsulationKey1024::from_seed(&KEYS.bytes("kem_seed_0")).unwrap();
@@ -377,7 +377,7 @@ fn failed_submission_keeps_exact_retry_and_rejects_unintended_replacement() {
         .parse()
         .unwrap();
     let pending = || {
-        ClientStore::open(root.join("profile/client.db"), deployment())
+        ClientStore::open(root.join("profile/client.store"), deployment())
             .unwrap()
             .pending_publish(id)
             .unwrap()
@@ -452,7 +452,7 @@ fn check_every_coexisting_policy_without_opening_private_state() {
     compare(&["profile/duplicate"], 2);
     fs::write(folder.join("other"), CONFIG.replace("log.vk", "w1.vk")).unwrap();
     compare(&["profile/other"], 2);
-    assert!(!folder.join("client.db").exists());
+    assert!(!folder.join("client.store").exists());
 }
 
 #[test]
@@ -487,7 +487,10 @@ fn trusted_authorization_files_are_bound_to_owner_and_never_overwritten() {
     assert_eq!(fs::read(root.join("saved")).unwrap(), bytes);
 }
 
-// Only tests inject raw records into a disposable database. The store's
+#[path = "../../test-support/client_store.rs"]
+mod client_store;
+
+// Only tests inject raw records into a disposable store. The store's
 // public API must never enroll an arbitrary CryptoKit representation.
 fn enclave_fixture(
     path: &Path,
@@ -495,12 +498,11 @@ fn enclave_fixture(
     data: &[u8],
 ) -> Identity {
     let id = Identity::from(vk);
-    let db = rusqlite::Connection::open(path).unwrap();
-    db.execute(
-        "INSERT INTO owners(id, signing_vk, enclave_key) VALUES (?, ?, ?)",
-        rusqlite::params![id.as_bytes(), vk.as_bytes(), data],
-    )
-    .unwrap();
+    let mut f = client_store::Fixture::read(path);
+    f.fields.push((5, [&id.as_bytes()[..], &[2]].concat()));
+    f.fields
+        .push((9, [&id.as_bytes()[..], &[2], vk.as_bytes(), data].concat()));
+    f.save(path);
     id
 }
 
@@ -523,7 +525,7 @@ fn hardware_identities_without_an_interactive_device() {
     ] {
         let dir = fixture();
         let root = dir.path();
-        let path = root.join("profile/client.db");
+        let path = root.join("profile/client.store");
         let mut store = ClientStore::create(&path, deployment()).unwrap();
         let signing = SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
         let id = if token {

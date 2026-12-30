@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 secure-enclave = ["store", "dep:cryptokit"]
-store = ["dep:actual-trash-https", "dep:getrandom", "dep:rusqlite", "dep:zeroize"]
+store = ["dep:actual-trash-https", "dep:getrandom", "dep:verified-garbage", "dep:zeroize"]
 sync = ["actual-trash-https/transport", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:tokio"]
 fuzzing = ["sync"]
 
@@ -20,7 +20,7 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 getrandom = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true }
+verified-garbage = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time"], optional = true }
 zeroize = { workspace = true, optional = true }
@@ -32,6 +32,9 @@ cryptokit = { package = "cryptokit-rs", version = "=0.4.1", optional = true }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 verified-garbage.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [[example]]
 name = "secure-enclave-qa"

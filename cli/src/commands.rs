@@ -38,8 +38,8 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
     if matches!(args.command, Command::Init) {
         actual_trash_https::connector(&profile.roots()?)
             .map_err(|_| Error::usage("invalid PEM trust roots"))?;
-        ClientStore::create(&config.database, profile.deployment())?;
-        eprintln!("warning: database and backups can contain plaintext private keys");
+        ClientStore::create(&config.store, profile.deployment())?;
+        eprintln!("warning: store and backups can contain plaintext private keys");
         return Ok(());
     }
     let mode = if args.automated {
@@ -47,7 +47,7 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
     } else {
         Mode::Interactive
     };
-    let open = || ClientStore::open(&config.database, profile.deployment());
+    let open = || ClientStore::open(&config.store, profile.deployment());
     match args.command {
         Command::Init => unreachable!(),
         Command::Status => {
@@ -105,7 +105,7 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             Contacts::Add { name, id } => open()?.pin_contact(&name, id)?,
             Contacts::Remove { name, id } => open()?.remove_contact(&name, id)?,
             Contacts::List => {
-                return ClientStore::with_local(&config.database, profile.deployment(), |local| {
+                return ClientStore::with_local(&config.store, profile.deployment(), |local| {
                     for (name, id) in local.contacts() {
                         let status = match local.client().contact(*id) {
                             Contact::Ready(_) => "ready",
@@ -190,7 +190,7 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         }
         command => {
             drop(stdout);
-            return ClientStore::with_local(&config.database, profile.deployment(), |local| {
+            return ClientStore::with_local(&config.store, profile.deployment(), |local| {
                 messages::execute(local, command, mode, config.stale_after_seconds)
             })?;
         }

@@ -4,7 +4,7 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(
     init: {
-        // Build the template database before timing corpus replay.
+        // Build the template store before timing corpus replay.
         check_records(&[15]);
     },
     |data: &[u8]| {

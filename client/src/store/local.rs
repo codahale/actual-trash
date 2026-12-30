@@ -1,9 +1,12 @@
-//! Private client records. Never expose SQLite seed buffers as owned Vecs.
+//! Private client records. Keep seed storage separate from expanded keys.
 
 #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
 mod enclave;
 
-use super::{ClientStore, Error, Result, changed};
+use super::{
+    ClientStore, Error, Result,
+    profile::{Profile, Signer as SavedSigner},
+};
 use crate::{KeyUse, Messages, Mode};
 use actual_trash_identity::{SignError, Signer, SigningKey87};
 use actual_trash_keys::{
@@ -11,12 +14,11 @@ use actual_trash_keys::{
     SigningRequest, VerifyingKey87,
     client::{self, Client},
 };
-use rusqlite::{Connection, Row, Transaction, params};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 /// A device-bound key from trusted local storage. The store provisions keys
-/// with user presence required. Restoring a database trusts its provenance.
+/// with user presence required. Restoring a profile trusts its provenance.
 /// CryptoKit's ML-DSA API exposes no access policy on a reopened key.
 ///
 /// Callers cannot construct a key from an arbitrary CryptoKit representation.
@@ -34,8 +36,10 @@ pub struct SecureEnclaveKey {
 }
 
 impl SecureEnclaveKey {
+    pub(super) const MAX_SIZE: usize = 65_536;
+
     fn from_trusted(vk: Box<VerifyingKey87>, data: Zeroizing<Vec<u8>>) -> Option<Self> {
-        (1..=65536)
+        (1..=Self::MAX_SIZE)
             .contains(&data.len())
             .then_some(Self { vk, data })
     }
@@ -105,11 +109,11 @@ pub enum Publication {
 /// Expanded signing and decryption keys are zeroized on drop by their provider.
 pub struct Local<'a> {
     pub(super) client: &'a Client<'a>,
+    pub(super) contacts: &'a BTreeMap<String, Identity>,
     pub(super) records: Records,
 }
 
 pub(super) struct Records {
-    contacts: BTreeMap<String, Identity>,
     signers: BTreeMap<Identity, StoredSigner>,
     receivers: Vec<(Identity, Box<Receiver>)>,
 }
@@ -122,7 +126,7 @@ impl Local<'_> {
 
     /// Exact, case-sensitive local pins. Multiple nicknames can refer to one identity.
     pub fn contacts(&self) -> &BTreeMap<String, Identity> {
-        &self.records.contacts
+        self.contacts
     }
 
     /// Read the local signing material without contacting a device.
@@ -164,155 +168,66 @@ fn fresh<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     Ok(seed)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(char::is_control)
 }
 
-fn blob<'a, const N: usize>(row: &'a Row<'_>, column: usize) -> Result<&'a [u8; N]> {
-    row.get_ref(column)?
-        .as_blob()
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(Error::Corrupt)
+impl SavedSigner {
+    fn expand(&self, id: Identity) -> Result<StoredSigner> {
+        let signer = match self {
+            Self::Software(seed) => StoredSigner::Software(Box::new(
+                SigningKey87::from_seed(seed).map_err(|_| Error::Corrupt)?,
+            )),
+            Self::Token(vk, serial, slot) if valid_token(*serial, *slot) => StoredSigner::YubiKey {
+                vk: vk.clone(),
+                serial: *serial,
+                slot: *slot,
+            },
+            Self::Enclave(vk, data) => StoredSigner::SecureEnclave(
+                SecureEnclaveKey::from_trusted(vk.clone(), data.clone()).ok_or(Error::Corrupt)?,
+            ),
+            _ => return Err(Error::Corrupt),
+        };
+        let vk = match &signer {
+            StoredSigner::Software(k) => k.verifying_key(),
+            StoredSigner::YubiKey { vk, .. } => vk.as_ref(),
+            StoredSigner::SecureEnclave(k) => k.verifying_key(),
+        };
+        if Identity::from(vk) != id {
+            return Err(Error::Corrupt);
+        }
+        Ok(signer)
+    }
 }
 
-const SIGNERS: &str = "SELECT id,signing_seed,signing_vk,yubikey_serial,yubikey_slot,enclave_key
-    FROM owners WHERE (signing_seed IS NOT NULL OR signing_vk IS NOT NULL)";
-
-fn signer(row: &Row<'_>, client: &Client<'_>) -> Result<(Identity, StoredSigner)> {
-    let id = Identity::from_bytes(row.get(0)?);
-    if is_operator(client, id) {
-        return Err(Error::Corrupt);
-    }
-    let key = if row.get_ref(1)? != rusqlite::types::ValueRef::Null {
-        let sk = SigningKey87::from_seed(blob(row, 1)?).map_err(|_| Error::Corrupt)?;
-        if Identity::from(sk.verifying_key()) != id {
-            return Err(Error::Corrupt);
-        }
-        StoredSigner::Software(Box::new(sk))
-    } else {
-        let vk = Box::new(VerifyingKey87::from_bytes(blob(row, 2)?));
-        if Identity::from(vk.as_ref()) != id {
-            return Err(Error::Corrupt);
-        }
-        if let Some(serial) = row.get::<_, Option<u32>>(3)? {
-            let slot = row.get(4)?;
-            if !valid_token(serial, slot) {
+impl Profile {
+    pub(super) fn load(&self, client: &Client<'_>) -> Result<Records> {
+        let mut signers = BTreeMap::new();
+        let mut receivers = Vec::new();
+        for (&id, owner) in &self.owners {
+            if let Some(signer) = &owner.signer {
+                if is_operator(client, id) {
+                    return Err(Error::Corrupt);
+                }
+                signers.insert(id, signer.expand(id)?);
+            }
+            let mut retired = std::collections::BTreeSet::new();
+            for r in &owner.receivers {
+                let key = Receiver::from_seed(&r.seed).map_err(|_| Error::Corrupt)?;
+                if key.encapsulation_key() != r.ek.as_ref()
+                    || (r.retired != 0) != (owner.state.key_use(&r.ek) == KeyUse::Retired)
+                    || (r.retired != 0 && !retired.insert(r.retired))
+                {
+                    return Err(Error::Corrupt);
+                }
+                receivers.push((id, Box::new(key)));
+            }
+            if retired.len() > owner.retention as usize {
                 return Err(Error::Corrupt);
             }
-            StoredSigner::YubiKey { vk, serial, slot }
-        } else {
-            let data = Zeroizing::new(row.get::<_, Vec<u8>>(5)?);
-            StoredSigner::SecureEnclave(
-                SecureEnclaveKey::from_trusted(vk, data).ok_or(Error::Corrupt)?,
-            )
         }
-    };
-    Ok((id, key))
-}
-
-pub(super) fn load(db: &Connection, client: &Client<'_>) -> Result<Records> {
-    let mut contacts = BTreeMap::new();
-    let mut stmt = db.prepare("SELECT nickname, id FROM contacts")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        if !valid_name(&name) {
-            return Err(Error::Corrupt);
-        }
-        contacts.insert(name, Identity::from_bytes(row.get(1)?));
+        Ok(Records { signers, receivers })
     }
-
-    let mut signers = BTreeMap::new();
-    let mut stmt = db.prepare(SIGNERS)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let (id, key) = signer(row, client)?;
-        signers.insert(id, key);
-    }
-
-    let invalid: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM owners WHERE retention <
-             (SELECT count(*) FROM receivers WHERE owner=owners.id AND retired IS NOT NULL))
-         OR EXISTS(SELECT 1 FROM receivers WHERE retired > (SELECT generation FROM head))",
-        [],
-        |r| r.get(0),
-    )?;
-    if invalid {
-        return Err(Error::Corrupt);
-    }
-    let mut receivers = Vec::new();
-    let mut stmt = db.prepare("SELECT owner, ek, seed, retired FROM receivers")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id = Identity::from_bytes(row.get(0)?);
-        let own = client.snapshot().own.get(&id).ok_or(Error::Corrupt)?;
-        let key = Receiver::from_seed(blob(row, 2)?).map_err(|_| Error::Corrupt)?;
-        let ek = key.encapsulation_key();
-        let retired = row.get::<_, Option<i64>>(3)?.is_some();
-        if ek.as_bytes() != blob(row, 1)? || retired != (own.key_use(ek) == KeyUse::Retired) {
-            return Err(Error::Corrupt);
-        }
-        receivers.push((id, Box::new(key)));
-    }
-    Ok(Records {
-        contacts,
-        signers,
-        receivers,
-    })
-}
-
-pub(super) fn save_receiver(tx: &Transaction<'_>, id: Identity, key: &Receiver) -> Result<()> {
-    // The same public key can have a different ML-KEM rejection seed.
-    // Never replace an already stored seed on a retry.
-    if tx.execute(
-        "INSERT INTO receivers(owner,ek,seed) VALUES(?,?,?)
-         ON CONFLICT(owner,ek) DO UPDATE SET retired=NULL WHERE seed=excluded.seed",
-        params![
-            id.as_bytes(),
-            key.encapsulation_key().as_bytes(),
-            key.seed()
-        ],
-    )? != 1
-    {
-        return Err(Error::KeyMismatch);
-    }
-    Ok(())
-}
-
-fn prune(tx: &Transaction<'_>, id: Identity, keep: u8) -> Result<usize> {
-    Ok(tx.execute(
-        "DELETE FROM receivers WHERE owner=?1 AND retired IN
-           (SELECT retired FROM receivers WHERE owner=?1 AND retired IS NOT NULL
-            ORDER BY retired DESC LIMIT -1 OFFSET ?2)",
-        params![id.as_bytes(), keep],
-    )?)
-}
-
-fn limit(db: &Connection, id: Identity) -> Result<u8> {
-    Ok(db.query_row(
-        "SELECT retention FROM owners WHERE id=?",
-        [id.as_bytes()],
-        |r| r.get(0),
-    )?)
-}
-
-// Run after changing either the active or the pending key. A superseded
-// pending publication may have reached senders even without local confirmation.
-pub(super) fn update_receivers(
-    tx: &Transaction<'_>,
-    id: Identity,
-    pending: Option<&Key>,
-) -> Result<()> {
-    tx.execute(
-        "UPDATE receivers SET retired=CASE
-           WHEN ek IS (SELECT active FROM owners WHERE id=?1) OR ek IS ?2 THEN NULL
-           ELSE coalesce(retired, (SELECT generation FROM head)) END
-         WHERE owner=?1",
-        params![id.as_bytes(), pending.map(Key::as_bytes)],
-    )?;
-    prune(tx, id, limit(tx, id)?)?;
-    Ok(())
 }
 
 fn is_operator(client: &Client<'_>, id: Identity) -> bool {
@@ -321,12 +236,13 @@ fn is_operator(client: &Client<'_>, id: Identity) -> bool {
 
 impl ClientStore<'_> {
     /// Load all locally held keys and pinned contacts from a single generation.
-    /// No read transaction survives the call.
+    /// No file lock survives the call.
     pub fn local(&self) -> Result<Local<'_>> {
-        let tx = self.db.read()?;
+        self.storage.check()?;
         Ok(Local {
             client: &self.client,
-            records: load(&tx, &self.client)?,
+            contacts: &self.storage.profile.contacts,
+            records: self.storage.profile.load(&self.client)?,
         })
     }
 
@@ -368,28 +284,30 @@ impl ClientStore<'_> {
     fn bind_signer(&mut self, binding: Binding<'_>, origin: Origin) -> Result<Identity> {
         #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
         let enrollment;
-        let (signer, seed, serial, slot, enclave): (&dyn Signer, _, _, _, Option<&[u8]>) =
-            match binding {
-                Binding::Software(sk) => (sk, Some(sk.seed()), None, None, None),
-                Binding::YubiKey(signer, serial, slot) => {
-                    if !valid_token(serial, slot) {
-                        return Err(Error::InvalidHardwareKey);
-                    }
-                    (signer, None, Some(serial), Some(slot), None)
+        let (signer, stored): (&dyn Signer, _) = match binding {
+            Binding::Software(sk) => (sk, SavedSigner::Software(Zeroizing::new(*sk.seed()))),
+            Binding::YubiKey(signer, serial, slot) => {
+                if !valid_token(serial, slot) {
+                    return Err(Error::InvalidHardwareKey);
                 }
-                #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
-                Binding::SecureEnclave(key) => {
-                    enrollment = key.signer(SecureEnclaveKey::ENROLLMENT_REASON);
-                    (
-                        &enrollment,
-                        None,
-                        None,
-                        None,
-                        Some(key.data_representation()),
-                    )
-                }
-            };
-        let vk = signer.verifying_key();
+                (
+                    signer,
+                    SavedSigner::Token(Box::new(signer.verifying_key().clone()), serial, slot),
+                )
+            }
+            #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+            Binding::SecureEnclave(key) => {
+                enrollment = key.signer(SecureEnclaveKey::ENROLLMENT_REASON);
+                (
+                    &enrollment,
+                    SavedSigner::Enclave(key.vk.clone(), key.data.clone()),
+                )
+            }
+        };
+        let vk = match &stored {
+            SavedSigner::Software(_) => signer.verifying_key(),
+            SavedSigner::Token(vk, ..) | SavedSigner::Enclave(vk, _) => vk.as_ref(),
+        };
         let id = Identity::from(vk);
         if is_operator(&self.client, id) {
             return Err(Error::OperatorKey);
@@ -406,40 +324,35 @@ impl ClientStore<'_> {
                 }
             }
         }
-        if seed.is_none() {
+        if !matches!(stored, SavedSigner::Software(_)) {
             const CONTEXT: &[u8] = b"actual-trash-v1 local:enroll";
             let challenge = fresh::<32>()?;
             let signature = signer.try_sign(&*challenge, CONTEXT).map_err(sign_error)?;
             vk.verify(&*challenge, CONTEXT, &signature)
                 .map_err(|_| Error::Signing("device signature failed verification"))?;
         }
-        let public = seed.is_none().then(|| vk.as_bytes());
-        self.db.write(|tx| {
-            let changed = tx.execute(
-                "INSERT INTO owners(id,signing_seed,signing_vk,yubikey_serial,yubikey_slot,enclave_key)
-                 VALUES(?1,?2,?3,?4,?5,?6)
-                 ON CONFLICT(id) DO UPDATE SET signing_seed=?2,signing_vk=?3,
-                   yubikey_serial=?4,yubikey_slot=?5,enclave_key=?6
-                 WHERE (signing_seed IS NULL AND signing_vk IS NULL)
-                    OR (signing_seed IS ?2 AND signing_vk IS ?3 AND yubikey_serial IS ?4
-                        AND yubikey_slot IS ?5 AND enclave_key IS ?6)",
-                params![id.as_bytes(), seed, public, serial, slot, enclave],
-            )?;
-            if changed == 0 {
+        self.storage.write(|profile, _| {
+            let owner = profile.owners.entry(id).or_default();
+            if owner.signer.as_ref().is_some_and(|s| *s != stored) {
                 return Err(Error::SigningKeyConflict);
             }
+            owner.signer = Some(stored);
             Ok(())
         })?;
         self.client.register_own(id, None);
         Ok(id)
     }
 
-    /// Load a single signing identity, releasing the transaction before signing.
+    /// Load a single signing identity, releasing the lock before signing.
     pub fn signer(&self, id: Identity) -> Result<StoredSigner> {
-        let tx = self.db.read()?;
-        let mut stmt = tx.prepare(&format!("{SIGNERS} AND id=?"))?;
-        let mut rows = stmt.query([id.as_bytes()])?;
-        Ok(signer(rows.next()?.ok_or(Error::MissingSigningKey)?, &self.client)?.1)
+        self.storage.check()?;
+        self.storage
+            .profile
+            .owners
+            .get(&id)
+            .and_then(|o| o.signer.as_ref())
+            .ok_or(Error::MissingSigningKey)?
+            .expand(id)
     }
 
     fn owner(&self, vk: &VerifyingKey87) -> Result<Identity> {
@@ -508,12 +421,13 @@ impl ClientStore<'_> {
         if own.key_use(key.encapsulation_key()) == KeyUse::Retired {
             return Err(Error::KeyMismatch);
         }
-        self.db.write(|tx| save_receiver(tx, id, key))
+        self.storage
+            .write(|profile, _| profile.owner(id)?.save(key))
     }
 
     /// Remove one locally stored decryption key from future views, even
     /// before a rotation is confirmed. Keep the public active key and audit
-    /// history. Cancel a matching pending submission in the same transaction.
+    /// history. Cancel a matching pending submission in the same commit.
     /// This cannot recall a submitted event or erase previously opened views.
     pub fn discard_receiver(&mut self, id: Identity, ek: &Key) -> Result<()> {
         let own = self
@@ -523,19 +437,17 @@ impl ClientStore<'_> {
             .get(&id)
             .ok_or(client::Error::UnknownOwner)?;
         let cancel = own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek);
-        self.db.write(|tx| {
-            if tx.execute(
-                "DELETE FROM receivers WHERE owner=? AND ek=?",
-                params![id.as_bytes(), ek.as_bytes()],
-            )? == 0
-            {
-                return Err(Error::MissingReceiver);
-            }
+        self.storage.write(|profile, _| {
+            let owner = profile.owner(id)?;
+            let index = owner
+                .receivers
+                .iter()
+                .position(|k| k.ek.as_ref() == ek)
+                .ok_or(Error::MissingReceiver)?;
+            owner.receivers.remove(index);
             if cancel {
-                changed(tx.execute(
-                    "UPDATE owners SET pending=NULL WHERE id=? AND pending IS NOT NULL",
-                    [id.as_bytes()],
-                )?)?;
+                owner.raw = None;
+                owner.state.pending = None;
             }
             Ok(())
         })?;
@@ -547,11 +459,14 @@ impl ClientStore<'_> {
 
     /// Maximum number of retired keys retained for this identity. Defaults to two.
     pub fn retention(&self, id: Identity) -> Result<u8> {
-        let tx = self.db.read()?;
-        if !self.client.snapshot().own.contains_key(&id) {
-            return Err(client::Error::UnknownOwner.into());
-        }
-        limit(&tx, id)
+        self.storage.check()?;
+        Ok(self
+            .storage
+            .profile
+            .owners
+            .get(&id)
+            .ok_or(client::Error::UnknownOwner)?
+            .retention)
     }
 
     /// Lowering the limit immediately prunes the oldest retired keys.
@@ -559,12 +474,10 @@ impl ClientStore<'_> {
         if !self.client()?.snapshot().own.contains_key(&id) {
             return Err(client::Error::UnknownOwner.into());
         }
-        self.db.write(|tx| {
-            changed(tx.execute(
-                "UPDATE owners SET retention=? WHERE id=?",
-                params![keep, id.as_bytes()],
-            )?)?;
-            prune(tx, id, keep)
+        self.storage.write(|profile, _| {
+            let owner = profile.owner(id)?;
+            owner.retention = keep;
+            Ok(owner.prune(keep))
         })
     }
 
@@ -573,7 +486,8 @@ impl ClientStore<'_> {
         if !self.client()?.snapshot().own.contains_key(&id) {
             return Err(client::Error::UnknownOwner.into());
         }
-        self.db.write(|tx| prune(tx, id, 0))
+        self.storage
+            .write(|profile, _| Ok(profile.owner(id)?.prune(0)))
     }
 
     /// Pin an out-of-band identity. A nickname cannot silently change owners.
@@ -583,12 +497,11 @@ impl ClientStore<'_> {
         if !valid_name(name) {
             return Err(Error::InvalidNickname);
         }
-        self.db.write(|tx| {
-            if tx.execute(
-                "INSERT INTO contacts VALUES(?,?) ON CONFLICT(nickname)
-                DO UPDATE SET id=excluded.id WHERE id=excluded.id",
-                params![name, id.as_bytes()],
-            )? != 1
+        self.storage.write(|profile, _| {
+            if profile
+                .contacts
+                .insert(name.into(), id)
+                .is_some_and(|old| old != id)
             {
                 return Err(Error::ContactConflict);
             }
@@ -598,12 +511,8 @@ impl ClientStore<'_> {
 
     /// Remove only the binding the caller has reviewed.
     pub fn remove_contact(&mut self, name: &str, id: Identity) -> Result<()> {
-        self.db.write(|tx| {
-            if tx.execute(
-                "DELETE FROM contacts WHERE nickname=? AND id=?",
-                params![name, id.as_bytes()],
-            )? != 1
-            {
+        self.storage.write(|profile, _| {
+            if profile.contacts.remove(name) != Some(id) {
                 return Err(Error::ContactConflict);
             }
             Ok(())

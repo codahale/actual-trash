@@ -45,6 +45,8 @@ fn budget_deferral_preserves_lag_across_reopen_until_catch_up() {
         assert!(client.recipients(sender, [recipient], |_| false).is_ok());
     };
     catch_up(&mut store, 10);
+    let views = || ["view.0", "view.1"].map(|name| std::fs::read(path.join(name)).unwrap());
+    let committed = views();
     let mut expected = store.client.snapshot().clone();
     let cp = CLIENT.bytes_vec("checkpoint_lag_11");
     let ahead = CLIENT.bytes_vec("checkpoint_lag_12");
@@ -62,7 +64,7 @@ fn budget_deferral_preserves_lag_across_reopen_until_catch_up() {
             .verify(|tile| log.hash_tile(tile))
             .unwrap();
         assert_eq!(ingest.cached_prefix_len(), expected.partial_tile.len());
-        let result = ingest.defer(|status| !fail && store.db.defer(status).is_ok());
+        let result = ingest.defer(|status| !fail && store.storage.defer(status).is_ok());
         drop(store);
         store = ClientStore::open(&path, pins.clone()).unwrap();
         if fail {
@@ -76,6 +78,7 @@ fn budget_deferral_preserves_lag_across_reopen_until_catch_up() {
             expected.freshness = Some(Freshness::NotFresh(Reason::WitnessLagDeferred));
         }
         assert_eq!(store.client.snapshot(), &expected);
+        assert_eq!(views(), committed);
     }
     catch_up(&mut store, 12);
 }

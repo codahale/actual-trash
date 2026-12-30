@@ -4,7 +4,7 @@ Run from the workspace root on an unlocked Mac with a Secure Enclave,
 macOS 26 or newer and the corresponding Swift SDK. Use a terminal with
 access to LocalAuthentication. Record the revision, macOS build, prompt
 count, wording and return values. Keep credentials, key references and
-database contents private.
+store contents private.
 
 Unit, property and fuzz tests run without hardware or an unlocked session.
 The [native binding checks](../vendor/cryptokit-rs/LOCAL.md) exercise error
@@ -59,7 +59,7 @@ from the helper is a failure.
 id=$(qa_client identity generate secure-enclave)
 printf 'Signing ID %.12s\n' "$id"
 cargo run --locked -p actual-trash-client --example secure-enclave-qa \
-  --features secure-enclave -- "$profile/alice.db" "$id"
+  --features secure-enclave -- "$profile/alice.toml" "$id"
 ```
 
 Compare the terminal request and macOS dialog. Both should say

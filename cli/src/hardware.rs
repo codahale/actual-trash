@@ -268,7 +268,7 @@ mod tests {
         use actual_trash_messages::{DecapsulationKey1024, decrypt, encrypt};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
+        let path = dir.path().join("client.store");
         let log = SigningKey87::from_seed(&[7; 32]).unwrap();
         let pins = Deployment {
             log: (log.verifying_key(), "https://log.test"),
@@ -400,7 +400,7 @@ mod tests {
             threshold: 0,
             faults: 0,
         };
-        let path = dir.path().join("db");
+        let path = dir.path().join("client.store");
         let mut store = ClientStore::create(&path, pins.clone()).unwrap();
         let key = SigningKey87::from_seed(&[2; 32]).unwrap();
         let canceled = "Secure Enclave authentication canceled";

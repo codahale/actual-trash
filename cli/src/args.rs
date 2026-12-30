@@ -19,7 +19,7 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Initialize a new private database. Seeds are stored in plaintext.
+    /// Initialize a new private store. Seeds are stored in plaintext.
     Init,
     /// Compare witness policies offline, including all supplied historical profiles.
     CheckPolicy {

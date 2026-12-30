@@ -1041,8 +1041,8 @@ def cli_vectors(material, client):
     def step(name, args, out="", err="", code=0):
         fields[name] = "\0".join((args, str(code), out, err)).encode()
 
-    step("init", "init", err="warning: database and backups can contain plaintext private keys\n")
-    step("exists", "init", err="actual-trash: client database already exists\n", code=1)
+    step("init", "init", err="warning: store and backups can contain plaintext private keys\n")
+    step("exists", "init", err="actual-trash: client store already exists\n", code=1)
     step("import", "identity import seed", owner + "\n")
     step("status", "status", "size=0 freshness=unsynced last-verified=never stale=false\n"
          f"{owner} state=unregistered pending=false retention=2 alerts=0\n")

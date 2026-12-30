@@ -1,24 +1,20 @@
 //! Durable client keys, contacts and audit records for KEYS.md §8.
 //!
-//! Use one database in a private, trusted local directory. Create it once,
-//! then reopen it with the locally pinned [Deployment]. A [ClientStore]
-//! owns one in-memory client and one SQLite connection. Use separate handles
-//! for concurrent callers. Reopen after [Error::Stale] or [Error::CommitUnknown]
+//! Use one private store directory per deployment. Each handle owns a
+//! consistent snapshot. Reopen after [Error::Stale] or [Error::CommitUnknown]
 //! and inspect the recovered state before retrying a publication.
-//! SQLite calls, including commits in the async sync methods, are synchronous.
+//! Storage calls, including commits in async methods, are synchronous.
 //!
-//! **Temporary plaintext storage during development.** The database, WAL and backups can
-//! contain signing seeds, decryption seeds and private contacts. Protect the
-//! whole directory. New databases use mode 0600 on Unix. Pruning removes
-//! keys from future views. It cannot securely erase SQLite buffers, old
-//! pages, snapshots, backups or keys held by existing readers.
+//! **Experimental plaintext storage.** Profiles contain secret keys and
+//! contacts. Keep the directory and backups private. Pruning cannot erase
+//! backups, old storage blocks or copies held by existing readers.
 //!
 //! Hardware identities store a public key and a device reference. Treat
 //! Secure Enclave representations as private, device-bound data. Opening
 //! a store never accesses hardware. Use [ClientStore::prepare_publish]
 //! for locally managed keys and [ClientStore::local] for offline operations.
 //!
-//! Preserve the WAL with the database and take consistent backups. Opening
+//! Back up all four files together while the store is idle. Opening
 //! authenticates the checkpoint and verifies the frontier. It trusts the
 //! local reduced map and audit history. Restoring an older complete backup
 //! can erase revocations, authorization history and alerts undetectably.
@@ -34,7 +30,7 @@
 //!     log: (log.verifying_key(), "https://log.test"),
 //!     witnesses: vec![], threshold: 0, faults: 0,
 //! };
-//! let path = dir.path().join("client.db");
+//! let path = dir.path().join("client.store");
 //! let mut store = ClientStore::create(&path, pins.clone())?;
 //! let me = store.generate_identity()?;
 //! let signer = store.signer(me)?;
@@ -52,11 +48,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-mod db;
 #[cfg(all(test, feature = "sync"))]
 mod lag_tests;
 mod local;
-mod restore;
+mod profile;
+mod storage;
+mod view;
 
 pub use local::{Local, Publication, SecureEnclaveKey, StoredSigner, valid_piv_slot};
 
@@ -66,9 +63,8 @@ use actual_trash_keys::{
     client::{self, Client, CrossCheck, Ingestion, Report},
     tlog::Hash,
 };
-use db::{Database, changed};
-use rusqlite::params;
 use std::{fmt, io, path::Path};
+use storage::Storage;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -92,10 +88,9 @@ pub enum Error {
     Cryptography,
     Signing(&'static str),
     Stale,
-    /// The transaction outcome is unknown. Close and reopen the store.
-    CommitUnknown(rusqlite::Error),
+    /// The commit outcome is unknown. Close and reopen the store.
+    CommitUnknown(io::Error),
     Io(io::Error),
-    Sql(rusqlite::Error),
     Protocol(client::Error),
     #[cfg(feature = "sync")]
     Sync(crate::sync::Error),
@@ -104,9 +99,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::AlreadyExists => "client database already exists",
-            Self::Uninitialized => "client database is missing or uninitialized",
-            Self::Schema => "unsupported client database schema",
+            Self::AlreadyExists => "client store already exists",
+            Self::Uninitialized => "client store is missing or uninitialized",
+            Self::Schema => "unsupported client store format",
             Self::Configuration => "invalid or mismatched pinned deployment",
             Self::Corrupt => "inconsistent client records",
             Self::InvalidHardwareKey => "invalid hardware signing key reference",
@@ -124,7 +119,6 @@ impl fmt::Display for Error {
             Self::Stale => "client state changed, reopen the store",
             Self::CommitUnknown(e) => return write!(f, "unconfirmed client commit ({e})"),
             Self::Io(e) => return e.fmt(f),
-            Self::Sql(e) => return e.fmt(f),
             Self::Protocol(e) => return e.fmt(f),
             #[cfg(feature = "sync")]
             Self::Sync(e) => return e.fmt(f),
@@ -135,8 +129,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(e) => Some(e),
-            Self::Sql(e) | Self::CommitUnknown(e) => Some(e),
+            Self::Io(e) | Self::CommitUnknown(e) => Some(e),
             Self::Protocol(e) => Some(e),
             #[cfg(feature = "sync")]
             Self::Sync(e) => Some(e),
@@ -177,24 +170,9 @@ impl Commit {
     }
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(e: rusqlite::Error) -> Self {
-        use rusqlite::{Error as Sql, ErrorCode};
-        match e {
-            Sql::QueryReturnedNoRows
-            | Sql::Utf8Error(..)
-            | Sql::InvalidColumnType(..)
-            | Sql::FromSqlConversionFailure(..) => Self::Corrupt,
-            Sql::SqliteFailure(ref err, _)
-                if matches!(
-                    err.code,
-                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
-                ) =>
-            {
-                Self::Corrupt
-            }
-            _ => Self::Sql(e),
-        }
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -210,7 +188,7 @@ pub struct Deployment<'a> {
 }
 
 impl<'a> Deployment<'a> {
-    /// Validate the public witness pins without opening a database.
+    /// Validate the public witness pins without opening a store.
     pub fn policy(&self) -> Result<WitnessPolicy<'a>> {
         let policy = WitnessPolicy::new(
             self.witnesses.iter().map(|p| p.0),
@@ -245,7 +223,7 @@ impl<'a> Deployment<'a> {
 
 /// A durable client. All mutations pass through a generation-checked write.
 pub struct ClientStore<'a> {
-    db: Database,
+    storage: Storage,
     client: Client<'a>,
     #[cfg(feature = "sync")]
     deployment: Deployment<'a>,
@@ -255,9 +233,9 @@ impl<'a> ClientStore<'a> {
     /// Refuse to replace any existing path, even an empty or invalid file.
     pub fn create(path: impl AsRef<Path>, deployment: Deployment<'a>) -> Result<Self> {
         let client = Client::new(deployment.log.0, deployment.policy()?);
-        let db = Database::create(path.as_ref(), &deployment.binding()?)?;
+        let storage = Storage::create(path.as_ref(), &deployment.binding()?)?;
         Ok(Self {
-            db,
+            storage,
             client,
             #[cfg(feature = "sync")]
             deployment,
@@ -266,9 +244,9 @@ impl<'a> ClientStore<'a> {
 
     /// Read a consistent snapshot and verify it against the supplied pins.
     pub fn open(path: impl AsRef<Path>, deployment: Deployment<'a>) -> Result<Self> {
-        let (db, client, _) = Database::open(path.as_ref(), &deployment)?;
+        let (storage, client, _) = Storage::open(path.as_ref(), &deployment)?;
         Ok(Self {
-            db,
+            storage,
             client,
             #[cfg(feature = "sync")]
             deployment,
@@ -276,17 +254,19 @@ impl<'a> ClientStore<'a> {
     }
 
     /// Run one offline operation using the keys and contacts validated at open.
-    /// No transaction is held during the callback. Drop the keys on return.
+    /// No file lock is held during the callback. Drop the keys on return.
     pub fn with_local<T>(
         path: impl AsRef<Path>,
         deployment: Deployment<'a>,
         run: impl FnOnce(&Local<'_>) -> T,
     ) -> Result<T> {
-        let (db, client, records) = Database::open(path.as_ref(), &deployment)?;
-        db.check()?;
-        drop(db);
+        let (mut storage, client, records) = Storage::open(path.as_ref(), &deployment)?;
+        storage.check()?;
+        let contacts = std::mem::take(&mut storage.profile.contacts);
+        drop(storage);
         Ok(run(&Local {
             client: &client,
+            contacts: &contacts,
             records,
         }))
     }
@@ -294,7 +274,7 @@ impl<'a> ClientStore<'a> {
     /// Read a snapshot for offline Messages operations. Detect concurrent
     /// updates at the point of acquisition, without holding a read lock.
     pub fn client(&self) -> Result<&Client<'a>> {
-        self.db.check()?;
+        self.storage.check()?;
         Ok(&self.client)
     }
 
@@ -319,11 +299,9 @@ impl<'a> ClientStore<'a> {
         if self.client.snapshot().own.contains_key(&id) {
             return Ok(());
         }
-        self.db.write(|tx| {
-            changed(tx.execute(
-                "INSERT INTO owners(id,active) VALUES(?,?)",
-                params![id.as_bytes(), active.as_ref().map(|key| key.as_bytes())],
-            )?)
+        self.storage.write(|profile, _| {
+            profile.owners.entry(id).or_default().state.active = active.clone();
+            Ok(())
         })?;
         self.client.register_own(id, active);
         Ok(())
@@ -332,7 +310,7 @@ impl<'a> ClientStore<'a> {
     /// Persist the signed bytes and append the exact leaf to the owner's audit
     /// history. Superseding a pending publication retains its authorization.
     /// For external storage, durably save the decryption key first. To store
-    /// it locally in the same transaction use [Self::authorize_with_key].
+    /// it locally in the same commit use [Self::authorize_with_key].
     pub fn authorize_publish(&mut self, raw: &[u8]) -> Result<()> {
         self.authorize(raw, None)
     }
@@ -342,10 +320,10 @@ impl<'a> ClientStore<'a> {
         raw: &[u8],
         key: Option<&actual_trash_keys::DecapsulationKey1024>,
     ) -> Result<()> {
-        self.db.check()?;
+        self.storage.check()?;
         let mut commit = Commit::default();
         let result = self.client.authorize_publish(raw, |id, pending| {
-            commit.save(self.db.authorize(id, pending, raw, key))
+            commit.save(self.storage.authorize(id, pending, raw, key))
         });
         commit.finish(result)
     }
@@ -353,33 +331,23 @@ impl<'a> ClientStore<'a> {
     /// Retrieve the exact pending bytes. A retry can still receive a conflict
     /// if the log already admitted the event. Freshen to check inclusion.
     pub fn pending_publish(&self, id: Identity) -> Result<Option<Vec<u8>>> {
-        let view = self.db.read()?;
-        let Some(owner) = self.client.snapshot().own.get(&id) else {
-            return Err(client::Error::UnknownOwner.into());
-        };
-        let raw: Option<Vec<u8>> = view.query_row(
-            "SELECT pending FROM owners WHERE id = ?",
-            [id.as_bytes()],
-            |r| r.get(0),
-        )?;
-        if raw.as_deref().map(actual_trash_keys::leaf_hash)
-            != owner.pending.as_ref().map(|p| p.leaf_hash)
-        {
-            return Err(Error::Corrupt);
-        }
-        Ok(raw)
+        self.storage.check()?;
+        let owner = self
+            .storage
+            .profile
+            .owners
+            .get(&id)
+            .ok_or(client::Error::UnknownOwner)?;
+        Ok(owner.raw.clone())
     }
 
     /// Merge an independently trusted backup before replay from genesis.
     pub fn import_authorizations(&mut self, id: Identity, backup: &[u8]) -> Result<usize> {
-        self.db.check()?;
+        self.storage.check()?;
         let mut commit = Commit::default();
         let result = self.client.import_authorizations(id, backup, |hashes| {
-            commit.save(self.db.write(|tx| {
-                let mut insert = tx.prepare("INSERT INTO authorized VALUES(?, ?)")?;
-                for hash in hashes {
-                    changed(insert.execute(params![id.as_bytes(), hash])?)?;
-                }
+            commit.save(self.storage.write(|profile, _| {
+                profile.owner(id)?.state.authorized.extend(hashes);
                 Ok(())
             }))
         });
@@ -397,18 +365,18 @@ impl<'a> ClientStore<'a> {
         else {
             return Ok(None);
         };
-        self.db.write(|tx| {
-            changed(tx.execute(
-                "DELETE FROM alerts WHERE owner = ? AND idx = ? AND leaf = ?",
-                params![id.as_bytes(), index.to_be_bytes(), leaf],
-            )?)
+        self.storage.write(|profile, _| {
+            if profile.owner(id)?.state.unreviewed.remove(&index) != Some(leaf) {
+                return Err(Error::Corrupt);
+            }
+            Ok(())
         })?;
         Ok(self.client.review(id, index))
     }
 
     /// An imported revocation survives log omissions and all later syncs.
     pub fn import_revoke(&mut self, raw: &[u8]) -> Result<Identity> {
-        self.db.check()?;
+        self.storage.check()?;
         self.import_certificate(&Revocation::verify(raw).map_err(client::Error::from)?)
     }
 
@@ -416,18 +384,16 @@ impl<'a> ClientStore<'a> {
     pub fn import_certificate(&mut self, certificate: &Revocation<'_>) -> Result<Identity> {
         let mut commit = Commit::default();
         let result = self.client.import_revoke_with(certificate, |id| {
-            commit.save(self.db.write(|tx| {
-                changed(tx.execute(
-                    "INSERT INTO imported VALUES(?) ON CONFLICT(id) DO UPDATE SET id=excluded.id",
-                    [id.as_bytes()],
-                )?)
+            commit.save(self.storage.write(|profile, _| {
+                profile.imported.insert(id);
+                Ok(())
             }))
         });
         commit.finish(result)
     }
 
     /// Replay caller-supplied data through the sans-IO protocol and commit the
-    /// authenticated update. The callback runs outside the write transaction.
+    /// authenticated update. The callback runs without a file lock.
     pub fn ingest(
         &mut self,
         checkpoint: &[u8],
@@ -436,10 +402,12 @@ impl<'a> ClientStore<'a> {
             CrossCheck<'b>,
         ) -> std::result::Result<Ingestion<'b>, client::Error>,
     ) -> Result<Report> {
-        self.db.check()?;
+        self.storage.check()?;
         let ingestion = prepare(self.client.begin(checkpoint)?)?;
         let mut commit = Commit::default();
-        let result = ingestion.commit(now, |update| commit.save(self.db.apply(update)));
+        let result = ingestion.commit_with_snapshot(now, |state, update| {
+            commit.save(self.storage.apply(state, update))
+        });
         commit.finish(result)
     }
 }
@@ -465,7 +433,7 @@ impl ClientStore<'_> {
         Ok(Network::new(peer(config.log)?, peers, roots)?)
     }
 
-    /// No SQLite transaction is held during HTTPS. Discard a stale sync
+    /// No storage lock is held during HTTPS. Discard a stale sync
     /// rather than overwriting a concurrent review or revocation. A failure
     /// includes the original storage or network error and observed witness warnings.
     pub async fn freshen(
@@ -475,14 +443,14 @@ impl ClientStore<'_> {
         now: impl FnOnce() -> u64,
     ) -> crate::sync::SyncResult<Error> {
         use crate::sync::{Change, SyncFailure};
-        self.db.check()?;
+        self.storage.check()?;
         let network = self.network(roots)?;
         let mut commit = Commit::default();
         let result = network
             .freshen(&mut self.client, remaining, now, |change| {
                 commit.save(match change {
-                    Change::Commit(update) => self.db.apply(update),
-                    Change::Deferred(status) => self.db.defer(status),
+                    Change::Commit(state, update) => self.storage.apply(state, update),
+                    Change::Deferred(status) => self.storage.defer(status),
                 })
             })
             .await;
@@ -524,7 +492,7 @@ impl ClientStore<'_> {
             .and_then(|event| event.precheck(self.client.snapshot().identities.get(&id)))
             .map_err(client::Error::from)?;
         let network = self.submission_network(roots, token)?;
-        self.db.check()?;
+        self.storage.check()?;
         Ok(crate::sync::submit(&network, &raw).await?)
     }
 
@@ -542,12 +510,12 @@ impl ClientStore<'_> {
         raw: &[u8],
         token: Option<crate::sync::SubmissionToken>,
     ) -> Result<crate::sync::Admission> {
-        self.db.check()?;
+        self.storage.check()?;
         let network = self.submission_network(roots, token)?;
         let mut commit = Commit::default();
         let result = network
             .publish(&mut self.client, raw, |id, pending| {
-                commit.save(self.db.authorize(id, pending, raw, None))
+                commit.save(self.storage.authorize(id, pending, raw, None))
             })
             .await;
         commit.finish(result)

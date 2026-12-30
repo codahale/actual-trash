@@ -19,8 +19,8 @@ use actual_trash_keys::{
 };
 use key_events::{checkpoints::DATA, client::HISTORY, vector::Vector};
 use offline::{BODY, FRAME, PEER, signer};
-use rusqlite::Connection;
 use std::{assert_matches, path::Path, process::Command, sync::Barrier};
+use store::files::{self, Block, Fixture};
 use store::{advance, create, pins, replay};
 use tempfile::tempdir;
 use verified_garbage::hashes::sha512::Sha512;
@@ -32,7 +32,54 @@ fn reopen(path: &Path) -> ClientStore<'static> {
 }
 
 #[test]
-fn migrate_and_discard_unusable_partial_tiles() {
+fn only_log_growth_replaces_a_view() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    let views = || ["view.0", "view.1"].map(|name| std::fs::read(path.join(name)).unwrap());
+    let initial = views();
+    advance(&mut store, 2, 10);
+    let first = views();
+    assert_eq!(first[0], initial[0]);
+    assert_ne!(first[1], initial[1]);
+
+    store.pin_contact("peer", HISTORY.peer).unwrap();
+    assert_eq!(views(), first);
+    advance(&mut store, 2, 11);
+    assert_eq!(views(), first);
+    let mut store = reopen(&path);
+    assert_eq!(store.local().unwrap().contacts()["peer"], HISTORY.peer);
+    assert_eq!(
+        store.client().unwrap().snapshot().last_verified_sync_time,
+        Some(11)
+    );
+
+    advance(&mut store, 5, 12);
+    let second = views();
+    assert_ne!(second[0], first[0]);
+    assert_eq!(second[1], first[1]);
+    assert_eq!(
+        reopen(&path).client().unwrap().snapshot(),
+        store.client().unwrap().snapshot()
+    );
+}
+
+#[test]
+fn exhausted_generation_preserves_the_last_profile() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    drop(create(&path)); // register_own committed generation 1 in profile.1
+    let mut fixture = Fixture::read(&path);
+    fixture.header[22..30].copy_from_slice(&u64::MAX.to_be_bytes());
+    fixture.save(&path);
+    let mut store = reopen(&path);
+    assert_matches!(store.pin_contact("peer", HISTORY.peer), Err(Error::Corrupt));
+    assert!(reopen(&path).local().unwrap().contacts().is_empty());
+    assert_eq!(Fixture::read(&path).header, fixture.header);
+}
+
+#[test]
+fn discard_unusable_partial_tiles() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
     let mut store = create(&path);
@@ -42,33 +89,20 @@ fn migrate_and_discard_unusable_partial_tiles() {
     assert!(!frames.is_empty());
     drop(store);
 
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE head DROP COLUMN deferred_lag; PRAGMA user_version=4")
-        .unwrap();
-    drop(db);
+    let mut fixture = Fixture::read(&path);
     assert_eq!(
         reopen(&path).client().unwrap().snapshot().partial_tile,
         frames
     );
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "ALTER TABLE head DROP COLUMN deferred_lag; DROP TABLE partial_tile; PRAGMA user_version=3",
-    )
-    .unwrap();
+    fixture.cache.clear();
+    fixture.save(&path);
     let mut wrong = pins();
     wrong.log.1 = "https://other.test";
     assert!(matches!(
         ClientStore::open(&path, wrong),
         Err(Error::Configuration)
     ));
-    let version = || {
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap()
-    };
-    assert_eq!(version(), 3);
     assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
-    assert_eq!(version(), 5);
-
     // A wrong leaf with valid framing, an older width, and oversized data.
     let mut tampered = frames.clone();
     tampered[4] ^= 1;
@@ -77,8 +111,8 @@ fn migrate_and_discard_unusable_partial_tiles() {
         frames[..4 + HISTORY.entries[0].len()].to_vec(),
         vec![0; 40_000],
     ] {
-        db.execute("INSERT OR REPLACE INTO partial_tile VALUES(1, ?)", [bad])
-            .unwrap();
+        fixture.cache = bad;
+        fixture.save(&path);
         assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
     }
     let mut store = reopen(&path);
@@ -345,10 +379,9 @@ fn initialization_schema_and_local_pins() {
             Err(Error::Configuration)
         ));
     }
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("PRAGMA user_version=99")
-        .unwrap();
+    let mut f = Fixture::read(&path);
+    f.header[4] = 99;
+    f.save(&path);
     assert!(matches!(
         ClientStore::open(&path, pins()),
         Err(Error::Schema)
@@ -388,45 +421,26 @@ fn write_failures_leave_the_previous_snapshot() {
     let path = dir.path().join("client");
     let h = &*HISTORY;
     let mut store = create(&path);
-    let db = Connection::open(&path).unwrap();
     let before = store.client().unwrap().snapshot().clone();
-    db.execute_batch(
-        "CREATE TRIGGER stop_pending BEFORE UPDATE OF pending ON owners BEGIN SELECT RAISE(ABORT,'test'); END;
-         CREATE TRIGGER stop_import BEFORE INSERT ON imported BEGIN SELECT RAISE(IGNORE); END;"
-    ).unwrap();
-    assert_matches!(store.authorize_publish(&h.entries[0]), Err(Error::Sql(_)));
-    assert_matches!(store.import_revoke(&h.entries[7]), Err(Error::Corrupt));
+    let block = Block::new(&path);
+    assert_matches!(store.authorize_publish(&h.entries[0]), Err(Error::Io(_)));
+    assert_matches!(store.import_revoke(&h.entries[7]), Err(Error::Io(_)));
+    drop(block);
     assert_eq!(store.client().unwrap().snapshot(), &before);
     assert_eq!(reopen(&path).client().unwrap().snapshot(), &before);
-    db.execute_batch("DROP TRIGGER stop_pending; DROP TRIGGER stop_import;")
-        .unwrap();
     store.authorize_publish(&h.entries[0]).unwrap();
     let pending = store.client().unwrap().snapshot().clone();
     // At size 5 the same transaction has staged both identities, a
     // promotion, and a conflicting publication requiring review.
-    db.execute_batch(
-        "CREATE TRIGGER stop_head BEFORE UPDATE OF checkpoint ON head BEGIN SELECT RAISE(ABORT,'test'); END;"
-    ).unwrap();
+    let block = Block::new(&path);
     assert_matches!(
         store.ingest(&h.checkpoints[5], 10, |r| replay(r, 5, 3)),
-        Err(Error::Sql(_))
+        Err(Error::Io(_))
     );
+    drop(block);
     assert_eq!(store.client().unwrap().snapshot(), &pending);
     assert_eq!(reopen(&path).client().unwrap().snapshot(), &pending);
-    db.execute_batch(
-        "DROP TRIGGER stop_head;
-         CREATE TABLE delayed (id INTEGER REFERENCES head(singleton) DEFERRABLE INITIALLY DEFERRED);
-         CREATE TRIGGER stop_commit AFTER UPDATE OF checkpoint ON head BEGIN INSERT INTO delayed VALUES (2); END;"
-    ).unwrap();
-    assert_matches!(
-        store.ingest(&h.checkpoints[5], 10, |r| replay(r, 5, 3)),
-        Err(Error::CommitUnknown(_))
-    );
-    assert!(matches!(store.client(), Err(Error::Stale)));
-    assert_matches!(store.review(h.owner, 3), Err(Error::Stale));
     drop(store);
-    db.execute_batch("DROP TRIGGER stop_commit; DROP TABLE delayed;")
-        .unwrap();
     let mut store = reopen(&path);
     assert_eq!(store.client().unwrap().snapshot(), &pending);
     assert!(advance(&mut store, 5, 11).confirmed.contains(&h.owner));
@@ -501,9 +515,9 @@ fn only_one_competing_sync_commits() {
 
 #[test]
 fn recover_after_process_exit() {
-    const DB: &str = "ACTUAL_TRASH_TEST_CLIENT_DB";
+    const STORE: &str = "ACTUAL_TRASH_TEST_CLIENT_STORE";
     let h = &*HISTORY;
-    if let Some(path) = std::env::var_os(DB) {
+    if let Some(path) = std::env::var_os(STORE) {
         let path = Path::new(&path);
         let mut store = reopen(path);
         if store.pending_publish(h.owner).unwrap().is_none() {
@@ -513,19 +527,7 @@ fn recover_after_process_exit() {
         advance(&mut store, 5, 11);
         store.import_revoke(&h.entries[7]).unwrap();
         store.authorize_publish(&h.entries[5]).unwrap();
-        let writer = Connection::open(path).unwrap();
-        writer
-            .execute_batch(
-                "PRAGMA cache_size=1;
-             BEGIN IMMEDIATE;
-             UPDATE head SET checkpoint=NULL, generation=generation+1;
-             DELETE FROM identities;
-             DELETE FROM imported;
-             DELETE FROM alerts;
-             DELETE FROM authorized;
-             UPDATE owners SET pending=NULL;",
-            )
-            .unwrap();
+        files::interrupt(path);
         std::process::exit(74);
     }
     let dir = tempdir().unwrap();
@@ -534,7 +536,7 @@ fn recover_after_process_exit() {
     for code in [73, 74] {
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "recover_after_process_exit"])
-            .env(DB, &path)
+            .env(STORE, &path)
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(code));
@@ -581,19 +583,10 @@ fn restore_authorizations_before_replay_keeps_unexpected_rotations_visible() {
                 .is_err()
         );
     }
-    // A failure on the second insert must leave no partial backup.
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER interrupt BEFORE INSERT ON authorized
-        WHEN EXISTS (SELECT 1 FROM authorized)
-        BEGIN SELECT RAISE(ABORT, 'injected'); END;",
-    )
-    .unwrap();
-    assert_matches!(
-        target.import_authorizations(id, &backup),
-        Err(Error::Sql(_))
-    );
-    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    // Failure to publish the updated profile must leave no partial backup.
+    let block = Block::new(&path);
+    assert_matches!(target.import_authorizations(id, &backup), Err(Error::Io(_)));
+    drop(block);
     assert_eq!(export(&target), fixtures.bytes_vec("empty"));
     drop(target);
     let mut target = reopen(&path);

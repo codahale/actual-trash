@@ -1,11 +1,10 @@
 """Run the complete client recipe against disposable local HTTPS services."""
 
 import secrets
-import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -118,11 +117,13 @@ def exercise(stack, root, bins):
     # Report witness diagnostics even if the local commit then fails.
     children[0].kill()
     children[0].wait(timeout=10)
-    with closing(sqlite3.connect(root / "bob.db")) as db:
-        db.execute("CREATE TRIGGER fail_sync BEFORE UPDATE OF checkpoint ON head "
-                   "BEGIN SELECT RAISE(ABORT, 'failed sync'); END")
+    profile = root / "bob.store" / "profile.0"
+    mode = profile.stat().st_mode
+    profile.chmod(0o400)
+    try:
         assert not run("bob", "sync", expect=(1,), diagnostic=b"warning: witness ")
-        db.execute("DROP TRIGGER fail_sync")
+    finally:
+        profile.chmod(mode)
     # Stop the remaining servers without a graceful shutdown. Keep their original
     # keys, addresses, log journal, witness state and independent records.
     stack.close()

@@ -143,8 +143,9 @@ pub enum Admission {
 
 /// A single atomic write requested by freshening.
 pub enum Change<'a> {
-    /// Commit all deltas, including pending key promotions and audit records.
-    Commit(&'a Update),
+    /// The prior snapshot and the changes to commit together, including
+    /// pending key promotions and audit records.
+    Commit(&'a client::Snapshot, &'a Update),
     /// Persist the deferral and any witness lag, retaining the previous verified time.
     Deferred(Freshness),
 }
@@ -386,7 +387,9 @@ pub async fn freshen(
         let mut ingest = checked_ingestion(io, client, &mut warnings).await?;
         let report = loop {
             let Some(tile) = ingest.next_tile() else {
-                break ingest.commit(now(), |update| persist(Change::Commit(update)))?;
+                break ingest.commit_with_snapshot(now(), |state, update| {
+                    persist(Change::Commit(state, update))
+                })?;
             };
             let path = Tile::Events(tile).path();
             let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);

@@ -32,5 +32,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-rusqlite.workspace = true
 verified-garbage.workspace = true

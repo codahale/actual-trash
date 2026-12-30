@@ -117,7 +117,7 @@ def published(root, url, size):
 
 
 def write_profile(root, user, url, witnesses):
-    profile = (f"database='{user}.db'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
+    profile = (f"store='{user}.store'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
                "submission_token='client.token'\n"
                f"[log]\nkey='log.vk'\nurl='{url}'\n")
     for i, witness in enumerate(witnesses):

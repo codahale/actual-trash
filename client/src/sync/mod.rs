@@ -114,7 +114,7 @@ impl Network {
     ///     save_status: impl FnOnce(Freshness) -> bool,
     /// ) -> SyncResult {
     ///     net.freshen(client, budget, clock, |change| match change {
-    ///         Change::Commit(delta) => save_update(delta),
+    ///         Change::Commit(_, delta) => save_update(delta),
     ///         Change::Deferred(status) => save_status(status),
     ///     }).await
     /// }

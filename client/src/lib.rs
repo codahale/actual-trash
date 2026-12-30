@@ -6,7 +6,7 @@
 //! witness evidence and use of retired keys. Errors and reports are local.
 //! Enable the optional `sync` feature for explicit HTTPS freshening and
 //! event submission through `actual_trash_client::sync::Network`.
-//! The independent `store` feature provides durable SQLite client state,
+//! The independent `store` feature provides durable client snapshots,
 //! including **plaintext** private keys and contacts. See the store module
 //! for storage precautions.
 //!
