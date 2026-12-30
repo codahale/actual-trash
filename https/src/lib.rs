@@ -1,5 +1,5 @@
-//! Direct Keys requests over TLS 1.3 or trusted development HTTP. Each request has its own
-//! connection and deadline, including consumption of the body.
+//! Direct Keys requests over TLS 1.3 or trusted development HTTP. Each
+//! request deadline includes consumption of the response body.
 //! Disable the default `transport` feature to validate HTTP(S) base URLs
 //! without a runtime or TLS implementation.
 #![forbid(unsafe_code)]
@@ -18,7 +18,7 @@ mod transport;
 #[cfg(feature = "transport")]
 pub use token::SubmissionToken;
 #[cfg(feature = "transport")]
-pub use transport::{BINARY, TlsConnector, binary, connector};
+pub use transport::{BINARY, Session, TlsConnector, binary, connector};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

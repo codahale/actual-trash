@@ -101,6 +101,12 @@ and normally repeats every 60 seconds (`--interval-seconds`). Pending rounds
 retry with backoff. A successful event submission confirms durable admission.
 Clients confirm inclusion during witnessed freshening.
 
+A client reuses its log connection within one sync. Each witness cross-check
+opens a fresh connection. A publisher can reuse the connection to a witness
+when retrying with a consistency proof. Transport errors never trigger an
+automatic replay. Servers bound handshakes to 10 seconds and requests,
+idle time and shutdown draining to 30 seconds each.
+
 ## Development without TLS
 
 On either server, replace `--tls-cert` and `--tls-key` with `--plaintext`

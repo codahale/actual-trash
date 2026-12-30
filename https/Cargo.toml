@@ -20,7 +20,7 @@ hyper-util = { workspace = true, optional = true }
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["macros", "net", "time"], optional = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"], optional = true }
 tokio-rustls = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 

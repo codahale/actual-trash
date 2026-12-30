@@ -1,5 +1,6 @@
 use crate::{Endpoint, Result};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::client::conn::{http1, http2};
 use hyper::http::{
     HeaderMap,
     header::{CONTENT_ENCODING, CONTENT_TYPE},
@@ -13,7 +14,11 @@ use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::task::JoinHandle;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -71,23 +76,26 @@ impl Endpoint {
             .await?
     }
 
-    /// Process an incoming response within the connection deadline. The caller
-    /// must bound the body before buffering it. Dropping the future closes the connection.
+    /// Open a new connection, even if a session exists for this origin.
     pub async fn request<T, F: Future<Output = T>>(
         &self,
         tls: Option<&TlsConnector>,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
-        timeout(Duration::from_secs(10), self.send(tls, request, read)).await?
+        self.session(tls).request(request, read).await
     }
 
-    async fn send<T, F: Future<Output = T>>(
-        &self,
-        tls: Option<&TlsConnector>,
-        request: Request<Bytes>,
-        read: impl FnOnce(Response<Incoming>) -> F,
-    ) -> Result<T> {
+    /// Reuse a connection during a sequence of requests to this endpoint.
+    pub fn session<'a>(&'a self, tls: Option<&'a TlsConnector>) -> Session<'a> {
+        Session {
+            endpoint: self,
+            tls,
+            idle: Mutex::new(None),
+        }
+    }
+
+    async fn connect(&self, tls: Option<&TlsConnector>) -> Result<Connection> {
         let host = self
             .authority
             .host()
@@ -101,80 +109,131 @@ impl Endpoint {
         tcp.set_nodelay(true)?;
         if !self.is_https() {
             // Development servers support cleartext HTTP/2 with prior knowledge.
-            return self.send_http2(tcp, request, read).await;
+            return Connection::http2(tcp).await;
         }
         let stream = tls
             .ok_or("missing TLS trust anchors")?
             .connect(self.name.clone(), tcp)
             .await?;
         match stream.get_ref().1.alpn_protocol() {
-            Some(b"h2") => self.send_http2(stream, request, read).await,
-            Some(b"http/1.1") | None => self.send_http1(stream, request, read).await,
+            Some(b"h2") => Connection::http2(stream).await,
+            Some(b"http/1.1") | None => Connection::http1(stream).await,
             _ => Err("unsupported HTTP protocol".into()),
         }
     }
+}
 
-    async fn send_http2<T, F: Future<Output = T>>(
+/// One idle connection for a single origin and trust configuration.
+/// The client uses separate, short-lived sessions for witness cross-checks.
+pub struct Session<'a> {
+    endpoint: &'a Endpoint,
+    tls: Option<&'a TlsConnector>,
+    idle: Mutex<Option<Connection>>,
+}
+
+impl Session<'_> {
+    /// The deadline includes the response reader. Cancellation or timeout
+    /// drops the checked-out connection. Never replay a dispatched request.
+    pub async fn request<T, F: Future<Output = T>>(
         &self,
-        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
-        let (mut sender, connection) =
-            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-                .max_header_list_size(32768)
-                .handshake(TokioIo::new(stream))
-                .await?;
-        let (mut parts, bytes) = request.into_parts();
-        parts.uri = http::Uri::builder()
-            .scheme(self.scheme.clone())
-            .authority(self.authority.clone())
-            .path_and_query(format!("{}{}", self.prefix, parts.uri.path()))
-            .build()?;
-        let exchange = async {
-            let response = sender
-                .send_request(Request::from_parts(parts, Full::new(bytes)))
-                .await?;
-            Ok(read(response).await)
-        };
-        tokio::pin!(exchange);
-        tokio::select! {
-            result = &mut exchange => result,
-            result = connection => { result?; exchange.await }
+        timeout(Duration::from_secs(10), async {
+            let mut previous = self.idle.lock().unwrap().take();
+            if let Some(conn) = &mut previous
+                && !conn.ready().await
+            {
+                previous = None;
+            }
+            let mut conn = match previous {
+                Some(conn) => conn,
+                None => self.endpoint.connect(self.tls).await?,
+            };
+            let response = conn.send(self.endpoint, request).await?;
+            let result = read(response).await;
+            *self.idle.lock().unwrap() = Some(conn);
+            Ok(result)
+        })
+        .await?
+    }
+}
+
+enum Sender {
+    Http1(http1::SendRequest<Full<Bytes>>),
+    Http2(http2::SendRequest<Full<Bytes>>),
+}
+
+struct Connection {
+    sender: Sender,
+    driver: JoinHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl Connection {
+    fn start(sender: Sender, driver: impl Future + Send + 'static) -> Self {
+        // Hyper delivers request and body errors to the reader. A subsequent
+        // socket shutdown error cannot invalidate a complete response.
+        let driver = tokio::spawn(async move {
+            let _ = driver.await;
+        });
+        Self { sender, driver }
+    }
+
+    async fn http1(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Result<Self> {
+        let (sender, driver) = http1::handshake(TokioIo::new(stream)).await?;
+        Ok(Self::start(Sender::Http1(sender), driver))
+    }
+
+    async fn http2(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Result<Self> {
+        let (sender, driver) = http2::Builder::new(TokioExecutor::new())
+            .max_header_list_size(32768)
+            .handshake(TokioIo::new(stream))
+            .await?;
+        Ok(Self::start(Sender::Http2(sender), driver))
+    }
+
+    async fn ready(&mut self) -> bool {
+        match &mut self.sender {
+            Sender::Http1(sender) => sender.ready().await.is_ok(),
+            Sender::Http2(sender) => sender.ready().await.is_ok(),
         }
     }
 
-    async fn send_http1<T, F: Future<Output = T>>(
-        &self,
-        stream: impl AsyncRead + AsyncWrite + Unpin,
+    async fn send(
+        &mut self,
+        endpoint: &Endpoint,
         request: Request<Bytes>,
-        read: impl FnOnce(Response<Incoming>) -> F,
-    ) -> Result<T> {
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    ) -> Result<Response<Incoming>> {
         let (mut parts, bytes) = request.into_parts();
-        parts.uri = format!("{}{}", self.prefix, parts.uri.path()).parse()?;
-        parts
-            .headers
-            .insert("host", self.authority.as_str().parse()?);
-        parts.headers.insert("connection", "close".parse()?);
-        let exchange = async {
-            let response = sender
-                .send_request(Request::from_parts(parts, Full::new(bytes)))
-                .await?;
-            Ok(read(response).await)
-        };
-        // Drive the connection in this task so cancellation drops the socket.
-        tokio::pin!(exchange);
-        tokio::select! {
-            result = &mut exchange => result,
-            // Shutdown can fail after Hyper has delivered the response.
-            // Let the exchange report any request, body or reader error.
-            result = connection => match result {
-                Err(e) if !e.is_shutdown() => Err(e.into()),
-                _ => exchange.await,
-            },
-        }
+        let path = format!("{}{}", endpoint.prefix, parts.uri.path());
+        let body = Full::new(bytes);
+        Ok(match &mut self.sender {
+            Sender::Http1(sender) => {
+                parts.uri = path.parse()?;
+                parts
+                    .headers
+                    .insert("host", endpoint.authority.as_str().parse()?);
+                sender
+                    .send_request(Request::from_parts(parts, body))
+                    .await?
+            }
+            Sender::Http2(sender) => {
+                parts.uri = http::Uri::builder()
+                    .scheme(endpoint.scheme.clone())
+                    .authority(endpoint.authority.clone())
+                    .path_and_query(path)
+                    .build()?;
+                sender
+                    .send_request(Request::from_parts(parts, body))
+                    .await?
+            }
+        })
     }
 }
 

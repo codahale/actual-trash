@@ -9,19 +9,24 @@ use tokio::io::{AsyncReadExt, ReadBuf, duplex};
 // Deliver the response as soon as Hyper writes the request. The peer resets
 // the connection on shutdown or if the client needs any more response bytes.
 #[derive(Default)]
-struct Peer<'a> {
-    response: &'a [u8],
+struct Peer {
+    response: &'static [u8],
+    trace: Arc<Mutex<Trace>>,
+}
+
+#[derive(Default)]
+struct Trace {
     request: Vec<u8>,
     shutdown: bool,
 }
 
-impl AsyncRead for Peer<'_> {
+impl AsyncRead for Peer {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.request.is_empty() {
+        if self.trace.lock().unwrap().request.is_empty() {
             return Poll::Pending;
         }
         if self.response.is_empty() {
@@ -31,13 +36,13 @@ impl AsyncRead for Peer<'_> {
     }
 }
 
-impl AsyncWrite for Peer<'_> {
+impl AsyncWrite for Peer {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.request.extend_from_slice(buf);
+        self.trace.lock().unwrap().request.extend_from_slice(buf);
         cx.waker().wake_by_ref();
         Poll::Ready(Ok(buf.len()))
     }
@@ -46,8 +51,8 @@ impl AsyncWrite for Peer<'_> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shutdown = true;
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.trace.lock().unwrap().shutdown = true;
         Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
     }
 }
@@ -56,18 +61,26 @@ fn endpoint() -> Endpoint {
     "https://example.org".parse().unwrap()
 }
 
-async fn exchange(response: &[u8], limit: usize) -> Result<Bytes> {
-    let mut peer = Peer {
+async fn exchange(response: &'static [u8], limit: usize) -> Result<Bytes> {
+    let peer = Peer {
         response,
         ..Default::default()
     };
-    let request = Request::post("/submit/event").body(Bytes::from_static(b"event"))?;
-    let result = endpoint()
-        .send_http1(&mut peer, request, |r| bounded(r, limit))
-        .await?;
-    let body = result?.into_body();
-    assert!(peer.shutdown);
-    assert_eq!(String::from_utf8(peer.request)?.matches("POST ").count(), 1);
+    let trace = peer.trace.clone();
+    let request = Request::post("/submit/event")
+        .header("connection", "close")
+        .body(Bytes::from_static(b"event"))?;
+    let mut conn = Connection::http1(peer).await?;
+    let response = conn.send(&endpoint(), request).await?;
+    let body = bounded(response, limit).await?.into_body();
+    let trace = trace.lock().unwrap();
+    assert!(trace.shutdown);
+    assert_eq!(
+        std::str::from_utf8(&trace.request)?
+            .matches("POST ")
+            .count(),
+        1
+    );
     Ok(body)
 }
 
@@ -103,10 +116,18 @@ async fn shutdown_reset_preserves_reader_error() {
         response: EMPTY,
         ..Default::default()
     };
-    let result = endpoint()
-        .send_http1(peer, Request::default(), |_| async {
-            Err::<(), _>("rejected")
-        })
+    let url = endpoint();
+    let session = url.session(None);
+    let conn = Connection::http1(peer).await.unwrap();
+    *session.idle.lock().unwrap() = Some(conn);
+    let result = session
+        .request(
+            Request::builder()
+                .header("connection", "close")
+                .body(Bytes::new())
+                .unwrap(),
+            |_| async { Err::<(), _>("rejected") },
+        )
         .await
         .unwrap();
     assert_eq!(result, Err("rejected"));
@@ -116,8 +137,11 @@ async fn shutdown_reset_preserves_reader_error() {
 async fn cancelling_a_request_closes_the_connection() {
     let (stream, mut peer) = duplex(1024);
     let url = endpoint();
+    let session = url.session(None);
+    let conn = Connection::http1(stream).await.unwrap();
+    *session.idle.lock().unwrap() = Some(conn);
     tokio::select! {
-        _ = url.send_http1(stream, Request::default(), |r| bounded(r, 3)) => panic!("no response"),
+        _ = session.request(Request::default(), |r| bounded(r, 3)) => panic!("no response"),
         first = peer.read_u8() => assert_eq!(first.unwrap(), b'G'),
     }
     timeout(Duration::from_secs(1), peer.read_to_end(&mut Vec::new()))

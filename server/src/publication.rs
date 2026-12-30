@@ -216,13 +216,14 @@ async fn cosign(
     tls: Option<&TlsConnector>,
     mut wire: Bytes,
 ) -> https::Result<Attempt> {
+    let session = peer.session(tls);
     let mut retried = false;
     loop {
         let request = Request::post("/cosign")
             .header(CONTENT_TYPE, BINARY)
             .body(wire)?;
-        let response = peer
-            .request(tls, request, |r| read_cosign(r.map(Body::new)))
+        let response = session
+            .request(request, |r| read_cosign(r.map(Body::new)))
             .await??;
         match WitnessReply::parse(response.status(), response.headers(), response.body()) {
             Some(WitnessReply::Signature(_)) => {

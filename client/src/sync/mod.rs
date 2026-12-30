@@ -27,13 +27,15 @@ mod scenarios;
 mod tests;
 
 pub use actual_trash_https::{Endpoint, SubmissionToken};
-use actual_trash_https::{TlsConnector, connector};
+use actual_trash_https::{Session, TlsConnector, connector};
 use actual_trash_keys::{
     Identity, Revocation,
     client::{Client, Pending},
 };
 #[cfg(feature = "store")]
-pub(crate) use driver::submit;
+pub(crate) async fn submit(net: &Network, raw: &[u8]) -> Result<Admission> {
+    driver::submit(&net.operation(), raw).await
+}
 pub use driver::{Admission, Change, Error, Result, SyncFailure, SyncReport, SyncResult};
 use hyper::{
     Request, Response,
@@ -51,7 +53,19 @@ pub struct Network {
     token: Option<SubmissionToken>,
 }
 
+struct Operation<'a> {
+    network: &'a Network,
+    log: Session<'a>,
+}
+
 impl Network {
+    fn operation(&self) -> Operation<'_> {
+        Operation {
+            network: self,
+            log: self.log.session(self.tls.as_ref()),
+        }
+    }
+
     /// Supply the log and witness IDs derived from the locally pinned keys.
     /// Use HTTPS base URLs without a trailing slash in production. With
     /// witnessing enabled, provide one endpoint for each trusted witness.
@@ -132,7 +146,7 @@ impl Network {
         persist: impl FnOnce(Change<'_>) -> bool,
     ) -> SyncResult {
         self.check(client)?;
-        driver::freshen(self, client, remaining, now, persist).await
+        driver::freshen(&self.operation(), client, remaining, now, persist).await
     }
 
     /// Verify a signed own Publish and durably authorize its exact leaf
@@ -145,21 +159,21 @@ impl Network {
         persist: impl FnOnce(Identity, &Pending) -> bool,
     ) -> Result<Admission> {
         self.check(client)?;
-        driver::publish(self, client, raw, persist).await
+        driver::publish(&self.operation(), client, raw, persist).await
     }
 
     /// Verify and submit a raw Revoke without importing it locally.
     pub async fn revoke(&self, raw: &[u8]) -> Result<Admission> {
-        driver::revoke(self, raw).await
+        driver::revoke(&self.operation(), raw).await
     }
 
     /// Submit an already verified certificate without importing it locally.
     pub async fn submit_revoke(&self, certificate: &Revocation<'_>) -> Result<Admission> {
-        driver::submit(self, certificate.as_bytes()).await
+        driver::submit(&self.operation(), certificate.as_bytes()).await
     }
 }
 
-impl driver::Transport for Network {
+impl driver::Transport for Operation<'_> {
     type Body = Incoming;
 
     async fn send<T, F: Future<Output = Result<T>>>(
@@ -168,18 +182,20 @@ impl driver::Transport for Network {
         mut request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
-        let endpoint = match witness {
-            Some(id) => self.witnesses.get(&id).ok_or(Error::Configuration)?,
-            None => {
-                if let Some(token) = &self.token {
-                    token.attach(&mut request);
-                }
-                &self.log
+        let reply = if let Some(id) = witness {
+            // Every cross-check gets a fresh connection, even for a shared host.
+            self.network
+                .witnesses
+                .get(&id)
+                .ok_or(Error::Configuration)?
+                .request(self.network.tls.as_ref(), request, read)
+                .await
+        } else {
+            if let Some(token) = &self.network.token {
+                token.attach(&mut request);
             }
+            self.log.request(request, read).await
         };
-        endpoint
-            .request(self.tls.as_ref(), request, read)
-            .await
-            .map_err(Error::Transport)?
+        reply.map_err(Error::Transport)?
     }
 }
