@@ -303,10 +303,7 @@ pub(crate) fn read_chunk_with_lookahead(
 }
 
 fn read_exact_growing(input: &mut impl Read, len: usize, buf: &mut ChunkBuf) -> Result<(), Error> {
-    if !read_up_to(input, None, len, buf)? {
-        return Err(Error::InvalidMessage);
-    }
-    Ok(())
+    read_up_to(input, None, len, buf)?.ok_or(Error::InvalidMessage)
 }
 
 pub(crate) fn padding_hasher(cm: &[u8; 64]) -> Sha512 {

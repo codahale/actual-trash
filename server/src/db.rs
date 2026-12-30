@@ -91,10 +91,7 @@ pub fn commit(tx: Transaction<'_>) -> Result<()> {
 }
 
 pub fn changed(count: usize) -> Result<()> {
-    if count != 1 {
-        return Err(Error::Stale);
-    }
-    Ok(())
+    (count == 1).ok_or(Error::Stale)
 }
 
 // Keep the underlying storage error across the core's boolean commit callbacks.

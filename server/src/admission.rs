@@ -132,10 +132,7 @@ impl Admission {
         ordinary_access: bool,
     ) -> Result<()> {
         self.check_peer(peer, class, now())?;
-        if !class.permitted(ordinary_access) {
-            return Err(Error::Unauthorized);
-        }
-        Ok(())
+        class.permitted(ordinary_access).ok_or(Error::Unauthorized)
     }
 
     fn check_peer(&self, peer: Option<IpAddr>, class: Class, now: u64) -> Result<()> {

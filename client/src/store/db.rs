@@ -25,10 +25,7 @@ fn connect(path: &Path) -> Result<Connection> {
 }
 
 pub(super) fn changed(count: usize) -> Result<()> {
-    if count != 1 {
-        return Err(Error::Corrupt);
-    }
-    Ok(())
+    (count == 1).ok_or(Error::Corrupt)
 }
 
 fn status(value: Freshness) -> &'static str {
@@ -136,10 +133,7 @@ impl Database {
                 .query_row("SELECT generation FROM head WHERE singleton = 1", [], |r| {
                     r.get(0)
                 })?;
-        if current != expected {
-            return Err(Error::Stale);
-        }
-        Ok(())
+        (current == expected).ok_or(Error::Stale)
     }
 
     pub fn read(&self) -> Result<Transaction<'_>> {
