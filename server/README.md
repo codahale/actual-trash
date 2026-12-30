@@ -95,7 +95,7 @@ actual-trash-log --db log.db --signing-seed log.seed --threshold 2 \
 ```
 
 Both roles accept an optional `--base-path /keys` after `serve`. They use
-HTTP/1.1 over TLS 1.3 with the verified-garbage provider. The log contacts
+HTTP/1.1 over TLS 1.3 with the AWS-LC provider. The log contacts
 witnesses directly and checks their hostnames. Publication starts immediately
 and normally repeats every 60 seconds (`--interval-seconds`). Pending rounds
 retry with backoff. A successful event submission confirms durable admission.

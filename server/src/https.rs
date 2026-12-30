@@ -2,31 +2,24 @@
 pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::Router;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
-use rustls_verified_garbage::DEFAULT_TLS13_PROVIDER;
+use rustls::{
+    ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{
-        ServerConfig,
-        crypto::{Credentials, Identity, SingleCredential},
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    },
-};
+use tokio_rustls::TlsAcceptor;
 use tower::Layer;
 
 pub fn acceptor(chain: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
-    let provider = Arc::new(DEFAULT_TLS13_PROVIDER);
     let certs =
         CertificateDer::pem_slice_iter(chain).collect::<std::result::Result<Vec<_>, _>>()?;
-    let credentials = Credentials::from_der(
-        Arc::new(Identity::from_cert_chain(certs)?),
-        PrivateKeyDer::from_pem_slice(key)?,
-        &provider,
-    )?;
-    let config = ServerConfig::builder(provider)
-        .with_no_client_auth()
-        .with_server_credential_resolver(Arc::new(SingleCredential::from(credentials)))?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(certs, PrivateKeyDer::from_pem_slice(key)?)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -70,7 +63,7 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_rustls::rustls::enums::ProtocolVersion;
+    use rustls::{NamedGroup, ProtocolVersion};
 
     fn fixture(name: &str) -> Vec<u8> {
         let data = include_str!("../../vectors/https.txt")
@@ -98,7 +91,16 @@ mod tests {
                     client.unwrap().get_ref().1.protocol_version(),
                     Some(ProtocolVersion::TLSv1_3)
                 );
-                server.unwrap();
+                let stream = server.unwrap();
+                assert_eq!(
+                    stream
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name(),
+                    NamedGroup::X25519MLKEM768
+                );
             } else {
                 assert!(client.is_err());
             }

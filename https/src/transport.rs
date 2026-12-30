@@ -9,7 +9,10 @@ use hyper::{
     body::{Bytes, Incoming},
 };
 use hyper_util::rt::TokioIo;
-use rustls_verified_garbage::DEFAULT_TLS13_PROVIDER;
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -17,10 +20,6 @@ use tokio::{
     time::timeout,
 };
 pub use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
-};
 
 pub const BINARY: &str = "application/octet-stream";
 
@@ -43,9 +42,12 @@ pub fn connector(roots: &[u8]) -> Result<TlsConnector> {
     if store.is_empty() {
         return Err("empty TLS trust store".into());
     }
-    let config = ClientConfig::builder(Arc::new(DEFAULT_TLS13_PROVIDER))
-        .with_root_certificates(store)
-        .with_no_client_auth()?;
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_root_certificates(store)
+    .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
