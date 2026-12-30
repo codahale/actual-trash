@@ -8,7 +8,7 @@ use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
@@ -42,12 +42,13 @@ pub fn connector(roots: &[u8]) -> Result<TlsConnector> {
     if store.is_empty() {
         return Err("empty TLS trust store".into());
     }
-    let config = ClientConfig::builder_with_provider(Arc::new(
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(store)
     .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
@@ -66,15 +67,15 @@ impl Endpoint {
         request: Request<Bytes>,
         limit: usize,
     ) -> Result<Response<Bytes>> {
-        self.request(tls, request, |response| bounded(response, limit))
+        self.request(Some(tls), request, |response| bounded(response, limit))
             .await?
     }
 
     /// Process an incoming response within the connection deadline. The caller
-    /// must bound the body before buffering it. Dropping the future closes TLS.
+    /// must bound the body before buffering it. Dropping the future closes the connection.
     pub async fn request<T, F: Future<Output = T>>(
         &self,
-        tls: &TlsConnector,
+        tls: Option<&TlsConnector>,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
@@ -83,7 +84,7 @@ impl Endpoint {
 
     async fn send<T, F: Future<Output = T>>(
         &self,
-        tls: &TlsConnector,
+        tls: Option<&TlsConnector>,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
@@ -92,9 +93,55 @@ impl Endpoint {
             .host()
             .trim_start_matches('[')
             .trim_end_matches(']');
-        let tcp = TcpStream::connect((host, self.authority.port_u16().unwrap_or(443))).await?;
-        let stream = tls.connect(self.name.clone(), tcp).await?;
-        self.send_http1(stream, request, read).await
+        let port = self
+            .authority
+            .port_u16()
+            .unwrap_or(if self.is_https() { 443 } else { 80 });
+        let tcp = TcpStream::connect((host, port)).await?;
+        tcp.set_nodelay(true)?;
+        if !self.is_https() {
+            // Development servers support cleartext HTTP/2 with prior knowledge.
+            return self.send_http2(tcp, request, read).await;
+        }
+        let stream = tls
+            .ok_or("missing TLS trust anchors")?
+            .connect(self.name.clone(), tcp)
+            .await?;
+        match stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => self.send_http2(stream, request, read).await,
+            Some(b"http/1.1") | None => self.send_http1(stream, request, read).await,
+            _ => Err("unsupported HTTP protocol".into()),
+        }
+    }
+
+    async fn send_http2<T, F: Future<Output = T>>(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        request: Request<Bytes>,
+        read: impl FnOnce(Response<Incoming>) -> F,
+    ) -> Result<T> {
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .max_header_list_size(32768)
+                .handshake(TokioIo::new(stream))
+                .await?;
+        let (mut parts, bytes) = request.into_parts();
+        parts.uri = http::Uri::builder()
+            .scheme(self.scheme.clone())
+            .authority(self.authority.clone())
+            .path_and_query(format!("{}{}", self.prefix, parts.uri.path()))
+            .build()?;
+        let exchange = async {
+            let response = sender
+                .send_request(Request::from_parts(parts, Full::new(bytes)))
+                .await?;
+            Ok(read(response).await)
+        };
+        tokio::pin!(exchange);
+        tokio::select! {
+            result = &mut exchange => result,
+            result = connection => { result?; exchange.await }
+        }
     }
 
     async fn send_http1<T, F: Future<Output = T>>(

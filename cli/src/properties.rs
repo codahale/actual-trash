@@ -70,7 +70,10 @@ proptest! {
         let config = Config::parse(&profile).unwrap();
         prop_assert_eq!(config.budget_bytes, Some(budget as u64));
         prop_assert_eq!(config.stale_after_seconds, seconds as u64);
-        prop_assert!(Config::parse(&profile.replace("https:", "http:")).is_err());
+        let no_ca = profile.replace("ca='ca'\n", "");
+        prop_assert!(Config::parse(&no_ca).is_err());
+        prop_assert!(Config::parse(&no_ca.replace("https:", "http:")).is_ok());
+        prop_assert!(Config::parse(&profile.replace("https:", "ftp:")).is_err());
         let duplicate = format!("threshold=1\n{profile}");
         prop_assert!(Config::parse(&duplicate).is_err());
     }

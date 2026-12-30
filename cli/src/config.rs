@@ -18,7 +18,7 @@ struct Peer {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub store: PathBuf,
-    pub ca: PathBuf,
+    pub ca: Option<PathBuf>,
     submission_token: Option<PathBuf>,
     log: Peer,
     #[serde(default)]
@@ -31,20 +31,35 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    pub fn warn_if_plaintext(&self) {
+        if std::iter::once(&self.log)
+            .chain(&self.witnesses)
+            .any(|peer| peer.url.starts_with("http://"))
+        {
+            eprintln!(
+                "warning: development HTTP exposes credentials and trusts the network for witness freshness"
+            );
+        }
+    }
+
     // This pass does no filesystem or network I/O.
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)
             .map_err(|e| Error::usage(format!("invalid profile: {}", e.message())))?;
         for peer in std::iter::once(&config.log).chain(&config.witnesses) {
-            peer.url
+            let endpoint = peer
+                .url
                 .parse::<Endpoint>()
-                .map_err(|_| Error::usage("invalid HTTPS base URL"))?;
+                .map_err(|_| Error::usage("invalid HTTP or HTTPS base URL"))?;
+            if endpoint.is_https() && config.ca.is_none() {
+                return Err(Error::usage("HTTPS requires a CA file"));
+            }
             if peer.key.is_empty() {
                 return Err(Error::usage("empty verifying key path"));
             }
         }
         if config.store.is_empty()
-            || config.ca.is_empty()
+            || config.ca.as_deref().is_some_and(Path::is_empty)
             || config
                 .submission_token
                 .as_deref()
@@ -69,7 +84,7 @@ impl Profile {
         let mut config = Config::parse(&text)?;
         let dir = path.parent().unwrap_or(Path::new("."));
         config.store = dir.join(&config.store);
-        config.ca = dir.join(&config.ca);
+        config.ca = config.ca.map(|p| dir.join(p));
         config.submission_token = config.submission_token.map(|p| dir.join(p));
         let key = |peer: &Peer| -> Result<VerifyingKey87> {
             let path = dir.join(&peer.key);
@@ -105,7 +120,10 @@ impl Profile {
     }
 
     pub fn roots(&self) -> Result<Vec<u8>> {
-        fs::read(&self.config.ca).map_err(|e| Error::local(format!("cannot read TLS roots: {e}")))
+        let Some(ca) = &self.config.ca else {
+            return Ok(Vec::new());
+        };
+        fs::read(ca).map_err(|e| Error::local(format!("cannot read TLS roots: {e}")))
     }
 
     pub fn submission_token(&self) -> Result<Option<actual_trash_https::SubmissionToken>> {

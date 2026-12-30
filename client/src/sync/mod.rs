@@ -41,21 +41,22 @@ use hyper::{
 };
 use std::collections::BTreeMap;
 
-/// Bind locally configured HTTPS origins to pinned log and witness identities.
-/// Each request opens a fresh TLS 1.3 connection with the supplied PEM roots.
+/// Bind locally configured origins to pinned log and witness identities.
+/// An explicit `http://` endpoint trusts the development network for freshness.
 pub struct Network {
     id: Identity,
     log: Endpoint,
     witnesses: BTreeMap<Identity, Endpoint>,
-    tls: TlsConnector,
+    tls: Option<TlsConnector>,
     token: Option<SubmissionToken>,
 }
 
 impl Network {
     /// Supply the log and witness IDs derived from the locally pinned keys.
-    /// Each endpoint is an HTTPS base URL without a trailing slash. With
+    /// Use HTTPS base URLs without a trailing slash in production. With
     /// witnessing enabled, provide one endpoint for each trusted witness.
     /// The PEM bundle authenticates TLS independently of the protocol keys.
+    /// It can be empty if all endpoints use development HTTP.
     pub fn new(
         log: (Identity, Endpoint),
         witnesses: impl IntoIterator<Item = (Identity, Endpoint)>,
@@ -67,11 +68,15 @@ impl Network {
                 return Err(Error::Configuration);
             }
         }
+        let tls = (log.1.is_https() || peers.values().any(Endpoint::is_https))
+            .then(|| connector(roots))
+            .transpose()
+            .map_err(Error::Transport)?;
         Ok(Self {
             id: log.0,
             log: log.1,
             witnesses: peers,
-            tls: connector(roots).map_err(Error::Transport)?,
+            tls,
             token: None,
         })
     }
@@ -173,7 +178,7 @@ impl driver::Transport for Network {
             }
         };
         endpoint
-            .request(&self.tls, request, read)
+            .request(self.tls.as_ref(), request, read)
             .await
             .map_err(Error::Transport)?
     }

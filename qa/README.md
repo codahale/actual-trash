@@ -8,6 +8,12 @@ standard library. On macOS, put a Homebrew OpenSSL ahead of LibreSSL.
 qa/run.py
 ```
 
+For a certificate-free loopback cluster, run `qa/run.py --plaintext` in a
+fresh QA directory. This mode skips OpenSSL and uses HTTP for the log and
+all three witnesses. Use the same flag on restart. Only use disposable
+credentials on a trusted network. An observer can read the submission
+token and an intermediary can replay signed witness checkpoints.
+
 Wait for `QA ready`. Leave the launcher running and open a second terminal
 in the workspace.
 

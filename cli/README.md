@@ -74,6 +74,12 @@ policy. Changing those pins requires a separate policy transition. The CLI
 reads the public keys on every invocation. It loads TLS roots separately
 at initialization and for network operations.
 
+For a [trusted development cluster](../qa/README.md), use explicit
+`http://` URLs and omit `ca` if every endpoint is plaintext. Clients use
+HTTP/2 with prior knowledge on these URLs. Plaintext exposes bearer
+tokens and relies on the network for witness freshness. The client never
+falls back from HTTPS to HTTP.
+
 The example requires two of three witnesses and assumes zero compromised
 witnesses. `faults` defaults to zero. For an explicitly unwitnessed
 deployment, omit the witness tables and set `threshold = 0`. A successful

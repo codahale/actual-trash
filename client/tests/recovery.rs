@@ -336,7 +336,7 @@ fn initialization_schema_and_local_pins() {
     ));
     assert!(!path.exists());
     for url in [
-        "http://log.test",
+        "ftp://log.test",
         "https://log.test:0",
         "https://log.test:65536",
         "https://bad..host",

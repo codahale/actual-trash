@@ -95,11 +95,21 @@ actual-trash-log --db log.db --signing-seed log.seed --threshold 2 \
 ```
 
 Both roles accept an optional `--base-path /keys` after `serve`. They use
-HTTP/1.1 over TLS 1.3 with the AWS-LC provider. The log contacts
+HTTP/2 or HTTP/1.1 over TLS 1.3 with the AWS-LC provider. The log contacts
 witnesses directly and checks their hostnames. Publication starts immediately
 and normally repeats every 60 seconds (`--interval-seconds`). Pending rounds
 retry with backoff. A successful event submission confirms durable admission.
 Clients confirm inclusion during witnessed freshening.
+
+## Development without TLS
+
+On either server, replace `--tls-cert` and `--tls-key` with `--plaintext`
+for a trusted development network. The listener accepts HTTP/1.1 and
+HTTP/2 with prior knowledge. Specify `http://` URLs for plaintext peers
+at initialization and startup. Omit the log's `--ca` when all witnesses
+use HTTP. Signatures and pin checks still apply, but the network can
+expose bearer tokens and replay stale witness replies. See the
+[local recipe](../qa/README.md) for a disposable deployment.
 
 ## Optional submission authentication
 

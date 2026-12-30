@@ -1,10 +1,13 @@
-//! Direct TLS 1.3 requests for the Keys protocol. Each request has its own
-//! verified connection and deadline, including consumption of the body.
-//! Disable the default `transport` feature to validate HTTPS base URLs
+//! Direct Keys requests over TLS 1.3 or trusted development HTTP. Each request has its own
+//! connection and deadline, including consumption of the body.
+//! Disable the default `transport` feature to validate HTTP(S) base URLs
 //! without a runtime or TLS implementation.
 #![forbid(unsafe_code)]
 
-use http::{Uri, uri::Authority};
+use http::{
+    Uri,
+    uri::{Authority, Scheme},
+};
 use rustls_pki_types::ServerName;
 use std::str::FromStr;
 
@@ -19,16 +22,24 @@ pub use transport::{BINARY, TlsConnector, binary, connector};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// One HTTPS base URL, optionally mounted under a path prefix.
+/// A base URL, optionally mounted under a path prefix. An explicit `http://`
+/// selects unauthenticated plaintext for development on a trusted network.
 #[derive(Clone, Debug)]
 #[cfg_attr(
     not(feature = "transport"),
     expect(dead_code, reason = "offline clients only validate endpoints")
 )]
 pub struct Endpoint {
+    scheme: Scheme,
     authority: Authority,
     name: ServerName<'static>,
     prefix: String,
+}
+
+impl Endpoint {
+    pub fn is_https(&self) -> bool {
+        self.scheme == Scheme::HTTPS
+    }
 }
 
 impl FromStr for Endpoint {
@@ -36,9 +47,15 @@ impl FromStr for Endpoint {
 
     fn from_str(raw: &str) -> Result<Self> {
         let uri: Uri = raw.parse()?;
-        let authority = uri.authority().ok_or("missing HTTPS authority")?;
-        if !raw.starts_with("https://")
-            || raw.ends_with('/')
+        let authority = uri.authority().ok_or("missing HTTP authority")?;
+        let scheme = if raw.starts_with("https://") {
+            Scheme::HTTPS
+        } else if raw.starts_with("http://") {
+            Scheme::HTTP
+        } else {
+            return Err("expected an HTTP or HTTPS base URL".into());
+        };
+        if raw.ends_with('/')
             || raw.contains(char::is_whitespace)
             || raw.contains(['?', '#'])
             || authority.as_str().contains('@')
@@ -46,8 +63,7 @@ impl FromStr for Endpoint {
                 && !matches!(authority.port_u16(), Some(1..)))
         {
             return Err(
-                "expected an HTTPS base URL without userinfo, trailing slash, query or fragment"
-                    .into(),
+                "expected a base URL without userinfo, trailing slash, query or fragment".into(),
             );
         }
         let host = authority
@@ -57,6 +73,7 @@ impl FromStr for Endpoint {
         let name = ServerName::try_from(host.to_owned())?;
         let prefix = uri.path().trim_end_matches('/').to_owned();
         Ok(Self {
+            scheme,
             authority: authority.clone(),
             name,
             prefix,
@@ -71,7 +88,9 @@ mod tests {
     #[test]
     fn base_urls() {
         for bad in [
-            "http://example.com",
+            "ftp://example.com",
+            "http://host/",
+            "http://host:0",
             "https://host/",
             "https://host/a/",
             "https://host?",
@@ -89,6 +108,7 @@ mod tests {
         }
         for url in [
             "https://example.com",
+            "http://127.0.0.1:9090/keys",
             "https://[::1]:8443/a",
             "https://127.0.0.1/keys",
         ] {

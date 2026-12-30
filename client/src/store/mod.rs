@@ -176,7 +176,7 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Pinned public verification keys and HTTPS base URLs supplied locally.
+/// Pinned public verification keys and HTTP(S) base URLs supplied locally.
 /// Witness order is immaterial. Changing a key, endpoint, threshold or
 /// compromise bound requires an explicit policy transition outside this API.
 #[derive(Clone)]
@@ -433,7 +433,7 @@ impl ClientStore<'_> {
         Ok(Network::new(peer(config.log)?, peers, roots)?)
     }
 
-    /// No storage lock is held during HTTPS. Discard a stale sync
+    /// No storage lock is held during network I/O. Discard a stale sync
     /// rather than overwriting a concurrent review or revocation. A failure
     /// includes the original storage or network error and observed witness warnings.
     pub async fn freshen(

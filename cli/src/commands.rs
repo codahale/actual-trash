@@ -36,8 +36,11 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         return check_policies(&all, shared_faults, &mut stdout);
     }
     if matches!(args.command, Command::Init) {
-        actual_trash_https::connector(&profile.roots()?)
-            .map_err(|_| Error::usage("invalid PEM trust roots"))?;
+        config.warn_if_plaintext();
+        if config.ca.is_some() {
+            actual_trash_https::connector(&profile.roots()?)
+                .map_err(|_| Error::usage("invalid PEM trust roots"))?;
+        }
         ClientStore::create(&config.store, profile.deployment())?;
         eprintln!("warning: store and backups can contain plaintext private keys");
         return Ok(());
@@ -305,6 +308,7 @@ async fn online(
     mode: Mode,
     out: &mut impl Write,
 ) -> Result<()> {
+    profile.config.warn_if_plaintext();
     let ca = profile.roots()?;
     let token = match command {
         Command::Sync { .. }

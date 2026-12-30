@@ -13,7 +13,7 @@ clap.workspace = true
 getrandom.workspace = true
 httpdate = "1"
 hyper = { workspace = true, features = ["server"] }
-hyper-util = { workspace = true, features = ["service"] }
+hyper-util = { workspace = true, features = ["service", "server-auto"] }
 rustls.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync"] }

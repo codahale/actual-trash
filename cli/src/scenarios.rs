@@ -100,7 +100,7 @@ pub fn config(data: &[u8]) {
     let raw = String::from_utf8_lossy(data);
     if let Ok(profile) = Config::parse(&raw) {
         assert_ne!(profile.store, Path::new(""));
-        assert_ne!(profile.ca, Path::new(""));
+        assert_ne!(profile.ca.as_deref(), Some(Path::new("")));
     }
     // Inject a quoted path into an otherwise valid document to exercise
     // escapes, duplicate keys, table boundaries and unknown settings.
@@ -109,7 +109,7 @@ pub fn config(data: &[u8]) {
     );
     if let Ok(profile) = Config::parse(&text) {
         assert_eq!(profile.stale_after_seconds, 42);
-        assert_eq!(profile.ca, Path::new("roots"));
+        assert_eq!(profile.ca.as_deref(), Some(Path::new("roots")));
         assert!(Config::parse(&format!("{text}unknown_setting=true\n")).is_err());
     }
 }

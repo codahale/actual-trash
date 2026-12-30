@@ -72,8 +72,11 @@ impl LogService {
 
 impl Publisher {
     pub fn new(log: Arc<LogService>, tls: Option<TlsConnector>) -> https::Result<Self> {
-        if !log.peers.is_empty() && tls.is_none() {
+        if tls.is_none() && log.peers.values().any(|(_, peer)| peer.is_https()) {
             return Err("missing witness trust anchors".into());
+        }
+        if log.peers.values().any(|(_, peer)| !peer.is_https()) {
+            eprintln!("warning: development HTTP trusts the network to reach witnesses");
         }
         log.connect()?;
         Ok(Self {
@@ -96,7 +99,7 @@ impl Publisher {
             Err(Error::Log(log::Error::NoGrowth)) => return Ok(Outcome::NoGrowth),
             Err(e) => return Err(e.into()),
         };
-        let tls = self.tls.as_ref().ok_or("missing witness trust anchors")?;
+        let tls = &self.tls;
         let mut requests = JoinSet::new();
         let mut ids = round.witnesses.into_iter();
         let initial = Bytes::from(round.request);
@@ -114,7 +117,7 @@ impl Publisher {
                 let tls = tls.clone();
                 let wire = initial.clone();
                 requests.spawn(async move {
-                    let reply = cosign(&log, id, &log.peers[&id].1, &tls, wire).await;
+                    let reply = cosign(&log, id, &log.peers[&id].1, tls.as_ref(), wire).await;
                     (id, reply)
                 });
             }
@@ -210,7 +213,7 @@ async fn cosign(
     log: &Arc<LogService>,
     id: Identity,
     peer: &Endpoint,
-    tls: &TlsConnector,
+    tls: Option<&TlsConnector>,
     mut wire: Bytes,
 ) -> https::Result<Attempt> {
     let mut retried = false;

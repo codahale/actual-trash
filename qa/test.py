@@ -79,4 +79,11 @@ def exercise(root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(directory) / "QA with spaces")
+        plain = Path(directory) / "plaintext"
+        for _ in range(2):
+            result = invoke(plain, "run.py", "--check", "--plaintext")
+            assert result.stdout.count(b"size=2 freshness=verified") == 2
+            assert b"Log http://" in result.stdout
+        assert not any((plain / name).exists() for name in ("ca", "chain", "key"))
+        assert b"verified Alice" in invoke(plain, "at.py", "demo").stdout
     print("QA provisioning, offline use, restart, rotation, revocation and checkpoint checks passed")

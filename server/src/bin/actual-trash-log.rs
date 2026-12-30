@@ -34,7 +34,7 @@ struct Args {
     #[arg(long)]
     signing_vk: Option<PathBuf>,
     /// Repeat for each pinned witness. Supply just the key file for audit.
-    #[arg(long, value_name = "KEY_FILE[=HTTPS_BASE_URL]")]
+    #[arg(long, value_name = "KEY_FILE[=BASE_URL]")]
     witness: Vec<String>,
     /// Required cosignatures. Set to zero to explicitly disable witnessing.
     #[arg(long)]

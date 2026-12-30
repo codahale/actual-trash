@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from contextlib import closing
-from http.client import HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -40,16 +40,17 @@ def stop(process, crash):
     process.wait()
 
 
-def serve(stack, root, command, *args, previous=None, children, crash):
+def serve(stack, root, command, *args, previous=None, children, crash, plaintext=False):
     address = "127.0.0.1:0"
+    scheme = "http" if plaintext else "https"
+    tls = ["--plaintext"] if plaintext else ["--tls-cert", "chain", "--tls-key", "key"]
     if previous is not None:
         port = urlsplit(previous).port
-        if not port or previous != f"https://127.0.0.1:{port}/keys":
+        if not port or previous != f"{scheme}://127.0.0.1:{port}/keys":
             raise ValueError("expected a pinned loopback service")
         address = f"127.0.0.1:{port}"
     process = subprocess.Popen(
-        [*command, "serve", "--listen", address, "--tls-cert", "chain",
-         "--tls-key", "key", "--base-path", "/keys", *args],
+        [*command, "serve", "--listen", address, *tls, "--base-path", "/keys", *args],
         cwd=root, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
     stack.callback(stop, process, crash)
@@ -77,7 +78,7 @@ def serve(stack, root, command, *args, previous=None, children, crash):
     return url
 
 
-def services(stack, root, bins, previous=None, *, children, limits=(), crash=False):
+def services(stack, root, bins, previous=None, *, children, limits=(), crash=False, plaintext=False):
     log = [bins["actual-trash-log"], "--signing-seed", "log.seed", "--signing-vk", "log.vk",
            "--db", "log.db", "--threshold", "2"]
     witnesses = []
@@ -87,26 +88,34 @@ def services(stack, root, bins, previous=None, *, children, limits=(), crash=Fal
         if previous is None:
             (root / f"records-{i}").mkdir()
             subprocess.run([*cmd, "init"], cwd=root, check=True, timeout=15)
-        url = serve(stack, root, cmd, previous=previous[1][i] if previous else None, children=children, crash=crash)
+        url = serve(stack, root, cmd, previous=previous[1][i] if previous else None,
+                    children=children, crash=crash, plaintext=plaintext)
         witnesses.append(url)
         log.extend(["--witness", f"w{i}.vk={url}"])
     if previous is None:
         subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
-    url = serve(stack, root, log, "--ca", "ca", "--interval-seconds", "1",
+    ca = [] if plaintext else ["--ca", "ca"]
+    url = serve(stack, root, log, *ca, "--interval-seconds", "1",
                 "--submission-token", "server.token",
                 *limits,
-                previous=previous[0] if previous else None, children=children, crash=crash)
+                previous=previous[0] if previous else None, children=children, crash=crash, plaintext=plaintext)
     return url, witnesses
 
 
 def published(root, url, size):
     # Witness responses can reach the client before the log publishes.
     endpoint = urlsplit(url)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_verify_locations(cafile=str(root / "ca"))
+    if endpoint.scheme == "http":
+        connection = HTTPConnection
+        options = {}
+    else:
+        connection = HTTPSConnection
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(root / "ca"))
+        options = {"context": context}
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        with closing(HTTPSConnection(endpoint.netloc, timeout=5, context=context)) as conn:
+        with closing(connection(endpoint.netloc, timeout=5, **options)) as conn:
             conn.request("GET", endpoint.path + "/checkpoint")
             reply = conn.getresponse()
             data = reply.read()
@@ -117,7 +126,8 @@ def published(root, url, size):
 
 
 def write_profile(root, user, url, witnesses):
-    profile = (f"store='{user}.store'\nca='ca'\nthreshold=2\nfaults=0\nstale_after_seconds=3600\n"
+    ca = "ca='ca'\n" if url.startswith("https://") else ""
+    profile = (f"store='{user}.store'\n{ca}threshold=2\nfaults=0\nstale_after_seconds=3600\n"
                "submission_token='client.token'\n"
                f"[log]\nkey='log.vk'\nurl='{url}'\n")
     for i, witness in enumerate(witnesses):

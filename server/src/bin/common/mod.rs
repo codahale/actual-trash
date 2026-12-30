@@ -30,12 +30,15 @@ pub fn binding(value: &str) -> provision::Result<(VerifyingKey87, &str)> {
 pub struct Listen {
     #[arg(long)]
     listen: SocketAddr,
+    /// Serve unencrypted HTTP on a trusted development network.
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
+    plaintext: bool,
     /// PEM certificate chain, leaf first.
-    #[arg(long)]
-    tls_cert: PathBuf,
+    #[arg(long, required_unless_present = "plaintext")]
+    tls_cert: Option<PathBuf>,
     /// PEM private key for HTTPS, separate from the protocol signer.
-    #[arg(long)]
-    tls_key: PathBuf,
+    #[arg(long, required_unless_present = "plaintext")]
+    tls_key: Option<PathBuf>,
     /// Optional literal path prefix, e.g. /keys.
     #[arg(long, default_value = "")]
     base_path: String,
@@ -43,10 +46,19 @@ pub struct Listen {
 
 impl Listen {
     pub async fn run(self, router: Router, worker: impl Future<Output = ()>) -> https::Result<()> {
-        let tls = https::acceptor(
-            &fs::read(self.tls_cert)?,
-            &Zeroizing::new(fs::read(self.tls_key)?),
-        )?;
+        let tls = match (self.tls_cert, self.tls_key) {
+            (Some(cert), Some(key)) => Some(https::acceptor(
+                &fs::read(cert)?,
+                &Zeroizing::new(fs::read(key)?),
+            )?),
+            (None, None) if self.plaintext => {
+                eprintln!(
+                    "warning: development HTTP exposes credentials and permits stale replays"
+                );
+                None
+            }
+            _ => return Err("expected both TLS files or --plaintext".into()),
+        };
         let router = if self.base_path.is_empty() {
             router
         } else {
@@ -77,7 +89,8 @@ impl Listen {
         };
         let listener = TcpListener::bind(self.listen).await?;
         eprintln!(
-            "listening on https://{}{}",
+            "listening on {}://{}{}",
+            if self.plaintext { "http" } else { "https" },
             listener.local_addr()?,
             self.base_path
         );

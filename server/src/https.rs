@@ -1,7 +1,11 @@
-//! TLS and bounded HTTP/1.1 connections for both server roles.
+//! Bounded HTTP/1.1 and HTTP/2 connections for both server roles.
 pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::Router;
-use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+    service::TowerToHyperService,
+};
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -14,23 +18,25 @@ use tower::Layer;
 pub fn acceptor(chain: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
     let certs =
         CertificateDer::pem_slice_iter(chain).collect::<std::result::Result<Vec<_>, _>>()?;
-    let config = ServerConfig::builder_with_provider(Arc::new(
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
     .with_single_cert(certs, PrivateKeyDer::from_pem_slice(key)?)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Serve one request per connection. Bound handshakes, slow peers and the
+/// Pass no acceptor for a plaintext development listener. Bound handshakes and the
 /// number of open connections. On shutdown drain already accepted requests.
 pub async fn serve(
     listener: TcpListener,
-    tls: TlsAcceptor,
+    tls: impl Into<Option<TlsAcceptor>>,
     router: Router,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    let tls = tls.into();
     let mut tasks = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -43,11 +49,21 @@ pub async fn serve(
                 let service = TowerToHyperService::new(axum::Extension(peer.ip()).layer(router.clone()));
                 tasks.spawn(async move {
                     let _ = timeout(Duration::from_secs(30), async move {
-                        let Ok(stream) = tls.accept(tcp).await else { return };
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .keep_alive(false)
-                            .max_buf_size(32768)
-                            .serve_connection(TokioIo::new(stream), service).await;
+                        let mut builder = auto::Builder::new(TokioExecutor::new());
+                        builder.http1().keep_alive(false).max_buf_size(32768);
+                        builder.http2().max_concurrent_streams(16).max_header_list_size(32768);
+                        let _ = tcp.set_nodelay(true);
+                        if let Some(tls) = tls {
+                            let Ok(stream) = tls.accept(tcp).await else { return };
+                            let builder = match stream.get_ref().1.alpn_protocol() {
+                                Some(b"h2") => builder.http2_only(),
+                                Some(b"http/1.1") | None => builder.http1_only(),
+                                _ => return,
+                            };
+                            let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                        } else {
+                            let _ = builder.serve_connection(TokioIo::new(tcp), service).await;
+                        }
                     }).await;
                 });
             }
@@ -92,6 +108,7 @@ mod tests {
                     Some(ProtocolVersion::TLSv1_3)
                 );
                 let stream = server.unwrap();
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
                 assert_eq!(
                     stream
                         .get_ref()

@@ -104,7 +104,8 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
     let root = dir.path();
     let profile = root.join("profile/profile.toml");
     for invalid in [
-        CONFIG.replace("https://", "http://"),
+        CONFIG.replace("https://", "ftp://"),
+        CONFIG.replace("ca='roots.pem'\n", ""),
         CONFIG.replace("threshold=0", "threshold=1"),
         CONFIG.replace("threshold=0", "threshold=0\nunknown=1"),
         CONFIG.replace("stale_after_seconds=3600", "stale_after_seconds=-1"),
@@ -117,6 +118,8 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
     fs::write(&profile, CONFIG).unwrap();
     cli(root, &["init"], &[], 0);
     assert!(!root.join("client.store").exists());
+    fs::write(&profile, CONFIG.replace("https://", "http://")).unwrap();
+    cli(root, &["status"], &[], 2);
     fs::write(&profile, CONFIG.replace(":1'", ":2'")).unwrap();
     cli(root, &["status"], &[], 2);
     fs::write(&profile, CONFIG).unwrap();

@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 from cluster import DEFAULT, audit, build, client, services, sync, write_profile
 
 
-def provision(root, bins):
+def certificates(root):
     # Private to this QA directory. Use fresh TLS material, never install a
     # system trust root, and use distinct protocol signers for every role.
     def openssl(*args):
@@ -33,6 +33,9 @@ def provision(root, bins):
         "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n", encoding="ascii")
     openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca", "-CAkey", "ca.key",
             "-set_serial", "2", "-days", "365", "-extfile", "leaf.ext", "-out", "chain")
+
+
+def provision(root, bins):
     token = secrets.token_hex(32)
     for name in ("server.token", "client.token"):
         (root / name).write_text(token, encoding="ascii")
@@ -67,6 +70,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=DEFAULT, help="private QA directory (default target/qa)")
     parser.add_argument("--check", action="store_true", help="stop after verifying the running cluster")
+    parser.add_argument("--plaintext", action="store_true", help="use development HTTP without TLS or a CA")
     args = parser.parse_args()
     bins = build()
     os.umask(0o077)
@@ -93,9 +97,11 @@ def main():
         elif any(root.iterdir()):
             raise RuntimeError(f"refusing to initialize nonempty directory {root}")
         else:
+            if not args.plaintext:
+                certificates(root)
             provision(root, bins)
         children = []
-        url, witnesses = services(stack, root, bins, previous, children=children)
+        url, witnesses = services(stack, root, bins, previous, children=children, plaintext=args.plaintext)
         if previous is None:
             enroll(root, bins, url, witnesses)
         sync(root, bins, url, initial=previous is None)

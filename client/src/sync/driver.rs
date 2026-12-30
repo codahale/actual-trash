@@ -1,4 +1,4 @@
-//! The same driver runs on direct HTTPS and deterministic test transcripts.
+//! The same driver runs on direct HTTP(S) and deterministic test transcripts.
 use actual_trash_https::{BINARY, binary};
 use actual_trash_keys::{
     Identity, Revocation,
@@ -46,10 +46,8 @@ impl From<client::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Configuration => {
-                f.write_str("HTTPS endpoints do not match the pinned deployment")
-            }
-            Self::Transport(e) => write!(f, "HTTPS request failed: {e}"),
+            Self::Configuration => f.write_str("endpoints do not match the pinned deployment"),
+            Self::Transport(e) => write!(f, "HTTP request failed: {e}"),
             Self::Http {
                 status,
                 retry_after,

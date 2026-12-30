@@ -460,6 +460,8 @@ Upon receiving a `CosignRequest` (`u64(req_old_size) ‖ u8(proof_len) ‖ proof
 
 ### 7.1 Transport and encoding conventions
 
+The requirements below apply to production. For local development and testing only, explicit `http://` endpoints may substitute plaintext HTTP over a trusted network. In that mode checkpoint signatures still authenticate the signed bytes, but witness freshness relies on the network preventing stale replays and bearer tokens are visible on the wire. Clients MUST NOT downgrade an HTTPS URL to HTTP.
+
 - All endpoints use **HTTPS** (TLS 1.3 [RFC8446] SHOULD be required; servers MUST present valid certificates for `<host>`).
 - Configured log base URLs (`log_url`) and witness base URLs (`witness_url`) MUST use the `https://` scheme with no trailing `/`, query string, or fragment; endpoint paths in §§7.2–7.4 are appended directly to the base URL.
 - Clients MUST authenticate the configured HTTPS origin for each `witness_url`. A witness operator MAY terminate TLS at a trusted reverse proxy or CDN as part of that origin. Each such intermediary MUST forward every `GET /checkpoint/{log_id}` to the witness over a protected, authenticated connection and MUST NOT cache or reuse responses (§7.4). An opaque tunnel that does not terminate TLS MAY carry the connection.
