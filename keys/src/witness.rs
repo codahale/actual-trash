@@ -2,7 +2,7 @@
 //!
 //! Parse and verify the request against a configured log before taking the
 //! per-log lock. Hold that lock from reading durable state through persisting
-//! the signed response. Both commit callbacks must compare the expected body
+//! the signed response. Both commit callbacks must compare the expected state
 //! inside the durable transaction and return true only after successful commit.
 //! On an uncertain outcome reload state before processing another request.
 
@@ -10,14 +10,15 @@ pub use crate::checkpoint::Error;
 use crate::{
     Identity, VerifyingKey87,
     checkpoint::{
-        CheckpointBody, SIG_SIZE, SIGNED_SIZE, Signature, SignedCheckpoint, WITNESS_CONTEXT,
+        CheckpointBody, CosignResponse, SIGNED_SIZE, Signature, SignedCheckpoint, WITNESS_CONTEXT,
+        WITNESS_RENEWAL,
     },
     tlog::{Frontier, Hash, MAX_CONSISTENCY_PROOF, verify_consistency},
 };
 
 const REQUEST_HEADER: usize = 9;
-/// Exact length of a witness's last signed checkpoint (§7.4).
-pub const RESPONSE_SIZE: usize = SIGNED_SIZE + SIG_SIZE;
+/// Durable body, log signature and timestamped witness reply (§6.2).
+pub const LAST_SIGNED_SIZE: usize = SIGNED_SIZE + CosignResponse::SIZE;
 
 /// A framed POST body. The requested starting size and proof are unsigned.
 #[derive(Debug)]
@@ -109,44 +110,12 @@ impl<'a> VerifiedRequest<'a> {
     }
 }
 
-/// Authenticated GET response. Freshness requires a direct, uncached origin
-/// response, which must be established by the transport separately.
-#[derive(Debug)]
-pub struct WitnessCheckpoint<'a> {
-    signed: SignedCheckpoint<'a>,
-    bytes: &'a [u8; RESPONSE_SIZE],
-}
-
-impl<'a> WitnessCheckpoint<'a> {
-    pub fn verify(
-        bytes: &'a [u8],
-        log: &VerifyingKey87,
-        witness: &VerifyingKey87,
-    ) -> Result<Self, Error> {
-        let bytes: &[u8; RESPONSE_SIZE] = bytes.try_into().map_err(|_| Error::Malformed)?;
-        let body = CheckpointBody::parse(&bytes[..CheckpointBody::SIZE])?;
-        let signed = body
-            .signing_request(log)?
-            .finish(bytes[CheckpointBody::SIZE..SIGNED_SIZE].try_into().unwrap())?;
-        body.verify_witness(witness, bytes.last_chunk().unwrap())?;
-        Ok(Self { signed, bytes })
-    }
-
-    pub fn signed(&self) -> SignedCheckpoint<'a> {
-        self.signed
-    }
-
-    pub fn signature(&self) -> &'a Signature {
-        self.bytes.last_chunk().unwrap()
-    }
-}
-
 /// One configured log. The signed response may lag the durable body after
 /// a crash or a signer failure. Keep the two records separate.
 pub struct WitnessState {
     witness: Box<VerifyingKey87>,
     last: CheckpointBody,
-    last_signed: Option<Box<[u8; RESPONSE_SIZE]>>,
+    last_signed: Option<Box<[u8; LAST_SIGNED_SIZE]>>,
 }
 
 impl WitnessState {
@@ -158,8 +127,7 @@ impl WitnessState {
         }
     }
 
-    /// Restore a trusted durable body and check any cached signatures. An
-    /// older response is still served until a newer one is persisted.
+    /// Restore the durable body and verify any cached signatures.
     pub fn restore(
         log: &VerifyingKey87,
         witness: &VerifyingKey87,
@@ -170,9 +138,13 @@ impl WitnessState {
             return Err(Error::WrongLog);
         }
         let last_signed = if let Some(bytes) = last_signed {
-            let response = WitnessCheckpoint::verify(bytes, log, witness)?;
-            last.check_successor(&response.signed.body)?;
-            Some(Box::new(*response.bytes))
+            let bytes: &[u8; LAST_SIGNED_SIZE] = bytes.try_into().map_err(|_| Error::Malformed)?;
+            let body = CheckpointBody::parse(&bytes[..CheckpointBody::SIZE])?;
+            last.check_successor(&body)?;
+            body.signing_request(log)?
+                .finish(bytes[CheckpointBody::SIZE..SIGNED_SIZE].try_into().unwrap())?;
+            CosignResponse::parse(&bytes[SIGNED_SIZE..])?.verify(witness, &body)?;
+            Some(Box::new(*bytes))
         } else {
             None
         };
@@ -187,9 +159,30 @@ impl WitnessState {
         self.last
     }
 
-    /// Read-only GET response. Return 404 for an unsigned or unknown log.
-    pub fn last_signed(&self) -> Option<&[u8; RESPONSE_SIZE]> {
+    /// Last durable signing record, possibly from an earlier body.
+    pub fn last_signed(&self) -> Option<&[u8; LAST_SIGNED_SIZE]> {
         self.last_signed.as_deref()
+    }
+
+    fn last_response(&self) -> Option<CosignResponse<'_>> {
+        let record = self.last_signed()?;
+        Some(CosignResponse::parse(&record[SIGNED_SIZE..]).unwrap())
+    }
+
+    pub fn last_timestamp(&self) -> Option<u64> {
+        self.last_response().map(|reply| reply.timestamp())
+    }
+
+    fn reuse_response(&self, timestamp: u64) -> Result<bool, Error> {
+        let Some(last) = self.last_timestamp() else {
+            return Ok(false);
+        };
+        // Check the clock even if the durable head has already advanced.
+        let age = timestamp.checked_sub(last).ok_or(Error::ClockError)?;
+        Ok(age < WITNESS_RENEWAL
+            && self
+                .last_signed()
+                .is_some_and(|record| record.starts_with(self.last.as_bytes())))
     }
 
     /// Evaluate a verified request against the locked, current state. An
@@ -202,17 +195,9 @@ impl WitnessState {
             return Err(Error::Stale(old));
         }
         if new.tree_size() == old {
-            if self
-                .last_signed()
-                .is_some_and(|bytes| bytes.starts_with(new.as_bytes()))
-            {
-                return Ok(Decision::Cached(
-                    self.last_signed().unwrap().last_chunk().unwrap(),
-                ));
-            }
-            return Ok(Decision::Sign(SigningRequest {
+            return Ok(Decision::Current(Committed {
                 state: self,
-                signed: request.signed,
+                log_sig: request.signed.signature,
             }));
         }
         verify_consistency(
@@ -223,73 +208,103 @@ impl WitnessState {
             request.proof,
         )
         .map_err(|_| Error::InvalidProof)?;
-        Ok(Decision::Advance(Advance(SigningRequest {
+        Ok(Decision::Advance(Advance {
             state: self,
             signed: request.signed,
-        })))
+        }))
     }
 }
 
-/// Only genesis and recovery can sign an already committed body directly.
+/// The requested body is already durable or requires an advance.
 pub enum Decision<'a> {
-    Cached(&'a Signature),
-    Sign(SigningRequest<'a>),
+    Current(Committed<'a>),
     Advance(Advance<'a>),
 }
 
 /// A proposed durable advance. No signing request is available until commit.
 #[must_use]
-pub struct Advance<'a>(SigningRequest<'a>);
+pub struct Advance<'a> {
+    state: &'a mut WitnessState,
+    signed: SignedCheckpoint<'a>,
+}
 
 impl<'a> Advance<'a> {
     /// Compare and replace the old durable body, preserving `last_signed`.
     pub fn commit(
         self,
         replace: impl FnOnce(&CheckpointBody, &CheckpointBody) -> bool,
-    ) -> Result<SigningRequest<'a>, Error> {
-        let request = self.0;
-        if !replace(&request.state.last, &request.signed.body) {
+    ) -> Result<Committed<'a>, Error> {
+        if !replace(&self.state.last, &self.signed.body) {
             return Err(Error::CommitFailed);
         }
-        request.state.last = request.signed.body;
-        Ok(request)
+        self.state.last = self.signed.body;
+        Ok(Committed {
+            state: self.state,
+            log_sig: self.signed.signature,
+        })
     }
 }
 
-/// A committed body ready for an external hedged ML-DSA-87 witness signer.
+/// Sample the witness clock only after committing any advance, still under lock.
+#[must_use]
+pub struct Committed<'a> {
+    state: &'a mut WitnessState,
+    log_sig: &'a Signature,
+}
+
+pub enum Signing<'a> {
+    Cached(CosignResponse<'a>),
+    Request(SigningRequest<'a>),
+}
+
+impl<'a> Committed<'a> {
+    /// Supply None for unavailable or unreliable time.
+    pub fn at(self, now: Option<u64>) -> Result<Signing<'a>, Error> {
+        let timestamp = now.ok_or(Error::ClockError)?;
+        if self.state.reuse_response(timestamp)? {
+            return Ok(Signing::Cached(self.state.last_response().unwrap()));
+        }
+        Ok(Signing::Request(SigningRequest {
+            message: self.state.last.timestamped(timestamp),
+            committed: self,
+        }))
+    }
+}
+
+/// A timestamped transcript for an external hedged ML-DSA-87 witness signer.
 #[must_use]
 pub struct SigningRequest<'a> {
-    state: &'a mut WitnessState,
-    signed: SignedCheckpoint<'a>,
+    message: [u8; 8 + CheckpointBody::SIZE],
+    committed: Committed<'a>,
 }
 
 impl<'a> SigningRequest<'a> {
     pub fn message(&self) -> &[u8] {
-        self.signed.body.as_bytes()
+        &self.message
     }
 
     pub fn context(&self) -> &'static [u8] {
         WITNESS_CONTEXT
     }
 
-    /// Verify the signature and persist the GET response conditional on the
-    /// durable body still matching. Only then return the raw POST response.
+    /// Persist the entire record conditional on the same durable state,
+    /// including the last signing time, before releasing the reply.
     pub fn finish(
         self,
         signature: &Signature,
-        persist: impl FnOnce(&CheckpointBody, &[u8; RESPONSE_SIZE]) -> bool,
-    ) -> Result<&'a Signature, Error> {
-        self.signed
-            .body
-            .verify_witness(&self.state.witness, signature)?;
-        let mut bytes = Vec::with_capacity(RESPONSE_SIZE);
-        bytes.extend_from_slice(self.message());
-        bytes.extend_from_slice(self.signed.signature);
+        persist: impl FnOnce(&CheckpointBody, &[u8; LAST_SIGNED_SIZE]) -> bool,
+    ) -> Result<CosignResponse<'a>, Error> {
+        let Committed { state, log_sig } = self.committed;
+        let mut bytes = Vec::with_capacity(LAST_SIGNED_SIZE);
+        bytes.extend_from_slice(state.last.as_bytes());
+        bytes.extend_from_slice(log_sig);
+        bytes.extend_from_slice(&self.message[..8]);
         bytes.extend_from_slice(signature);
-        let bytes: Box<[u8; RESPONSE_SIZE]> = bytes.into_boxed_slice().try_into().unwrap();
-        if !persist(&self.signed.body, &bytes) {
+        let bytes: Box<[u8; LAST_SIGNED_SIZE]> = bytes.into_boxed_slice().try_into().unwrap();
+        CosignResponse::parse(&bytes[SIGNED_SIZE..])?.verify(&state.witness, &state.last)?;
+        if !persist(&state.last, &bytes) {
             return Err(Error::CommitFailed);
         }
-        Ok(self.state.last_signed.insert(bytes).last_chunk().unwrap())
+        CosignResponse::parse(&state.last_signed.insert(bytes)[SIGNED_SIZE..])
     }
 }

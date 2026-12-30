@@ -8,7 +8,7 @@ mod slots;
 use actual_trash_keys::{
     State,
     checkpoint::{self, Signature, WitnessPolicy},
-    client::{Client, Freshness, Reply},
+    client::{Client, Freshness},
     log,
     tlog::{self, Frontier},
 };
@@ -51,19 +51,18 @@ fn log_signature(cp: &[u8]) -> Signature {
 fn freshen(client: &mut Client<'_>, root: &Path, n: usize) {
     let log = open_log(root);
     let cp = log.get("/checkpoint").unwrap();
-    let mut round = client.begin(&cp).unwrap();
-    for i in [0, 2] {
-        let response = open_witness(root, i).last_signed().unwrap().unwrap();
-        round = round.observe(witness(i), Reply::Direct(&response)).unwrap();
-    }
-    let mut ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
+    let mut ingest = client.begin(&cp, || Some(100)).unwrap();
     let tile = ingest.next_tile().unwrap();
     assert_eq!((tile.index(), tile.width()), (0, n));
     let bytes = log.get(&format!("/tile/entries/0.p/{n}")).unwrap();
     for chunk in bytes.chunks(127) {
         ingest.feed(chunk).unwrap();
     }
-    let report = ingest.finish_tile().unwrap().commit(100, |_| true).unwrap();
+    let report = ingest
+        .finish_tile()
+        .unwrap()
+        .commit(|| Some(100), |_| true)
+        .unwrap();
     assert!(report.invalid_entries.is_empty());
     assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
     assert_eq!(client.snapshot().checkpoint.as_ref(), Some(&cp));
@@ -96,7 +95,7 @@ fn deployment_restarts() {
         let mut wire = log.request(witness(i), None).unwrap();
         if n == "5" {
             assert!(matches!(
-                server.cosign(&wire, |_, _| panic!()),
+                server.cosign(&wire, || Some(100), |_, _| panic!()),
                 Err(Error::Witness(checkpoint::Error::Stale(2)))
             ));
             wire = log
@@ -105,10 +104,14 @@ fn deployment_restarts() {
             assert_eq!(wire, LOG.bytes_vec("cosign_2_5"));
         }
         server
-            .cosign(&wire, |message, _| {
-                assert_eq!(message, RECOVERY.bytes_vec(&format!("body_{n}")));
-                std::process::exit(73)
-            })
+            .cosign(
+                &wire,
+                || Some(100),
+                |message, _| {
+                    assert_eq!(&message[8..], RECOVERY.bytes_vec(&format!("body_{n}")));
+                    std::process::exit(73)
+                },
+            )
             .unwrap();
         panic!("unexpected cached signature");
     }
@@ -174,26 +177,31 @@ fn deployment_restarts() {
             if n == 2 {
                 assert!(signed_response.is_none());
             } else {
-                digest(&signed_response.unwrap(), &format!("get_w{i}_2"));
+                digest(&signed_response.unwrap(), &format!("signed_w{i}_2"));
             }
             drop(store);
             let retry = open_log(root)
                 .request(witness(i), Some(&(n as u64).to_be_bytes()))
                 .unwrap();
             digest(&retry, &format!("retry_{n}"));
-            let start = 4765 + slot * 4691 + 64;
+            let start = 4765 + slot * 4699 + 64;
             let sig = open_witness(root, i)
-                .cosign(&retry, |msg, ctx| {
-                    assert_eq!(msg, &cp[..136]);
-                    assert_eq!(ctx, b"actual-trash-v1 sig:log:witness");
-                    Some(cp[start..start + 4627].try_into().unwrap())
-                })
+                .cosign(
+                    &retry,
+                    || Some(100),
+                    |msg, ctx| {
+                        assert_eq!(&msg[..8], &100u64.to_be_bytes());
+                        assert_eq!(&msg[8..], &cp[..136]);
+                        assert_eq!(ctx, b"actual-trash-v1 sig:log:witness");
+                        Some(cp[start + 8..start + 4635].try_into().unwrap())
+                    },
+                )
                 .unwrap();
             let response = open_witness(root, i).last_signed().unwrap().unwrap();
-            digest(&response, &format!("get_w{i}_{n}"));
+            digest(&response, &format!("signed_w{i}_{n}"));
             // Lose the POST response after commit, then recover it without invoking the signer.
             let cached = open_witness(root, i)
-                .cosign(&retry, |_, _| panic!("signed twice"))
+                .cosign(&retry, || Some(100), |_, _| panic!("signed twice"))
                 .unwrap();
             assert_eq!(cached, sig);
             assert_eq!(
@@ -249,7 +257,7 @@ fn concurrent_admission_and_stale_publisher() {
     let result = log.begin(|_, _| {
         // A second publisher wins while the first signer is busy.
         other.begin(|_, _| Some(log_signature(&cp))).unwrap();
-        other.accept(witness(2), &cp[4829..9456]).unwrap();
+        other.accept(witness(2), &cp[4829..9464]).unwrap();
         other.submit(&HISTORY.entries[5]).unwrap();
         Some(log_signature(&cp))
     });
@@ -258,7 +266,7 @@ fn concurrent_admission_and_stale_publisher() {
     digest(publisher.snapshot().pending.unwrap(), "partial_2");
     assert_eq!(log.frontier().unwrap().size(), 3);
     assert!(
-        log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+        log.accept(witness(0), cp.last_chunk::<4635>().unwrap())
             .unwrap()
     );
     drop(other);
@@ -292,9 +300,9 @@ fn admission_during_signing_preserves_the_frozen_prefix() {
         log.publisher().unwrap().snapshot().pending.unwrap(),
         "pending_2",
     );
-    assert!(!log.accept(witness(2), &cp[4829..9456]).unwrap());
+    assert!(!log.accept(witness(2), &cp[4829..9464]).unwrap());
     assert!(
-        log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+        log.accept(witness(0), cp.last_chunk::<4635>().unwrap())
             .unwrap()
     );
     drop(log);
@@ -314,13 +322,17 @@ fn concurrent_witnesses_return_one_committed_signature() {
         let mut called = false;
         barrier.wait();
         let sig = writer
-            .cosign(DATA.request(0, 0), |_, _| {
-                called = true;
-                assert!(writer.last_signed().unwrap().is_none());
-                Some(DATA.signatures[0].as_slice().try_into().unwrap())
-            })
+            .cosign(
+                DATA.request(0, 0),
+                || Some(100),
+                |_, _| {
+                    called = true;
+                    assert!(writer.last_signed().unwrap().is_none());
+                    Some(DATA.replies[0][8..].try_into().unwrap())
+                },
+            )
             .unwrap();
-        assert_eq!(sig.as_slice(), DATA.signatures[0]);
+        assert_eq!(sig.as_slice(), DATA.replies[0]);
         called
     };
     thread::scope(|scope| {
@@ -329,12 +341,16 @@ fn concurrent_witnesses_return_one_committed_signature() {
     });
     let previous = writer.last_signed().unwrap().unwrap();
     writer
-        .cosign(DATA.request(0, 1), |_, _| {
-            let reader = &writer;
-            assert_eq!(reader.state().unwrap().0, DATA.bodies[1]);
-            assert_eq!(reader.last_signed().unwrap().unwrap(), previous);
-            Some(DATA.signatures[1].as_slice().try_into().unwrap())
-        })
+        .cosign(
+            DATA.request(0, 1),
+            || Some(100),
+            |_, _| {
+                let reader = &writer;
+                assert_eq!(reader.state().unwrap().0, DATA.bodies[1]);
+                assert_eq!(reader.last_signed().unwrap().unwrap(), previous);
+                Some(DATA.replies[1][8..].try_into().unwrap())
+            },
+        )
         .unwrap();
     assert_ne!(writer.last_signed().unwrap().unwrap(), previous);
 }
@@ -376,11 +392,15 @@ fn witness_refuses_changed_state_before_or_during_signing() {
     let record = root.join("record");
     let store = WitnessStore::create(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
     let genesis = fs::read(&path).unwrap();
-    let result = store.cosign(DATA.request(0, 1), |_, _| {
-        // Replace a valid advance with a different, formerly valid snapshot.
-        fs::write(&path, &genesis).unwrap();
-        Some(DATA.signatures[1].as_slice().try_into().unwrap())
-    });
+    let result = store.cosign(
+        DATA.request(0, 1),
+        || Some(100),
+        |_, _| {
+            // Replace a valid advance with a different, formerly valid snapshot.
+            fs::write(&path, &genesis).unwrap();
+            Some(DATA.replies[1][8..].try_into().unwrap())
+        },
+    );
     assert_matches!(result, Err(Error::Stale));
     assert_matches!(store.last_signed(), Err(Error::WitnessStopped));
     drop(store);
@@ -394,7 +414,11 @@ fn witness_refuses_changed_state_before_or_during_signing() {
         WitnessStore::create(&other, root.join("other-record"), &DATA.log, &DATA.keys[1]).unwrap();
     fs::write(&other, genesis).unwrap();
     assert_matches!(
-        store.cosign(DATA.request(0, 1), |_, _| panic!("premature signature")),
+        store.cosign(
+            DATA.request(0, 1),
+            || Some(100),
+            |_, _| panic!("premature signature")
+        ),
         Err(Error::Stale)
     );
 }
@@ -508,9 +532,11 @@ fn inconsistent_records_fail_closed() {
     let record = dir.path().join("record");
     let writer = WitnessStore::create(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
     writer
-        .cosign(DATA.request(0, 1), |_, _| {
-            Some(DATA.signatures[1].as_slice().try_into().unwrap())
-        })
+        .cosign(
+            DATA.request(0, 1),
+            || Some(100),
+            |_, _| Some(DATA.replies[1][8..].try_into().unwrap()),
+        )
         .unwrap();
     let mut bytes = fs::read(&path).unwrap();
     bytes[1000] ^= 1;
@@ -614,7 +640,7 @@ fn recover_committed_prefix_after_exit_during_append() {
         log.submit(&HISTORY.entries[1]).unwrap();
         let cp = LOG.bytes_vec("checkpoint_2");
         log.begin(|_, _| Some(log_signature(&cp))).unwrap();
-        log.accept(witness(2), &cp[4829..9456]).unwrap();
+        log.accept(witness(2), &cp[4829..9464]).unwrap();
         // Exit without destructors in the middle of a subsequent append.
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -658,7 +684,7 @@ fn recover_committed_prefix_after_exit_during_append() {
     }
     let cp = LOG.bytes_vec("checkpoint_2");
     assert!(
-        log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+        log.accept(witness(0), cp.last_chunk::<4635>().unwrap())
             .unwrap()
     );
     assert_eq!(log.get("/checkpoint").unwrap(), cp);
@@ -671,19 +697,23 @@ fn repair_checks_the_prior_record_against_the_carried_response() {
     let record = dir.path().join("record");
     let writer = WitnessStore::create(&primary, &record, &DATA.log, &DATA.keys[0]).unwrap();
     writer
-        .cosign(DATA.request(0, 1), |_, _| {
-            Some(DATA.signatures[1].as_slice().try_into().unwrap())
-        })
+        .cosign(
+            DATA.request(0, 1),
+            || Some(100),
+            |_, _| Some(DATA.replies[1][8..].try_into().unwrap()),
+        )
         .unwrap();
     assert_matches!(
-        writer.cosign(DATA.request(1, 2), |_, _| None),
+        writer.cosign(DATA.request(1, 2), || Some(100), |_, _| None),
         Err(Error::Signing)
     );
     let mut records = fs::read(&record).unwrap();
     writer
-        .cosign(DATA.request(2, 2), |_, _| {
-            Some(DATA.signatures[2].as_slice().try_into().unwrap())
-        })
+        .cosign(
+            DATA.request(2, 2),
+            || Some(100),
+            |_, _| Some(DATA.replies[2][8..].try_into().unwrap()),
+        )
         .unwrap();
     drop(writer);
 
@@ -707,13 +737,15 @@ fn interrupted_slot_writes_recover_only_the_attested_history() {
     let reopen = || WitnessStore::open(&primary, &record, &DATA.log, &DATA.keys[0]);
     let files = || (fs::read(&primary).unwrap(), fs::read(&record).unwrap());
     let genesis = files();
-    let sign = |_: &[u8], _: &[u8]| Some(DATA.signatures[1].as_slice().try_into().unwrap());
+    let sign = |_: &[u8], _: &[u8]| Some(DATA.replies[1][8..].try_into().unwrap());
     assert_matches!(
-        writer.cosign(DATA.request(0, 1), |_, _| None),
+        writer.cosign(DATA.request(0, 1), || Some(100), |_, _| None),
         Err(Error::Signing)
     );
     let advanced = files();
-    writer.cosign(DATA.request(1, 1), sign).unwrap();
+    writer
+        .cosign(DATA.request(1, 1), || Some(100), sign)
+        .unwrap();
     let signed = files();
     drop(writer);
 
@@ -765,4 +797,47 @@ fn interrupted_slot_writes_recover_only_the_attested_history() {
     fs::write(&primary, p).unwrap();
     fs::write(&record, r).unwrap();
     assert!(matches!(reopen(), Err(Error::Rollback)));
+}
+
+#[test]
+fn concurrent_advance_and_renewal_serialize_at_the_current_body() {
+    let dir = tempdir().unwrap();
+    let store = WitnessStore::create(
+        dir.path().join("primary"),
+        dir.path().join("record"),
+        &DATA.log,
+        &DATA.keys[0],
+    )
+    .unwrap();
+    let key = SigningKey87::from_seed(&VECTORS.bytes("w0_seed")).unwrap();
+    let sign = |m: &[u8], c: &[u8]| key.sign(m, c).ok();
+    store
+        .cosign(DATA.request(0, 0), || Some(100), sign)
+        .unwrap();
+    let barrier = Barrier::new(2);
+    thread::scope(|scope| {
+        let renew = scope.spawn(|| {
+            barrier.wait();
+            store.cosign(DATA.request(0, 0), || Some(160), sign)
+        });
+        barrier.wait();
+        let advanced = store
+            .cosign(DATA.request(0, 1), || Some(160), sign)
+            .unwrap();
+        match renew.join().unwrap() {
+            Ok(reply) => checkpoint::CosignResponse::parse(&reply)
+                .unwrap()
+                .verify(&DATA.keys[0], &DATA.bodies[0])
+                .unwrap(),
+            Err(Error::Witness(checkpoint::Error::Rollback)) => (),
+            other => panic!("unexpected renewal {other:?}"),
+        }
+        assert_eq!(store.state().unwrap().0, DATA.bodies[1]);
+        assert_eq!(
+            store
+                .cosign(DATA.request(1, 1), || Some(160), |_, _| panic!())
+                .unwrap(),
+            advanced
+        );
+    });
 }

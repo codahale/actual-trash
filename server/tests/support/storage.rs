@@ -64,8 +64,8 @@ pub fn check_log_storage(ops: &[u8]) {
                 let id = witness(if action == 13 { 2 } else { 0 });
                 let cp =
                     &ROUNDS[usize::from(publisher.pending().is_some_and(|p| p.tree_size() == 5))];
-                let start = 4765 + 4691 * (action - 13) + 64;
-                let mut sig = cp[start..start + 4627].to_vec();
+                let start = 4765 + 4699 * (action - 13) + 64;
+                let mut sig = cp[start..start + 4635].to_vec();
                 damage(&mut sig);
                 let old = u64::from((op >> 5) & 3).to_be_bytes();
                 assert_eq!(
@@ -140,16 +140,20 @@ pub fn check_witness_recovery(ops: &[u8]) {
             *wire.last_mut().unwrap() ^= 1;
         }
         let mut called = false;
-        let result = disk.cosign(&wire, |message, context| {
-            called = true;
-            assert_eq!(message, DATA.bodies[n].as_bytes());
-            assert_eq!(context, b"actual-trash-v1 sig:log:witness");
-            let mut sig: Signature = DATA.signatures[n].as_slice().try_into().unwrap();
-            if op & 64 != 0 {
-                sig[0] ^= 1;
-            }
-            (op & 32 == 0).then_some(sig)
-        });
+        let result = disk.cosign(
+            &wire,
+            || Some(100),
+            |message, context| {
+                called = true;
+                assert_eq!(&message[8..], DATA.bodies[n].as_bytes());
+                assert_eq!(context, b"actual-trash-v1 sig:log:witness");
+                let mut sig: Signature = DATA.replies[n][8..].try_into().unwrap();
+                if op & 64 != 0 {
+                    sig[0] ^= 1;
+                }
+                (op & 32 == 0).then_some(sig)
+            },
+        );
         let rejection = if op & 16 != 0 {
             Some(checkpoint::Error::InvalidLogSignature)
         } else if n < durable {
@@ -175,7 +179,7 @@ pub fn check_witness_recovery(ops: &[u8]) {
                     Err(Error::Witness(checkpoint::Error::InvalidWitnessSignature))
                 ));
             } else {
-                assert_eq!(result.unwrap().as_slice(), DATA.signatures[n]);
+                assert_eq!(result.unwrap().as_slice(), DATA.replies[n]);
                 generation += usize::from(called);
                 signed = Some(n);
             }
@@ -194,7 +198,7 @@ pub fn check_witness_recovery(ops: &[u8]) {
         }
         let (body, response) = disk.state().unwrap();
         assert_eq!(body, DATA.bodies[durable]);
-        let expected = signed.map(|i| [&DATA.request(i, i)[9..], &DATA.signatures[i]].concat());
+        let expected = signed.map(|i| [&DATA.request(i, i)[9..], &DATA.replies[i]].concat());
         assert_eq!(response.as_deref(), expected.as_deref());
     }
 }

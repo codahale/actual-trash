@@ -200,12 +200,11 @@ fn pending(id: Identity, raw: &[u8]) -> Result<Pending> {
     })
 }
 
-const STATUSES: [Freshness; 6] = [
+const STATUSES: [Freshness; 5] = [
     Freshness::Verified,
-    Freshness::NotFresh(Reason::WitnessShortfall),
-    Freshness::NotFresh(Reason::WitnessLag),
+    Freshness::NotFresh(Reason::StaleCheckpoint),
+    Freshness::NotFresh(Reason::ClockError),
     Freshness::NotFresh(Reason::BudgetDeferred),
-    Freshness::NotFresh(Reason::WitnessLagDeferred),
     Freshness::NotFresh(Reason::NoWitnesses),
 ];
 
@@ -424,10 +423,9 @@ impl Profile {
         let valid = match self.freshness {
             None => self.checkpoint.is_none(),
             Some(Freshness::NotFresh(Reason::BudgetDeferred)) => true,
-            Some(Freshness::NotFresh(Reason::WitnessLagDeferred)) => witnessed,
             _ if self.checkpoint.is_none() => false,
             Some(Freshness::Verified) => witnessed && self.verified.is_some(),
-            Some(Freshness::NotFresh(Reason::WitnessLag | Reason::WitnessShortfall)) => witnessed,
+            Some(Freshness::NotFresh(Reason::ClockError | Reason::StaleCheckpoint)) => witnessed,
             Some(Freshness::NotFresh(Reason::NoWitnesses)) => !witnessed,
         };
         if !valid {

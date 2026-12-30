@@ -186,17 +186,18 @@ state across both signatures. With a common `k`-of-`n` policy and at most
 tolerates no compromised witnesses for this purpose. Disabling witnesses
 forgoes both split-view protection and freshness checks.
 
-A correctly cosigned checkpoint can still be old. During synchronization,
-a client needs fresh, valid responses over direct HTTPS from at least
-`n − k + f + 1` distinct witnesses to reach an honest member of every
-possible signing quorum. This lets it detect a log that shows it an old
-prefix while advancing elsewhere, without relying on signed timestamps.
+Witnesses sign their observation time with the checkpoint body. The log
+requests renewals every minute, even when idle. Clients fetch only from
+the log. At sync commit, after checking the complete prefix, a client
+requires a quorum of observations in the preceding five minutes, including
+the boundary. This depends on trustworthy client and witness clocks.
+A log or cache can replay a recent prefix within that window, delaying
+visibility of a revocation. Clock error can extend the delay.
 
-A witness can report a newer checkpoint even if the log withholds the
-corresponding events. The client must also fetch and verify all entries
-through the highest verified checkpoint before it can report a fresh view.
-Offline, it tracks the age of its last successful witness check against
-a local staleness limit.
+A valid older checkpoint can still deliver revocations. Offline, the client
+applies a separate local staleness limit measured from the oldest time in
+the newest qualifying quorum. Replaying the same observations cannot reset
+that timer.
 
 ## Threat model and limits
 

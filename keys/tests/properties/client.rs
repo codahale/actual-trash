@@ -4,7 +4,7 @@ use super::{
 };
 use actual_trash_keys::{
     checkpoint::{self, WitnessPolicy},
-    client::{Client, Contact, Error, Freshness, Reason, Reply, Sender},
+    client::{Client, Contact, Error, Freshness, Reason, Sender},
     tlog,
 };
 use proptest::prelude::*;
@@ -35,9 +35,9 @@ proptest! {
     }
 
     #[test]
-    fn freshness_model(size in 0u8..10, witnesses in prop::array::uniform3(0u8..60),
-        retry in 0u8..20, fault in 0u8..8, chunk in 1usize..=1024) {
-        check_freshening(size, witnesses, retry, fault, chunk);
+    fn freshness_model(size in 0u8..10, clocks in prop::array::uniform3(0u8..60),
+        delta in 0u8..20, fault in 0u8..8, chunk in 1usize..=1024) {
+        check_freshening(size, clocks, delta, fault, chunk);
     }
 
     #[test]
@@ -61,26 +61,29 @@ fn owner_updates_include_only_new_changes() {
         .unwrap();
     let pending = client.snapshot().own[&h.owner].pending.clone();
     for (size, indices) in [(5, &[3][..]), (7, &[5, 6][..]), (7, &[][..])] {
-        let checks = client
-            .begin(&h.checkpoints[size])
-            .unwrap()
-            .checks(None)
-            .unwrap();
-        let ingest = stream(checks.verify(|_| None).unwrap(), &h.log, 1024).unwrap();
+        let ingest = stream(
+            client.begin(&h.checkpoints[size], || Some(10)).unwrap(),
+            &h.log,
+            1024,
+        )
+        .unwrap();
         let report = ingest
-            .commit(10, |update| {
-                if indices.is_empty() {
-                    assert!(update.own.is_empty());
-                } else {
-                    let change = &update.own[&h.owner];
-                    assert_eq!(
-                        change.promotion.as_ref(),
-                        if size == 5 { pending.as_ref() } else { None }
-                    );
-                    assert!(change.alerts.keys().copied().eq(indices.iter().copied()));
-                }
-                true
-            })
+            .commit(
+                || Some(10),
+                |update| {
+                    if indices.is_empty() {
+                        assert!(update.own.is_empty());
+                    } else {
+                        let change = &update.own[&h.owner];
+                        assert_eq!(
+                            change.promotion.as_ref(),
+                            if size == 5 { pending.as_ref() } else { None }
+                        );
+                        assert!(change.alerts.keys().copied().eq(indices.iter().copied()));
+                    }
+                    true
+                },
+            )
             .unwrap();
         assert!(report.own_alerts.contains(&h.owner));
         assert_eq!(report.confirmed.contains(&h.owner), size == 5);
@@ -148,8 +151,8 @@ fn offline_decisions() {
             .len(),
         2
     );
-    assert!(client.snapshot().is_stale(20, 9));
-    assert!(!client.snapshot().is_stale(20, 10));
+    assert!(client.snapshot().is_stale(20, 18));
+    assert!(!client.snapshot().is_stale(20, 19));
     assert_eq!(
         client.import_revoke(&h.entries[1]),
         Err(Error::Event(actual_trash_keys::Error::Malformed))
@@ -179,31 +182,10 @@ fn cold_boot_and_opt_out() {
     let h = &*HISTORY;
     let mut client = new_client();
     for n in [0, 2] {
-        let cp = &h.checkpoints[n];
-        let bytes = response(cp, 0);
-        let round = client
-            .begin(cp)
-            .unwrap()
-            .observe(witness(0), Reply::Direct(&bytes))
-            .unwrap()
-            .observe(witness(0), Reply::Direct(&bytes))
-            .unwrap()
-            .observe(witness(1), Reply::Cached)
-            .unwrap()
-            .observe(witness(2), Reply::Direct(&bytes))
-            .unwrap();
-        let report = stream(
-            round.checks(None).unwrap().verify(|_| None).unwrap(),
-            &h.log,
-            97,
-        )
-        .unwrap()
-        .commit(5, |_| true)
-        .unwrap();
-        assert_eq!(report.warnings.len(), 2);
+        sync(&mut client, n, 302, 97);
         assert_eq!(
             client.snapshot().freshness,
-            Some(Freshness::NotFresh(Reason::WitnessShortfall))
+            Some(Freshness::NotFresh(Reason::StaleCheckpoint))
         );
         assert_eq!(client.resolve_sender(h.peer), Sender::Unchecked);
         assert_eq!(client.contact(h.peer), Contact::Unchecked);
@@ -213,12 +195,10 @@ fn cold_boot_and_opt_out() {
     assert_eq!(client.resolve_sender(h.peer), Sender::Valid);
 
     let mut client = Client::new(&DATA.log, WitnessPolicy::new([], 0, 0).unwrap());
-    let round = client.begin(&h.checkpoints[2]).unwrap();
-    assert_eq!(round.witnesses().count(), 0);
-    let ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
+    let ingest = client.begin(&h.checkpoints[2], || panic!()).unwrap();
     stream(ingest, &h.log, 1024)
         .unwrap()
-        .commit(42, |_| true)
+        .commit(|| panic!(), |_| true)
         .unwrap();
     assert_eq!(
         client.snapshot().freshness,
@@ -229,94 +209,58 @@ fn cold_boot_and_opt_out() {
 }
 
 #[test]
-fn detect_forks_including_above_target() {
+fn detect_forks_and_replay() {
     let h = &*HISTORY;
     let mut client = new_client();
-    let conflicting = response(&h.fork, 0);
-    assert!(matches!(
-        client
-            .begin(&h.checkpoints[5])
-            .unwrap()
-            .observe(witness(0), Reply::Direct(&conflicting)),
-        Err(Error::Checkpoint(checkpoint::Error::Equivocation))
-    ));
-    for n in [2, 7] {
-        let checks = client
-            .begin(&h.checkpoints[n])
-            .unwrap()
-            .observe(witness(0), Reply::Direct(&conflicting))
-            .unwrap()
-            .checks(None)
-            .unwrap();
-        assert!(!checks.hash_tiles().is_empty());
-        assert!(matches!(
-            checks.verify(|tile| h.log.hash_tile(tile)),
-            Err(Error::Log(tlog::Error::InvalidProof))
-        ));
-    }
-    // The original log response remains in the pairwise checks after promotion.
-    let mut round = client.begin(&h.fork).unwrap();
-    for i in 0..2 {
-        round = round
-            .observe(witness(i), Reply::Direct(&response(&h.checkpoints[7], i)))
-            .unwrap();
-    }
-    assert!(matches!(
-        round
-            .checks(None)
-            .unwrap()
-            .verify(|tile| h.log.hash_tile(tile)),
-        Err(Error::Log(tlog::Error::InvalidProof))
-    ));
-    assert_eq!(client.snapshot(), &Default::default());
+    sync(&mut client, 5, 1, 1024);
+    assert_eq!(
+        client.begin(&h.fork, || Some(2)).err(),
+        Some(Error::Checkpoint(checkpoint::Error::Equivocation))
+    );
+    sync(&mut client, 5, 301, 1024);
+    assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
+    assert_eq!(client.snapshot().last_verified_sync_time, Some(1));
+    assert!(client.snapshot().is_stale(0, u64::MAX));
+    assert!(client.snapshot().is_stale(None, u64::MAX));
+    sync(&mut client, 5, 302, 1024);
+    assert_eq!(
+        client.snapshot().freshness,
+        Some(Freshness::NotFresh(Reason::StaleCheckpoint))
+    );
+    assert_eq!(client.snapshot().last_verified_sync_time, Some(1));
+    sync(&mut client, 5, 0, 1024);
+    assert_eq!(
+        client.snapshot().freshness,
+        Some(Freshness::NotFresh(Reason::ClockError))
+    );
 }
 
 #[test]
-fn lag_and_unavailable_tiles() {
+fn expiration_during_ingestion_still_delivers_revocations() {
     let h = &*HISTORY;
-    let mut client = new_client();
-    client.register_own(h.owner, None);
-    client
-        .authorize_publish(&h.entries[0], |_, _| true)
-        .unwrap();
-    sync(&mut client, 1, 10, 100);
-    let round = client
-        .begin(&h.checkpoints[2])
-        .unwrap()
-        .observe(witness(0), Reply::Direct(&response(&h.checkpoints[7], 0)))
-        .unwrap();
-    let ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
-    stream(ingest, &h.log, 103)
-        .unwrap()
-        .commit(20, |_| true)
-        .unwrap();
-    assert_eq!(client.snapshot().last_verified_sync_time, Some(10));
-    assert_eq!(
-        client.recipients(h.owner, [h.peer], |_| true),
-        Err(Error::WitnessLag)
-    );
-    let mut round = client.begin(&h.checkpoints[8]).unwrap();
-    for i in 0..2 {
-        round = round
-            .observe(witness(i), Reply::Direct(&response(&h.checkpoints[9], i)))
+    for (start, end, reason) in [
+        (Some(301), Some(302), Reason::StaleCheckpoint),
+        (Some(9), Some(8), Reason::ClockError),
+        (None, Some(2), Reason::ClockError),
+        (Some(2), None, Reason::ClockError),
+    ] {
+        let mut client = new_client();
+        let ingest = client.begin(&h.checkpoints[8], || start).unwrap();
+        if start.is_some() {
+            assert_eq!(ingest.initial_freshness(), Freshness::Verified);
+        }
+        stream(ingest, &h.log, 257)
+            .unwrap()
+            .commit(|| end, |_| true)
             .unwrap();
+        assert_eq!(
+            client.snapshot().freshness,
+            Some(Freshness::NotFresh(reason))
+        );
+        assert_eq!(client.snapshot().last_verified_sync_time, None);
+        assert_eq!(client.contact(h.peer), Contact::Revoked);
+        assert_eq!(client.contact(h.owner), Contact::Unchecked);
     }
-    let ingest = round.checks(None).unwrap().verify(|_| None).unwrap();
-    stream(ingest, &h.log, 233)
-        .unwrap()
-        .commit(30, |_| true)
-        .unwrap();
-    assert_eq!(client.snapshot().frontier.size(), 8);
-    assert_eq!(client.resolve_sender(h.peer), Sender::Revoked);
-    assert_eq!(
-        client.snapshot().freshness,
-        Some(Freshness::NotFresh(Reason::WitnessLag))
-    );
-    assert_eq!(client.snapshot().last_verified_sync_time, Some(10));
-    check_freshening(1, [7, 7, 7], 1, 0, 77);
-    check_freshening(1, [7, 7, 7], 2, 1, 77);
-    check_freshening(1, [7, 7, 7], 7, 0, 77);
-    check_freshening(2, [2, 2, 51], 10, 0, 77);
 }
 
 #[test]
@@ -327,18 +271,15 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
     sync(&mut client, 2, 11, 64);
     let before = client.snapshot().clone();
     for mode in 0..4 {
-        let mut ingest = client
-            .begin(&h.checkpoints[7])
-            .unwrap()
-            .checks(None)
-            .unwrap()
-            .verify(|_| None)
-            .unwrap();
+        let mut ingest = client.begin(&h.checkpoints[7], || Some(12)).unwrap();
         let tile = h.log.event_tile(ingest.next_tile().unwrap());
         ingest.feed(&tile[..tile.len() - 1]).unwrap();
         match mode {
             0 => drop(ingest),
-            1 => assert_eq!(ingest.commit(12, |_| panic!()), Err(Error::Incomplete)),
+            1 => assert_eq!(
+                ingest.commit(|| Some(12), |_| panic!()),
+                Err(Error::Incomplete)
+            ),
             2 => assert_eq!(ingest.defer(|_| false), Err(Error::CommitFailed)),
             _ => assert!(matches!(
                 ingest.finish_tile(),
@@ -347,13 +288,7 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
         }
         assert_eq!(client.snapshot(), &before);
     }
-    let mut ingest = client
-        .begin(&h.checkpoints[7])
-        .unwrap()
-        .checks(None)
-        .unwrap()
-        .verify(|_| None)
-        .unwrap();
+    let mut ingest = client.begin(&h.checkpoints[7], || Some(12)).unwrap();
     let tile = h.log.event_tile(ingest.next_tile().unwrap());
     ingest.feed(&tile[..tile.len() - 1]).unwrap();
     let mut expected = before;
@@ -363,7 +298,6 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
             true
         })
         .unwrap();
-    assert_eq!(report.warnings.len(), 3);
     assert!(report.invalid_entries.is_empty());
     assert!(report.own_alerts.is_empty());
     assert!(report.confirmed.is_empty());
@@ -372,9 +306,9 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
         expected.freshness,
         Some(Freshness::NotFresh(Reason::BudgetDeferred))
     );
-    assert_eq!(expected.last_verified_sync_time, Some(11));
+    assert_eq!(expected.last_verified_sync_time, Some(1));
     assert!(matches!(
-        client.begin(&h.checkpoints[0]),
+        client.begin(&h.checkpoints[0], || Some(12)),
         Err(Error::Checkpoint(checkpoint::Error::Rollback))
     ));
     expected.frontier = tlog::Frontier::default();
@@ -392,42 +326,14 @@ fn interrupted_and_deferred_updates_preserve_committed_data() {
 fn tile_failure_modes() {
     let h = &*HISTORY;
     let mut client = new_client();
-    let behind = response(&h.checkpoints[1], 0);
-    let ahead = response(&h.checkpoints[5], 0);
-    let checks = client
-        .begin(&h.checkpoints[2])
-        .unwrap()
-        .observe(witness(0), Reply::Direct(&behind))
-        .unwrap()
-        .checks(None)
-        .unwrap();
-    assert!(matches!(checks.verify(|_| None), Err(Error::Unavailable)));
-    let checks = client
-        .begin(&h.checkpoints[2])
-        .unwrap()
-        .observe(witness(0), Reply::Direct(&ahead))
-        .unwrap()
-        .checks(None)
-        .unwrap();
-    assert!(matches!(
-        checks.verify(|_| Some(&[0; 63])),
-        Err(Error::Log(tlog::Error::InvalidTile))
-    ));
-    let mut round = client.begin(&h.checkpoints[1]).unwrap();
-    for i in 0..2 {
-        round = round
-            .observe(witness(i), Reply::Direct(&response(&h.checkpoints[5], i)))
-            .unwrap();
-    }
-    let checks = round.checks(None).unwrap();
-    let mut ingest = checks.verify(|tile| h.log.hash_tile(tile)).unwrap();
+    let mut ingest = client.begin(&h.checkpoints[5], || Some(5)).unwrap();
     let mut bytes = h.log.event_tile(ingest.next_tile().unwrap());
     bytes.push(0);
     assert_eq!(
         ingest.feed(&bytes),
         Err(Error::Log(tlog::Error::InvalidTile))
     );
-    assert!(ingest.unavailable().is_err());
+    drop(ingest);
     assert_eq!(client.snapshot(), &Default::default());
 }
 
@@ -439,7 +345,7 @@ fn live_witness_and_multi_tile_resume() {
     };
     use actual_trash_keys::{
         checkpoint::{CheckpointBody, CheckpointBuilder},
-        witness::{CosignRequest, Decision, WitnessState},
+        witness::{CosignRequest, Decision, Signing, WitnessState},
     };
     use verified_garbage::mldsa87::SigningKey87;
 
@@ -451,7 +357,6 @@ fn live_witness_and_multi_tile_resume() {
         &DATA.log,
         WitnessPolicy::new(&DATA.keys[..1], 1, 0).unwrap(),
     );
-    let mut first = Vec::new();
     for size in [255u64, 513] {
         log.grow_to(size - 1);
         log.append(&HISTORY.entries[if size == 255 { 1 } else { 7 }]);
@@ -474,33 +379,29 @@ fn live_witness_and_multi_tile_resume() {
         let Decision::Advance(advance) = witness_state.plan(req).unwrap() else {
             panic!()
         };
-        let sign = advance.commit(|_, _| true).unwrap();
+        let Signing::Request(sign) = advance.commit(|_, _| true).unwrap().at(Some(size)).unwrap()
+        else {
+            panic!()
+        };
         let sig = mldsa_sign_with_rnd(&signer, sign.context(), sign.message(), &[size as u8; 32]);
         let mut builder = CheckpointBuilder::new(signed);
         builder
-            .add(&DATA.keys[0], sign.finish(&sig, |_, _| true).unwrap())
-            .unwrap();
-        if first.is_empty() {
-            first.extend_from_slice(builder.as_bytes());
-        }
-        let round = client
-            .begin(&first)
-            .unwrap()
-            .observe(
-                witness(0),
-                Reply::Direct(witness_state.last_signed().unwrap()),
+            .add(
+                &DATA.keys[0],
+                sign.finish(&sig, |_, _| true).unwrap().as_bytes(),
             )
             .unwrap();
-        assert_eq!(round.needs_retry(), size == 513);
-        let checks = round.checks(None).unwrap();
-        let ingest = checks.verify(|tile| log.hash_tile(tile)).unwrap();
+        let ingest = client.begin(builder.as_bytes(), || Some(size)).unwrap();
         let report = stream(ingest, &log, 3)
             .unwrap()
-            .commit(size, |update| {
-                assert_eq!(update.identities.len(), 1);
-                assert_eq!(update.checkpoint, builder.as_bytes());
-                true
-            })
+            .commit(
+                || Some(size),
+                |update| {
+                    assert_eq!(update.identities.len(), 1);
+                    assert_eq!(update.checkpoint, builder.as_bytes());
+                    true
+                },
+            )
             .unwrap();
         assert_eq!(report.invalid_entries.len() as u64, size - old - 1);
         assert_eq!(client.snapshot().frontier, log.frontier);

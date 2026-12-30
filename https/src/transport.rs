@@ -157,7 +157,6 @@ impl Endpoint {
 }
 
 /// One idle connection for a single origin and trust configuration.
-/// The client uses separate, short-lived sessions for witness cross-checks.
 pub struct Session<'a> {
     endpoint: &'a Endpoint,
     tls: Option<&'a TlsConnector>,

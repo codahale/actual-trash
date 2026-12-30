@@ -115,8 +115,97 @@ async fn verified_tls13_and_hostname_checks() {
 }
 
 #[tokio::test]
+async fn slow_renewal_survives_idle_checks_but_yields_to_growth() {
+    use crate::{LogService, WitnessService, provision, publication::Publisher};
+    use actual_trash_keys::Identity;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _workers = crate::service::TEST_WORKERS.read().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let signer = |name| provision::signing_key(fixture(name).as_slice(), None).unwrap();
+    let log_key = signer("log_seed");
+    let key = signer("w0_seed");
+    let pin = key.verifying_key().clone();
+    let witness = WitnessService::new(
+        key,
+        vec![(log_key.verifying_key().clone(), path.join("witness"))],
+        path.to_owned(),
+    )
+    .unwrap();
+    witness.initialize().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let stalled = Arc::new(Notify::new());
+    let signal = stalled.clone();
+    let router = witness.router().unwrap().layer(axum::middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let attempt = requests.fetch_add(1, Ordering::Relaxed);
+            let signal = signal.clone();
+            async move {
+                match attempt {
+                    0 => sleep(Duration::from_millis(75)).await,
+                    1 => {
+                        signal.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    _ => (),
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), None)
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = tokio::spawn(listener.serve(router, std::future::pending()));
+    let log = Arc::new(
+        LogService::new(path.join("log"), log_key, vec![(pin.clone(), url)], 1, 0).unwrap(),
+    );
+    log.initialize().unwrap();
+    let mut store = log.connect().unwrap();
+    store
+        .begin(|_, _| fixture("log_0").try_into().ok())
+        .unwrap();
+    assert!(
+        store
+            .accept(Identity::from(&pin), &fixture("w0_0"))
+            .unwrap()
+    );
+    let before = store.get("/checkpoint").unwrap();
+    let run = || {
+        tokio::spawn(
+            Publisher::new(log.clone(), None)
+                .unwrap()
+                .run(Duration::from_millis(10)),
+        )
+    };
+    timeout(Duration::from_secs(5), async {
+        let idle = run();
+        while store.get("/checkpoint").unwrap() == before {
+            sleep(Duration::from_millis(10)).await;
+        }
+        idle.abort();
+        let _ = idle.await;
+        let active = run();
+        stalled.notified().await;
+        store.submit(&fixture("initial")).unwrap();
+        while store.publisher().unwrap().published().unwrap().tree_size() == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        active.abort();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn http3_log_and_witness_routes() {
     use crate::{LogService, WitnessService, provision};
+    let _workers = crate::service::TEST_WORKERS.read().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     let signer = |name| provision::signing_key(fixture(name).as_slice(), None).unwrap();
@@ -200,13 +289,14 @@ async fn http3_log_and_witness_routes() {
                 .header("cache-control", "no-store")
                 .body(Bytes::new())
                 .unwrap(),
-            9390,
+            0,
         )
         .await
         .unwrap();
     assert_eq!(latest.version(), Version::HTTP_3);
     assert_eq!(latest.headers()["cache-control"], "no-store");
-    assert_eq!(&latest.body()[4763..], retry.body().as_ref());
+    assert_eq!(latest.status(), 404);
+    assert_eq!(retry.body().len(), 4635);
     server.abort();
 }
 

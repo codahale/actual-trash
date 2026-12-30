@@ -1,8 +1,7 @@
 //! Offline key resolution and caller-driven freshening (KEYS.md §8).
 //!
-//! [Client::begin] authenticates a fetched log checkpoint. Supply direct witness
-//! responses to [CrossCheck], fetch the requested hash tiles for [Checks], then
-//! stream event tiles into [Ingestion]. Dropping any step aborts the attempt.
+//! [Client::begin] authenticates a fetched log checkpoint. Stream missing
+//! event tiles into [Ingestion]. Dropping any step aborts the attempt.
 //! Store the resulting update atomically before acknowledging the commit.
 //!
 //! The caller owns contact names, secret keys, durable storage, transport and
@@ -10,7 +9,6 @@
 //! and before releasing any plaintext, metadata or range results.
 
 mod backup;
-mod freshen;
 mod ingest;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +19,6 @@ use crate::{
     tlog::{self, EventTile, Frontier, Hash, TILE_WIDTH},
 };
 
-pub use freshen::{Checks, CrossCheck, Reply, WitnessWarning};
 pub use ingest::{Ingestion, OwnerUpdate, Report, Update};
 
 /// A completed freshening, including outcomes that do not advance the clock.
@@ -34,20 +31,9 @@ pub enum Freshness {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     NoWitnesses,
-    WitnessShortfall,
-    WitnessLag,
+    StaleCheckpoint,
+    ClockError,
     BudgetDeferred,
-    /// Updates are pending and this or a previous round observed witness lag.
-    WitnessLagDeferred,
-}
-
-impl Freshness {
-    fn witness_lag(self) -> bool {
-        matches!(
-            self,
-            Self::NotFresh(Reason::WitnessLag | Reason::WitnessLagDeferred)
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +42,6 @@ pub enum Error {
     Log(tlog::Error),
     Event(crate::Error),
     RootMismatch,
-    Unavailable,
     Incomplete,
     CommitFailed,
     UnknownOwner,
@@ -64,7 +49,6 @@ pub enum Error {
     AlreadyIngested,
     OwnStateMismatch,
     Unchecked,
-    WitnessLag,
     Revoked,
     NoEncryptionKey,
     NoRecipients,
@@ -77,7 +61,6 @@ impl std::fmt::Display for Error {
             Self::Log(e) => return e.fmt(f),
             Self::Event(e) => return e.fmt(f),
             Self::RootMismatch => "frontier does not match checkpoint",
-            Self::Unavailable => "required log tiles unavailable",
             Self::Incomplete => "incomplete event stream",
             Self::CommitFailed => "client state commit failed",
             Self::UnknownOwner => "unknown local identity",
@@ -87,7 +70,6 @@ impl std::fmt::Display for Error {
             }
             Self::OwnStateMismatch => "local identity requires review",
             Self::Unchecked => "no verified initial sync",
-            Self::WitnessLag => "a witness has a newer checkpoint",
             Self::Revoked => "identity revoked",
             Self::NoEncryptionKey => "no usable encryption key",
             Self::NoRecipients => "no recipients",
@@ -196,10 +178,11 @@ impl Snapshot {
         Ok(decoder.finish()?)
     }
 
-    /// Time and threshold use the same units as [Ingestion::commit].
-    pub fn is_stale(&self, now: u64, threshold: u64) -> bool {
+    /// Supply Unix seconds, or None for unavailable or unreliable time.
+    pub fn is_stale(&self, now: impl Into<Option<u64>>, threshold: u64) -> bool {
+        let Some(now) = now.into() else { return true };
         self.last_verified_sync_time
-            .is_some_and(|then| now.saturating_sub(then) > threshold)
+            .is_some_and(|then| now < then || now - then > threshold)
     }
 }
 
@@ -264,12 +247,12 @@ impl<'key> Client<'key> {
         &self.state
     }
 
-    /// The pinned log identity used in direct witness requests.
+    /// The identity of the pinned log.
     pub fn log_id(&self) -> Identity {
         Identity::from(self.log)
     }
 
-    /// The local policy against which the caller binds witness origins.
+    /// The pinned witness keys and quorum policy for this log.
     pub fn policy(&self) -> &WitnessPolicy<'key> {
         &self.policy
     }
@@ -402,9 +385,6 @@ impl<'key> Client<'key> {
         }
         if !self.own_state_matches(sender) {
             return Err(Error::OwnStateMismatch);
-        }
-        if self.state.freshness.is_some_and(Freshness::witness_lag) {
-            return Err(Error::WitnessLag);
         }
         let mut targets = BTreeMap::new();
         for id in ids {

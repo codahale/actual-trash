@@ -6,11 +6,11 @@ use super::support::{
 };
 use actual_trash_keys::{
     State,
-    checkpoint::{self, Signature},
-    client::{Client, Contact, Freshness, Reply, Sender},
+    checkpoint::{self, CosignResponse},
+    client::{Client, Contact, Freshness, Sender},
     log::{Error, Publisher},
     tlog::TILE_WIDTH,
-    witness::{CosignRequest, Decision, WitnessState},
+    witness::{CosignRequest, Decision, Signing, WitnessState},
 };
 use std::assert_matches;
 use verified_garbage::mldsa87::SigningKey87;
@@ -26,17 +26,20 @@ fn cosign(
     i: usize,
     witness: &mut WitnessState,
     wire: &[u8],
-) -> Result<Box<Signature>, checkpoint::Error> {
+) -> Result<Box<[u8; CosignResponse::SIZE]>, checkpoint::Error> {
     let request = CosignRequest::parse(wire)?.verify(&DATA.log)?;
+    let size = request.signed().body().tree_size();
     let signing = match witness.plan(request)? {
         Decision::Advance(advance) => advance.commit(|_, _| true)?,
-        Decision::Sign(signing) => signing,
-        Decision::Cached(sig) => return Ok(Box::new(*sig)),
+        Decision::Current(signing) => signing,
+    };
+    let signing = match signing.at(Some(90 + size))? {
+        Signing::Cached(reply) => return Ok(Box::new(*reply.as_bytes())),
+        Signing::Request(signing) => signing,
     };
     let key = SigningKey87::from_seed(&VECTORS.bytes(&format!("w{i}_seed"))).unwrap();
     let sig = key.sign(signing.message(), signing.context()).unwrap();
-    signing.finish(&sig, |_, _| true)?;
-    Ok(Box::new(sig))
+    Ok(Box::new(*signing.finish(&sig, |_, _| true)?.as_bytes()))
 }
 
 fn reply(
@@ -44,7 +47,7 @@ fn reply(
     publisher: &Publisher<'_>,
     i: usize,
     state: &mut WitnessState,
-) -> Box<Signature> {
+) -> Box<[u8; CosignResponse::SIZE]> {
     let id = witness(i);
     let wire = publisher.request(id, None, |_| None).unwrap();
     match cosign(i, state, &wire) {
@@ -60,30 +63,9 @@ fn reply(
     }
 }
 
-fn freshen(
-    client: &mut Client<'_>,
-    store: &Store,
-    publisher: &Publisher<'_>,
-    witnesses: &[WitnessState],
-) {
+fn freshen(client: &mut Client<'_>, store: &Store, publisher: &Publisher<'_>) {
     let cp = store.get(publisher, "/checkpoint").unwrap();
-    let mut round = client.begin(cp).unwrap();
-    for (i, state) in witnesses.iter().enumerate() {
-        let reply = state
-            .last_signed()
-            .map_or(Reply::Unavailable, |bytes| Reply::Direct(bytes));
-        round = round.observe(witness(i), reply).unwrap();
-    }
-    let checks = round.checks(None).unwrap();
-    let mut ingest = checks
-        .verify(|t| {
-            let mut path = format!("/tile/{}/{}", t.level(), t.index());
-            if t.width() < TILE_WIDTH {
-                path.push_str(&format!(".p/{}", t.width()));
-            }
-            store.get(publisher, &path).ok()
-        })
-        .unwrap();
+    let mut ingest = client.begin(cp, || Some(100)).unwrap();
     while let Some(t) = ingest.next_tile() {
         let mut path = format!("/tile/entries/{}", t.index());
         if t.width() < TILE_WIDTH {
@@ -94,7 +76,7 @@ fn freshen(
         }
         ingest = ingest.finish_tile().unwrap();
     }
-    let report = ingest.commit(100, |_| true).unwrap();
+    let report = ingest.commit(|| Some(100), |_| true).unwrap();
     assert!(report.invalid_entries.is_empty());
     assert_eq!(client.snapshot().freshness, Some(Freshness::Verified));
     assert_eq!(client.snapshot().checkpoint.as_deref(), Some(cp));
@@ -149,10 +131,25 @@ fn clients_converge_across_restarts_and_concurrent_appends() {
             );
             publisher = saved.recover();
         }
-        freshen(&mut alice, &store, &publisher, &witnesses);
+        if size == 3 {
+            // Quorums {0,1} and {0,2} intersect at witness 0. Replaying
+            // the previous prefix qualifies through second 392 only.
+            let old = previous.as_deref().unwrap();
+            let verified = |bytes: &[u8], now| {
+                actual_trash_keys::checkpoint::WitnessedCheckpoint::parse(bytes)
+                    .unwrap()
+                    .verify(&DATA.log, alice.policy(), None)
+                    .unwrap()
+                    .observed_at(now)
+            };
+            assert_eq!(verified(old, 392), Some(92));
+            assert_eq!(verified(old, 393), None);
+            assert_eq!(verified(saved.published.as_deref().unwrap(), 393), Some(93));
+        }
+        freshen(&mut alice, &store, &publisher);
         assert_eq!(alice.snapshot().frontier.size(), size);
         if size != 3 {
-            freshen(&mut bob, &store, &publisher, &witnesses);
+            freshen(&mut bob, &store, &publisher);
         }
         match size {
             2 => {

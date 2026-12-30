@@ -265,7 +265,7 @@ fn recovery_checks_signatures_threshold_and_order() {
     ) -> Result<Publisher<'static>, Error> {
         Publisher::restore(&DATA.log, policy(), Publication { published, pending })
     }
-    let mut partial = DATA.checkpoint[..4765 + 4691].to_vec();
+    let mut partial = DATA.checkpoint[..4765 + 4699].to_vec();
     partial[4763..4765].copy_from_slice(&1u16.to_be_bytes());
     assert!(recover(None, Some(&partial)).is_ok());
     assert_eq!(
@@ -342,7 +342,7 @@ fn invalid_signatures_and_incomplete_proofs_leave_the_round_intact() {
         ),
         (
             0,
-            DATA.signatures[2].as_slice(),
+            DATA.replies[2].as_slice(),
             checkpoint::Error::InvalidWitnessSignature,
         ),
     ] {

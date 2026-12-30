@@ -17,10 +17,9 @@ pub(crate) fn freshness(value: Option<Freshness>) -> &'static str {
         None => "unsynced",
         Some(Freshness::Verified) => "verified",
         Some(Freshness::NotFresh(reason)) => match reason {
-            WitnessShortfall => "witness-shortfall",
-            WitnessLag => "witness-lag",
+            StaleCheckpoint => "stale-checkpoint",
+            ClockError => "clock-error",
             BudgetDeferred => "budget-deferred",
-            WitnessLagDeferred => "witness-lag,budget-deferred",
             NoWitnesses => "no-witnesses",
         },
     }
@@ -35,7 +34,7 @@ fn report(info: Report) {
         eprintln!("warning: freshness={}", freshness(info.freshness));
     }
     if info.stale {
-        eprintln!("warning: last verified sync is stale");
+        eprintln!("warning: stale witness observation or unreliable local clock");
     }
     if let Some((receiver, usage)) = info.receiver {
         eprintln!("receiver={receiver} key={usage:?}");

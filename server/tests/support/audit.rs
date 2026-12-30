@@ -39,10 +39,10 @@ pub fn check_snapshot([prefix, round, evidence, fault, hi, lo]: [u8; 6]) {
             log.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
                 .unwrap();
             boundaries.push(len());
-            log.accept(witness(2), &cp[4829..9456]).unwrap();
+            log.accept(witness(2), &cp[4829..9464]).unwrap();
             boundaries.push(len());
             if size == published {
-                log.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+                log.accept(witness(0), cp.last_chunk::<4635>().unwrap())
                     .unwrap();
                 boundaries.push(len());
             }

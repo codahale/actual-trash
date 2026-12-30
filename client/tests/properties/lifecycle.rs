@@ -2,14 +2,14 @@ use super::{BODY, FILES, FRAME, HISTORY, KEYS, PEER, Untouched, owner, signer, s
 use crate::key_events::{
     EVENTS,
     checkpoints::{DATA, VECTORS},
-    client::{response, stream, witness},
+    client::stream,
     log::Log,
     vector::mldsa_sign_with_rnd,
 };
 use actual_trash_client::{Error, KeyUse, Messages, Mode, Signers};
 use actual_trash_keys::{
     checkpoint::{CheckpointBody, CheckpointBuilder, WitnessPolicy},
-    client::{Client, Error as PolicyError, Freshness, Reason, Reply, Sender},
+    client::{Client, Error as PolicyError, Freshness, Reason, Sender},
 };
 use actual_trash_messages::{DecapsulationKey1024, SigningKey87};
 use std::{
@@ -26,16 +26,10 @@ fn advance(client: &mut Client<'_>, log: &mut Log, event: &str) {
     let request = body.signing_request(&DATA.log).unwrap();
     let sig = mldsa_sign_with_rnd(&log_key, request.context(), request.message(), &[7; 32]);
     let cp = CheckpointBuilder::new(request.finish(&sig).unwrap());
-    let ingest = client
-        .begin(cp.as_bytes())
-        .unwrap()
-        .checks(None)
-        .unwrap()
-        .verify(|tile| log.hash_tile(tile))
-        .unwrap();
+    let ingest = client.begin(cp.as_bytes(), || panic!()).unwrap();
     let report = stream(ingest, log, 601)
         .unwrap()
-        .commit(10, |_| true)
+        .commit(|| panic!(), |_| true)
         .unwrap();
     assert!(report.confirmed.contains(&HISTORY.owner));
 }
@@ -114,27 +108,18 @@ fn pending_rotation_and_retained_keys() {
     assert!(view.sign(signer(), io::empty()).is_ok());
 }
 
-fn observe(client: &mut Client<'_>, ahead: bool) {
+fn observe(client: &mut Client<'_>, unreliable: bool) {
     let h = &*HISTORY;
-    let mut round = client.begin(&h.checkpoints[2]).unwrap();
-    if ahead {
-        round = round
-            .observe(witness(0), Reply::Direct(&response(&h.checkpoints[3], 0)))
-            .unwrap();
-    }
-    let ingest = round
-        .checks(None)
-        .unwrap()
-        .verify(|tile| h.log.hash_tile(tile))
-        .unwrap();
+    let clock = || (!unreliable).then_some(302);
+    let ingest = client.begin(&h.checkpoints[2], clock).unwrap();
     stream(ingest, &h.log, 401)
         .unwrap()
-        .commit(90, |_| true)
+        .commit(clock, |_| true)
         .unwrap();
 }
 
 #[test]
-fn shortfall_and_lag_preserve_last_verified_time() {
+fn expired_quorum_and_clock_errors_preserve_last_verified_time() {
     let h = &*HISTORY;
     let mut client = owner();
     client.register_own(h.peer, Some(Box::new(PEER.encapsulation_key().clone())));
@@ -149,30 +134,23 @@ fn shortfall_and_lag_preserve_last_verified_time() {
         Err(Error::Policy(PolicyError::Unchecked))
     );
     sync(&mut client, 2, 50, 4096);
-    for reason in [Reason::WitnessShortfall, Reason::WitnessLag] {
-        observe(&mut client, reason == Reason::WitnessLag);
+    for reason in [Reason::StaleCheckpoint, Reason::ClockError] {
+        observe(&mut client, reason == Reason::ClockError);
         let view = Messages::new(&client, [], [(h.peer, &*PEER)], Mode::Interactive, 100, 5);
         let report = view.authenticate(FRAME.as_slice()).unwrap().report;
         assert_eq!(report.status, Sender::Valid);
         assert!(report.stale);
         assert_eq!(report.freshness, Some(Freshness::NotFresh(reason)));
-        assert_eq!(report.last_verified_sync_time, Some(50));
+        assert_eq!(report.last_verified_sync_time, Some(1));
         let verified = view
             .verify(Signers::Known, io::empty(), FILES[0].indexed.as_slice())
             .unwrap();
         assert_eq!(verified.report.freshness, report.freshness);
         assert!(verified.report.stale);
-        if reason == Reason::WitnessLag {
-            assert_matches!(
-                view.encrypt(signer(), &[h.peer], Untouched, Untouched),
-                Err(Error::Policy(PolicyError::WitnessLag))
-            );
-        } else {
-            let sent = view
-                .encrypt(signer(), &[h.peer], io::empty(), io::sink())
-                .unwrap();
-            assert_eq!(sent.report, verified.report);
-        }
+        let sent = view
+            .encrypt(signer(), &[h.peer], io::empty(), io::sink())
+            .unwrap();
+        assert_eq!(sent.report, verified.report);
     }
 }
 

@@ -98,7 +98,7 @@ fn publish(
     assert_eq!(&expected[..136], request.message());
     assert_eq!(&expected[136..4763], sig.as_slice());
     assert!(!request.commit(&sig, |a, b| saved.replace(a, b)).unwrap());
-    for (entry, i) in expected[4765..].as_chunks::<4691>().0.iter().zip([2, 0]) {
+    for (entry, i) in expected[4765..].as_chunks::<4699>().0.iter().zip([2, 0]) {
         *publisher = saved.recover();
         assert_eq!(
             store.get(publisher, "/checkpoint"),

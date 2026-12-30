@@ -12,7 +12,7 @@ For a certificate-free loopback cluster, run `qa/run.py --plaintext` in a
 fresh QA directory. This mode skips OpenSSL and uses HTTP for the log and
 all three witnesses. Use the same flag on restart. Only use disposable
 credentials on a trusted network. An observer can read the submission
-token and an intermediary can replay signed witness checkpoints.
+token and an intermediary can interfere with submissions and renewals.
 
 Wait for `QA ready`. Leave the launcher running and open a second terminal
 in the workspace.
@@ -91,9 +91,8 @@ qa/at.py audit
 Press Ctrl-C in the first terminal to stop all four services. Run
 `qa/run.py` again to audit the log journal and reopen the services on
 their original ports. Startup fails if a port is occupied or the checkpoint
-fails verification. Use a new directory for an independent setup or if the
-old setup used SQLite for a log, witness or client. The default `target/qa` is
-disposable and removed by `cargo clean`.
+fails verification. Use a new directory for an independent setup.
+The default `target/qa` is disposable and removed by `cargo clean`.
 
 ```sh
 qa/run.py --dir target/another-qa --check

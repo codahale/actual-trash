@@ -4,9 +4,9 @@ use crate::{
 };
 use actual_trash_keys::{
     Identity, VerifyingKey87,
-    checkpoint::{CheckpointBody, SIGNED_SIZE, Signature},
+    checkpoint::{CheckpointBody, CosignResponse, SIGNED_SIZE, Signature, WITNESS_RENEWAL},
     tlog::Hash,
-    witness::{CosignRequest, Decision, RESPONSE_SIZE, WitnessState},
+    witness::{CosignRequest, Decision, LAST_SIGNED_SIZE, Signing, WitnessState},
 };
 use axum::body::Bytes;
 use std::{
@@ -180,7 +180,10 @@ impl Store {
         let prior_record = prior_record.as_ref().map(Record::decode).transpose()?;
         if let Some(old) = &previous {
             let valid_transition = if current.signed() {
-                !old.signed()
+                old.state.last_timestamp().is_none_or(|then| {
+                    let now = current.state.last_timestamp().unwrap();
+                    now >= then && (!old.signed() || now - then >= WITNESS_RENEWAL)
+                })
             } else {
                 current.state.last_signed() == old.state.last_signed()
             };
@@ -266,7 +269,7 @@ impl Store {
         expected: &CheckpointBody,
         next: &CheckpointBody,
         log_sig: &Signature,
-        response: Option<&[u8; RESPONSE_SIZE]>,
+        response: Option<&[u8; LAST_SIGNED_SIZE]>,
     ) -> Result<()> {
         if self.current.body != *expected {
             return Err(Error::Stale);
@@ -372,39 +375,37 @@ impl WitnessStore {
         Ok((store.current.body, store.last.clone()))
     }
 
-    /// GETs can still read the previous response while the signer runs.
+    /// Inspect the last durable signing record.
     pub fn last_signed(&self) -> Result<Option<Bytes>> {
         Ok(self.state()?.1)
     }
 
     /// Verify before taking the per-log writer lock. Do not reenter cosign
-    /// from the signer. Duplicate requests return the exact saved signature.
+    /// from the signer. Sample the clock under lock after any durable advance.
     pub fn cosign(
         &self,
         raw: &[u8],
+        clock: impl FnOnce() -> Option<u64>,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
-    ) -> Result<Signature> {
-        self.cosign_request(CosignRequest::parse(raw)?, sign)
+    ) -> Result<[u8; CosignResponse::SIZE]> {
+        self.cosign_request(CosignRequest::parse(raw)?, clock, sign)
     }
 
     pub(crate) fn cosign_request(
         &self,
         request: CosignRequest<'_>,
+        clock: impl FnOnce() -> Option<u64>,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
-    ) -> Result<Signature> {
+    ) -> Result<[u8; CosignResponse::SIZE]> {
         let request = request.verify(&self.log)?;
         let log_sig = request.signed().signature();
         let mut state = self.writer.lock().map_err(|_| Error::WitnessStopped)?;
         let decision = state.plan(request);
-        let signing = {
+        let (signing, generation) = {
             let mut store = self.lock()?;
             let files = store.check(matches!(decision, Ok(Decision::Advance(_))))?;
-            match decision? {
-                Decision::Cached(signature) => return Ok(*signature),
-                Decision::Sign(signing) => {
-                    store.require_generations(1)?;
-                    signing
-                }
+            let committed = match decision? {
+                Decision::Current(current) => current,
                 Decision::Advance(advance) => {
                     store.require_generations(2)?;
                     crate::persist(|saved| {
@@ -412,17 +413,26 @@ impl WitnessStore {
                             .commit(|old, new| saved(store.commit(files, old, new, log_sig, None)))
                     })?
                 }
-            }
+            };
+            let signing = match committed.at(clock())? {
+                Signing::Cached(reply) => return Ok(*reply.as_bytes()),
+                Signing::Request(signing) => signing,
+            };
+            store.require_generations(1)?;
+            (signing, store.current.generation)
         };
         let sig = sign(signing.message(), signing.context()).ok_or(Error::Signing)?;
         let mut store = self.lock()?;
         let files = store.check(true)?;
-        crate::persist(|saved| {
+        if store.current.generation != generation {
+            return Err(Error::Stale);
+        }
+        let reply = crate::persist(|saved| {
             signing.finish(&sig, |body, bytes| {
                 saved(store.commit(files, body, body, log_sig, Some(bytes)))
             })
         })?;
-        Ok(sig)
+        Ok(*reply.as_bytes())
     }
 }
 

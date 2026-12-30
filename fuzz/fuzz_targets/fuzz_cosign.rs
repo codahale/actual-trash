@@ -7,7 +7,7 @@ use actual_trash_fuzz::{
     key_events::checkpoints::{DATA, check_history},
     mutate_template,
 };
-use actual_trash_keys::witness::{CosignRequest, Decision, WitnessState};
+use actual_trash_keys::witness::{CosignRequest, Decision, Signing, WitnessState};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(
@@ -42,10 +42,13 @@ fuzz_target!(
                     assert!(new.tree_size() > old as u64);
                     true
                 }).unwrap();
-                assert_eq!(sign.message(), &bytes[bytes.len() - 4763..bytes.len() - 4627]);
+                let Signing::Request(sign) = sign.at(Some(100)).unwrap() else {panic!()};
+                assert_eq!(&sign.message()[8..], &bytes[bytes.len() - 4763..bytes.len() - 4627]);
             }
-            Ok(Decision::Sign(sign)) => assert_eq!(sign.message(), DATA.bodies[old].as_bytes()),
-            Ok(Decision::Cached(_)) => panic!("no cached signature"),
+            Ok(Decision::Current(current)) => {
+                let Signing::Request(sign) = current.at(Some(100)).unwrap() else {panic!()};
+                assert_eq!(&sign.message()[8..], DATA.bodies[old].as_bytes());
+            }
             Err(_) => assert_eq!(state.last_body(), DATA.bodies[old]),
         }
         assert!(state.last_signed().is_none());

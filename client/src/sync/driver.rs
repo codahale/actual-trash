@@ -3,22 +3,17 @@ use actual_trash_https::{BINARY, binary};
 use actual_trash_keys::{
     Identity, Revocation,
     checkpoint::WitnessedCheckpoint,
-    client::{self, Client, Freshness, Pending, Reply, Report, Update, WitnessWarning},
+    client::{self, Client, Freshness, Pending, Report, Update},
     log::Tile,
     tlog::MAX_TILE_ENTRY_SIZE,
-    witness::RESPONSE_SIZE,
 };
-use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Limited};
 use hyper::{
     HeaderMap, Request, Response, StatusCode,
     body::{Body, Bytes},
-    header::{
-        ACCEPT_ENCODING, AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
-        RETRY_AFTER,
-    },
+    header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER},
 };
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::fmt;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -46,7 +41,9 @@ impl From<client::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Configuration => f.write_str("endpoints do not match the pinned deployment"),
+            Self::Configuration => {
+                f.write_str("log endpoint or witness pins conflict with the deployment")
+            }
             Self::Transport(e) => write!(f, "HTTP request failed: {e}"),
             Self::Http {
                 status,
@@ -86,51 +83,9 @@ impl Error {
             retry_after,
         }
     }
-
-    fn unavailable(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport(_)
-                | Self::Http {
-                    status: 404 | 408 | 429 | 500..=599,
-                    ..
-                }
-        )
-    }
 }
 
-/// A failed sync carries only diagnostics from completed witness queries.
-/// Staged event findings are discarded along with the uncommitted prefix.
-#[derive(Debug)]
-pub struct SyncFailure<E = Error> {
-    /// The original transport, protocol or storage error.
-    pub error: E,
-    /// Faults observed before the failure, keyed by pinned witness ID.
-    pub warnings: BTreeMap<Identity, WitnessWarning>,
-}
-
-impl<E> From<E> for SyncFailure<E> {
-    fn from(error: E) -> Self {
-        Self {
-            error,
-            warnings: BTreeMap::new(),
-        }
-    }
-}
-
-impl<E: fmt::Display> fmt::Display for SyncFailure<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(f)
-    }
-}
-
-impl<E: std::error::Error + 'static> std::error::Error for SyncFailure<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-pub type SyncResult<E = Error> = std::result::Result<SyncReport, SyncFailure<E>>;
+pub type SyncResult<E = Error> = std::result::Result<SyncReport, E>;
 
 /// Neither outcome proves inclusion. Await independent freshening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,35 +99,30 @@ pub enum Change<'a> {
     /// The prior snapshot and the changes to commit together, including
     /// pending key promotions and audit records.
     Commit(&'a client::Snapshot, &'a Update),
-    /// Persist the deferral and any witness lag, retaining the previous verified time.
+    /// Persist the deferral, retaining the previous verified time.
     Deferred(Freshness),
 }
 
 #[derive(Debug)]
-#[must_use = "surface freshness, witness warnings and own-key alerts"]
+#[must_use = "surface freshness and own-key alerts"]
 pub struct SyncReport {
     pub freshness: Freshness,
     pub report: Report,
 }
 
-// A witness identity selects exactly one locally bound, direct origin.
-// Only the production transport can establish this provenance.
 pub trait Transport {
     type Body: Body<Data = Bytes, Error: Into<BoxError>> + Unpin;
     fn send<T, F: Future<Output = Result<T>>>(
         &self,
-        witness: Option<Identity>,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Self::Body>) -> F,
     ) -> impl Future<Output = Result<T>>;
 }
 
-fn get(path: &str, cache: Option<&str>) -> Request<Bytes> {
-    let mut request = Request::get(path);
-    if let Some(value) = cache {
-        request = request.header(CACHE_CONTROL, value);
-    }
-    request.body(Bytes::new()).expect("canonical Keys path")
+fn get(path: &str) -> Request<Bytes> {
+    Request::get(path)
+        .body(Bytes::new())
+        .expect("canonical Keys path")
 }
 
 fn check_binary<B>(response: &Response<B>) -> Result<()> {
@@ -195,38 +145,6 @@ where
         .await
         .map(|body| body.to_bytes())
         .map_err(|_| Error::InvalidResponse)
-}
-
-async fn checkpoint(io: &impl Transport, retry: bool) -> Result<Bytes> {
-    let request = get("/checkpoint", retry.then_some("no-cache"));
-    io.send(None, request, |r| bounded(r, WitnessedCheckpoint::MAX_SIZE))
-        .await
-}
-
-async fn witness(
-    io: &impl Transport,
-    id: Identity,
-    path: &str,
-) -> (Identity, Result<Option<Bytes>>) {
-    let reply = io
-        .send(Some(id), get(path, Some("no-store")), |r| async move {
-            if r.status() != StatusCode::OK {
-                return Err(Error::http(&r));
-            }
-            let no_store = r
-                .headers()
-                .get_all(CACHE_CONTROL)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|s| s.split(','))
-                .any(|s| s.trim().eq_ignore_ascii_case("no-store"));
-            if !no_store || r.headers().contains_key(AGE) {
-                return Ok(None);
-            }
-            bounded(r, RESPONSE_SIZE).await.map(Some)
-        })
-        .await;
-    (id, reply)
 }
 
 fn decimal(s: &str) -> Option<usize> {
@@ -322,104 +240,49 @@ async fn stream_tile(
     Ok(true)
 }
 
-async fn checked_ingestion<'a>(
-    io: &impl Transport,
-    client: &'a mut Client<'_>,
-    warnings: &mut BTreeMap<Identity, WitnessWarning>,
-) -> Result<client::Ingestion<'a>> {
-    let path = format!("/checkpoint/{}", client.log_id());
-    let mut round = client.begin(&checkpoint(io, false).await?)?;
-    let ids: Vec<_> = round.witnesses().collect();
-    let replies = stream::iter(ids)
-        .map(|id| witness(io, id, &path))
-        .buffer_unordered(8);
-    futures_util::pin_mut!(replies);
-    while let Some((id, response)) = replies.next().await {
-        let reply = match &response {
-            Ok(Some(data)) => Reply::Direct(data),
-            Ok(None) => Reply::Cached,
-            Err(_) => Reply::Unavailable,
-        };
-        round = round.observe(id, reply)?;
-        if let Some(warning) = round.warning(id) {
-            warnings.insert(id, warning);
-        }
-    }
-    let retry = if round.needs_retry() {
-        // Allow an in-flight publication a short, bounded chance to finish.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        match checkpoint(io, true).await {
-            Ok(cp) => Some(cp),
-            Err(e) if e.unavailable() => None,
-            Err(e) => return Err(e),
-        }
-    } else {
-        None
-    };
-    let checks = round.checks(retry.as_deref())?;
-    let mut hashes = BTreeMap::new();
-    for tile in checks.hash_tiles() {
-        let path = Tile::Hash(tile).path();
-        let size = tile.width() * 64;
-        match io.send(None, get(&path, None), |r| bounded(r, size)).await {
-            Ok(bytes) => {
-                tile.decode(&bytes).map_err(client::Error::from)?;
-                hashes.insert(tile, bytes);
-            }
-            Err(e) if e.unavailable() => (),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(checks.verify(|tile| hashes.get(&tile).map(Bytes::as_ref))?)
-}
-
 pub async fn freshen(
     io: &impl Transport,
     client: &mut Client<'_>,
     remaining: &mut u64,
-    now: impl FnOnce() -> u64,
+    mut now: impl FnMut() -> Option<u64>,
     persist: impl FnOnce(Change<'_>) -> bool,
 ) -> SyncResult {
-    let mut warnings = BTreeMap::new();
-    let result = async {
-        let mut ingest = checked_ingestion(io, client, &mut warnings).await?;
-        let report = loop {
-            let Some(tile) = ingest.next_tile() else {
-                break ingest.commit_with_snapshot(now(), |state, update| {
-                    persist(Change::Commit(state, update))
-                })?;
-            };
-            let path = Tile::Events(tile).path();
-            let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);
-            let complete = if *remaining == 0 {
-                Ok(false)
-            } else {
-                let mut request = get(&path, None);
-                let headers = request.headers_mut();
-                headers.insert(ACCEPT_ENCODING, "identity".parse().unwrap());
-                let offset = ingest.cached_prefix_len();
-                if offset != 0 {
-                    headers.insert(RANGE, format!("bytes={offset}-").parse().unwrap());
-                }
-                io.send(None, request, |r| {
-                    stream_tile(r, limit, remaining, &mut ingest)
-                })
-                .await
-            };
-            match complete {
-                Ok(true) => ingest = ingest.finish_tile()?,
-                Ok(false) => break ingest.defer(|status| persist(Change::Deferred(status)))?,
-                Err(e) if e.unavailable() => ingest = ingest.unavailable()?,
-                Err(e) => return Err(e),
-            }
-        };
-        Ok(SyncReport {
-            freshness: client.snapshot().freshness.expect("committed sync"),
-            report,
+    let bytes = io
+        .send(get("/checkpoint"), |r| {
+            bounded(r, WitnessedCheckpoint::MAX_SIZE)
         })
-    }
-    .await;
-    result.map_err(|error| SyncFailure { error, warnings })
+        .await?;
+    let mut ingest = client.begin(&bytes, &mut now)?;
+    let report = loop {
+        let Some(tile) = ingest.next_tile() else {
+            break ingest.commit_with_snapshot(now, |state, update| {
+                persist(Change::Commit(state, update))
+            })?;
+        };
+        let path = Tile::Events(tile).path();
+        let limit = tile.width() * (4 + MAX_TILE_ENTRY_SIZE);
+        let complete = if *remaining == 0 {
+            false
+        } else {
+            let mut request = get(&path);
+            let headers = request.headers_mut();
+            headers.insert(ACCEPT_ENCODING, "identity".parse().unwrap());
+            let offset = ingest.cached_prefix_len();
+            if offset != 0 {
+                headers.insert(RANGE, format!("bytes={offset}-").parse().unwrap());
+            }
+            io.send(request, |r| stream_tile(r, limit, remaining, &mut ingest))
+                .await?
+        };
+        if !complete {
+            break ingest.defer(|status| persist(Change::Deferred(status)))?;
+        }
+        ingest = ingest.finish_tile()?;
+    };
+    Ok(SyncReport {
+        freshness: client.snapshot().freshness.expect("committed sync"),
+        report,
+    })
 }
 
 pub async fn publish(
@@ -442,7 +305,7 @@ pub(crate) async fn submit(io: &impl Transport, raw: &[u8]) -> Result<Admission>
         .header(CONTENT_TYPE, BINARY)
         .body(Bytes::copy_from_slice(raw))
         .expect("fixed submission path");
-    io.send(None, request, |r| async move {
+    io.send(request, |r| async move {
         match r.status() {
             StatusCode::OK => {
                 Limited::new(r.into_body(), 0)

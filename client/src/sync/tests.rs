@@ -3,15 +3,15 @@ use super::{
     driver::{self, Change, Error, Result, Transport},
     key_events::{
         checkpoints::DATA,
-        client::{HISTORY, new_client, response, sync, witness},
+        client::{HISTORY, new_client, sync, witness},
         vector::Vector,
     },
-    scenarios::{Script, VECTOR, binary, line, missing, partial, run, unwitnessed},
+    scenarios::{Script, VECTOR, binary, line, partial, run, unwitnessed},
 };
 use actual_trash_keys::{
     Identity, checkpoint,
-    client::{self, Freshness, Reason, WitnessWarning},
-    tlog::{self, EventTile, HashTile},
+    client::{self, Freshness, Reason},
+    tlog::{self, EventTile},
 };
 use futures_util::FutureExt;
 use http_body_util::Full;
@@ -22,137 +22,49 @@ use std::{
 };
 use verified_garbage::hashes::sha512::Sha512;
 
-fn direct(bytes: Vec<u8>) -> Response<Bytes> {
-    let mut r = binary(bytes);
-    r.headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    r
-}
-
 #[test]
-fn a_single_newer_witness_establishes_lag_despite_an_outage() {
-    for (size, expected) in [
-        (Some(3), Reason::WitnessLag),
-        (None, Reason::WitnessShortfall),
-        (Some(2), Reason::WitnessShortfall),
-    ] {
-        let mut client = new_client();
-        sync(&mut client, 2, 100, 509);
-        let checkpoints = RefCell::new(Vec::new());
-        let script = Script {
-            chunk: 173,
-            serve: |id, req: Request<Bytes>| {
-                if let Some(id) = id {
-                    if id == witness(0)
-                        && let Some(n) = size
-                    {
-                        return Ok(direct(response(&HISTORY.checkpoints[n], 0)));
-                    }
-                    return Err(Error::Transport("connection lost".into()));
-                }
-                match req.uri().path() {
-                    "/checkpoint" => {
-                        checkpoints.borrow_mut().push(line(&req));
-                        Ok(binary(HISTORY.checkpoints[2].clone()))
-                    }
-                    "/tile/0/0.p/3" => Ok(missing()),
-                    path => panic!("unexpected request {path}"),
-                }
-            },
-        };
-        let mut budget = u64::MAX;
-        let result = run(driver::freshen(
-            &script,
-            &mut client,
-            &mut budget,
-            || 101,
-            |_| true,
-        ))
-        .unwrap();
-        assert_eq!(result.freshness, Freshness::NotFresh(expected));
-        assert_eq!(client.snapshot().last_verified_sync_time, Some(100));
-        assert_eq!(client.snapshot().frontier.size(), 2);
-        let mut requests = vec!["GET /checkpoint"];
-        if size == Some(3) {
-            requests.push("GET /checkpoint no-cache");
-        }
-        assert_eq!(checkpoints.into_inner(), requests);
-        for i in 0..3 {
-            assert_eq!(
-                result.report.warnings.get(&witness(i)),
-                (i != 0 || size.is_none()).then_some(&WitnessWarning::Unavailable)
-            );
-        }
-    }
-}
-
-#[test]
-fn stale_cache_heals_or_falls_back_to_original_checkpoint() {
+fn log_alone_supplies_checkpoint_and_events() {
     let h = &*HISTORY;
     let frames = h.log.event_tile(EventTile::for_size(6, 0).unwrap());
-    let size = u64::from_be_bytes(VECTOR.bytes("event_bytes"));
-    assert_eq!(size, frames.len() as u64);
     assert_eq!(Sha512::digest(&frames), VECTOR.bytes::<64>("event_digest"));
-    for fallback in [false, true] {
-        let mut client = new_client();
+    assert_eq!(
+        frames.len() as u64,
+        u64::from_be_bytes(VECTOR.bytes("event_bytes"))
+    );
+    let mut client = new_client();
+    for now in [301, 302] {
         let log = RefCell::new(Vec::new());
         let script = Script {
-            chunk: 173,
-            serve: |id, req: Request<Bytes>| {
+            chunk: 23,
+            serve: |req: Request<Bytes>| {
                 log.borrow_mut().push(line(&req));
-                if let Some(id) = id {
-                    let i = (0..3).find(|&i| witness(i) == id).unwrap();
-                    let size = if i == 1 { 2 } else { 6 };
-                    return Ok(direct(response(&h.checkpoints[size], i)));
-                }
                 Ok(match req.uri().path() {
-                    "/checkpoint" => binary(h.checkpoints[2].clone()),
-                    "/tile/0/0.p/6" => binary(VECTOR.bytes_vec("hash_tile")),
-                    "/tile/entries/0.p/6" if fallback => missing(),
+                    "/checkpoint" => binary(h.checkpoints[6].clone()),
                     "/tile/entries/0.p/6" => binary(frames.clone()),
-                    "/tile/entries/0.p/2" => {
-                        binary(h.log.event_tile(EventTile::for_size(2, 0).unwrap()))
-                    }
-                    path => panic!("unexpected request {path}"),
+                    path => panic!("{path}"),
                 })
             },
         };
-        let mut budget = size;
-        let mut writes = 0;
-        let result = run(driver::freshen(
+        let mut budget = u64::MAX;
+        let sync = run(driver::freshen(
             &script,
             &mut client,
             &mut budget,
-            || 47,
-            |change| {
-                let Change::Commit(_, update) = change else {
-                    panic!()
-                };
-                assert_eq!(update.frontier.size(), if fallback { 2 } else { 6 });
-                writes += 1;
-                true
-            },
+            || Some(now),
+            |_| true,
         ))
         .unwrap();
-        assert_eq!(writes, 1);
-        assert_eq!(
-            log.into_inner().join("\n").as_bytes(),
-            VECTOR.bytes_vec(if fallback { "fallback" } else { "heal" })
-        );
-        if fallback {
-            assert_eq!(result.freshness, Freshness::NotFresh(Reason::WitnessLag));
+        if now == 301 {
+            assert_eq!(sync.freshness, Freshness::Verified);
             assert_eq!(
-                client.snapshot().checkpoint.as_ref().unwrap(),
-                &h.checkpoints[2]
+                log.into_inner().join("\n").as_bytes(),
+                VECTOR.bytes_vec("requests")
             );
-            assert_eq!(client.snapshot().last_verified_sync_time, None);
-            assert!(result.report.invalid_entries.is_empty());
         } else {
-            assert_eq!(budget, 0);
-            assert_eq!(result.freshness, Freshness::Verified);
-            assert_eq!(client.snapshot().last_verified_sync_time, Some(47));
-            assert_eq!(result.report.invalid_entries, [2, 3, 4]);
+            assert_eq!(sync.freshness, Freshness::NotFresh(Reason::StaleCheckpoint));
+            assert_eq!(log.into_inner(), ["GET /checkpoint"]);
         }
+        assert_eq!(client.snapshot().last_verified_sync_time, Some(1));
     }
 }
 
@@ -168,11 +80,7 @@ fn fetch_six(
     let cp = &HISTORY.checkpoints[6];
     let script = Script {
         chunk: 37,
-        serve: |id, req: Request<Bytes>| {
-            if let Some(id) = id {
-                let i = (0..3).find(|&i| witness(i) == id).unwrap();
-                return Ok(direct(response(cp, i)));
-            }
+        serve: |req: Request<Bytes>| {
             Ok(match req.uri().path() {
                 "/checkpoint" => binary(cp.clone()),
                 "/tile/entries/0.p/6" => reply(req),
@@ -180,10 +88,13 @@ fn fetch_six(
             })
         },
     };
-    run(driver::freshen(&script, client, budget, || 20, |_| true)).map_err(|failure| {
-        assert!(failure.warnings.is_empty());
-        failure.error
-    })
+    run(driver::freshen(
+        &script,
+        client,
+        budget,
+        || Some(20),
+        |_| true,
+    ))
 }
 
 #[test]
@@ -293,7 +204,7 @@ fn ranges_end_at_tile_boundaries() {
         for size in sizes {
             let script = Script {
                 chunk: 3,
-                serve: |_, req: Request<Bytes>| {
+                serve: |req: Request<Bytes>| {
                     let range = req.headers().get("range");
                     if req.uri() == "/tile/entries/0" {
                         assert_eq!(range.unwrap(), "bytes=1275-");
@@ -312,7 +223,7 @@ fn ranges_end_at_tile_boundaries() {
                 &script,
                 &mut client,
                 &mut budget,
-                || 1,
+                || Some(1),
                 |_| true,
             ))
             .unwrap();
@@ -364,7 +275,7 @@ fn daily_sync_event_bandwidth() {
             let cp = CheckpointBuilder::new(req.finish(&sig).unwrap());
             let script = Script {
                 chunk: 65536,
-                serve: |_, req: Request<Bytes>| {
+                serve: |req: Request<Bytes>| {
                     let Read::Prefix { width, .. } = Read::parse(req.uri().path(), size).unwrap()
                     else {
                         return Ok(binary(Bytes::copy_from_slice(cp.as_bytes())));
@@ -388,7 +299,7 @@ fn daily_sync_event_bandwidth() {
                 &script,
                 &mut client,
                 &mut budget,
-                || day,
+                || Some(day),
                 |_| true,
             ))
             .unwrap();
@@ -409,8 +320,7 @@ fn budget_boundary_after_a_full_tile() {
         let requests = RefCell::new(Vec::new());
         let script = Script {
             chunk: 61,
-            serve: |id: Option<Identity>, req: Request<Bytes>| {
-                assert!(id.is_none());
+            serve: |req: Request<Bytes>| {
                 requests.borrow_mut().push(line(&req));
                 Ok(match req.uri().path() {
                     "/checkpoint" => binary(VECTOR.bytes_vec("checkpoint_257")),
@@ -424,7 +334,7 @@ fn budget_boundary_after_a_full_tile() {
             &script,
             &mut client,
             &mut budget,
-            || 5,
+            || Some(5),
             |change| {
                 match change {
                     Change::Deferred(status) => {
@@ -459,53 +369,31 @@ fn budget_boundary_after_a_full_tile() {
 }
 
 #[test]
-fn signed_conflicts_abort_even_when_another_quorum_agrees() {
-    let h = &*HISTORY;
-    for size in [2, 5] {
-        let mut client = new_client();
-        let script = Script {
-            chunk: 1024,
-            serve: |id, req: Request<Bytes>| {
-                if let Some(id) = id {
-                    let i = (0..3).find(|&i| witness(i) == id).unwrap();
-                    let cp = if i == 2 {
-                        &h.fork
-                    } else {
-                        &h.checkpoints[size]
-                    };
-                    return Ok(direct(response(cp, i)));
-                }
-                Ok(match req.uri().path() {
-                    "/checkpoint" => binary(h.checkpoints[size].clone()),
-                    "/tile/0/0.p/5" => binary(Bytes::copy_from_slice(
-                        h.log
-                            .hash_tile(HashTile::for_size(5, 0, 0).unwrap())
-                            .unwrap(),
-                    )),
-                    path => panic!("unexpected request {path}"),
-                })
-            },
-        };
-        let expected = if size == 5 {
-            client::Error::Checkpoint(checkpoint::Error::Equivocation)
-        } else {
-            client::Error::Log(tlog::Error::InvalidProof)
-        };
-        let mut budget = u64::MAX;
-        let result = run(driver::freshen(
+fn conflicting_checkpoint_aborts_before_ingestion() {
+    let mut client = new_client();
+    sync(&mut client, 5, 10, 73);
+    let before = client.snapshot().clone();
+    let script = Script {
+        chunk: 17,
+        serve: |req: Request<Bytes>| {
+            assert_eq!(line(&req), "GET /checkpoint");
+            Ok(binary(HISTORY.fork.clone()))
+        },
+    };
+    let mut budget = u64::MAX;
+    assert_matches!(
+        run(driver::freshen(
             &script,
             &mut client,
             &mut budget,
-            || 1,
-            |_| panic!(),
-        ));
-        assert_matches!(
-            &result,
-            Err(failure) if matches!(failure.error, Error::Protocol(e) if e == expected)
-                && failure.warnings.is_empty()
-        );
-        assert_eq!(client.snapshot(), &Default::default());
-    }
+            || panic!(),
+            |_| panic!()
+        )),
+        Err(Error::Protocol(client::Error::Checkpoint(
+            checkpoint::Error::Equivocation
+        )))
+    );
+    assert_eq!(client.snapshot(), &before);
 }
 
 struct Stall(Cell<bool>);
@@ -514,11 +402,9 @@ impl Transport for Stall {
     type Body = Full<Bytes>;
     async fn send<T, F: Future<Output = Result<T>>>(
         &self,
-        id: Option<Identity>,
         req: Request<Bytes>,
         read: impl FnOnce(Response<Self::Body>) -> F,
     ) -> Result<T> {
-        assert!(id.is_none());
         let data = match req.uri().path() {
             "/checkpoint" => VECTOR.bytes_vec("checkpoint_257").into(),
             "/tile/entries/0" => full_tile(),
@@ -538,7 +424,7 @@ fn cancellation_discards_staging_but_preserves_released_authorization() {
     let io = Stall(Cell::new(false));
     let mut budget = u64::MAX;
     assert!(
-        driver::freshen(&io, &mut client, &mut budget, || 0, |_| panic!())
+        driver::freshen(&io, &mut client, &mut budget, || Some(0), |_| panic!())
             .now_or_never()
             .is_none()
     );
@@ -565,25 +451,17 @@ fn mismatched_origin_configuration_fails_before_authorization() {
     let mut client = new_client();
     let endpoint = || "https://localhost".parse().unwrap();
     let ca = Vector(include_str!("../../../vectors/https.txt")).bytes_vec("ca");
-    let peer = || (witness(0), endpoint());
-    assert!(matches!(
-        Network::new((client.log_id(), endpoint()), [peer(), peer()], &ca),
-        Err(Error::Configuration)
-    ));
-    assert!(matches!(
-        Network::new((witness(0), endpoint()), [peer()], &ca),
-        Err(Error::Configuration)
-    ));
-    let net = Network::new((client.log_id(), endpoint()), [peer()], &ca).unwrap();
+    let net = Network::new((witness(0), endpoint()), &ca).unwrap();
     let result = run(net.publish(&mut client, &HISTORY.entries[0], |_, _| panic!()));
     assert_matches!(result, Err(Error::Configuration));
-    let wrong = Network::new(
-        (Identity::from_bytes([0; 64]), endpoint()),
-        (0..3).map(|i| (witness(i), endpoint())),
-        &ca,
-    )
-    .unwrap();
+    let wrong = Network::new((Identity::from_bytes([0; 64]), endpoint()), &ca).unwrap();
     assert_matches!(wrong.check(&client), Err(Error::Configuration));
+
+    let policy = checkpoint::WitnessPolicy::new([&DATA.log], 1, 0).unwrap();
+    let mut mixed = client::Client::new(&DATA.log, policy);
+    let net = Network::new((Identity::from(&DATA.log), endpoint()), &ca).unwrap();
+    let result = run(net.publish(&mut mixed, &HISTORY.entries[0], |_, _| panic!()));
+    assert_matches!(result, Err(Error::Configuration));
 }
 
 #[test]
@@ -593,7 +471,7 @@ fn wrong_event_kind_and_invalid_signatures_never_reach_http() {
     let old = client.snapshot().clone();
     let io = Script {
         chunk: 1,
-        serve: |_, _| panic!("sent an invalid event"),
+        serve: |_| panic!("sent an invalid event"),
     };
     for i in [0, 8] {
         let mut damaged = HISTORY.entries[i].clone();

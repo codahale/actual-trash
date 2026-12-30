@@ -52,9 +52,9 @@ def provision(root, bins):
         (root / (role + ".id")).write_text(identity + "\n", encoding="ascii")
 
 
-def enroll(root, bins, url, witnesses):
+def enroll(root, bins, url):
     for user, contact in (("alice", "bob"), ("bob", "alice")):
-        write_profile(root, user, url, witnesses)
+        write_profile(root, user, url)
         own = (root / (user + ".id")).read_text().strip()
         peer = (root / (contact + ".id")).read_text().strip()
         client(root, bins, user, "init")
@@ -103,7 +103,7 @@ def main():
         children = []
         url, witnesses = services(stack, root, bins, previous, children=children, plaintext=args.plaintext)
         if previous is None:
-            enroll(root, bins, url, witnesses)
+            enroll(root, bins, url)
         sync(root, bins, url, initial=previous is None)
         if previous is None:
             for user in ("alice", "bob"):

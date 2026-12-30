@@ -36,16 +36,13 @@ use actual_trash_keys::{
 pub(crate) async fn submit(net: &Network, raw: &[u8]) -> Result<Admission> {
     driver::submit(&net.operation(), raw).await
 }
-pub use driver::{Admission, Change, Error, Result, SyncFailure, SyncReport, SyncResult};
+pub use driver::{Admission, Change, Error, Result, SyncReport, SyncResult};
 use hyper::{Request, Response, body::Bytes};
-use std::collections::BTreeMap;
 
-/// Bind locally configured origins to pinned log and witness identities.
-/// An explicit `http://` endpoint trusts the development network for freshness.
+/// Bind the log origin to the pinned log identity.
 pub struct Network {
     id: Identity,
     log: Endpoint,
-    witnesses: BTreeMap<Identity, Endpoint>,
     tls: Option<TlsConnector>,
     token: Option<SubmissionToken>,
 }
@@ -63,30 +60,18 @@ impl Network {
         }
     }
 
-    /// Supply the log and witness IDs derived from the locally pinned keys.
-    /// Use HTTPS base URLs without a trailing slash in production. With
-    /// witnessing enabled, provide one endpoint for each trusted witness.
-    /// The PEM bundle authenticates TLS independently of the protocol keys.
-    /// It can be empty if all endpoints use development HTTP.
-    pub fn new(
-        log: (Identity, Endpoint),
-        witnesses: impl IntoIterator<Item = (Identity, Endpoint)>,
-        roots: &[u8],
-    ) -> Result<Self> {
-        let mut peers = BTreeMap::new();
-        for (id, endpoint) in witnesses {
-            if id == log.0 || peers.insert(id, endpoint).is_some() {
-                return Err(Error::Configuration);
-            }
-        }
-        let tls = (log.1.is_https() || peers.values().any(Endpoint::is_https))
+    /// Supply the pinned log ID and its base URL. The PEM bundle authenticates
+    /// TLS independently of the protocol keys. It can be empty for development HTTP.
+    pub fn new(log: (Identity, Endpoint), roots: &[u8]) -> Result<Self> {
+        let tls = log
+            .1
+            .is_https()
             .then(|| connector(roots))
             .transpose()
             .map_err(Error::Transport)?;
         Ok(Self {
             id: log.0,
             log: log.1,
-            witnesses: peers,
             tls,
             token: None,
         })
@@ -99,25 +84,21 @@ impl Network {
     }
 
     fn check(&self, client: &Client<'_>) -> Result<()> {
-        let policy = client.policy();
-        if self.id != client.log_id()
-            || (policy.threshold() != 0 && !policy.witness_ids().eq(self.witnesses.keys().copied()))
-        {
+        if self.id != client.log_id() || client.policy().witness_ids().any(|id| id == self.id) {
             return Err(Error::Configuration);
         }
         Ok(())
     }
 
-    /// Verify the log, consult the pinned witnesses and stream the missing
-    /// events. `remaining` counts downloaded event tile body bytes, including
-    /// repeated bytes on full responses and fallback downloads. Replaying a
-    /// cached prefix costs no budget. Use `u64::MAX` for unmetered sync.
-    /// This is an application budget. TLS overhead, proof tiles and bytes
-    /// buffered by the transport are outside it.
-    /// The caller supplies local time at commit and must durably apply the
-    /// entire change before returning true. Cancellation drops staged updates.
-    /// Inspect the returned freshness and warnings even on success.
-    /// [SyncFailure] preserves per-witness warnings if a later step fails.
+    /// Verify the timestamped checkpoint and stream the missing events.
+    /// `remaining` counts downloaded event tile bytes, including repeated
+    /// bytes on full responses. Cached bytes, transport buffers and TLS
+    /// overhead are excluded. Use `u64::MAX` for unmetered sync.
+    ///
+    /// Supply Unix seconds after checkpoint verification and again at commit,
+    /// or None for unreliable time. Durably apply the entire change before
+    /// returning true. Cancellation drops staged updates.
+    /// Inspect the returned freshness and own-key alerts even on success.
     ///
     /// ```no_run
     /// use actual_trash_client::sync::{Change, Network, SyncResult};
@@ -125,7 +106,7 @@ impl Network {
     ///
     /// async fn refresh(
     ///     net: &Network, client: &mut Client<'_>, budget: &mut u64,
-    ///     clock: impl FnOnce() -> u64,
+    ///     clock: impl FnMut() -> Option<u64>,
     ///     save_update: impl FnOnce(&Update) -> bool,
     ///     save_status: impl FnOnce(Freshness) -> bool,
     /// ) -> SyncResult {
@@ -139,7 +120,7 @@ impl Network {
         &self,
         client: &mut Client<'_>,
         remaining: &mut u64,
-        now: impl FnOnce() -> u64,
+        now: impl FnMut() -> Option<u64>,
         persist: impl FnOnce(Change<'_>) -> bool,
     ) -> SyncResult {
         self.check(client)?;
@@ -175,24 +156,13 @@ impl driver::Transport for Operation<'_> {
 
     async fn send<T, F: Future<Output = Result<T>>>(
         &self,
-        witness: Option<Identity>,
         mut request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
-        let reply = if let Some(id) = witness {
-            // Every cross-check gets a fresh connection, even for a shared host.
-            self.network
-                .witnesses
-                .get(&id)
-                .ok_or(Error::Configuration)?
-                .request(self.network.tls.as_ref(), request, read)
-                .await
-        } else {
-            if let Some(token) = &self.network.token {
-                token.attach(&mut request);
-            }
-            self.log.request(request, read).await
-        };
+        if let Some(token) = &self.network.token {
+            token.attach(&mut request);
+        }
+        let reply = self.log.request(request, read).await;
         reply.map_err(Error::Transport)?
     }
 }

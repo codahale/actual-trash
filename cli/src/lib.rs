@@ -79,11 +79,11 @@ impl From<MessageError> for Error {
     }
 }
 
-fn now() -> u64 {
+fn now() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+        .ok()
+        .map(|time| time.as_secs())
 }
 
 /// Parse process arguments and run a single client operation.

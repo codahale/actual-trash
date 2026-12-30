@@ -142,15 +142,15 @@ pub struct Messages<'a> {
 
 impl<'a> Messages<'a> {
     /// Include active, pending and retained receiver keys. Only pairs belonging
-    /// to locally registered identities are used. Supply time and threshold in
-    /// the same units used when committing a sync. Recreate this view when
+    /// to locally registered identities are used. Supply Unix time and the
+    /// threshold in seconds, using None for unreliable time. Recreate this view when
     /// evaluating freshness at a different time.
     pub fn new(
         client: &'a Client<'a>,
         contacts: impl IntoIterator<Item = Identity>,
         receivers: impl IntoIterator<Item = (Identity, &'a DecapsulationKey1024)>,
         mode: Mode,
-        now: u64,
+        now: impl Into<Option<u64>>,
         threshold: u64,
     ) -> Self {
         let snapshot = client.snapshot();

@@ -5,7 +5,7 @@ use super::{
 use actual_trash_keys::{
     VerifyingKey87,
     checkpoint::{CheckpointBody, Error, WitnessPolicy, WitnessedCheckpoint},
-    witness::{CosignRequest, Decision, WitnessCheckpoint, WitnessState},
+    witness::{CosignRequest, Decision, Signing, WitnessState},
 };
 use proptest::prelude::*;
 
@@ -21,35 +21,26 @@ fn replacement_and_asymmetric_policy_bounds() {
     assert!(!a.overlap(&b).tolerates(1));
     assert!(a.overlap(&b).tolerates(0));
     assert!(!b.overlap(&b).tolerates(usize::MAX));
-    // Within the same policy an extra compromise can break freshness
-    // even if two checkpoint quorums cannot be disjoint.
     let strict = WitnessPolicy::new(&keys[..4], 4, 0).unwrap();
     assert_eq!(strict.overlap(&strict).quorums, 4);
-    assert!(!strict.overlap(&strict).tolerates(1));
+    assert!(strict.overlap(&strict).tolerates(3));
 }
 
 #[test]
 fn threshold_boundaries() {
     let keys = &DATA.keys;
+    assert_eq!(WitnessPolicy::new([], 0, 0).unwrap().threshold(), 0);
+    assert_eq!(WitnessPolicy::new(keys, 2, 0).unwrap().threshold(), 2);
+    assert_eq!(WitnessPolicy::new(&keys[..2], 2, 1).unwrap().threshold(), 2);
+    let mixed = WitnessPolicy::new(keys.iter().chain([&DATA.log]), 3, 1).unwrap();
+    assert_eq!(mixed.threshold(), 3);
+    // Even with three otherwise valid signatures, the log cannot be a witness.
     assert_eq!(
-        WitnessPolicy::new([], 0, 0).unwrap().required_responses(),
-        0
-    );
-    assert_eq!(
-        WitnessPolicy::new(keys, 2, 0).unwrap().required_responses(),
-        2
-    );
-    assert_eq!(
-        WitnessPolicy::new(&keys[..2], 2, 1)
+        WitnessedCheckpoint::parse(&DATA.checkpoint)
             .unwrap()
-            .required_responses(),
-        2
-    );
-    assert_eq!(
-        WitnessPolicy::new(keys.iter().chain([&DATA.log]), 3, 1)
-            .unwrap()
-            .required_responses(),
-        3
+            .verify(&DATA.log, &mixed, None)
+            .unwrap_err(),
+        Error::RoleConflict
     );
     for (k, f) in [
         (0, 1),
@@ -88,7 +79,7 @@ fn framing_boundaries() {
     for i in 0..=256u16 {
         if i != 0 {
             let offset = bytes.len();
-            bytes.resize(offset + 4691, 0);
+            bytes.resize(offset + 4699, 0);
             bytes[offset..offset + 2].copy_from_slice(&i.to_be_bytes());
         }
         bytes[4763..4765].copy_from_slice(&i.to_be_bytes());
@@ -99,7 +90,7 @@ fn framing_boundaries() {
     }
     assert_eq!(data.verify(&bytes, 0, 0), Ok(data.bodies[3]));
     bytes[4763..4765].copy_from_slice(&257u16.to_be_bytes());
-    bytes.resize(bytes.len() + 4691, 0);
+    bytes.resize(bytes.len() + 4699, 0);
     assert_eq!(
         WitnessedCheckpoint::parse(&bytes).unwrap_err(),
         Error::TooManyWitnesses
@@ -121,12 +112,16 @@ fn framing_boundaries() {
     let mut request = request.to_vec();
     request.push(0);
     assert!(CosignRequest::parse(&request).is_err());
-    let mut response = data.response.clone();
-    for bytes in [&response[..9389], &response[..4763]] {
-        assert!(WitnessCheckpoint::verify(bytes, &data.log, &data.keys[0]).is_err());
+    let mut response = data.last_signed.clone();
+    for bytes in [&response[..9397], &response[..4763]] {
+        assert!(
+            WitnessState::restore(&data.log, &data.keys[0], data.bodies[3], Some(bytes)).is_err()
+        );
     }
     response.push(0);
-    assert!(WitnessCheckpoint::verify(&response, &data.log, &data.keys[0]).is_err());
+    assert!(
+        WitnessState::restore(&data.log, &data.keys[0], data.bodies[3], Some(&response)).is_err()
+    );
 }
 
 #[test]
@@ -141,10 +136,12 @@ fn malformed_genesis_and_wrong_keys() {
         CosignRequest::parse(&request).unwrap_err(),
         Error::InvalidGenesis
     );
-    let mut response = data.response.clone();
+    let mut response = data.last_signed.clone();
     response[64..72].fill(0);
     assert_eq!(
-        WitnessCheckpoint::verify(&response, &data.log, &data.keys[0]).unwrap_err(),
+        WitnessState::restore(&data.log, &data.keys[0], data.bodies[3], Some(&response))
+            .err()
+            .unwrap(),
         Error::InvalidGenesis
     );
     let mut wrong_log = data.checkpoint.clone();
@@ -153,11 +150,25 @@ fn malformed_genesis_and_wrong_keys() {
     let parsed = CosignRequest::parse(data.request(0, 3)).unwrap();
     assert_eq!(parsed.verify(&data.keys[0]).err(), Some(Error::WrongLog));
     assert_eq!(
-        WitnessCheckpoint::verify(&data.response, &data.log, &data.keys[1]).unwrap_err(),
+        WitnessState::restore(
+            &data.log,
+            &data.keys[1],
+            data.bodies[3],
+            Some(&data.last_signed)
+        )
+        .err()
+        .unwrap(),
         Error::InvalidWitnessSignature
     );
     assert_eq!(
-        WitnessCheckpoint::verify(&data.response, &data.keys[0], &data.keys[0]).unwrap_err(),
+        WitnessState::restore(
+            &data.keys[0],
+            &data.keys[0],
+            data.bodies[3],
+            Some(&data.last_signed)
+        )
+        .err()
+        .unwrap(),
         Error::WrongLog
     );
     assert!(CheckpointBody::parse(&[0; 137]).is_err());
@@ -166,6 +177,7 @@ fn malformed_genesis_and_wrong_keys() {
 #[test]
 fn crash_recovery_and_retries() {
     check_history(&[0, 0, 1, 1, 2, 3, 3, 1]);
+    check_history(&[3, 3 | 8 | 64, 3 | 8 | 128, 3, 3 | 8]);
     check_history(&[1, 2 | 16, 2 | 32 | 128, 1, 2 | 64 | 128, 2, 2, 3]);
     check_history(&[2, 3 | 4, 3 | 8, 3 | 32, 3 | 4, 3 | 128, 3]);
     let data = &*DATA;
@@ -174,9 +186,15 @@ fn crash_recovery_and_retries() {
     let Decision::Advance(proposal) = state.plan(parsed.verify(&data.log).unwrap()).unwrap() else {
         panic!()
     };
-    let sign = proposal.commit(|_, _| true).unwrap();
+    let Signing::Request(sign) = proposal.commit(|_, _| true).unwrap().at(Some(100)).unwrap()
+    else {
+        panic!()
+    };
     assert_eq!(
-        sign.finish(&VECTORS.bytes("w1_3"), |_, _| panic!()),
+        sign.finish(
+            VECTORS.bytes_vec("w1_3")[8..].try_into().unwrap(),
+            |_, _| panic!()
+        ),
         Err(Error::InvalidWitnessSignature)
     );
     assert!(state.last_signed().is_none());
@@ -218,7 +236,10 @@ fn competing_proposals_require_durable_compare_and_swap() {
     };
     let sign = a.commit(&mut cas).unwrap();
     assert_eq!(b.commit(cas).err(), Some(Error::CommitFailed));
-    assert_eq!(sign.message(), durable.as_bytes());
+    let Signing::Request(sign) = sign.at(Some(100)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(&sign.message()[8..], durable.as_bytes());
     assert_eq!(other.last_body(), data.bodies[0]);
 }
 
@@ -237,7 +258,7 @@ proptest! {
         let valid = (k == 0 && f == 0) || (k <= n && f < k && 2 * k > n + f);
         prop_assert_eq!(result.is_ok(), valid);
         if let Ok(policy) = result {
-            prop_assert_eq!(policy.required_responses(), if k == 0 { 0 } else { n - k + f + 1 });
+            prop_assert_eq!(policy.threshold(), k);
         }
     }
 
@@ -267,9 +288,9 @@ proptest! {
     fn changed_signatures(position in any::<usize>(), bit in 0..8u8) {
         let data = &*DATA;
         let flip = 1 << bit;
-        let mut response = data.response.clone();
-        response[136 + position % (4627 * 2)] ^= flip;
-        prop_assert!(WitnessCheckpoint::verify(&response, &data.log, &data.keys[0]).is_err());
+        let mut response = data.last_signed.clone();
+        response[136 + position % (4627 * 2 + 8)] ^= flip;
+        prop_assert!(WitnessState::restore(&data.log, &data.keys[0], data.bodies[3], Some(&response)).is_err());
         let mut bytes = data.checkpoint.clone();
         bytes[136 + position % 4627] ^= flip;
         prop_assert_eq!(data.verify(&bytes, 0, 0), Err(Error::InvalidLogSignature));

@@ -18,8 +18,12 @@ pub(crate) const SIG_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 /// Checkpoint body and log signature, before the witness count.
 pub const SIGNED_SIZE: usize = CheckpointBody::SIZE + SIG_SIZE;
 const HEADER: usize = SIGNED_SIZE + 2;
-/// One witness identity and its signature.
-pub const COSIGNATURE_SIZE: usize = Identity::SIZE + SIG_SIZE;
+/// Maximum age in seconds at sync commit.
+pub const WITNESS_MAX_AGE: u64 = 300;
+/// Minimum interval in seconds between signatures on an unchanged body.
+pub const WITNESS_RENEWAL: u64 = 60;
+/// One witness identity and its timestamped signature.
+pub const COSIGNATURE_SIZE: usize = Identity::SIZE + CosignResponse::SIZE;
 const LOG_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:checkpoint";
 pub(crate) const WITNESS_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:witness";
 
@@ -41,6 +45,7 @@ pub enum Error {
     InvalidProof,
     /// Return the durable tree size as eight big-endian bytes (§7.4).
     Stale(u64),
+    ClockError,
     /// The caller could not confirm the required durable write.
     CommitFailed,
 }
@@ -56,7 +61,7 @@ impl std::fmt::Display for Error {
             Self::DuplicateWitness => "duplicate witness",
             Self::RoleConflict => "log and witness must use different signing keys",
             Self::TooManyWitnesses => "too many witness entries",
-            Self::InvalidPolicy => "invalid witness threshold or compromise bound",
+            Self::InvalidPolicy => "invalid witness threshold or fault bound",
             Self::InsufficientWitnesses => "witness threshold unmet",
             Self::Rollback => "checkpoint size decreased",
             Self::Equivocation => "conflicting checkpoints at the same tree size",
@@ -64,6 +69,7 @@ impl std::fmt::Display for Error {
             Self::Stale(size) => {
                 return write!(f, "witness requires a proof from tree size {size}");
             }
+            Self::ClockError => "witness clock unavailable or regressed",
             Self::CommitFailed => "witness state commit failed",
         })
     }
@@ -71,7 +77,7 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Exact transcript shared by the log and its witnesses.
+/// Checkpoint body signed by the log and timestamped by its witnesses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointBody([u8; 136]);
 
@@ -131,13 +137,40 @@ impl CheckpointBody {
         Ok(LogSigningRequest { body: self, log })
     }
 
-    pub(crate) fn verify_witness(
-        &self,
-        key: &VerifyingKey87,
-        signature: &Signature,
-    ) -> Result<(), Error> {
-        key.verify(self.as_bytes(), WITNESS_CONTEXT, signature)
-            .map_err(|_| Error::InvalidWitnessSignature)
+    pub(crate) fn timestamped(&self, timestamp: u64) -> [u8; 8 + Self::SIZE] {
+        let mut message = [0; 8 + Self::SIZE];
+        message[..8].copy_from_slice(&timestamp.to_be_bytes());
+        message[8..].copy_from_slice(self.as_bytes());
+        message
+    }
+}
+
+/// Exact POST /cosign reply. Parsing alone does not authenticate the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CosignResponse<'a>(&'a [u8; 8 + SIG_SIZE]);
+
+impl<'a> CosignResponse<'a> {
+    pub const SIZE: usize = 8 + SIG_SIZE;
+
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        Ok(Self(bytes.try_into().map_err(|_| Error::Malformed)?))
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8; 8 + SIG_SIZE] {
+        self.0
+    }
+
+    pub fn timestamp(&self) -> u64 {
+        u64::from_be_bytes(*self.0.first_chunk().unwrap())
+    }
+
+    pub fn verify(&self, key: &VerifyingKey87, body: &CheckpointBody) -> Result<(), Error> {
+        key.verify(
+            &body.timestamped(self.timestamp()),
+            WITNESS_CONTEXT,
+            self.0.last_chunk().unwrap(),
+        )
+        .map_err(|_| Error::InvalidWitnessSignature)
     }
 }
 
@@ -212,17 +245,51 @@ impl CheckpointBuilder {
         if self.witnesses.len() == MAX_WITNESSES {
             return Err(Error::TooManyWitnesses);
         }
-        let signature = reply.try_into().map_err(|_| Error::Malformed)?;
-        self.body.verify_witness(key, signature)?;
+        CosignResponse::parse(reply)?.verify(key, &self.body)?;
         let id = Identity::from(key);
         if !self.witnesses.insert(id) {
             return Err(Error::DuplicateWitness);
         }
         self.bytes.extend_from_slice(id.as_bytes());
-        self.bytes.extend_from_slice(signature);
+        self.bytes.extend_from_slice(reply);
         self.bytes[SIGNED_SIZE..HEADER]
             .copy_from_slice(&(self.witnesses.len() as u16).to_be_bytes());
         Ok(())
+    }
+
+    /// Only for replacing an already verified published representation.
+    pub(crate) fn renew(&mut self, key: &VerifyingKey87, reply: &[u8]) -> Result<bool, Error> {
+        let id = Identity::from(key);
+        let existing = self.witnesses.contains(&id);
+        if !existing && self.witnesses.len() < MAX_WITNESSES {
+            self.add(key, reply)?;
+            return Ok(true);
+        }
+        let new = CosignResponse::parse(reply)?;
+        new.verify(key, &self.body)?;
+        let (entries, _) = self.bytes[HEADER..].as_chunks_mut::<COSIGNATURE_SIZE>();
+        let entry = if existing {
+            entries
+                .iter_mut()
+                .find(|entry| entry.starts_with(id.as_bytes()))
+        } else {
+            // The policy can have more pins than fit on the wire.
+            entries
+                .iter_mut()
+                .min_by_key(|entry| CosignResponse(entry.last_chunk().unwrap()).timestamp())
+        }
+        .unwrap();
+        let (signer, old) = entry.split_first_chunk_mut::<{ Identity::SIZE }>().unwrap();
+        if new.timestamp() <= CosignResponse::parse(old)?.timestamp() {
+            return Ok(false);
+        }
+        if !existing {
+            self.witnesses.remove(&Identity::from_bytes(*signer));
+            self.witnesses.insert(id);
+            signer.copy_from_slice(id.as_bytes());
+        }
+        old.copy_from_slice(reply);
+        Ok(true)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -252,22 +319,18 @@ pub struct WitnessPolicy<'a> {
     f: usize,
 }
 
-/// Minimum shared keys over all permitted choices of signers and fresh
-/// responders for two policies on the same log (§§6.1, 10.2).
+/// Minimum shared keys across any two quorums (§§6.1, 10.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyOverlap {
     pub quorums: usize,
-    pub responses_a_quorum_b: usize,
-    pub responses_b_quorum_a: usize,
 }
 
 impl PolicyOverlap {
-    /// The bound covers shared witnesses compromised or losing state
-    /// across both policies. It must be supplied independently.
+    /// Supply an independent bound on shared witnesses with compromised keys
+    /// or lost state across both policies. For freshness, also count witnesses
+    /// whose clocks may have exceeded the assumed error bound when signing.
     pub fn tolerates(self, shared_faults: usize) -> bool {
         self.quorums > shared_faults
-            && self.responses_a_quorum_b > shared_faults
-            && self.responses_b_quorum_a > shared_faults
     }
 }
 
@@ -282,12 +345,8 @@ impl<'a> WitnessPolicy<'a> {
                 .keys()
                 .filter(|id| !self.trusted.contains_key(id))
                 .count();
-        // Sets of sizes x and y can be disjoint up to the union size.
-        let minimum = |x: usize, y: usize| (x + y).saturating_sub(union);
         PolicyOverlap {
-            quorums: minimum(self.k, other.k),
-            responses_a_quorum_b: minimum(self.required_responses(), other.k),
-            responses_b_quorum_a: minimum(other.required_responses(), self.k),
+            quorums: (self.k + other.k).saturating_sub(union),
         }
     }
 
@@ -335,13 +394,9 @@ impl<'a> WitnessPolicy<'a> {
         Ok(Self { trusted, k, f })
     }
 
-    /// Number of fresh, distinct origin responses required by §8.2.
-    pub fn required_responses(&self) -> usize {
-        if self.k == 0 {
-            0
-        } else {
-            self.trusted.len() - self.k + self.f + 1
-        }
+    /// Configured bound on faulty witnesses.
+    pub fn faults(&self) -> usize {
+        self.f
     }
 }
 
@@ -380,7 +435,7 @@ impl<'a> WitnessedCheckpoint<'a> {
         self.body.signing_request(log)?.finish(signature)
     }
 
-    fn entries(&self) -> impl Iterator<Item = (Identity, &'a Signature)> {
+    fn entries(&self) -> impl Iterator<Item = (Identity, CosignResponse<'a>)> {
         self.bytes[HEADER..]
             .as_chunks::<COSIGNATURE_SIZE>()
             .0
@@ -388,7 +443,7 @@ impl<'a> WitnessedCheckpoint<'a> {
             .map(|entry| {
                 (
                     Identity::from_bytes(*entry.first_chunk().unwrap()),
-                    entry.last_chunk().unwrap(),
+                    CosignResponse(entry.last_chunk().unwrap()),
                 )
             })
     }
@@ -401,10 +456,10 @@ impl<'a> WitnessedCheckpoint<'a> {
         policy: &WitnessPolicy<'_>,
     ) -> Result<CheckpointBuilder, Error> {
         let mut builder = CheckpointBuilder::new(self.signed(log)?);
-        for (id, signature) in self.entries() {
+        for (id, response) in self.entries() {
             builder.add(
                 policy.trusted.get(&id).ok_or(Error::InvalidPolicy)?,
-                signature,
+                response.as_bytes(),
             )?;
         }
         Ok(builder)
@@ -417,25 +472,28 @@ impl<'a> WitnessedCheckpoint<'a> {
         policy: &WitnessPolicy<'_>,
         previous: Option<&CheckpointBody>,
     ) -> Result<VerifiedCheckpoint<'a>, Error> {
+        policy.check_log(log)?;
         let signed = self.signed(log)?;
         let mut seen = BTreeSet::new();
-        let mut valid = 0;
-        for (id, signature) in self.entries() {
+        let mut times = Vec::new();
+        for (id, response) in self.entries() {
             if !seen.insert(id) {
                 return Err(Error::DuplicateWitness);
             }
             if let Some(key) = policy.trusted.get(&id) {
-                self.body.verify_witness(key, signature)?;
-                valid += 1;
+                response.verify(key, &self.body)?;
+                times.push(response.timestamp());
             }
         }
-        if valid < policy.k {
+        if times.len() < policy.k {
             return Err(Error::InsufficientWitnesses);
         }
         if let Some(old) = previous {
             self.body.check_successor(old)?;
         }
+        times.sort_unstable();
         Ok(VerifiedCheckpoint {
+            observations: Observations { times, k: policy.k },
             signed,
             bytes: self.bytes,
         })
@@ -445,11 +503,34 @@ impl<'a> WitnessedCheckpoint<'a> {
 /// Authenticated under a local policy. Growth still requires event replay.
 #[derive(Debug)]
 pub struct VerifiedCheckpoint<'a> {
+    pub(crate) observations: Observations,
     signed: SignedCheckpoint<'a>,
     bytes: &'a [u8],
 }
 
+#[derive(Debug)]
+pub(crate) struct Observations {
+    times: Vec<u64>,
+    pub(crate) k: usize,
+}
+
+impl Observations {
+    pub(crate) fn observed_at(&self, now: u64) -> Option<u64> {
+        let end = self.times.partition_point(|&t| t <= now);
+        if self.k == 0 || end < self.k {
+            return None;
+        }
+        let time = self.times[end - self.k];
+        (now - time <= WITNESS_MAX_AGE).then_some(time)
+    }
+}
+
 impl<'a> VerifiedCheckpoint<'a> {
+    /// Oldest observation among the newest qualifying quorum, if any.
+    pub fn observed_at(&self, now: u64) -> Option<u64> {
+        self.observations.observed_at(now)
+    }
+
     pub fn body(&self) -> CheckpointBody {
         self.signed.body
     }

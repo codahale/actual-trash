@@ -64,15 +64,21 @@ fn verify_recovery(dir: &Path, step: u8) {
     assert_eq!(store.last_signed().unwrap().is_some(), step > 2);
     let retry = request(&log, 1);
     let sig = store
-        .cosign(&retry, |m, c| {
-            assert!(step <= 2, "re-signed a surviving response");
-            key.sign(m, c).ok()
-        })
+        .cosign(
+            &retry,
+            || Some(100),
+            |m, c| {
+                assert!(step <= 2, "re-signed a surviving response");
+                key.sign(m, c).ok()
+            },
+        )
         .unwrap();
     drop(store);
     let store = open(dir, false);
     assert_eq!(
-        store.cosign(&retry, |_, _| panic!("signed twice")).unwrap(),
+        store
+            .cosign(&retry, || Some(100), |_, _| panic!("signed twice"))
+            .unwrap(),
         sig
     );
     assert_eq!(&store.last_signed().unwrap().unwrap()[SIGNED_SIZE..], &sig);
@@ -88,15 +94,19 @@ fn failed_sync_stops_the_owner_at_each_of_four_writes() {
         let store = open(dir.path(), true);
         inject(&store, step, false);
         let mut called = false;
-        let result = store.cosign(&request, |m, c| {
-            called = true;
-            key.sign(m, c).ok()
-        });
+        let result = store.cosign(
+            &request,
+            || Some(100),
+            |m, c| {
+                called = true;
+                key.sign(m, c).ok()
+            },
+        );
         assert_matches!(result, Err(Error::Io(_)));
         assert_eq!(called, step > 2);
         assert_matches!(store.last_signed(), Err(Error::WitnessStopped));
         assert_matches!(
-            store.cosign(&request, |_, _| panic!()),
+            store.cosign(&request, || Some(100), |_, _| panic!()),
             Err(Error::WitnessStopped)
         );
         drop(store);
@@ -116,7 +126,7 @@ fn exit_after_each_successful_sync() {
         let log = SigningKey87::from_seed(&[1; 32]).unwrap();
         let key = SigningKey87::from_seed(&[2; 32]).unwrap();
         store
-            .cosign(&request(&log, 0), |m, c| key.sign(m, c).ok())
+            .cosign(&request(&log, 0), || Some(100), |m, c| key.sign(m, c).ok())
             .unwrap();
         panic!("did not exit");
     }
@@ -148,7 +158,7 @@ fn repair_rejects_a_contradictory_independent_predecessor() {
     // Primary generations 1 and 2 survive, but only records 0 and 1.
     inject(&store, 3, false);
     assert_matches!(
-        store.cosign(&request(&log, 0), |m, c| key.sign(m, c).ok()),
+        store.cosign(&request(&log, 0), || Some(100), |m, c| key.sign(m, c).ok()),
         Err(Error::Io(_))
     );
     // Record 0 has a valid checksum but contradicts primary 1's link.
@@ -182,7 +192,7 @@ fn generation_exhaustion_never_wraps_or_reaches_signer() {
     for generation in [u64::MAX - 1, u64::MAX] {
         store.lock().unwrap().current.generation = generation;
         assert_matches!(
-            store.cosign(&wire, |_, _| panic!("generation exhausted")),
+            store.cosign(&wire, || Some(100), |_, _| panic!("generation exhausted")),
             Err(Error::Corrupt)
         );
         assert_eq!(fs::read(dir.path().join("primary")).unwrap(), before);
@@ -190,19 +200,26 @@ fn generation_exhaustion_never_wraps_or_reaches_signer() {
 
     // Retrying an unsigned advance needs one generation. A cache hit needs none.
     store.lock().unwrap().current.generation = 0;
-    assert_matches!(store.cosign(&wire, |_, _| None), Err(Error::Signing));
+    assert_matches!(
+        store.cosign(&wire, || Some(100), |_, _| None),
+        Err(Error::Signing)
+    );
     let retry = request(&log, 1);
     store.lock().unwrap().current.generation = u64::MAX;
     assert_matches!(
-        store.cosign(&retry, |_, _| panic!("generation exhausted")),
+        store.cosign(&retry, || Some(100), |_, _| panic!("generation exhausted")),
         Err(Error::Corrupt)
     );
     store.lock().unwrap().current.generation = u64::MAX - 1;
     let key = SigningKey87::from_seed(&[2; 32]).unwrap();
-    let signature = store.cosign(&retry, |m, c| key.sign(m, c).ok()).unwrap();
+    let signature = store
+        .cosign(&retry, || Some(100), |m, c| key.sign(m, c).ok())
+        .unwrap();
     assert_eq!(store.lock().unwrap().current.generation, u64::MAX);
     assert_eq!(
-        store.cosign(&retry, |_, _| panic!("signed twice")).unwrap(),
+        store
+            .cosign(&retry, || Some(100), |_, _| panic!("signed twice"))
+            .unwrap(),
         signature
     );
 }
@@ -220,7 +237,7 @@ fn even_matching_digests_require_valid_signatures_and_a_linked_predecessor() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path(), true);
         store
-            .cosign(&request(&log, 0), |m, c| key.sign(m, c).ok())
+            .cosign(&request(&log, 0), || Some(100), |m, c| key.sign(m, c).ok())
             .unwrap();
         let mut storage = store.lock().unwrap();
         let body = storage.current.body;
@@ -245,4 +262,80 @@ fn even_matching_digests_require_valid_signatures_and_a_linked_predecessor() {
             Err(Error::Corrupt | Error::Rollback)
         ));
     }
+}
+
+#[test]
+fn renewal_survives_restart_and_interrupted_flushes() {
+    let log = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let key = SigningKey87::from_seed(&[2; 32]).unwrap();
+    let retry = request(&log, 1);
+    for step in 0..=2 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), true);
+        let sign = |m: &[u8], c: &[u8]| key.sign(m, c).ok();
+        let first = store.cosign(&request(&log, 0), || Some(100), sign).unwrap();
+        assert_eq!(
+            store.cosign(&retry, || Some(159), |_, _| panic!()).unwrap(),
+            first
+        );
+        if step != 0 {
+            inject(&store, step, false);
+        }
+        let renewed = store.cosign(&retry, || Some(160), sign);
+        if step != 0 {
+            assert_matches!(renewed, Err(Error::Io(_)));
+        }
+        drop(store);
+        let store = open(dir.path(), false);
+        assert_matches!(
+            store.cosign(&retry, || Some(159), |_, _| panic!()),
+            Err(Error::Witness(
+                actual_trash_keys::checkpoint::Error::ClockError
+            ))
+        );
+        let cached = store.cosign(&retry, || Some(160), |_, _| panic!()).unwrap();
+        assert_eq!(CosignResponse::parse(&cached).unwrap().timestamp(), 160);
+        if step == 0 {
+            assert_eq!(renewed.unwrap(), cached);
+        }
+    }
+}
+
+#[test]
+fn failed_clock_preserves_advance_and_previous_signing_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), true);
+    let log = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let key = SigningKey87::from_seed(&[2; 32]).unwrap();
+    let genesis = store.state().unwrap().0;
+    let signed = genesis.signing_request(log.verifying_key()).unwrap();
+    let sig = log.sign(signed.message(), signed.context()).unwrap();
+    let wire = CosignRequest::new(0, &[], signed.finish(&sig).unwrap())
+        .unwrap()
+        .encode();
+    let sign = |m: &[u8], c: &[u8]| key.sign(m, c).ok();
+    store.cosign(&wire, || Some(200), sign).unwrap();
+    store.cosign(&wire, || Some(260), sign).unwrap();
+    assert_matches!(
+        store.cosign(&request(&log, 0), || None, |_, _| panic!()),
+        Err(Error::Witness(
+            actual_trash_keys::checkpoint::Error::ClockError
+        ))
+    );
+    drop(store);
+    let store = open(dir.path(), false);
+    assert_eq!(store.state().unwrap().0.tree_size(), 1);
+    assert_matches!(
+        store.cosign(&wire, || Some(320), |_, _| panic!()),
+        Err(Error::Witness(
+            actual_trash_keys::checkpoint::Error::Rollback
+        ))
+    );
+    assert_matches!(
+        store.cosign(&request(&log, 1), || Some(259), |_, _| panic!()),
+        Err(Error::Witness(
+            actual_trash_keys::checkpoint::Error::ClockError
+        ))
+    );
+    store.cosign(&request(&log, 1), || Some(260), sign).unwrap();
 }

@@ -667,30 +667,36 @@ def checkpoint_vectors(tlog):
     def signature(name, private, role, body):
         rnd = h(b"checkpoint signature " + name.encode("ascii"))[:32]
         fields[name + "_rnd"] = rnd
-        fields[name] = sign(private, LABEL + b"sig:log:" + role, body, rnd)
-        return fields[name]
+        return sign(private, LABEL + b"sig:log:" + role, body, rnd)
 
     log_id, log = key("log")
     witnesses = [key(f"w{i}") for i in range(3)]
+
+    def cosign(name, i, timestamp, body):
+        time = u64(timestamp)
+        fields[name] = time + signature(name, witnesses[i][1], b"witness", time + body)
+
     for name in ("0", "1", "2", "3", "fork"):
         # A second log-signed size-three body for equivocation tests.
         size = 3 if name == "fork" else int(name)
         root = h(b"conflicting root") if name == "fork" else tlog[f"root_{size}"]
         body = log_id + u64(size) + root
         fields[f"body_{name}"] = body
-        signed = body + signature(f"log_{name}", log, b"checkpoint", body)
+        fields[f"log_{name}"] = signature(f"log_{name}", log, b"checkpoint", body)
+        signed = body + fields[f"log_{name}"]
         if name != "fork":
-            signature(f"w0_{name}", witnesses[0][1], b"witness", body)
+            cosign(f"w0_{name}", 0, 100, body)
         if name == "3":
             for i in (1, 2):
-                signature(f"w{i}_3", witnesses[i][1], b"witness", body)
+                cosign(f"w{i}_3", i, 100 + i, body)
+            cosign("renewal", 0, 160, body)
             fields["checkpoint"] = signed + u16(3) + b"".join(
                 witnesses[i][0] + fields[f"w{i}_3"] for i in (2, 0, 1)
             )
             fields["cosign_0_3"] = u64(0) + u8(0) + signed
             proof = tlog["proof_2_3"]
             fields["cosign_2_3"] = u64(2) + u8(len(proof) // 64) + proof + signed
-            fields["response"] = signed + fields["w0_3"]
+            fields["last_signed"] = signed + fields["w0_3"]
     return fields
 
 
@@ -734,17 +740,13 @@ def client_vectors(events, checkpoints):
         rnd = h(b"client checkpoint " + name.encode("ascii"))
         signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd[:32])
         fields["checkpoint_" + name] = signed + u16(3) + b"".join(
-            wid + sign(sk, LABEL + b"sig:log:witness", body, h(rnd + wid)[:32])
+            wid + u64(1) + sign(sk, LABEL + b"sig:log:witness", u64(1) + body, h(rnd + wid)[:32])
             for wid, sk in witnesses
         )
 
     for size in range(len(entries) + 1):
         checkpoint(str(size), leaves[:size])
     checkpoint("fork", [leaves[1], leaves[0]] + leaves[2:5])
-    # Verified prefix, log checkpoint and one ahead witness during deferral.
-    lag = leaves[:2] + [leaves[4]] * 10
-    for size in (10, 11, 12):
-        checkpoint(f"lag_{size}", lag[:size])
     # Expected reduction for this history. Only the initial Publish is authorized.
     fields["active_own_leaves"] = leaves[0] + leaves[5] + leaves[6]
     fields["active_peer_leaf"] = leaves[1]
@@ -780,7 +782,7 @@ def log_vectors(events, client, checkpoints):
         replies = []
         for i in (2, 0):
             key, sk = mldsa_keypair(checkpoints[f"w{i}_seed"])
-            sig = sign(sk, LABEL + b"sig:log:witness", body, h(rnd + u8(i))[:32])
+            sig = u64(100) + sign(sk, LABEL + b"sig:log:witness", u64(100) + body, h(rnd + u8(i))[:32])
             replies.append(pkh_mldsa(key) + sig)
         fields[f"checkpoint_{n}"] = signed + u16(2) + b"".join(replies)
         if n == 5:
@@ -873,18 +875,18 @@ def admission_vectors():
 
 def recovery_vectors(log):
     # Use the authenticated bytes directly. A crash after the body commit
-    # leaves the previous response visible until the signer succeeds.
+    # retains the previous signing record until the signer succeeds.
     fields = {}
     for n in (2, 5):
         checkpoint = log[f"checkpoint_{n}"]
         signed = checkpoint[:4763]
-        first = checkpoint[4765:4765 + 4691]
+        first = checkpoint[4765:4765 + 4699]
         fields[f"pending_{n}"] = h(signed + u16(0))
         fields[f"partial_{n}"] = h(signed + u16(1) + first)
         fields[f"body_{n}"] = signed[:136]
         fields[f"retry_{n}"] = h(u64(n) + u8(0) + signed)
-        fields[f"get_w2_{n}"] = h(signed + first[64:])
-        fields[f"get_w0_{n}"] = h(signed + checkpoint[-4627:])
+        fields[f"signed_w2_{n}"] = h(signed + first[64:])
+        fields[f"signed_w0_{n}"] = h(signed + checkpoint[-4635:])
     return fields
 
 
@@ -923,31 +925,28 @@ def https_vectors(log, checkpoints):
                 cosign_request=u64(0) + u8(0) + log["checkpoint_2"][:4763],
                 stale_reply=log["stale_2"],
                 retry_request=log["cosign_2_5"],
-                cosign_reply=log["checkpoint_5"][-4627:])
+                cosign_reply=log["checkpoint_5"][-4635:])
 
 
 def sync_vectors(events, client, checkpoints):
-    # Stale log at size 2, two witnesses at 6, one at 2. See client.txt.
+    # Log checkpoint at size 6. See client.txt.
     entries = [events["initial"], client["peer_publish"], events["initial"],
                events["wrong_previous"], b"\xff", events["rotate"]]
     frames = b"".join(u32(len(ev)) + ev for ev in entries)
-    hashes = b"".join(h(LABEL + b"hash:tlog:leaf" + ev) for ev in entries)
+    publish_leaf = h(LABEL + b"hash:tlog:leaf" + entries[0])
     log_id = pkh_mldsa(checkpoints["log_vk"])
     get = b"GET /checkpoint"
-    witness = get + b"/" + log_id.hex().encode() + b" no-store"
-    requests = [get, witness, witness, witness, get + b" no-cache",
-                b"GET /tile/0/0.p/6", b"GET /tile/entries/0.p/6"]
+    requests = [get, b"GET /tile/entries/0.p/6"]
     offset = sum(4 + len(ev) for ev in entries[:2])
-    fields = dict(heal=b"\n".join(requests),
-                  fallback=b"\n".join(requests + [b"GET /tile/entries/0.p/2"]),
-                  hash_tile=hashes, event_bytes=u64(len(frames)), event_digest=h(frames),
+    fields = dict(requests=b"\n".join(requests),
+                  event_bytes=u64(len(frames)), event_digest=h(frames),
                   range_2_6=f"bytes={offset}-".encode(),
                   content_range_2_6=f"bytes {offset}-{len(frames)-1}/{len(frames)}".encode(),
                   suffix_digest=h(frames[offset:]),
-                  publish_leaf=hashes[:64], revoke_leaf=h(LABEL + b"hash:tlog:leaf" + events["revoke"]))
+                  publish_leaf=publish_leaf, revoke_leaf=h(LABEL + b"hash:tlog:leaf" + events["revoke"]))
 
     # A complete tile of unknown tags, followed by a valid registration.
-    leaves = [h(LABEL + b"hash:tlog:leaf\xff")] * 256 + [hashes[:64]]
+    leaves = [h(LABEL + b"hash:tlog:leaf\xff")] * 256 + [publish_leaf]
     _, log = mldsa_keypair(checkpoints["log_seed"])
     for size in (255, 256, 257):
         nodes = leaves[:size]

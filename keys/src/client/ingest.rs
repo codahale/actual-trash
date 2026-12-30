@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Error, Freshness, Pending, Reason, Snapshot, WitnessWarning, freshen::Candidate};
+use super::{Client, Error, Freshness, Pending, Reason, Snapshot};
 use crate::{
     Event, Identity, State,
-    checkpoint::CheckpointBody,
+    checkpoint::{CheckpointBody, Observations, WitnessedCheckpoint},
     tlog::{EventDecoder, EventTile, Frontier, Hash, TILE_WIDTH, leaf_hash},
 };
 
@@ -33,7 +33,6 @@ pub struct OwnerUpdate {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    pub warnings: BTreeMap<Identity, WitnessWarning>,
     /// Zero-based indices of malformed events and invalid transitions.
     pub invalid_entries: Vec<u64>,
     /// Owners with revocations, unexpected keys or unreviewed publications.
@@ -93,43 +92,77 @@ impl Update {
 pub struct Ingestion<'a> {
     state: &'a mut Snapshot,
     target: CheckpointBody,
-    fallback: Option<Candidate>,
+    observations: Observations,
+    started: Option<u64>,
     tile: Option<EventTile>,
     decoder: Option<EventDecoder>,
     update: Update,
     report: Report,
 }
 
-impl<'a> Ingestion<'a> {
-    pub(super) fn new(
-        state: &'a mut Snapshot,
-        target: Candidate,
-        fallback: Option<Candidate>,
-        freshness: Freshness,
-        warnings: BTreeMap<Identity, WitnessWarning>,
-    ) -> Self {
-        let tile = next(state.frontier.size(), target.body.tree_size());
+impl Client<'_> {
+    /// Verify the checkpoint against the committed prefix, then sample Unix time.
+    /// Supply None when the clock cannot be trusted. Stale checkpoints can still
+    /// deliver revocations and are re-evaluated at commit.
+    pub fn begin(
+        &mut self,
+        bytes: &[u8],
+        now: impl FnOnce() -> Option<u64>,
+    ) -> Result<Ingestion<'_>, Error> {
+        let state = &mut self.state;
+        let previous = state
+            .checkpoint
+            .as_ref()
+            .map(|_| CheckpointBody::from_frontier(self.log, &state.frontier));
+        let verified =
+            WitnessedCheckpoint::parse(bytes)?.verify(self.log, &self.policy, previous.as_ref())?;
+        let target = verified.body();
+        let tile = next(state.frontier.size(), target.tree_size());
+        let observations = verified.observations;
+        let started = if observations.k == 0 { None } else { now() };
         let update = Update {
-            checkpoint: target.bytes,
+            checkpoint: bytes.to_vec(),
             frontier: state.frontier.clone(),
             partial_tile: tile.map(|_| Vec::new()),
             identities: BTreeMap::new(),
             own: BTreeMap::new(),
-            freshness,
+            freshness: freshness(&observations, started, state.last_verified_sync_time).0,
             last_verified_sync_time: state.last_verified_sync_time,
         };
-        Self {
+        Ok(Ingestion {
             state,
-            target: target.body,
-            fallback,
+            target,
+            observations,
+            started,
             tile,
             decoder: None,
             update,
-            report: Report {
-                warnings,
-                ..Report::default()
-            },
-        }
+            report: Report::default(),
+        })
+    }
+}
+
+fn freshness(
+    observations: &Observations,
+    now: Option<u64>,
+    minimum: Option<u64>,
+) -> (Freshness, Option<u64>) {
+    if observations.k == 0 {
+        return (Freshness::NotFresh(Reason::NoWitnesses), None);
+    }
+    let Some(now) = now.filter(|&t| Some(t) >= minimum) else {
+        return (Freshness::NotFresh(Reason::ClockError), None);
+    };
+    match observations.observed_at(now) {
+        Some(t) => (Freshness::Verified, Some(t)),
+        None => (Freshness::NotFresh(Reason::StaleCheckpoint), None),
+    }
+}
+
+impl Ingestion<'_> {
+    /// Initial assessment only. Always use the committed status after replay.
+    pub fn initial_freshness(&self) -> Freshness {
+        self.update.freshness
     }
 
     pub fn next_tile(&self) -> Option<EventTile> {
@@ -191,50 +224,26 @@ impl<'a> Ingestion<'a> {
         Ok(self)
     }
 
-    /// If an assembled checkpoint is ahead of available events, discard the
-    /// entire staged prefix and start again at the original log checkpoint.
-    /// Never fall back on malformed, truncated or inconsistent data.
-    pub fn unavailable(self) -> Result<Self, Error> {
-        if self.decoder.is_some() || self.tile.is_none() {
-            return Err(Error::Incomplete);
-        }
-        let target = self.fallback.ok_or(Error::Unavailable)?;
-        Ok(Self::new(
-            self.state,
-            target,
-            None,
-            Freshness::NotFresh(Reason::WitnessLag),
-            self.report.warnings,
-        ))
-    }
-
-    /// Persist the budget warning and preserve any witness lag. The prior checkpoint, map, alerts
-    /// and verified sync time remain unchanged. Return witness diagnostics
-    /// and discard all findings from the uncommitted event stream.
+    /// Persist only the budget warning, discarding all staged findings.
     pub fn defer(self, persist: impl FnOnce(Freshness) -> bool) -> Result<Report, Error> {
         if self.tile.is_none() {
             return Err(Error::Incomplete);
         }
-        let lag = self.update.freshness.witness_lag()
-            || self.state.freshness.is_some_and(Freshness::witness_lag);
-        let status = Freshness::NotFresh(if lag {
-            Reason::WitnessLagDeferred
-        } else {
-            Reason::BudgetDeferred
-        });
+        let status = Freshness::NotFresh(Reason::BudgetDeferred);
         if !persist(status) {
             return Err(Error::CommitFailed);
         }
         self.state.freshness = Some(status);
-        Ok(Report {
-            warnings: self.report.warnings,
-            ..Report::default()
-        })
+        Ok(Report::default())
     }
 
     /// Supply the current local time. Persist the entire update in one
     /// transaction before returning true. Retain old secrets per local policy.
-    pub fn commit(self, now: u64, persist: impl FnOnce(&Update) -> bool) -> Result<Report, Error> {
+    pub fn commit(
+        self,
+        now: impl FnOnce() -> Option<u64>,
+        persist: impl FnOnce(&Update) -> bool,
+    ) -> Result<Report, Error> {
         self.commit_with_snapshot(now, |_, update| persist(update))
     }
 
@@ -242,7 +251,7 @@ impl<'a> Ingestion<'a> {
     /// storage can merge a complete view without copying the identity map.
     pub fn commit_with_snapshot(
         mut self,
-        now: u64,
+        now: impl FnOnce() -> Option<u64>,
         persist: impl FnOnce(&Snapshot, &Update) -> bool,
     ) -> Result<Report, Error> {
         if self.tile.is_some() || self.update.frontier.size() != self.target.tree_size() {
@@ -252,9 +261,19 @@ impl<'a> Ingestion<'a> {
             return Err(Error::RootMismatch);
         }
         self.update.audit(self.state, &mut self.report);
-        if self.update.freshness == Freshness::Verified {
-            self.update.last_verified_sync_time = Some(now);
-        }
+        let previous = self.state.last_verified_sync_time;
+        let current = if self.observations.k == 0 {
+            None
+        } else {
+            now()
+        };
+        let (status, observed) = freshness(
+            &self.observations,
+            self.started.and(current),
+            previous.max(self.started),
+        );
+        self.update.freshness = status;
+        self.update.last_verified_sync_time = previous.max(observed);
         if !persist(self.state, &self.update) {
             return Err(Error::CommitFailed);
         }

@@ -10,7 +10,7 @@ use actual_trash_keys::{
 };
 use actual_trash_server::{Error, LogStore, Report, audit_log};
 use key_events::{
-    checkpoints::DATA,
+    checkpoints::{DATA, VECTORS},
     client::{HISTORY, witness},
     server::policy,
     vector::{Vector, mldsa_sign_with_rnd},
@@ -97,11 +97,11 @@ fn public_only_cli_sees_committed_journal_and_matches_every_reference_prefix() {
             store
                 .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
                 .unwrap();
-            store.accept(witness(2), &cp[4829..9456]).unwrap();
+            store.accept(witness(2), &cp[4829..9464]).unwrap();
             if n == 2 {
                 assert!(
                     store
-                        .accept(witness(0), cp.last_chunk::<4627>().unwrap())
+                        .accept(witness(0), cp.last_chunk::<4635>().unwrap())
                         .unwrap()
                 );
                 fs::write(root.join("retained"), store.get("/checkpoint").unwrap()).unwrap();
@@ -115,7 +115,7 @@ fn public_only_cli_sees_committed_journal_and_matches_every_reference_prefix() {
     }
     assert!(
         store
-            .accept(witness(0), cp5.last_chunk::<4627>().unwrap())
+            .accept(witness(0), cp5.last_chunk::<4635>().unwrap())
             .unwrap()
     );
     let args = ["audit", "--checkpoint", "retained"];
@@ -189,10 +189,10 @@ fn publish(store: &mut LogStore<'_>, cp: &[u8]) {
             .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
             .unwrap()
     );
-    assert!(!store.accept(witness(2), &cp[4829..9456]).unwrap());
+    assert!(!store.accept(witness(2), &cp[4829..9464]).unwrap());
     assert!(
         store
-            .accept(witness(0), cp.last_chunk::<4627>().unwrap())
+            .accept(witness(0), cp.last_chunk::<4635>().unwrap())
             .unwrap()
     );
 }
@@ -222,7 +222,7 @@ fn checks_log_and_witness_signatures_and_pending_prefix_before_the_head() {
         .unwrap();
     let signed = fs::read(&path).unwrap();
     let witness_start = len();
-    store.accept(witness(2), &cp[4829..9456]).unwrap();
+    store.accept(witness(2), &cp[4829..9464]).unwrap();
     let partial = fs::read(&path).unwrap();
     store.submit(&HISTORY.entries[5]).unwrap();
     store.submit(&HISTORY.entries[8]).unwrap();
@@ -345,4 +345,64 @@ fn live_audit_observes_a_consistent_prefix() {
                 .any(|f| report.size == f.size() && report.root == f.root())
         );
     });
+}
+
+#[test]
+fn replaceable_renewals_cannot_block_growth_or_rewrite_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let mut store = create(&path, 2);
+    let original = LOG.bytes_vec("checkpoint_2");
+    publish(&mut store, &original);
+    let history = fs::read(&path).unwrap();
+    let witness_key = SigningKey87::from_seed(&VECTORS.bytes("w0_seed")).unwrap();
+    let renew = |t: u64| {
+        let time = t.to_be_bytes();
+        let msg = [time.as_slice(), &original[..136]].concat();
+        let sig = witness_key
+            .sign(&msg, b"actual-trash-v1 sig:log:witness")
+            .unwrap();
+        [time.as_slice(), &sig].concat()
+    };
+    let newer = renew(160);
+    assert!(store.renew(witness(0), &newer).unwrap());
+    assert!(!store.renew(witness(0), &newer).unwrap());
+    assert!(
+        !store
+            .renew(witness(0), &original[original.len() - 4635..])
+            .unwrap()
+    );
+    assert!(store.renew(witness(2), &newer).is_err());
+    let refreshed = store.get("/checkpoint").unwrap();
+    assert!(refreshed.ends_with(&newer));
+    assert_eq!(&refreshed[..4763], &original[..4763]);
+    assert_eq!(fs::read(&path).unwrap(), history);
+    assert_eq!(audit(&path, Some(&refreshed)).unwrap().retained, Some(2));
+
+    drop(store);
+    let mut store = LogStore::open(&path, &DATA.log, policy()).unwrap();
+    assert_eq!(store.get("/checkpoint").unwrap(), original);
+    for &i in &ORDER[2..] {
+        store.submit(&HISTORY.entries[i]).unwrap();
+    }
+    let next = LOG.bytes_vec("checkpoint_5");
+    let mut concurrent = store.clone();
+    store
+        .begin(|_, _| {
+            assert!(concurrent.renew(witness(0), &newer).unwrap());
+            Some(next[136..4763].try_into().unwrap())
+        })
+        .unwrap();
+    assert_eq!(store.get("/checkpoint").unwrap(), refreshed);
+    let late = renew(220);
+    assert!(store.renew(witness(0), &late).is_err());
+    assert!(!store.accept(witness(2), &next[4829..9464]).unwrap());
+    assert!(
+        store
+            .accept(witness(0), next.last_chunk::<4635>().unwrap())
+            .unwrap()
+    );
+    assert!(store.renew(witness(0), &late).is_err());
+    assert_eq!(store.get("/checkpoint").unwrap(), next);
+    assert_eq!(audit(&path, Some(&refreshed)).unwrap().published, Some(5));
 }

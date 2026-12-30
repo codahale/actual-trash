@@ -103,7 +103,7 @@ def services(stack, root, bins, previous=None, *, children, limits=(), crash=Fal
 
 
 def published(root, url, size):
-    # Witness responses can reach the client before the log publishes.
+    # Admission can precede publication of a witnessed checkpoint.
     endpoint = urlsplit(url)
     if endpoint.scheme == "http":
         connection = HTTPConnection
@@ -125,13 +125,12 @@ def published(root, url, size):
     raise RuntimeError(f"log did not publish size {size}")
 
 
-def write_profile(root, user, url, witnesses):
+def write_profile(root, user, url):
     ca = "ca='ca'\n" if url.startswith("https://") else ""
     profile = (f"store='{user}.store'\n{ca}threshold=2\nfaults=0\nstale_after_seconds=3600\n"
                "submission_token='client.token'\n"
+               "witnesses=['w0.vk','w1.vk','w2.vk']\n"
                f"[log]\nkey='log.vk'\nurl='{url}'\n")
-    for i, witness in enumerate(witnesses):
-        profile += f"[[witnesses]]\nkey='w{i}.vk'\nurl='{witness}'\n"
     (root / f"{user}.toml").write_text(profile, encoding="utf-8")
 
 

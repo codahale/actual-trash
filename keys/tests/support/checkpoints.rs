@@ -6,7 +6,7 @@ use actual_trash_keys::{
     VerifyingKey87,
     checkpoint::{CheckpointBody, Error, Signature, WitnessPolicy, WitnessedCheckpoint},
     tlog::leaf_hash,
-    witness::{CosignRequest, Decision, WitnessState},
+    witness::{CosignRequest, Decision, Signing, WitnessState},
 };
 
 pub const VECTORS: Vector = Vector(include_str!("../../../vectors/checkpoints.txt"));
@@ -15,9 +15,10 @@ pub struct Fixtures {
     pub log: VerifyingKey87,
     pub keys: [VerifyingKey87; 3],
     pub checkpoint: Vec<u8>,
-    pub response: Vec<u8>,
+    pub last_signed: Vec<u8>,
+    pub renewal: Vec<u8>,
     pub bodies: [CheckpointBody; 4],
-    pub signatures: [Vec<u8>; 4],
+    pub replies: [Vec<u8>; 4],
     requests: Vec<Vec<Vec<u8>>>,
 }
 
@@ -28,7 +29,7 @@ pub static DATA: LazyLock<Fixtures> = LazyLock::new(|| {
     let bodies: [CheckpointBody; 4] = std::array::from_fn(|i| {
         CheckpointBody::parse(&VECTORS.bytes_vec(&format!("body_{i}"))).unwrap()
     });
-    let signatures = std::array::from_fn(|i| VECTORS.bytes_vec(&format!("w0_{i}")));
+    let replies = std::array::from_fn(|i| VECTORS.bytes_vec(&format!("w0_{i}")));
     let requests = bodies
         .iter()
         .enumerate()
@@ -53,10 +54,11 @@ pub static DATA: LazyLock<Fixtures> = LazyLock::new(|| {
         log,
         keys,
         bodies,
-        signatures,
+        replies,
         requests,
         checkpoint: VECTORS.bytes_vec("checkpoint"),
-        response: VECTORS.bytes_vec("response"),
+        last_signed: VECTORS.bytes_vec("last_signed"),
+        renewal: VECTORS.bytes_vec("renewal"),
     }
 });
 
@@ -83,8 +85,8 @@ pub fn check_entries(policy: u8, entries: &[u8]) {
     let mut valid = true;
     for &op in entries {
         let index = usize::from(op % 3);
-        let start = 4765 + [1, 2, 0][index] * 4691;
-        bytes.extend_from_slice(&DATA.checkpoint[start..start + 4691]);
+        let start = 4765 + [1, 2, 0][index] * 4699;
+        bytes.extend_from_slice(&DATA.checkpoint[start..start + 4699]);
         valid &= !seen[index];
         seen[index] = true;
         if op & 128 != 0 {
@@ -100,13 +102,14 @@ pub fn check_entries(policy: u8, entries: &[u8]) {
     }
 }
 
-/// An independent model of the durable tree size and optional signed size.
-/// Each byte selects a body, a starting size, and a simulated failure point.
+/// Model durable size and the last signed reply independently. At size
+/// three, the proof corruption bit selects a renewal at second 160 instead.
+/// Returning to second 100 after a successful renewal tests clock rollback.
 pub fn check_history(ops: &[u8]) {
     let data = &*DATA;
     let mut state = WitnessState::genesis(&data.log, &data.keys[0]);
     let mut durable = 0;
-    let mut cached = None;
+    let mut cached: Option<(usize, u64, &[u8])> = None;
     for &op in ops {
         let target = usize::from(op & 3);
         let old = if op & 4 != 0 { 0 } else { durable.min(target) };
@@ -119,6 +122,11 @@ pub fn check_history(ops: &[u8]) {
             .unwrap()
             .verify(&data.log)
             .unwrap();
+        let (now, reply) = if old == 3 && op & 8 != 0 {
+            (160u64, data.renewal.as_slice())
+        } else {
+            (100, data.replies[target].as_slice())
+        };
         let decision = state.plan(request);
         if target < durable {
             assert_eq!(decision.err(), Some(Error::Rollback));
@@ -126,11 +134,22 @@ pub fn check_history(ops: &[u8]) {
             assert_eq!(decision.err(), Some(Error::Stale(durable as u64)));
         } else if corrupt {
             assert_eq!(decision.err(), Some(Error::InvalidProof));
-        } else if cached == Some(target) {
-            let Decision::Cached(sig) = decision.unwrap() else {
-                panic!("duplicate signed again")
+        } else if let Some((size, previous, expected)) = cached
+            && size == target
+            && now <= previous
+        {
+            let Decision::Current(current) = decision.unwrap() else {
+                panic!()
             };
-            assert_eq!(sig.as_slice(), data.signatures[target]);
+            let result = current.at(Some(now));
+            if now < previous {
+                assert_eq!(result.err(), Some(Error::ClockError));
+            } else {
+                let Signing::Cached(sig) = result.unwrap() else {
+                    panic!("duplicate signed again")
+                };
+                assert_eq!(sig.as_bytes().as_slice(), expected);
+            }
         } else {
             let sign = match decision.unwrap() {
                 Decision::Advance(proposal) => {
@@ -148,25 +167,28 @@ pub fn check_history(ops: &[u8]) {
                         None
                     }
                 }
-                Decision::Sign(sign) => {
+                Decision::Current(sign) => {
                     assert_eq!(target, durable);
                     Some(sign)
                 }
-                Decision::Cached(_) => panic!("unexpected cached response"),
             };
             if let Some(sign) = sign {
-                assert_eq!(sign.message(), data.bodies[durable].as_bytes());
+                let Signing::Request(sign) = sign.at(Some(now)).unwrap() else {
+                    panic!()
+                };
+                assert_eq!(sign.message()[..8], now.to_be_bytes());
+                assert_eq!(&sign.message()[8..], data.bodies[durable].as_bytes());
                 // Drop the request before signing to simulate a crash after commit.
                 if op & 32 == 0 {
-                    let sig = data.signatures[target].as_slice().try_into().unwrap();
+                    let sig = reply[8..].try_into().unwrap();
                     let result = sign.finish(sig, |expected, response| {
                         assert_eq!(expected, &data.bodies[durable]);
-                        assert_eq!(&response[4763..], data.signatures[target]);
+                        assert_eq!(&response[4763..], reply);
                         op & 64 == 0
                     });
                     if op & 64 == 0 {
-                        assert_eq!(result.unwrap(), sig);
-                        cached = Some(target);
+                        assert_eq!(result.unwrap().as_bytes().as_slice(), reply);
+                        cached = Some((target, now, reply));
                     } else {
                         assert_eq!(result, Err(Error::CommitFailed));
                     }
@@ -176,7 +198,7 @@ pub fn check_history(ops: &[u8]) {
         assert_eq!(state.last_body(), data.bodies[durable]);
         assert_eq!(
             state.last_signed().map(|b| &b[4763..]),
-            cached.map(|i| data.signatures[i].as_slice())
+            cached.map(|(_, _, reply)| reply)
         );
         if op & 128 != 0 {
             state = WitnessState::restore(
@@ -208,11 +230,10 @@ pub fn check_overlap([a, b, ka, kb, fa, fb, bound]: [u8; 7]) {
             .iter()
             .enumerate()
             .filter_map(|(i, key)| (mask & (1 << i) != 0).then_some(key));
-        let responses = if k == 0 { 0 } else { n - k + f + 1 };
-        (WitnessPolicy::new(pins, k, f).unwrap(), k, responses)
+        (WitnessPolicy::new(pins, k, f).unwrap(), k)
     };
-    let (left, ka, ra) = policy(a, ka, fa);
-    let (right, kb, rb) = policy(b, kb, fb);
+    let (left, ka) = policy(a, ka, fa);
+    let (right, kb) = policy(b, kb, fb);
     let minimum = |x: usize, y: usize| {
         let sets = |mask: u8, size: usize| {
             (0..64u8).filter(move |s| s & !mask == 0 && s.count_ones() as usize == size)
@@ -224,14 +245,7 @@ pub fn check_overlap([a, b, ka, kb, fa, fb, bound]: [u8; 7]) {
     };
     let got = left.overlap(&right);
     assert_eq!(got.quorums, minimum(ka, kb));
-    assert_eq!(got.responses_a_quorum_b, minimum(ra, kb));
-    assert_eq!(got.responses_b_quorum_a, minimum(ka, rb));
     let f = usize::from(bound % 7);
-    assert_eq!(
-        got.tolerates(f),
-        [minimum(ka, kb), minimum(ra, kb), minimum(ka, rb)]
-            .iter()
-            .all(|n| *n > f)
-    );
+    assert_eq!(got.tolerates(f), minimum(ka, kb) > f);
     assert_eq!(right.overlap(&left).tolerates(f), got.tolerates(f));
 }

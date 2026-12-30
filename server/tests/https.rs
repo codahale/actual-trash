@@ -16,7 +16,7 @@ use actual_trash_client::{
 use actual_trash_keys::{
     DecapsulationKey1024, Identity,
     checkpoint::WitnessedCheckpoint,
-    client::{Client, Freshness, Reason, Report, Sender, WitnessWarning},
+    client::{Client, Freshness, Reason, Report, Sender},
 };
 use actual_trash_server::{
     LogService, LogStore,
@@ -31,7 +31,7 @@ use axum::{
 use key_events::{
     KEYS,
     checkpoints::{DATA, VECTORS},
-    client::{HISTORY, new_client, witness},
+    client::{HISTORY, new_client},
     server::policy,
     vector::Vector,
 };
@@ -229,42 +229,38 @@ async fn wait_for(process: &Process, path: &str, size: u64) -> Bytes {
     .expect("checkpoint failed to advance")
 }
 
-fn network(log: &Process, witnesses: &[Process; 3]) -> Network {
+fn network(log: &Process) -> Network {
     Network::new(
         (Identity::from(&DATA.log), log.url.parse().unwrap()),
-        witnesses
-            .iter()
-            .enumerate()
-            .map(|(i, w)| (witness(i), w.url.parse().unwrap())),
         &TLS.bytes_vec("ca"),
     )
     .unwrap()
 }
 
+fn clock() -> Option<u64> {
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+}
+
 #[track_caller]
 fn assert_freshness(sync: &SyncReport, expected: Freshness) {
-    let warnings = [0, 1, 2].map(|i| sync.report.warnings.get(&witness(i)));
-    assert_eq!(
-        sync.freshness, expected,
-        "warnings for witnesses 0, 1, 2: {warnings:?}"
-    );
+    assert_eq!(sync.freshness, expected);
 }
 
 async fn freshen(client: &mut Client<'_>, net: &Network, n: u64) -> Report {
     let mut budget = u64::MAX;
     let result = net
-        .freshen(
-            client,
-            &mut budget,
-            || 100,
-            |change| {
-                let Change::Commit(_, update) = change else {
-                    panic!("unexpected deferral")
-                };
-                assert_eq!(update.frontier.size(), n);
-                true
-            },
-        )
+        .freshen(client, &mut budget, clock, |change| {
+            let Change::Commit(_, update) = change else {
+                panic!("unexpected deferral")
+            };
+            assert_eq!(update.frontier.size(), n);
+            true
+        })
         .await
         .unwrap();
     assert_freshness(&result, Freshness::Verified);
@@ -298,7 +294,7 @@ async fn restart_partial_round_and_converge() {
     wait_for(&log, "/checkpoint", 0).await;
     // The serving process owns the writer lock even between appends.
     assert!(LogStore::open(root.join("log.db"), &DATA.log, policy()).is_err());
-    let net = network(&log, &witnesses);
+    let net = network(&log);
     let h = &*HISTORY;
     let mut alice = new_client();
     alice.register_own(h.owner, None);
@@ -333,17 +329,12 @@ async fn restart_partial_round_and_converge() {
     // A metered download must leave the pending publication intact.
     let mut allowance = 100;
     let deferred = net
-        .freshen(
-            &mut alice,
-            &mut allowance,
-            || 99,
-            |change| {
-                matches!(
-                    change,
-                    Change::Deferred(Freshness::NotFresh(Reason::BudgetDeferred))
-                )
-            },
-        )
+        .freshen(&mut alice, &mut allowance, clock, |change| {
+            matches!(
+                change,
+                Change::Deferred(Freshness::NotFresh(Reason::BudgetDeferred))
+            )
+        })
         .await
         .unwrap();
     assert_freshness(&deferred, Freshness::NotFresh(Reason::BudgetDeferred));
@@ -370,7 +361,6 @@ async fn restart_partial_round_and_converge() {
             .unwrap(),
         Admission::Admitted
     );
-    wait_for(&witnesses[0], &witness_path(), 3).await;
     let pending = || {
         // Inspect a consistent copy without acquiring a second writer.
         let mut input = fs::File::open(root.join("log.db")).unwrap();
@@ -391,20 +381,23 @@ async fn restart_partial_round_and_converge() {
     .await
     .unwrap();
     let frozen = pending().snapshot().pending.unwrap().to_vec();
-    assert_eq!(get(&log, "/checkpoint").await.body(), old.body());
+    assert_eq!(
+        &get(&log, "/checkpoint").await.body()[..4763],
+        &old.body()[..4763]
+    );
     let mut budget = u64::MAX;
-    let lag = net
-        .freshen(&mut alice, &mut budget, || 101, |_| true)
+    let replay = net
+        .freshen(&mut alice, &mut budget, clock, |_| true)
         .await
         .unwrap();
-    assert_freshness(&lag, Freshness::NotFresh(Reason::WitnessLag));
-    assert_eq!(
-        lag.report.warnings,
-        [1, 2]
-            .map(|i| (witness(i), WitnessWarning::Unavailable))
-            .into()
-    );
-    assert_eq!(alice.snapshot().last_verified_sync_time, Some(100));
+    assert_freshness(&replay, Freshness::Verified);
+    let previous = alice.snapshot().last_verified_sync_time.unwrap();
+    let expired = net
+        .freshen(&mut alice, &mut budget, || Some(previous + 301), |_| true)
+        .await
+        .unwrap();
+    assert_freshness(&expired, Freshness::NotFresh(Reason::StaleCheckpoint));
+    assert_eq!(alice.snapshot().last_verified_sync_time, Some(previous));
     assert!(alice.snapshot().own[&h.owner].pending.is_some());
     drop(log);
     drop(witnesses);
@@ -414,7 +407,7 @@ async fn restart_partial_round_and_converge() {
     let cp = wait_for(&log, "/checkpoint", 3).await;
     assert_eq!(cp[..4763], frozen[..4763]);
     assert_eq!(cp[4765..frozen.len()], frozen[4765..]);
-    let net = network(&log, &witnesses);
+    let net = network(&log);
     assert!(
         freshen(&mut alice, &net, 3)
             .await
@@ -423,7 +416,11 @@ async fn restart_partial_round_and_converge() {
     );
     assert!(freshen(&mut bob, &net, 3).await.confirmed.contains(&h.peer));
     assert_eq!(alice.snapshot().identities, bob.snapshot().identities);
-    assert_eq!(alice.snapshot().checkpoint, bob.snapshot().checkpoint);
+    // Additional cosignatures can arrive between reads of the same body.
+    assert_eq!(
+        &alice.snapshot().checkpoint.as_ref().unwrap()[..4763],
+        &bob.snapshot().checkpoint.as_ref().unwrap()[..4763]
+    );
     assert_eq!(alice.snapshot().frontier, bob.snapshot().frontier);
 
     // Resolve the old width before slicing, even though a third entry exists.
@@ -524,7 +521,7 @@ async fn signing_record_failure_requires_retry_after_restart() {
     let failed = post(&server, "/cosign", &wire).await;
     assert_eq!(failed.status(), 500);
     assert!(failed.body().is_empty());
-    assert_eq!(get(&server, &witness_path()).await.status(), 500);
+    assert_eq!(get(&server, &witness_path()).await.status(), 404);
     fs::rename(root.join("saved"), &record).unwrap();
     assert_eq!(post(&server, "/cosign", &wire).await.status(), 500);
     drop(server);
@@ -538,7 +535,7 @@ async fn signing_record_failure_requires_retry_after_restart() {
     )
     .unwrap();
     assert_matches!(
-        store.cosign(&wire, |_, _| None),
+        store.cosign(&wire, || Some(100), |_, _| None),
         Err(actual_trash_server::Error::Signing)
     );
     drop(store);
@@ -550,9 +547,8 @@ async fn signing_record_failure_requires_retry_after_restart() {
     let retry = [stale.body().as_ref(), &wire[8..]].concat();
     let signed = post(&server, "/cosign", &retry).await;
     assert_eq!(signed.status(), 200);
-    let served = get(&server, &witness_path()).await;
-    assert_eq!(served.status(), 200);
-    assert_eq!(&served.body()[4763..], signed.body().as_ref());
+    assert_eq!(post(&server, "/cosign", &retry).await.body(), signed.body());
+    assert_eq!(get(&server, &witness_path()).await.status(), 404);
 }
 
 #[tokio::test]
@@ -576,7 +572,7 @@ async fn exact_cosign_wire_and_cached_response() {
     let wire = TLS.bytes_vec("cosign_request");
     let reply = post(&server, "/cosign", &wire).await;
     assert_eq!(reply.status(), 200);
-    assert_eq!(reply.body().len(), 4627);
+    assert_eq!(reply.body().len(), 4635);
     let stale = post(&server, "/cosign", &wire).await;
     assert_eq!(stale.status(), 409);
     assert_eq!(stale.headers()["content-type"], "application/octet-stream");
@@ -588,19 +584,15 @@ async fn exact_cosign_wire_and_cached_response() {
     let signature = post(&server, "/cosign", &retry).await;
     assert_eq!(signature.status(), 200);
     assert_eq!(post(&server, "/cosign", &wire).await.status(), 422);
-    let signed = get(&server, &path).await;
-    assert_eq!(signed.body().len(), 9390);
-    assert_eq!(signed.headers()["cache-control"], "no-store");
-    assert!(!signed.headers().contains_key("etag"));
-    assert_eq!(&signed.body()[4763..], signature.body().as_ref());
-    let duplicate = [&5u64.to_be_bytes()[..], &[0], &signed.body()[..4763]].concat();
+    assert_eq!(get(&server, &path).await.status(), 404);
+    let duplicate = [&5u64.to_be_bytes()[..], &[0], &retry[retry.len() - 4763..]].concat();
     assert_eq!(
         post(&server, "/cosign", &duplicate).await.body(),
         signature.body()
     );
     retry.push(0);
     assert_eq!(post(&server, "/cosign", &retry).await.status(), 400);
-    // A conflicting record after startup must block both GET and a cache hit.
+    // A conflicting record after startup must block a cache hit.
     let record = root
         .join("records-0")
         .join(actual_trash_keys::Identity::from(&DATA.log).to_string());
@@ -609,7 +601,6 @@ async fn exact_cosign_wire_and_cached_response() {
     // Two advances and responses put the latest checkpoint in the first slot.
     slots::conflict_first_record(&mut conflicting);
     fs::write(&record, conflicting).unwrap();
-    assert_eq!(get(&server, &path).await.status(), 500);
     assert_eq!(post(&server, "/cosign", &duplicate).await.status(), 500);
     fs::write(&record, valid).unwrap();
     drop(server);
@@ -630,7 +621,7 @@ async fn exact_cosign_wire_and_cached_response() {
 // above exercises the production timer and retries independently.
 struct Cluster {
     url: String,
-    witnesses: [Process; 3],
+    _witnesses: [Process; 3],
     server: JoinHandle<std::io::Result<()>>,
 }
 
@@ -644,11 +635,7 @@ impl Cluster {
     fn pins(&self) -> Deployment<'_> {
         Deployment {
             log: (&DATA.log, &self.url),
-            witnesses: DATA
-                .keys
-                .iter()
-                .zip(self.witnesses.iter().map(|w| w.url.as_str()))
-                .collect(),
+            witnesses: DATA.keys.iter().collect(),
             threshold: 2,
             faults: 0,
         }
@@ -679,7 +666,7 @@ impl Cluster {
     }
 }
 
-async fn start_cluster(root: &Path) -> (Cluster, Publisher) {
+async fn start_cluster(root: &Path, saved_replies: usize) -> (Cluster, Publisher) {
     files(root);
     for i in 0..3 {
         assert!(witness_cmd(root, i).arg("init").status().unwrap().success());
@@ -702,6 +689,18 @@ async fn start_cluster(root: &Path) -> (Cluster, Publisher) {
     .unwrap();
     let log = Arc::new(LogService::new(root.join("log.db"), key, peers, 2, 0).unwrap());
     log.initialize().unwrap();
+    if saved_replies > 0 {
+        // Resume a genesis round whose durable observations have expired.
+        let mut store = LogStore::open(root.join("log.db"), &DATA.log, policy()).unwrap();
+        let cp = &HISTORY.checkpoints[0];
+        store
+            .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
+            .unwrap();
+        for entry in cp[4765..].as_chunks::<4699>().0.iter().take(saved_replies) {
+            let id = Identity::from_bytes(*entry.first_chunk().unwrap());
+            store.accept(id, &entry[64..]).unwrap();
+        }
+    }
     let router = axum::Router::new().nest("/keys", log.router().unwrap());
     let tls = https::acceptor(&TLS.bytes_vec("chain"), &TLS.bytes_vec("key")).unwrap();
     let listener = https::Listener::bind("127.0.0.1:0".parse().unwrap(), Some(tls))
@@ -711,26 +710,51 @@ async fn start_cluster(root: &Path) -> (Cluster, Publisher) {
     let server = tokio::spawn(listener.serve(router, std::future::pending()));
     let cluster = Cluster {
         url,
-        witnesses,
+        _witnesses: witnesses,
         server,
     };
-    let mut publisher =
-        Publisher::new(log, Some(connector(&TLS.bytes_vec("ca")).unwrap())).unwrap();
-    cluster.publish(&mut publisher, 0).await;
+    let publisher = Publisher::new(log, Some(connector(&TLS.bytes_vec("ca")).unwrap())).unwrap();
     (cluster, publisher)
+}
+
+#[tokio::test]
+async fn resumed_round_keeps_collecting_after_a_stale_quorum() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, mut publisher) = start_cluster(dir.path(), 1).await;
+    cluster.publish(&mut publisher, 0).await;
+    // The durable witness plus one live responder published the body.
+    // The second live responder supplies the missing fresh observation.
+    let reply = get_url(&cluster.url, "/checkpoint").await;
+    let cp = WitnessedCheckpoint::parse(reply.body())
+        .unwrap()
+        .verify(&DATA.log, &policy(), None)
+        .unwrap();
+    assert!(cp.observed_at(clock().unwrap()).is_some());
+    assert_eq!(publisher.step().await.unwrap(), Outcome::NoGrowth);
 }
 
 #[tokio::test]
 async fn log_cache_validation_across_publication() {
     let dir = tempfile::tempdir().unwrap();
-    let (cluster, mut publisher) = start_cluster(dir.path()).await;
+    let (cluster, mut publisher) = start_cluster(dir.path(), 2).await;
     let url = &cluster.url;
     let send =
         |request: axum::http::request::Builder| exchange(url, request.body(Bytes::new()).unwrap());
     let checkpoint = "/checkpoint";
     let events = "/tile/entries/0.p/1";
     let hashes = "/tile/0/0.p/1";
-    let old = get_url(url, checkpoint).await;
+    // A restarted publisher must renew the original quorum immediately.
+    let initial = get_url(url, checkpoint).await;
+    let journal = fs::read(dir.path().join("log.db")).unwrap();
+    cluster.publish(&mut publisher, 0).await;
+    assert_eq!(publisher.step().await.unwrap(), Outcome::NoGrowth);
+    let old =
+        send(Request::get(checkpoint).header("if-none-match", &initial.headers()["etag"])).await;
+    assert_eq!(old.status(), 200);
+    assert_ne!(old.headers()["etag"], initial.headers()["etag"]);
+    assert_eq!(&old.body()[..4763], &initial.body()[..4763]);
+    assert_eq!(old.body().len(), initial.body().len() + 4699);
+    assert_eq!(fs::read(dir.path().join("log.db")).unwrap(), journal);
     for path in [events, hashes, "/tile/entries/0", "/unknown"] {
         let missing = send(Request::get(path).header("if-none-match", "*")).await;
         assert_eq!(missing.status(), 404);
@@ -799,7 +823,8 @@ async fn log_cache_validation_across_publication() {
 async fn durable_client_reopens_between_admission_and_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (cluster, mut publisher) = start_cluster(root).await;
+    let (cluster, mut publisher) = start_cluster(root, 0).await;
+    cluster.publish(&mut publisher, 0).await;
     let deployment = cluster.pins();
     let path = root.join("client.store");
     let reopen = || ClientStore::open(&path, deployment.clone()).unwrap();
@@ -830,7 +855,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
 
     let mut store = reopen();
     let mut budget = 100;
-    let deferred = store.freshen(&ca, &mut budget, || 99).await.unwrap();
+    let deferred = store.freshen(&ca, &mut budget, clock).await.unwrap();
     assert_freshness(&deferred, Freshness::NotFresh(Reason::BudgetDeferred));
     drop(store);
     let mut store = reopen();
@@ -844,7 +869,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     );
 
     budget = u64::MAX;
-    let sync = store.freshen(&ca, &mut budget, || 100).await.unwrap();
+    let sync = store.freshen(&ca, &mut budget, clock).await.unwrap();
     assert_freshness(&sync, Freshness::Verified);
     assert!(sync.report.confirmed.contains(&h.owner));
     drop(store);
@@ -863,7 +888,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     cluster.publish(&mut publisher, 2).await;
     let mut expected = store.client().unwrap().snapshot().clone();
     budget = 100;
-    let deferred = store.freshen(&ca, &mut budget, || 101).await.unwrap();
+    let deferred = store.freshen(&ca, &mut budget, clock).await.unwrap();
     assert_freshness(&deferred, Freshness::NotFresh(Reason::BudgetDeferred));
     expected.freshness = Some(deferred.freshness);
     drop(store);
@@ -871,7 +896,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
     assert_eq!(store.client().unwrap().snapshot(), &expected);
     // After reopening, the exact bytes of the Revoke alone must suffice.
     budget = (4 + h.entries[8].len()) as u64;
-    let sync = store.freshen(&ca, &mut budget, || 102).await.unwrap();
+    let sync = store.freshen(&ca, &mut budget, clock).await.unwrap();
     assert_eq!(budget, 0);
     assert_freshness(&sync, Freshness::Verified);
     assert!(sync.report.own_alerts.contains(&h.owner));
@@ -883,7 +908,8 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
 async fn two_local_identities_rotate_restart_and_revoke() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (cluster, mut publisher) = start_cluster(root).await;
+    let (cluster, mut publisher) = start_cluster(root, 0).await;
+    cluster.publish(&mut publisher, 0).await;
     let config = || cluster.pins();
     let ca = TLS.bytes_vec("ca");
     let mut budget = u64::MAX;
@@ -910,7 +936,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     }
     cluster.publish(&mut publisher, 2).await;
     for (client, id) in [(&mut alice, a), (&mut bob, b)] {
-        let sync = client.freshen(&ca, &mut budget, || 20).await.unwrap();
+        let sync = client.freshen(&ca, &mut budget, clock).await.unwrap();
         assert!(sync.report.confirmed.contains(&id));
     }
     let send = |store: &ClientStore<'_>| {
@@ -968,14 +994,14 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     drop(alice);
     let mut alice = ClientStore::open(root.join("alice"), config()).unwrap();
     assert_freshness(
-        &alice.freshen(&ca, &mut budget, || 21).await.unwrap(),
+        &alice.freshen(&ca, &mut budget, clock).await.unwrap(),
         Freshness::Verified,
     );
     let new = send(&alice);
     receive(&bob, &new, Some(KeyUse::Pending));
     receive(&bob, &old, Some(KeyUse::Active));
     assert!(
-        bob.freshen(&ca, &mut budget, || 21)
+        bob.freshen(&ca, &mut budget, clock)
             .await
             .unwrap()
             .report
@@ -1003,7 +1029,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     );
     cluster.publish(&mut publisher, 4).await;
     assert_freshness(
-        &bob.freshen(&ca, &mut budget, || 22).await.unwrap(),
+        &bob.freshen(&ca, &mut budget, clock).await.unwrap(),
         Freshness::Verified,
     );
     let bob = reopen();

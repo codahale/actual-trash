@@ -19,11 +19,12 @@ proptest! {
 }
 
 #[test]
-fn cross_check_every_failure_boundary() {
-    for modes in [[1, 1, 0], [1, 2, 3], [3, 4, 5], [6, 7, 0]] {
+fn sync_failure_boundaries() {
+    // Missing clock, rollback, exact expiry boundary and expiry during replay.
+    for (start, end) in [(0, 2), (3, 2), (3, 3), (3, 4)] {
         for fault in 0..20 {
             for control in [2, 6] {
-                check_sync([1, 3, modes[0], modes[1], modes[2], 0, fault, control, 33]);
+                check_sync([1, start, end, 7, 5, 0, fault, control, 33]);
             }
         }
     }

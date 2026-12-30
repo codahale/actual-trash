@@ -93,14 +93,16 @@ as lowercase hexadecimal followed by a newline.
 `checkpoints.txt` uses the first three entries of `tlog.txt`. The log and
 three witnesses (`w0`, `w1`, `w2`) each have a separate public test seed and
 verification key. `body_N` is the 136-byte checkpoint body, `log_N` its log
-signature, and `wI_N` its signature by witness `I`. Each signature has a
+signature, and `wI_N` its timestamped reply by witness `I`. Each signature has a
 corresponding `_rnd` field for deterministic replay. `body_fork` and `log_fork`
 give a conflicting signed checkpoint at size 3.
 
 `checkpoint` contains all three witness entries in order 2, 0, 1.
 `cosign_0_3` and `cosign_2_3` are complete requests from genesis and size 2.
-`w0_3` is the raw cosign reply. `response` is the same witness's 9,390-byte
-signed checkpoint response for direct cross-checks.
+Each 4,635-byte reply includes time `100 + I` encoded as eight big-endian
+bytes before the signature. `renewal` signs the same size-three body at
+time 160 with witness 0. `last_signed` is its original durable record
+containing the body, log signature and `w0_3`.
 
 ## Log admission and publication
 
@@ -147,18 +149,18 @@ other fields are SHA-512 digests of the protocol bytes at each boundary.
 `pending_N` has no replies and `partial_N` has only witness 2. The log
 continues to serve the previous published checkpoint until witness 0
 completes the round. `retry_N` covers the equal-size cosign request after
-an interrupted advance or lost reply. `get_wI_N` covers witness I's
-persisted GET response, which remains visible during the next advance.
+an interrupted advance or lost reply. `signed_wI_N` covers witness I's
+persisted signing record. The publication fixtures use time 100.
 
 ## HTTPS transport
 
 `https.txt` contains deterministic, public test credentials for localhost
 and 127.0.0.1. The PEM fields `ca`, `chain` and `key` are hex encoded.
-Never deploy them. `witness_path` is the exact ASCII GET path for the log
-in `checkpoints.txt`. `cosign_request` starts a witness at size two.
+Never deploy them. `witness_path` tests rejection of a GET on the witness.
+`cosign_request` starts a witness at size two.
 `stale_reply` is the eight-byte binary 409 body for that size.
 `retry_request` advances it to size five. `cosign_reply` is the reference
-signature by witness 0 for that checkpoint. Live signers use fresh randomness.
+timestamped reply by witness 0 for that checkpoint. Live signers use fresh randomness.
 
 ## Client freshening
 
@@ -167,7 +169,7 @@ order are `initial`, `peer_publish`, `initial` again, `wrong_previous`, a
 single byte `ff`, `rotate`, `reuse`, `peer_revoke`, and `revoke`. The peer
 events and `peer_id` are in this fixture. The other events are from
 `key-events.txt`. Each `checkpoint_N` signs the first N entries with all
-three witnesses. `checkpoint_fork` swaps the first two entries at size 5.
+three witnesses at Unix time 1. `checkpoint_fork` swaps the first two entries at size 5.
 
 With only `initial` authorized, `active_own_leaves` lists the three accepted
 Publish hashes in order, and `active_peer_leaf` is the peer's sole Publish
@@ -178,18 +180,10 @@ the conflicting but independently valid `wrong_previous` publication.
 
 ## HTTPS client
 
-`client.txt` also contains `checkpoint_lag_10` through `checkpoint_lag_12`.
-This history starts with the first two publications and continues with ten
-single-byte unknown tags (`ff`). A client at 10 defers downloading through
-11 while one witness reports 12.
-
-`client-sync.txt` uses the same history. `heal` lists the method, path and
-optional Cache-Control value of each request, separated by newlines. The
-log returns size 2 on both reads. Two witnesses have size 6 and the third
-has size 2. `fallback` withholds the size 6 event tile, forcing a restart
-at size 2. `hash_tile` contains all six leaf hashes. `event_bytes` and
-`event_digest` are the big-endian length and SHA-512 digest of the framed
-size 6 event tile. Starting from the verified size 2 prefix, `range_2_6`
+`client-sync.txt` uses the same history. `requests` lists the method and path
+for the checkpoint and size 6 event tile, separated by a newline.
+`event_bytes` and `event_digest` are the big-endian length and SHA-512
+digest of the framed size 6 event tile. Starting from the verified size 2 prefix, `range_2_6`
 and `content_range_2_6` give the Range and Content-Range header values.
 `suffix_digest` covers just the four newly transferred frames. `publish_leaf`
 and `revoke_leaf` bind the two submitted events to their exact wire bytes.

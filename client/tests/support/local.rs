@@ -61,9 +61,7 @@ pub fn confirm(store: &mut ClientStore<'_>, index: usize) -> Result<()> {
         log.append(event(i));
     }
     let cp = LOCAL.bytes_vec(&format!("checkpoint_{}", index + 1));
-    let report = store.ingest(&cp, 10, |round| {
-        stream(round.checks(None)?.verify(|_| None)?, &log, 669)
-    })?;
+    let report = store.ingest(&cp, || Some(10), |round| stream(round, &log, 669))?;
     assert!(report.confirmed.contains(&owner()));
     assert!(report.own_alerts.is_empty());
     Ok(())

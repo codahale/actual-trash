@@ -60,9 +60,11 @@ fn discarded_pending_key_cannot_be_retried_or_promoted() {
     log.append(event(0));
     log.append(event(1));
     let report = store
-        .ingest(&LOCAL.bytes_vec("checkpoint_2"), 11, |round| {
-            key_events::client::stream(round.checks(None)?.verify(|_| None)?, &log, 669)
-        })
+        .ingest(
+            &LOCAL.bytes_vec("checkpoint_2"),
+            || Some(11),
+            |round| key_events::client::stream(round, &log, 669),
+        )
         .unwrap();
     assert!(report.confirmed.is_empty());
     assert!(report.own_alerts.contains(&owner()));

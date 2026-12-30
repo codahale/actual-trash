@@ -9,7 +9,7 @@ use std::{
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Peer {
+struct Log {
     url: String,
     key: PathBuf,
 }
@@ -20,9 +20,9 @@ pub(crate) struct Config {
     pub store: PathBuf,
     pub ca: Option<PathBuf>,
     submission_token: Option<PathBuf>,
-    log: Peer,
+    log: Log,
     #[serde(default)]
-    witnesses: Vec<Peer>,
+    witnesses: Vec<PathBuf>,
     threshold: usize,
     #[serde(default)]
     faults: usize,
@@ -32,13 +32,8 @@ pub(crate) struct Config {
 
 impl Config {
     pub fn warn_if_plaintext(&self) {
-        if std::iter::once(&self.log)
-            .chain(&self.witnesses)
-            .any(|peer| peer.url.starts_with("http://"))
-        {
-            eprintln!(
-                "warning: development HTTP exposes credentials and trusts the network for witness freshness"
-            );
+        if self.log.url.starts_with("http://") {
+            eprintln!("warning: development HTTP exposes credentials");
         }
     }
 
@@ -46,17 +41,16 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)
             .map_err(|e| Error::usage(format!("invalid profile: {}", e.message())))?;
-        for peer in std::iter::once(&config.log).chain(&config.witnesses) {
-            let endpoint = peer
-                .url
-                .parse::<Endpoint>()
-                .map_err(|_| Error::usage("invalid HTTP or HTTPS base URL"))?;
-            if endpoint.is_https() && config.ca.is_none() {
-                return Err(Error::usage("HTTPS requires a CA file"));
-            }
-            if peer.key.is_empty() {
-                return Err(Error::usage("empty verifying key path"));
-            }
+        let endpoint = config
+            .log
+            .url
+            .parse::<Endpoint>()
+            .map_err(|_| Error::usage("invalid HTTP or HTTPS base URL"))?;
+        if endpoint.is_https() && config.ca.is_none() {
+            return Err(Error::usage("HTTPS requires a CA file"));
+        }
+        if config.log.key.is_empty() || config.witnesses.iter().any(|p| p.is_empty()) {
+            return Err(Error::usage("empty verifying key path"));
         }
         if config.store.is_empty()
             || config.ca.as_deref().is_some_and(Path::is_empty)
@@ -86,8 +80,8 @@ impl Profile {
         config.store = dir.join(&config.store);
         config.ca = config.ca.map(|p| dir.join(p));
         config.submission_token = config.submission_token.map(|p| dir.join(p));
-        let key = |peer: &Peer| -> Result<VerifyingKey87> {
-            let path = dir.join(&peer.key);
+        let key = |path: &PathBuf| -> Result<VerifyingKey87> {
+            let path = dir.join(path);
             let bytes = fs::read(&path)
                 .map_err(|e| Error::local(format!("cannot read {}: {e}", path.display())))?;
             let raw = bytes.as_slice().try_into().map_err(|_| {
@@ -99,7 +93,7 @@ impl Profile {
             Ok(VerifyingKey87::from_bytes(raw))
         };
         Ok(Self {
-            log: key(&config.log)?,
+            log: key(&config.log.key)?,
             witnesses: config.witnesses.iter().map(key).collect::<Result<_>>()?,
             config,
         })
@@ -108,12 +102,7 @@ impl Profile {
     pub fn deployment(&self) -> Deployment<'_> {
         Deployment {
             log: (&self.log, &self.config.log.url),
-            witnesses: self
-                .witnesses
-                .iter()
-                .zip(&self.config.witnesses)
-                .map(|(key, peer)| (key, peer.url.as_str()))
-                .collect(),
+            witnesses: self.witnesses.iter().collect(),
             threshold: self.config.threshold,
             faults: self.config.faults,
         }

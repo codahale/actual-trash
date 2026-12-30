@@ -1,10 +1,10 @@
 //! Four-file client stores driven by the same operations as a memory-only client.
 use crate::key_events::{
     checkpoints::DATA,
-    client::{HISTORY, new_client, response, stream, witness},
+    client::{HISTORY, new_client, stream},
 };
 use actual_trash_client::store::{ClientStore, Deployment, Error};
-use actual_trash_keys::client::{self, CrossCheck, Ingestion, Reply, Snapshot};
+use actual_trash_keys::client::{self, Ingestion, Snapshot};
 #[path = "../../../test-support/client_store.rs"]
 pub mod files;
 use files::Fixture;
@@ -14,11 +14,7 @@ use tempfile::tempdir;
 pub fn pins() -> Deployment<'static> {
     Deployment {
         log: (&DATA.log, "https://log.test"),
-        witnesses: DATA
-            .keys
-            .iter()
-            .zip(["https://a.test", "https://b.test", "https://c.test"])
-            .collect(),
+        witnesses: DATA.keys.iter().collect(),
         threshold: 2,
         faults: 0,
     }
@@ -30,23 +26,13 @@ pub fn create(path: &Path) -> ClientStore<'static> {
     store
 }
 
-pub fn replay(
-    mut round: CrossCheck<'_>,
-    size: usize,
-    replies: usize,
-) -> Result<Ingestion<'_>, client::Error> {
-    for i in 0..replies {
-        round = round.observe(
-            witness(i),
-            Reply::Direct(&response(&HISTORY.checkpoints[size], i)),
-        )?;
-    }
-    stream(round.checks(None)?.verify(|_| None)?, &HISTORY.log, 257)
+pub fn replay(ingest: Ingestion<'_>) -> Result<Ingestion<'_>, client::Error> {
+    stream(ingest, &HISTORY.log, 257)
 }
 
 pub fn advance(store: &mut ClientStore<'_>, size: usize, now: u64) -> client::Report {
     store
-        .ingest(&HISTORY.checkpoints[size], now, |r| replay(r, size, 3))
+        .ingest(&HISTORY.checkpoints[size], || Some(now), replay)
         .unwrap()
 }
 
@@ -69,23 +55,21 @@ pub fn check_recovery(ops: &[u8]) {
         let action = usize::from(op % 16);
         match action {
             0..=9 => {
-                let now = step as u64;
+                let now = || {
+                    [None, Some(0), Some(step as u64 + 1), Some(302)][usize::from((op >> 4) & 3)]
+                };
                 let n = action.max(model.snapshot().frontier.size() as usize);
-                let replies = usize::from((op >> 4) & 3);
                 let cp = &h.checkpoints[n];
                 if op & 64 != 0 {
                     // Fail the last write, after staging promotions and alerts.
                     let _block = files::Block::new(&path);
-                    std::assert_matches!(
-                        store.ingest(cp, now, |r| replay(r, n, replies)),
-                        Err(Error::Io(_))
-                    );
+                    std::assert_matches!(store.ingest(cp, now, replay), Err(Error::Io(_)));
                 } else {
-                    let expected = replay(model.begin(cp).unwrap(), n, replies)
+                    let expected = replay(model.begin(cp, now).unwrap())
                         .unwrap()
                         .commit(now, |_| true)
                         .unwrap();
-                    let actual = store.ingest(cp, now, |r| replay(r, n, replies)).unwrap();
+                    let actual = store.ingest(cp, now, replay).unwrap();
                     assert_eq!(actual, expected);
                     if expected.confirmed.contains(&h.owner) {
                         pending = None;
@@ -178,7 +162,7 @@ pub fn check_records(input: &[u8]) {
         0 => *f.field(1) = data.to_vec(),
         1 => {
             let cp = f.field(1);
-            let last = cp.len() - 4627;
+            let last = cp.len() - 4635;
             change(if op & 16 == 0 {
                 &mut cp[..4763]
             } else {

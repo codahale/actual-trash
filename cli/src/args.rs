@@ -23,7 +23,7 @@ pub(crate) enum Command {
     Init,
     /// Compare witness policies offline, including all supplied historical profiles.
     CheckPolicy {
-        /// Maximum shared witnesses compromised or losing state across policies.
+        /// Maximum shared witnesses with compromised keys, lost state or unreliable clocks.
         #[arg(long)]
         shared_faults: usize,
         #[arg(required = true, value_name = "PROFILE")]
@@ -31,7 +31,7 @@ pub(crate) enum Command {
     },
     /// Show the local checkpoint, freshness and identity status.
     Status,
-    /// Fetch and verify updates from the configured log and witnesses.
+    /// Fetch and verify updates from the configured log.
     Sync {
         /// Override the profile's event download budget for this run.
         #[arg(long)]

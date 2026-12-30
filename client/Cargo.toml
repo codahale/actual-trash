@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 secure-enclave = ["store", "dep:cryptokit"]
 store = ["dep:actual-trash-https", "dep:getrandom", "dep:verified-garbage", "dep:zeroize"]
-sync = ["actual-trash-https/transport", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:tokio"]
+sync = ["actual-trash-https/transport", "dep:http-body-util", "dep:hyper"]
 fuzzing = ["sync"]
 
 [dependencies]
@@ -16,19 +16,18 @@ actual-trash-https = { workspace = true, optional = true }
 actual-trash-identity.workspace = true
 actual-trash-keys = { path = "../keys" }
 actual-trash-messages.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 getrandom = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 verified-garbage = { workspace = true, optional = true }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["time"], optional = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cryptokit = { package = "cryptokit-rs", version = "=0.4.1", optional = true }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 verified-garbage.workspace = true

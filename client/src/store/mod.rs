@@ -49,7 +49,7 @@
 //! ```
 
 #[cfg(all(test, feature = "sync"))]
-mod lag_tests;
+mod freshness_tests;
 mod local;
 mod profile;
 mod storage;
@@ -60,7 +60,7 @@ pub use local::{Local, Publication, SecureEnclaveKey, StoredSigner, valid_piv_sl
 use actual_trash_keys::{
     EncapsulationKey1024, Identity, Revocation, VerifyingKey87,
     checkpoint::WitnessPolicy,
-    client::{self, Client, CrossCheck, Ingestion, Report},
+    client::{self, Client, Ingestion, Report},
     tlog::Hash,
 };
 use std::{fmt, io, path::Path};
@@ -176,13 +176,13 @@ impl From<io::Error> for Error {
     }
 }
 
-/// Pinned public verification keys and HTTP(S) base URLs supplied locally.
+/// Pinned public verification keys and the HTTP(S) log URL supplied locally.
 /// Witness order is immaterial. Changing a key, endpoint, threshold or
-/// compromise bound requires an explicit policy transition outside this API.
+/// fault bound requires an explicit policy transition outside this API.
 #[derive(Clone)]
 pub struct Deployment<'a> {
     pub log: (&'a VerifyingKey87, &'a str),
-    pub witnesses: Vec<(&'a VerifyingKey87, &'a str)>,
+    pub witnesses: Vec<&'a VerifyingKey87>,
     pub threshold: usize,
     pub faults: usize,
 }
@@ -190,12 +190,9 @@ pub struct Deployment<'a> {
 impl<'a> Deployment<'a> {
     /// Validate the public witness pins without opening a store.
     pub fn policy(&self) -> Result<WitnessPolicy<'a>> {
-        let policy = WitnessPolicy::new(
-            self.witnesses.iter().map(|p| p.0),
-            self.threshold,
-            self.faults,
-        )
-        .map_err(|_| Error::Configuration)?;
+        let policy =
+            WitnessPolicy::new(self.witnesses.iter().copied(), self.threshold, self.faults)
+                .map_err(|_| Error::Configuration)?;
         policy
             .check_log(self.log.0)
             .map_err(|_| Error::Configuration)?;
@@ -204,18 +201,20 @@ impl<'a> Deployment<'a> {
 
     fn binding(&self) -> Result<Vec<u8>> {
         let mut witnesses = self.witnesses.clone();
-        witnesses.sort_by_cached_key(|p| Identity::from(p.0));
+        witnesses.sort_by_cached_key(|p| Identity::from(*p));
         let mut bytes = Vec::new();
         for n in [self.threshold, self.faults, witnesses.len()] {
             bytes.extend_from_slice(&(n as u64).to_be_bytes());
         }
-        for (vk, url) in std::iter::once(self.log).chain(witnesses) {
-            // Validate like the transport, but bind the exact configured bytes.
-            url.parse::<actual_trash_https::Endpoint>()
-                .map_err(|_| Error::Configuration)?;
-            bytes.extend_from_slice(vk.as_bytes());
-            bytes.extend_from_slice(&(url.len() as u64).to_be_bytes());
-            bytes.extend_from_slice(url.as_bytes());
+        let (vk, url) = self.log;
+        // Validate like the transport, but bind the exact configured bytes.
+        url.parse::<actual_trash_https::Endpoint>()
+            .map_err(|_| Error::Configuration)?;
+        bytes.extend_from_slice(vk.as_bytes());
+        bytes.extend_from_slice(&(url.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(url.as_bytes());
+        for key in witnesses {
+            bytes.extend_from_slice(key.as_bytes());
         }
         Ok(bytes)
     }
@@ -397,13 +396,11 @@ impl<'a> ClientStore<'a> {
     pub fn ingest(
         &mut self,
         checkpoint: &[u8],
-        now: u64,
-        prepare: impl for<'b> FnOnce(
-            CrossCheck<'b>,
-        ) -> std::result::Result<Ingestion<'b>, client::Error>,
+        mut now: impl FnMut() -> Option<u64>,
+        prepare: impl for<'b> FnOnce(Ingestion<'b>) -> std::result::Result<Ingestion<'b>, client::Error>,
     ) -> Result<Report> {
         self.storage.check()?;
-        let ingestion = prepare(self.client.begin(checkpoint)?)?;
+        let ingestion = prepare(self.client.begin(checkpoint, &mut now)?)?;
         let mut commit = Commit::default();
         let result = ingestion.commit_with_snapshot(now, |state, update| {
             commit.save(self.storage.apply(state, update))
@@ -414,35 +411,22 @@ impl<'a> ClientStore<'a> {
 
 #[cfg(feature = "sync")]
 impl ClientStore<'_> {
-    /// Construct the transport from the bound origins and locally supplied TLS roots.
+    /// Construct the transport from the bound log origin and locally supplied TLS roots.
     pub fn network(&self, roots: &[u8]) -> Result<crate::sync::Network> {
         use crate::sync::{Endpoint, Network};
-        let peer = |(key, url): (&VerifyingKey87, &str)| -> Result<(Identity, Endpoint)> {
-            Ok((
-                Identity::from(key),
-                url.parse().map_err(|_| Error::Configuration)?,
-            ))
-        };
-        let config = &self.deployment;
-        let peers = config
-            .witnesses
-            .iter()
-            .copied()
-            .map(peer)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Network::new(peer(config.log)?, peers, roots)?)
+        let (key, url) = self.deployment.log;
+        let endpoint = url.parse::<Endpoint>().map_err(|_| Error::Configuration)?;
+        Ok(Network::new((Identity::from(key), endpoint), roots)?)
     }
 
-    /// No storage lock is held during network I/O. Discard a stale sync
-    /// rather than overwriting a concurrent review or revocation. A failure
-    /// includes the original storage or network error and observed witness warnings.
+    /// No storage lock is held during network I/O. Reject concurrent writes.
     pub async fn freshen(
         &mut self,
         roots: &[u8],
         remaining: &mut u64,
-        now: impl FnOnce() -> u64,
+        now: impl FnMut() -> Option<u64>,
     ) -> crate::sync::SyncResult<Error> {
-        use crate::sync::{Change, SyncFailure};
+        use crate::sync::Change;
         self.storage.check()?;
         let network = self.network(roots)?;
         let mut commit = Commit::default();
@@ -454,10 +438,7 @@ impl ClientStore<'_> {
                 })
             })
             .await;
-        result.map_err(|failure| SyncFailure {
-            error: commit.0.unwrap_or_else(|| Error::Sync(failure.error)),
-            warnings: failure.warnings,
-        })
+        result.map_err(|error| commit.0.unwrap_or(Error::Sync(error)))
     }
 
     fn submission_network(

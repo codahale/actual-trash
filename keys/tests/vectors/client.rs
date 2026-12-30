@@ -18,10 +18,10 @@ fn multi_identity_history() {
     let leaves = CLIENT.bytes_vec("active_own_leaves");
     let mut invalid = Vec::new();
     for size in 0..=9 {
-        let report = sync(&mut client, size, size as u64, 113);
+        let report = sync(&mut client, size, size as u64 + 1, 113);
         let state = client.snapshot();
         assert_eq!(state.checkpoint.as_ref().unwrap(), &h.checkpoints[size]);
-        assert_eq!(state.last_verified_sync_time, Some(size as u64));
+        assert_eq!(state.last_verified_sync_time, Some(1));
         for index in report.invalid_entries {
             invalid.extend_from_slice(&index.to_be_bytes());
         }

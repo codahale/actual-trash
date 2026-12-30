@@ -3,15 +3,14 @@ use super::{
     driver::{self, Admission, Change, Error, Result, Transport},
     key_events::{
         checkpoints::DATA,
-        client::{HISTORY, new_client, response, sync, witness},
+        client::{HISTORY, new_client, sync},
         vector::Vector,
     },
 };
 use actual_trash_keys::{
-    Identity,
     checkpoint::WitnessPolicy,
-    client::{Client, Freshness, Reason, WitnessWarning},
-    tlog::{EventTile, HashTile},
+    client::{Client, Freshness, Reason},
+    tlog::EventTile,
 };
 use hyper::{
     Request, Response,
@@ -55,16 +54,15 @@ pub struct Script<F> {
     pub serve: F,
 }
 
-impl<F: Fn(Option<Identity>, Request<Bytes>) -> Result<Response<Bytes>>> Transport for Script<F> {
+impl<F: Fn(Request<Bytes>) -> Result<Response<Bytes>>> Transport for Script<F> {
     type Body = Chunks;
 
     async fn send<T, Fut: Future<Output = Result<T>>>(
         &self,
-        id: Option<Identity>,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Chunks>) -> Fut,
     ) -> Result<T> {
-        let response = (self.serve)(id, request)?;
+        let response = (self.serve)(request)?;
         read(response.map(|data| Chunks(data, self.chunk))).await
     }
 }
@@ -106,14 +104,13 @@ pub fn unwitnessed() -> Client<'static> {
     Client::new(&DATA.log, WitnessPolicy::new(&DATA.keys, 0, 0).unwrap())
 }
 
-// Model two signed epochs with independent witness faults, a stale cache,
-// a possible retry, withheld or corrupted tiles and an atomic write fault.
+// Vary the signed prefix, clocks, event stream, budget and durable write.
 pub fn check_sync(input: [u8; 9]) {
     let h = &*HISTORY;
-    let low = 1 + usize::from(input[0] % 4);
-    let high = low + 1 + usize::from(input[1]) % (9 - low);
-    let modes = [input[2], input[3], input[4]].map(|v| v % 8);
-    let retry = input[5] % 3;
+    let target = 2 + usize::from(input[0] % 8);
+    let start = [None, Some(0), Some(1), Some(301)][usize::from(input[1] % 4)];
+    let end =
+        [None, Some(0), Some(1), Some(301), Some(302), Some(u64::MAX)][usize::from(input[2] % 6)];
     let fault = input[6] % 20;
     let disabled = input[7] & 1 != 0;
     let mut client = if disabled {
@@ -121,15 +118,14 @@ pub fn check_sync(input: [u8; 9]) {
     } else {
         new_client()
     };
-    if input[7] & 2 != 0 && low > 1 {
+    if input[7] & 2 != 0 {
         sync(&mut client, 1, 7, 509);
     }
     let old = client.snapshot().clone();
     let seen = RefCell::new(Vec::new());
-    let origins = RefCell::new(Vec::new());
     let script = Script {
         chunk: 1 + usize::from(input[8]) * 31,
-        serve: |id: Option<Identity>, request: Request<Bytes>| {
+        serve: |request: Request<Bytes>| {
             assert_eq!(request.method(), "GET");
             assert!(request.body().is_empty());
             let path = request.uri().path();
@@ -142,90 +138,29 @@ pub fn check_sync(input: [u8; 9]) {
             } else {
                 assert!(range.is_none());
             }
-            let cache = request.headers().get("cache-control");
-            if let Some(id) = id {
-                assert!(!disabled);
-                assert_eq!(path, format!("/checkpoint/{}", Identity::from(&DATA.log)));
-                assert_eq!(cache.unwrap(), "no-store");
-                assert!(!origins.borrow().contains(&id));
-                origins.borrow_mut().push(id);
-                let i = (0..3).find(|&i| witness(i) == id).unwrap();
-                let mode = modes[i];
-                let mut bytes = response(&h.checkpoints[if mode == 1 { high } else { low }], i);
-                if mode == 2 {
-                    return Ok(missing());
-                }
-                if mode == 4 {
-                    bytes[0] ^= 1;
-                }
-                if mode == 6 {
-                    bytes.push(0);
-                }
-                let mut r = binary(bytes);
-                if mode != 5 {
-                    r.headers_mut()
-                        .insert("cache-control", "no-store".parse().unwrap());
-                }
-                if mode == 3 {
-                    r.headers_mut().insert("age", "0".parse().unwrap());
-                }
-                if mode == 7 {
-                    r.headers_mut()
-                        .append("content-type", "text/plain".parse().unwrap());
-                }
-                return Ok(r);
-            }
+            assert!(!request.headers().contains_key("cache-control"));
             seen.borrow_mut().push(line(&request));
             if path == "/checkpoint" {
-                let second = seen.borrow().len() > 1;
-                assert_eq!(
-                    cache.map(|v| v.as_bytes()),
-                    second.then_some(b"no-cache".as_slice())
-                );
-                if second && retry == 2 {
-                    return Ok(missing());
+                let mut cp = h.checkpoints[target].clone();
+                match fault {
+                    1 => return Ok(missing()),
+                    2 => cp.push(0),
+                    3 => cp[4829 + usize::from(input[3] % 8)] ^= 1,
+                    11 => cp[136 + usize::from(input[4])] ^= 1,
+                    12 => return Ok(Response::new(cp.into())),
+                    _ => (),
                 }
-                let mut bytes =
-                    h.checkpoints[if second && retry == 1 { high } else { low }].clone();
-                if fault == 11 && !second || fault == 12 && second {
-                    bytes.pop();
-                }
-                return Ok(binary(bytes));
+                return Ok(binary(cp));
             }
-            assert!(cache.is_none());
-            if path == format!("/tile/0/0.p/{high}") {
-                if fault == 1 {
-                    return Ok(missing());
-                }
-                let mut hashes = h
-                    .log
-                    .hash_tile(HashTile::for_size(high as u64, 0, 0).unwrap())
-                    .unwrap()
-                    .to_vec();
-                if fault == 2 {
-                    for b in &mut hashes {
-                        *b ^= 1;
-                    }
-                }
-                if fault == 3 {
-                    hashes.pop();
-                }
-                return Ok(binary(hashes));
+            assert_eq!(path, format!("/tile/entries/0.p/{target}"));
+            if fault == 4 {
+                return Ok(missing());
             }
-            let size = if path == format!("/tile/entries/0.p/{high}") {
-                if fault == 4 {
-                    return Ok(missing());
-                }
-                high
-            } else {
-                assert_eq!(path, format!("/tile/entries/0.p/{low}"));
-                low
-            };
             let mut frames = h
                 .log
-                .event_tile(EventTile::for_size(size as u64, 0).unwrap());
+                .event_tile(EventTile::for_size(target as u64, 0).unwrap());
             // Independently vary whether the origin honors a valid request.
-            let offset = if input[7] & 4 != 0 {
+            let offset = if input[7] & 4 != 0 || input[5] & 1 != 0 {
                 old.partial_tile.len()
             } else {
                 0
@@ -269,11 +204,15 @@ pub fn check_sync(input: [u8; 9]) {
         _ => u64::MAX,
     };
     let writes = Cell::new(0);
+    let mut clocks = [start, end].into_iter();
     let result = run(driver::freshen(
         &script,
         &mut client,
         &mut budget,
-        || 13,
+        || {
+            assert!(!disabled);
+            clocks.next().unwrap()
+        },
         |change| {
             writes.set(writes.get() + 1);
             assert_eq!(
@@ -284,52 +223,13 @@ pub fn check_sync(input: [u8; 9]) {
         },
     ));
 
-    let count = |mode| {
-        if disabled {
-            0
-        } else {
-            modes.iter().filter(|&&v| v == mode).count()
-        }
-    };
-    let ahead = count(1) > 0;
-    let published = ahead && retry == 1;
-    let assembled = !published && count(1) >= 2;
-    let fallback = assembled && matches!(fault, 1 | 4);
-    let newer = (published || assembled) && !fallback;
-    let invalid = matches!(fault, 5..=8 | 11 | 13..=19)
-        || ahead && matches!(fault, 2 | 3)
-        || ahead && retry != 2 && fault == 12
-        || published && matches!(fault, 1 | 4);
-    let requests = seen.into_inner();
-    assert_eq!(requests[0], "GET /checkpoint");
-    assert_eq!(
-        origins.borrow().len(),
-        if disabled || fault == 11 { 0 } else { 3 }
-    );
-    assert_eq!(
-        requests.iter().any(|s| s == "GET /checkpoint no-cache"),
-        ahead && fault != 11
-    );
+    let invalid = !matches!(fault, 0 | 9 | 10);
     assert_eq!(
         writes.get(),
         usize::from(!invalid || matches!(fault, 8 | 14))
     );
-    let warnings = match &result {
-        Ok(sync) => &sync.report.warnings,
-        Err(failure) => &failure.warnings,
-    };
-    let valid = count(0) + count(1);
-    if disabled || fault == 11 {
-        assert!(warnings.is_empty());
-    } else {
-        assert_eq!(warnings.len(), 3 - valid);
-        for (i, mode) in modes.iter().enumerate() {
-            assert_eq!(
-                warnings.get(&witness(i)) == Some(&WitnessWarning::Cached),
-                matches!(mode, 3 | 5)
-            );
-        }
-    }
+    assert_eq!(seen.borrow()[0], "GET /checkpoint");
+    assert!(seen.borrow().len() <= 2);
     if invalid {
         assert!(result.is_err(), "{input:?}");
         assert_eq!(client.snapshot(), &old);
@@ -339,32 +239,27 @@ pub fn check_sync(input: [u8; 9]) {
     let state = client.snapshot();
     if matches!(fault, 9 | 10) {
         let mut expected = old;
-        expected.freshness = Some(Freshness::NotFresh(if ahead && !newer {
-            Reason::WitnessLagDeferred
-        } else {
-            Reason::BudgetDeferred
-        }));
+        expected.freshness = Some(Freshness::NotFresh(Reason::BudgetDeferred));
         assert_eq!(state, &expected);
         assert_eq!(result.freshness, expected.freshness.unwrap());
         assert!(result.report.invalid_entries.is_empty());
         return;
     }
-    let target = if newer { high } else { low };
     let expected = if disabled {
         Freshness::NotFresh(Reason::NoWitnesses)
-    } else if ahead && !newer {
-        Freshness::NotFresh(Reason::WitnessLag)
-    } else if valid < 2 {
-        Freshness::NotFresh(Reason::WitnessShortfall)
-    } else {
+    } else if start.is_none() || end.is_none() || end < start || end < old.last_verified_sync_time {
+        Freshness::NotFresh(Reason::ClockError)
+    } else if matches!(end, Some(1..=301)) {
         Freshness::Verified
+    } else {
+        Freshness::NotFresh(Reason::StaleCheckpoint)
     };
     assert_eq!(result.freshness, expected);
     assert_eq!(state.freshness, Some(expected));
     assert_eq!(
         state.last_verified_sync_time,
         if expected == Freshness::Verified {
-            Some(13)
+            Some(1)
         } else {
             old.last_verified_sync_time
         }
@@ -404,9 +299,8 @@ pub fn check_submission(input: &[u8]) {
     let sent = Cell::new(false);
     let script = Script {
         chunk: 1 + usize::from(code),
-        serve: |id: Option<Identity>, req: Request<Bytes>| {
+        serve: |req: Request<Bytes>| {
             assert!(!sent.replace(true));
-            assert!(id.is_none());
             assert_eq!(persisted.get(), !revoke);
             assert_eq!(line(&req), "POST /submit/event");
             assert_eq!(req.headers()["content-type"], "application/octet-stream");

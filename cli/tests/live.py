@@ -50,7 +50,7 @@ def exercise(stack, root, bins):
     children = []
     url, witnesses = services(stack, root, bins, children=children, limits=limits, crash=True)
     for user in ("alice", "bob", "monitor"):
-        write_profile(root, user, url, witnesses)
+        write_profile(root, user, url)
 
     def run(user, *args, data=b"", expect=(0,), diagnostic=None):
         result = subprocess.run([cli, "--config", f"{user}.toml", *args],
@@ -114,14 +114,15 @@ def exercise(stack, root, bins):
     run("bob", "rotate", bob)
     sync("alice", 3)
     new = send(b"after rotation")
-    # Report witness diagnostics even if the local commit then fails.
+    # Loss of a witness does not block sync against a recent quorum.
     children[0].kill()
     children[0].wait(timeout=10)
+    sync("alice", 3)
     profile = root / "bob.store" / "profile.0"
     mode = profile.stat().st_mode
     profile.chmod(0o400)
     try:
-        assert not run("bob", "sync", expect=(1,), diagnostic=b"warning: witness ")
+        assert not run("bob", "sync", expect=(1,))
     finally:
         profile.chmod(mode)
     # Stop the remaining servers without a graceful shutdown. Keep their original

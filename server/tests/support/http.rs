@@ -6,7 +6,6 @@ use crate::key_events::{
     vector::Vector,
 };
 use actual_trash_keys::{
-    Identity,
     checkpoint::{Error as W, WitnessPolicy},
     log::{self, Publication, Publisher, Read, Submission},
     witness::{CosignRequest, WitnessState},
@@ -97,13 +96,9 @@ pub fn check_request(mode: u8, input: &[u8]) {
             } else {
                 format!("/checkpoint/{tail}")
             };
-            let malformed = if op == 0 {
-                matches!(Read::parse(&path, 0), Err(log::Error::MalformedPath))
-            } else {
-                tail.parse::<Identity>().is_err()
-            };
+            let malformed = matches!(Read::parse(&path, 0), Err(log::Error::MalformedPath));
             let data = if mode & 4 == 0 { vec![] } else { vec![0] };
-            let status = if malformed || !data.is_empty() {
+            let status = if op == 0 && (malformed || !data.is_empty()) {
                 400
             } else {
                 404
@@ -154,7 +149,10 @@ pub fn check_request(mode: u8, input: &[u8]) {
         .unwrap();
     *req.headers_mut() = headers(mode);
     let response = RUNTIME.block_on(router.oneshot(req)).unwrap();
-    assert_eq!(response.status().as_u16(), if query { 400 } else { status });
+    assert_eq!(
+        response.status().as_u16(),
+        if query && op != 1 { 400 } else { status }
+    );
     let success = response.status() == StatusCode::OK;
     // Reads against the empty log are errors. Witness replies and both
     // submission endpoints must also bypass caches, even on success.
@@ -163,7 +161,7 @@ pub fn check_request(mode: u8, input: &[u8]) {
         assert_eq!(response.headers()["content-type"], BINARY);
     }
     let data = RUNTIME
-        .block_on(to_bytes(response.into_body(), 4627))
+        .block_on(to_bytes(response.into_body(), 4635))
         .unwrap();
     match op {
         2 => {
@@ -212,12 +210,12 @@ pub fn check_reply(mode: u8, input: &[u8]) {
     let raw = body(mode, input, valid);
     let result = WitnessReply::parse(status, &headers(mode), &raw);
     let expected =
-        mode & 0x70 == 0 && matches!((status.as_u16(), raw.len()), (200, 4627) | (409, 8));
+        mode & 0x70 == 0 && matches!((status.as_u16(), raw.len()), (200, 4635) | (409, 8));
     assert_eq!(result.is_some(), expected);
     match result {
         Some(WitnessReply::Stale(size)) => assert_eq!(size.as_slice(), raw),
         Some(WitnessReply::Signature(sig)) => {
-            assert_eq!(sig.as_slice(), raw);
+            assert_eq!(sig.as_bytes().as_slice(), raw);
             let cp = &crate::storage::ROUNDS[1];
             let pending = [&cp[..4763], &[0, 0]].concat();
             let saved = Publication {
@@ -227,10 +225,14 @@ pub fn check_reply(mode: u8, input: &[u8]) {
             let mut publisher = Publisher::restore(&DATA.log, policy(), saved).unwrap();
             let i = if mode & 128 == 0 { 0 } else { 1 };
             let accepted = DATA.keys[i]
-                .verify(&cp[..136], b"actual-trash-v1 sig:log:witness", sig)
+                .verify(
+                    &[&raw[..8], &cp[..136]].concat(),
+                    b"actual-trash-v1 sig:log:witness",
+                    raw[8..].try_into().unwrap(),
+                )
                 .is_ok();
             let mut persisted = false;
-            let result = publisher.accept(witness(i), sig, |old, _| {
+            let result = publisher.accept(witness(i), sig.as_bytes(), |old, _| {
                 assert_eq!(old, saved);
                 persisted = true;
                 true

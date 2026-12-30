@@ -26,11 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::path::Path::new(path);
     let dir = path.parent().ok_or("missing QA directory")?;
     let config: toml::Table = toml::from_str(&std::fs::read_to_string(path)?)?;
-    let key = |peer: &toml::Value| -> Result<VerifyingKey87, Box<dyn std::error::Error>> {
-        let bytes = std::fs::read(dir.join(peer["key"].as_str().ok_or("invalid key path")?))?;
+    let key = |path: &toml::Value| -> Result<VerifyingKey87, Box<dyn std::error::Error>> {
+        let bytes = std::fs::read(dir.join(path.as_str().ok_or("invalid key path")?))?;
         Ok(VerifyingKey87::from_bytes(bytes.as_slice().try_into()?))
     };
-    let log = key(&config["log"])?;
+    let log = key(&config["log"]["key"])?;
     let peers = config["witnesses"].as_array().ok_or("missing witnesses")?;
     let keys = peers.iter().map(key).collect::<Result<Vec<_>, _>>()?;
     let deployment = Deployment {
@@ -38,11 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &log,
             config["log"]["url"].as_str().ok_or("invalid log URL")?,
         ),
-        witnesses: keys
-            .iter()
-            .zip(peers)
-            .map(|(key, peer)| Ok((key, peer["url"].as_str().ok_or("invalid witness URL")?)))
-            .collect::<Result<Vec<_>, &str>>()?,
+        witnesses: keys.iter().collect(),
         threshold: config["threshold"]
             .as_integer()
             .ok_or("missing threshold")?

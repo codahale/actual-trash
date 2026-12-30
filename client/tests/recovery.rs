@@ -51,7 +51,7 @@ fn only_log_growth_replaces_a_view() {
     assert_eq!(store.local().unwrap().contacts()["peer"], HISTORY.peer);
     assert_eq!(
         store.client().unwrap().snapshot().last_verified_sync_time,
-        Some(11)
+        Some(1)
     );
 
     advance(&mut store, 5, 12);
@@ -158,7 +158,7 @@ fn reference_restarts() {
     let mut store = create(&path);
     store.authorize_publish(&h.entries[0]).unwrap();
     for n in [2, 5, 6, 7, 9] {
-        let time = u64::MAX - 9 + n as u64;
+        let time = n as u64;
         let report = advance(&mut store, n, time);
         assert_eq!(report.confirmed.contains(&h.owner), matches!(n, 2 | 6));
         drop(store);
@@ -179,7 +179,7 @@ fn reference_restarts() {
             Sha512::digest(snapshot.checkpoint.as_ref().unwrap()),
             RECOVERY.bytes(&format!("checkpoint_{n}"))
         );
-        assert_eq!(snapshot.last_verified_sync_time, Some(time));
+        assert_eq!(snapshot.last_verified_sync_time, Some(1));
         assert_eq!(snapshot.freshness, Some(Freshness::Verified));
         let own = &snapshot.own[&h.owner];
         assert_eq!(
@@ -342,13 +342,9 @@ fn initialization_schema_and_local_pins() {
         "https://bad..host",
         "https://log.test/a b",
     ] {
-        for log in [true, false] {
+        {
             let mut bad = pins();
-            if log {
-                bad.log.1 = url;
-            } else {
-                bad.witnesses[0].1 = url;
-            }
+            bad.log.1 = url;
             assert!(
                 matches!(ClientStore::create(&path, bad), Err(Error::Configuration)),
                 "{url}"
@@ -369,10 +365,10 @@ fn initialization_schema_and_local_pins() {
         match change {
             0 => config.log.0 = &DATA.keys[0],
             1 => config.log.1 = "https://replacement.test",
-            2 => config.witnesses[0].1 = "https://other.test",
+            2 => config.witnesses[0] = &DATA.keys[1],
             3 => config.threshold = 0,
             4 => config.log.1 = "https://log.test:443",
-            _ => config.witnesses[0].0 = &DATA.log,
+            _ => config.witnesses[0] = &DATA.log,
         }
         assert!(matches!(
             ClientStore::open(&path, config),
@@ -396,7 +392,7 @@ fn unwitnessed_reopen_has_no_verified_time() {
     config.threshold = 0;
     let mut store = ClientStore::create(&path, config.clone()).unwrap();
     store
-        .ingest(&HISTORY.checkpoints[2], 10, |round| replay(round, 2, 0))
+        .ingest(&HISTORY.checkpoints[2], || Some(10), replay)
         .unwrap();
     drop(store);
     let store = ClientStore::open(&path, config).unwrap();
@@ -434,7 +430,7 @@ fn write_failures_leave_the_previous_snapshot() {
     // promotion, and a conflicting publication requiring review.
     let block = Block::new(&path);
     assert_matches!(
-        store.ingest(&h.checkpoints[5], 10, |r| replay(r, 5, 3)),
+        store.ingest(&h.checkpoints[5], || Some(10), replay),
         Err(Error::Io(_))
     );
     drop(block);
@@ -459,25 +455,33 @@ fn concurrent_local_changes_win_over_in_flight_syncs() {
     let mut first = create(&path);
     advance(&mut first, 5, 10);
     let mut other = reopen(&path);
-    let result = first.ingest(&h.checkpoints[6], 11, |round| {
-        other.import_revoke(&h.entries[7]).unwrap();
-        replay(round, 6, 3)
-    });
+    let result = first.ingest(
+        &h.checkpoints[6],
+        || Some(11),
+        |round| {
+            other.import_revoke(&h.entries[7]).unwrap();
+            replay(round)
+        },
+    );
     assert_matches!(result, Err(Error::Stale));
     assert!(matches!(first.client(), Err(Error::Stale)));
     assert!(matches!(first.pending_publish(h.owner), Err(Error::Stale)));
     let mut first = reopen(&path);
-    let result = first.ingest(&h.checkpoints[5], 12, |round| {
-        assert!(other.review(h.owner, 3).unwrap().is_some());
-        replay(round, 5, 3)
-    });
+    let result = first.ingest(
+        &h.checkpoints[5],
+        || Some(12),
+        |round| {
+            assert!(other.review(h.owner, 3).unwrap().is_some());
+            replay(round)
+        },
+    );
     assert_matches!(result, Err(Error::Stale));
     let store = reopen(&path);
     let client = store.client().unwrap();
     assert!(client.is_revoked(h.peer));
     assert!(!client.snapshot().own[&h.owner].unreviewed.contains_key(&3));
     assert_eq!(client.snapshot().frontier.size(), 5);
-    assert_eq!(client.snapshot().last_verified_sync_time, Some(10));
+    assert_eq!(client.snapshot().last_verified_sync_time, Some(1));
 }
 
 #[test]
@@ -488,11 +492,15 @@ fn only_one_competing_sync_commits() {
     let barrier = Barrier::new(2);
     let run = |n: usize| {
         let mut store = reopen(&path);
-        store.ingest(&HISTORY.checkpoints[n], n as u64, |round| {
-            let staged = replay(round, n, 3)?;
-            barrier.wait();
-            Ok(staged)
-        })
+        store.ingest(
+            &HISTORY.checkpoints[n],
+            || Some(n as u64),
+            |round| {
+                let staged = replay(round)?;
+                barrier.wait();
+                Ok(staged)
+            },
+        )
     };
     let winner = std::thread::scope(|scope| {
         let a = scope.spawn(|| run(2));
@@ -506,7 +514,7 @@ fn only_one_competing_sync_commits() {
     let store = reopen(&path);
     let state = store.client().unwrap().snapshot();
     assert_eq!(state.frontier.size(), winner);
-    assert_eq!(state.last_verified_sync_time, Some(winner));
+    assert_eq!(state.last_verified_sync_time, Some(1));
     assert_eq!(
         state.own[&HISTORY.owner].unreviewed.contains_key(&3),
         winner == 5

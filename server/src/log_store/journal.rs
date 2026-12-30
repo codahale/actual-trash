@@ -5,7 +5,7 @@
 //! seeds the chain. Checksums detect torn writes. They cannot authenticate backups.
 //!
 //! The three payloads are an event charge followed by its u32-framed event,
-//! a 136-byte checkpoint body and log signature, or a witness ID and signature.
+//! a 136-byte checkpoint body and log signature, or a witness ID and timestamped reply.
 //! Charges use a mode byte (0 exempt, 1 global, 2 global and per-identity)
 //! and the inclusive u64 window end, zero for mode 0.
 //!
@@ -357,7 +357,7 @@ mod tests {
             (EVENT, 7306),
             (EVENT, 8874),
             (CHECKPOINT, 4763),
-            (COSIGNATURE, 4691),
+            (COSIGNATURE, 4699),
         ] {
             let record = prior.encode(tag, &vec![3; n], &[]).unwrap();
             let mut data = prefix.clone();
@@ -383,7 +383,7 @@ mod tests {
         let mut data = header(b"test").to_vec();
         let mut cursor = check(&data, false).unwrap();
         for _ in 0..2 {
-            let record = cursor.encode(COSIGNATURE, &[4; 4691], &[]).unwrap();
+            let record = cursor.encode(COSIGNATURE, &[4; 4699], &[]).unwrap();
             cursor.advance(&record);
             data.extend(record);
         }

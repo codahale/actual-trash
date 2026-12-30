@@ -7,7 +7,9 @@ This exercise runs the shipped binaries on loopback. Each service gets a
 fresh ML-DSA-87 signing seed. The two-of-three policy assumes zero compromised
 witnesses. A single host is useful for testing. For an operational deployment,
 use independently administered witnesses and protect their checkpoint records
-separately from primary state backups. See [KEYS.md §10](../KEYS.md#10-operational-guidance-non-normative).
+separately from primary state backups. Monitor client and witness clocks.
+This policy assumes all three witness clocks stay within the deployment's
+error bound when signing. See [KEYS.md §10](../KEYS.md#10-operational-guidance-non-normative).
 
 ## Prerequisites
 
@@ -133,22 +135,11 @@ ca = "roots.pem"
 threshold = 2
 faults = 0
 stale_after_seconds = 86400
+witnesses = ["w0.vk", "w1.vk", "w2.vk"]
 
 [log]
 url = "https://127.0.0.1:9443"
 key = "log.vk"
-
-[[witnesses]]
-url = "https://127.0.0.1:9444"
-key = "w0.vk"
-
-[[witnesses]]
-url = "https://127.0.0.1:9445"
-key = "w1.vk"
-
-[[witnesses]]
-url = "https://127.0.0.1:9446"
-key = "w2.vk"
 EOF
 done
 

@@ -39,6 +39,7 @@ struct Args {
     /// Required cosignatures. Set to zero to explicitly disable witnessing.
     #[arg(long)]
     threshold: usize,
+    /// Maximum witnesses with compromised keys, lost state or unreliable clocks.
     #[arg(long, default_value_t = 0)]
     faults: usize,
     #[command(subcommand)]
@@ -65,7 +66,8 @@ enum Command {
         /// File containing the bearer token for ordinary submissions.
         #[arg(long)]
         submission_token: Option<PathBuf>,
-        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        /// Seconds between growth checks. Idle checkpoints renew every minute.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=60))]
         interval_seconds: u64,
         /// Fixed admission window in seconds, aligned to Unix time.
         #[arg(long, default_value_t = Limits::default().window_seconds)]

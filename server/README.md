@@ -22,8 +22,7 @@ against a trusted copy of the public key before initialization or startup.
 Provision a new witness and log pair exactly once. Use a separate state
 file per log and an existing, private checkpoint directory per witness.
 Keep that directory on durable storage independent of primary backups.
-Existing SQLite witness files are incompatible. Never initialize a
-previously used pair to replace missing or incompatible state.
+Never initialize a previously used pair to replace missing or damaged state.
 
 ```sh
 actual-trash-witness --signing-seed w0.seed --checkpoint-dir /records/w0 \
@@ -35,11 +34,11 @@ actual-trash-witness --signing-seed w0.seed --checkpoint-dir /records/w0 \
 ```
 
 Repeat `--log KEY_FILE=STATE` at serve time to witness additional provisioned
-logs. Each log must have a distinct public key. Serve every checkpoint
-read from current witness state, bypassing all caches. A trusted TLS
-terminator is part of the witness origin. If several witnesses share one,
-its compromise can allow stale replays for all of them
-([KEYS.md §7.1](../KEYS.md#71-transport-and-encoding-conventions)).
+logs. Each log must have a distinct public key. The witness serves only
+`POST /cosign`. Clients pin its verification key and receive timestamped
+cosignatures from the log. Protect and monitor the witness clock. If time
+is unavailable or earlier than the previous signing time for that log, the
+witness returns HTTP 503. See [KEYS.md §6.2](../KEYS.md#62-blind-witness-procedure).
 
 ### Witness storage
 
@@ -56,9 +55,10 @@ serving. Use only one writer for each pair.
 Slots alternate by generation. Each slot has a SHA-512 checksum. An advance
 writes and synchronizes the primary slot, then writes and synchronizes its
 independent record before signing. Saving the signed response repeats that
-sequence with the next generation at the same tree size. Readers can still
-retrieve the previous response while the signer runs. A retry returns the
-exact committed signature.
+sequence with the next generation at the same tree size. A retry of the same
+body within 60 seconds returns the exact committed reply. At 60 seconds
+or later the witness durably records a new timestamp and signature. A larger
+consistent body can be signed immediately.
 
 Use storage that honors flushes and protects the other slot during an
 interrupted overwrite. Initialization synchronizes the files and parent
@@ -72,8 +72,8 @@ record separately and keep it current. The locks contain no backup state.
 
 The example uses two signatures from three witnesses, tolerating zero
 compromised witnesses. The journal header binds the log key and witness
-policy. The `--db` argument names this journal. Existing SQLite log files
-are incompatible and are rejected. Clients use [four-file stores](../cli/README.md#client-storage).
+policy. The `--db` argument names this journal. Clients use
+[four-file stores](../cli/README.md#client-storage).
 
 Use the same configuration on restart. Before planning a change, run
 [`actual-trash check-policy`](../cli/README.md#comparing-witness-policies)
@@ -102,13 +102,17 @@ port for both transports. Allow inbound UDP to make HTTP/3 reachable.
 A reverse proxy can terminate each transport independently.
 
 The log contacts witnesses directly and checks their hostnames. Publication
-starts immediately and normally repeats every 60 seconds
-(`--interval-seconds`). Pending rounds
-retry with backoff. A successful event submission confirms durable admission.
-Clients confirm inclusion during witnessed freshening.
+starts immediately. The log checks for growth every `--interval-seconds`
+(default 60, range 1 to 60) and renews an idle checkpoint every minute.
+Pending advances take priority and retry with backoff. A successful event
+submission confirms durable admission. Clients confirm inclusion during sync.
 
-A client reuses its log connection within one sync. Each witness cross-check
-opens a fresh connection. A publisher can reuse the connection to a witness
+A checkpoint holds at most 256 witness entries. With more configured witnesses,
+the log keeps the 256 newest verified timestamps it receives for that body.
+A witness with a clock ahead of the client can displace a usable signature
+and leave the client short of a fresh quorum.
+
+Clients reuse their log connection. The publisher can reuse a witness connection
 when retrying with a consistency proof. Transport errors never trigger an
 automatic replay. Both servers limit TCP and QUIC to 128 connections in
 total, with up to 16 concurrent requests per HTTP/2 or HTTP/3 connection.
@@ -122,7 +126,7 @@ for a trusted development network. The listener accepts HTTP/1.1 and
 HTTP/2 with prior knowledge. Specify `http://` URLs for plaintext peers
 at initialization and startup. Omit the log's `--ca` when all witnesses
 use HTTP. Signatures and pin checks still apply, but the network can
-expose bearer tokens and replay stale witness replies. See the
+expose bearer tokens and withhold fresh replies. See the
 [local recipe](../qa/README.md) for a disposable deployment.
 
 ## Optional submission authentication
@@ -198,18 +202,23 @@ writer ownership. Leave both names in place while the log is open.
 
 Each admission appends the framed event and its quota charge together.
 The log appends a signed checkpoint before contacting witnesses and a
-separate record for each accepted reply. The reply that reaches quorum
-publishes the checkpoint. The writer synchronizes each record before
-exposing the change or starting another append. Use storage that honors
-flushes and protects previously written bytes during interrupted appends.
+separate record for each reply accepted toward initial publication. The
+reply that reaches quorum publishes the checkpoint. The writer synchronizes
+each record before exposing the change or starting another append. Use
+storage that honors flushes and protects previously written bytes during
+interrupted appends.
 
 Startup replays the entire history, including signatures. The log keeps the
 identity map, event offsets and lengths, and hash tiles in memory. Event
-bodies stay on disk.
-All checkpoint rounds remain in the journal. For an 8,865-byte framed event
-the journal uses 8,949 bytes plus 4,838 bytes per signed checkpoint and
-4,766 bytes per cosignature. A round covering many events pays that
-publication cost once.
+bodies stay on disk. The log serves the checkpoint as soon as it reaches
+quorum. Later replies for that body and subsequent renewals update the
+served cosignatures and ETag in memory. On restart, the log recovers the
+original quorum and resumes renewal even if no events arrive. An expired
+quorum is valid for audit but cannot establish client freshness.
+
+For an 8,865-byte framed event the journal uses 8,949 bytes plus 4,838
+bytes per signed checkpoint and 4,774 bytes per cosignature. A round
+covering many events pays that publication cost once.
 
 To back up the log, stop the writer and copy the journal at `--db`.
 The ownership lock contains no backup state. Keep the public pins and
@@ -246,8 +255,9 @@ diagnostic. Journal record numbers start at one, byte offsets at zero.
 Keep the service stopped, preserve the failed snapshot and investigate
 or audit another backup.
 
-The retained checkpoint must verify under the pinned policy and the saved
-publication must be at least that recent. Omitting `--checkpoint` permits
+The retained checkpoint must verify under the pinned policy. The saved
+publication must cover at least that tree size. Audit checks the prefix
+independently of the cosignature timestamps. Omitting `--checkpoint` permits
 an internally consistent older backup to pass. Even a successful anchored
 audit cannot detect loss of a later suffix without newer evidence. Reconcile
 the latest known state before resuming signing.
@@ -283,7 +293,7 @@ the primary is exactly one generation ahead, recovery checks the transition
 and every intact independent record against the available primary history,
 including any saved signed response. Only then does it write and synchronize
 the missing independent update. An unsigned advance remains binding even
-when the last GET response is older.
+when the last signing record covers an older body.
 
 An independent record ahead of the primary, conflicting digests, missing
 files, or an ambiguous history prevent startup. A storage failure during

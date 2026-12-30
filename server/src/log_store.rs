@@ -9,7 +9,7 @@ use crate::{
 };
 use actual_trash_keys::{
     Event, Identity, State, VerifyingKey87,
-    checkpoint::{Signature, WitnessPolicy},
+    checkpoint::{SIGNED_SIZE, Signature, WitnessPolicy},
     log::{
         self, Append, Publication, Publisher, Read, Submission, Tile,
         admission::{Class, Limits},
@@ -101,7 +101,9 @@ pub struct LogStore<'a> {
     pub(crate) policy: WitnessPolicy<'a>,
 }
 
-pub(crate) struct PendingRound {
+pub(crate) struct Round {
+    pub size: u64,
+    pub renewal: bool,
     pub witnesses: Vec<Identity>,
     pub request: Vec<u8>,
 }
@@ -109,7 +111,7 @@ pub(crate) struct PendingRound {
 fn binding(log: &VerifyingKey87, policy: &WitnessPolicy<'_>) -> Vec<u8> {
     let mut bytes = Identity::from(log).as_bytes().to_vec();
     bytes.extend_from_slice(&(policy.threshold() as u64).to_be_bytes());
-    bytes.extend_from_slice(&(policy.required_responses() as u64).to_be_bytes());
+    bytes.extend_from_slice(&(policy.faults() as u64).to_be_bytes());
     for id in policy.witness_ids() {
         bytes.extend_from_slice(id.as_bytes());
     }
@@ -227,7 +229,13 @@ impl<'a> LogStore<'a> {
         let mut store = self.shared.lock()?;
         persist(|saved| {
             request.commit(&signature, |old, new| {
-                if old != store.index.snapshot() {
+                // A concurrent renewal changes only the witness entries. Keep
+                // them while freezing the next pending checkpoint.
+                let live = store.index.snapshot();
+                if old.pending != live.pending
+                    || old.published.map(|p| &p[..SIGNED_SIZE])
+                        != live.published.map(|p| &p[..SIGNED_SIZE])
+                {
                     return saved(Err(Error::Stale));
                 }
                 saved(
@@ -235,7 +243,13 @@ impl<'a> LogStore<'a> {
                         .io(&mut store.journal, |journal| {
                             journal.append(CHECKPOINT, &body, &signature)
                         })
-                        .map(|()| store.index.save(new)),
+                        .map(|()| {
+                            if let Some(pending) = new.pending {
+                                store.index.pending = Some(pending.to_vec());
+                            } else {
+                                store.index.save(new);
+                            }
+                        }),
                 )
             })
         })
@@ -243,13 +257,31 @@ impl<'a> LogStore<'a> {
 
     pub(crate) fn start_or_resume(
         &mut self,
+        renew: bool,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Signature>,
-    ) -> Result<Option<PendingRound>> {
+    ) -> Result<Option<Round>> {
         let (head, mut publisher) = self.round()?;
+        if publisher.pending().is_none()
+            && publisher
+                .published()
+                .is_some_and(|cp| cp.tree_size() == head.size())
+        {
+            if !renew || self.policy.threshold() == 0 {
+                return Err(log::Error::NoGrowth.into());
+            }
+            return Ok(Some(Round {
+                size: head.size(),
+                renewal: true,
+                witnesses: self.policy.witness_ids().collect(),
+                request: publisher.renewal_request(None, |_| None)?,
+            }));
+        }
         if publisher.pending().is_none() && self.sign(&head, &mut publisher, sign)? {
             return Ok(None);
         }
-        Ok(Some(PendingRound {
+        Ok(Some(Round {
+            size: publisher.pending().unwrap().tree_size(),
+            renewal: false,
             witnesses: publisher.outstanding().collect(),
             request: publisher.initial_request()?,
         }))
@@ -259,6 +291,39 @@ impl<'a> LogStore<'a> {
         let store = self.shared.lock()?;
         let publisher = self.restore(&store.index)?;
         Ok(publisher.request(id, stale, |t| store.index.hashes(t))?)
+    }
+
+    /// Another reply may have completed publication while this witness
+    /// was returning a size hint. Never retry against a different body.
+    pub(crate) fn retry_cosign(&self, id: Identity, target: u64, old: [u8; 8]) -> Result<Vec<u8>> {
+        let store = self.shared.lock()?;
+        let publisher = self.restore(&store.index)?;
+        let lookup = |t| store.index.hashes(t);
+        if let Some(pending) = publisher.pending() {
+            if pending.tree_size() != target {
+                return Err(Error::Stale);
+            }
+            return Ok(publisher.request(id, Some(&old), lookup)?);
+        }
+        if publisher
+            .published()
+            .is_none_or(|body| body.tree_size() != target)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(publisher.renewal_request(Some(old), lookup)?)
+    }
+
+    /// The journal retains the original quorum. On restart the publisher
+    /// immediately refreshes this in-memory copy even on an idle tree.
+    pub fn renew(&mut self, id: Identity, reply: &[u8]) -> Result<bool> {
+        let mut store = self.shared.lock()?;
+        let mut publisher = self.restore(&store.index)?;
+        if !publisher.renew(id, reply)? {
+            return Ok(false);
+        }
+        store.index.save(publisher.snapshot());
+        Ok(true)
     }
 
     pub fn accept(&mut self, id: Identity, signature: &[u8]) -> Result<bool> {

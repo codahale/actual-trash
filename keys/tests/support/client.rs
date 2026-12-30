@@ -3,7 +3,7 @@ use super::{EVENTS, KEYS, checkpoints::DATA, log::Log, vector::Vector};
 use actual_trash_keys::{
     Identity,
     checkpoint::WitnessPolicy,
-    client::{Client, Error, Freshness, Ingestion, Reason, Reply, Report, Sender},
+    client::{Client, Error, Freshness, Ingestion, Reason, Report, Sender},
 };
 use std::sync::LazyLock;
 
@@ -55,12 +55,6 @@ pub fn witness(i: usize) -> Identity {
     Identity::from(&DATA.keys[i])
 }
 
-pub fn response(cp: &[u8], i: usize) -> Vec<u8> {
-    let offset = 4765 + 4691 * i;
-    assert_eq!(&cp[offset..offset + 64], witness(i).as_bytes());
-    [&cp[..4763], &cp[offset + 64..offset + 4691]].concat()
-}
-
 pub fn stream<'a>(
     mut ingest: Ingestion<'a>,
     log: &Log,
@@ -77,95 +71,55 @@ pub fn stream<'a>(
 
 pub fn sync(client: &mut Client<'_>, size: usize, now: u64, chunk: usize) -> Report {
     let cp = &HISTORY.checkpoints[size];
-    let mut round = client.begin(cp).unwrap();
-    for i in 0..3 {
-        round = round
-            .observe(witness(i), Reply::Direct(&response(cp, i)))
-            .unwrap();
-    }
-    let checks = round.checks(None).unwrap();
-    assert!(checks.hash_tiles().is_empty());
-    let ingest = checks.verify(|_| panic!("unnecessary hash tile")).unwrap();
+    let ingest = client.begin(cp, || Some(now)).unwrap();
     stream(ingest, &HISTORY.log, chunk)
         .unwrap()
-        .commit(now, |_| true)
+        .commit(|| Some(now), |_| true)
         .unwrap()
 }
 
-/// Model a stale log cache plus a mixture of direct, missing and cached replies.
-/// The three witnesses may each report a different prefix.
-pub fn check_freshening(log: u8, replies: [u8; 3], retry: u8, fault: u8, chunk: usize) {
+/// Model independent initial and commit clock readings, including future
+/// signatures, expiry, clock failure and rollback. All three times equal 1.
+pub fn check_freshening(log: u8, clocks: [u8; 3], delta: u8, fault: u8, chunk: usize) {
     let h = &*HISTORY;
     let mut client = new_client();
-    let initial = usize::from(log % 10);
-    let mut round = client.begin(&h.checkpoints[initial]).unwrap();
-    let mut sizes = vec![];
-    for (i, op) in replies.into_iter().enumerate() {
-        let n = usize::from(op % 10);
-        let bytes = response(&h.checkpoints[n], i);
-        let reply = match (op / 10) % 6 {
-            0..=2 => {
-                sizes.push(n);
-                Reply::Direct(&bytes)
-            }
-            3 => Reply::Cached,
-            4 => Reply::Unavailable,
-            _ => Reply::Direct(&bytes[..9000]),
-        };
-        round = round.observe(witness(i), reply).unwrap();
-    }
-    let ahead = sizes.iter().any(|&n| n > initial);
-    assert_eq!(round.needs_retry(), ahead);
-    let retry = (ahead && retry < 10).then_some(usize::from(retry));
-    let published = retry.unwrap_or(0).max(initial);
-    let agreed = sizes
-        .iter()
-        .copied()
-        .find(|n| sizes.iter().filter(|m| *m == n).count() >= 2);
-    let mut target = published.max(agreed.unwrap_or(0));
-    let checks = round
-        .checks(retry.map(|n| h.checkpoints[n].as_slice()))
-        .unwrap();
-    let mut ingest = checks.verify(|tile| h.log.hash_tile(tile)).unwrap();
-    if fault & 1 != 0 && target > published {
-        ingest = ingest.unavailable().unwrap();
-        target = initial;
-    }
-    if fault & 2 != 0 && target > 0 {
+    let target = usize::from(log % 10);
+    let start = (clocks[0] & 1 == 0).then_some(u64::from(clocks[1]) * 6);
+    let end = (clocks[0] & 2 == 0).then_some(u64::from(clocks[2]) * 6 + u64::from(delta));
+    let ingest = client.begin(&h.checkpoints[target], || start).unwrap();
+    if fault & 1 != 0 && target != 0 {
         ingest.defer(|_| true).unwrap();
-        assert!(client.snapshot().checkpoint.is_none());
         assert_eq!(
             client.snapshot().freshness,
-            Some(Freshness::NotFresh(if sizes.iter().any(|&n| n > target) {
-                Reason::WitnessLagDeferred
-            } else {
-                Reason::BudgetDeferred
-            }))
+            Some(Freshness::NotFresh(Reason::BudgetDeferred))
         );
+        assert!(client.snapshot().checkpoint.is_none());
         return;
     }
     let ingest = stream(ingest, &h.log, chunk).unwrap();
-    if fault & 4 != 0 {
-        assert_eq!(ingest.commit(12, |_| false), Err(Error::CommitFailed));
+    if fault & 2 != 0 {
+        assert_eq!(ingest.commit(|| end, |_| false), Err(Error::CommitFailed));
         assert_eq!(client.snapshot(), &Default::default());
         return;
     }
-    let report = ingest.commit(12, |_| true).unwrap();
-    let status = if sizes.iter().any(|&n| n > target) {
-        Freshness::NotFresh(Reason::WitnessLag)
-    } else if sizes.len() < 2 {
-        Freshness::NotFresh(Reason::WitnessShortfall)
-    } else {
-        Freshness::Verified
+    ingest.commit(|| end, |_| true).unwrap();
+    let status = match (start, end) {
+        (Some(a), Some(b)) if b >= a => {
+            if (1..=301).contains(&b) {
+                Freshness::Verified
+            } else {
+                Freshness::NotFresh(Reason::StaleCheckpoint)
+            }
+        }
+        _ => Freshness::NotFresh(Reason::ClockError),
     };
     let state = client.snapshot();
     assert_eq!(state.frontier.size(), target as u64);
     assert_eq!(state.freshness, Some(status));
     assert_eq!(
         state.last_verified_sync_time,
-        (status == Freshness::Verified).then_some(12)
+        (status == Freshness::Verified).then_some(1)
     );
-    assert_eq!(report.warnings.len(), 3 - sizes.len());
     let sender = if target >= 8 {
         Sender::Revoked
     } else if status == Freshness::Verified {
@@ -199,7 +153,7 @@ pub fn check_state(ops: &[u8], chunk: usize) {
         match op % 16 {
             n @ 0..=9 => {
                 let n = usize::from(n).max(size);
-                let report = sync(&mut client, n, step as u64, chunk);
+                let report = sync(&mut client, n, step as u64 + 1, chunk);
                 let invalid: Vec<_> = (size..n)
                     .filter(|i| (2..=4).contains(i))
                     .map(|i| i as u64)
@@ -282,7 +236,7 @@ pub fn check_state(ops: &[u8], chunk: usize) {
 }
 
 /// Verify atomicity against a known prefix, including changes in skipped
-/// entries, later raw entries, framing and the proof for a promoted target.
+/// entries, later raw entries, framing and signed observation times.
 pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
     let h = &*HISTORY;
     let mut client = new_client();
@@ -292,26 +246,18 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
         .unwrap();
     sync(&mut client, 1, 1, 8192);
     let before = client.snapshot().clone();
-    let mut round = client.begin(&h.checkpoints[1]).unwrap();
-    for i in 0..2 {
-        round = round
-            .observe(witness(i), Reply::Direct(&response(&h.checkpoints[7], i)))
-            .unwrap();
-    }
-    let checks = round.checks(None).unwrap();
-    let tiles = checks.hash_tiles();
-    assert_eq!(tiles.len(), 1);
-    let mut proof = h.log.hash_tile(*tiles.first().unwrap()).unwrap().to_vec();
     let toggle = 1 << (bit % 8);
     if mode == 0 {
-        // All siblings are drawn from leaves 1..7.
-        proof[64 + position % (6 * 64)] ^= toggle;
+        let mut cp = h.checkpoints[7].clone();
+        cp[4765 + 64 + position % 8] ^= toggle;
         assert!(matches!(
-            checks.verify(|_| Some(&proof)),
-            Err(Error::Log(actual_trash_keys::tlog::Error::InvalidProof))
+            client.begin(&cp, || Some(2)),
+            Err(Error::Checkpoint(
+                actual_trash_keys::checkpoint::Error::InvalidWitnessSignature
+            ))
         ));
     } else {
-        let mut ingest = checks.verify(|_| Some(&proof)).unwrap();
+        let mut ingest = client.begin(&h.checkpoints[7], || Some(2)).unwrap();
         let mut bytes = h.log.event_tile(ingest.next_tile().unwrap());
         let offset = position % bytes.len();
         match mode {
@@ -325,10 +271,13 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
             .try_for_each(|part| ingest.feed(part))
             .and_then(|_| ingest.finish_tile())
             .and_then(|sync| {
-                sync.commit(2, |_| {
-                    assert!(mode >= 4, "damaged data reached commit");
-                    false
-                })
+                sync.commit(
+                    || Some(2),
+                    |_| {
+                        assert!(mode >= 4, "damaged data reached commit");
+                        false
+                    },
+                )
             });
         if mode >= 4 {
             assert_eq!(result, Err(Error::CommitFailed));

@@ -68,9 +68,6 @@ pub fn check_deployment(threshold: u8, faults: u8, labels: &[u8]) {
     assert_eq!(deployment.is_ok(), valid);
     if let Ok(policy) = deployment {
         assert_eq!(policy.witness_ids().count(), n);
-        assert_eq!(
-            policy.required_responses(),
-            if k == 0 { 0 } else { n + f + 1 - k }
-        );
+        assert_eq!(policy.faults(), f);
     }
 }

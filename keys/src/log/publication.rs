@@ -9,7 +9,8 @@ use crate::{
     witness::CosignRequest,
 };
 
-/// The two durable publication records for one log and witness configuration.
+/// Published and pending checkpoints for one log and witness configuration.
+/// Renewals may replace published entries in memory between durable advances.
 /// Both use the §6.1 encoding. Only the published record is served to readers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Publication<'a> {
@@ -162,6 +163,42 @@ impl<'key> Publisher<'key> {
         };
         let proof = ProofPlan::new(old, signed.body().tree_size())?.build(lookup)?;
         Ok(CosignRequest::new(old, &proof, signed)?.encode())
+    }
+
+    /// Reuse the published log signature. Most witnesses need an empty
+    /// proof at this size. Only a 409 needs a historical proof.
+    pub fn renewal_request<'a>(
+        &self,
+        stale: Option<[u8; 8]>,
+        lookup: impl FnMut(HashTile) -> Option<&'a [u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        if self.pending.is_some() {
+            return Err(Error::RoundInProgress);
+        }
+        let signed = self
+            .published
+            .as_ref()
+            .ok_or(Error::NoPendingRound)?
+            .signed();
+        let size = signed.body().tree_size();
+        let old = stale.map_or(size, u64::from_be_bytes);
+        let proof = ProofPlan::new(old, size)?.build(lookup)?;
+        Ok(CosignRequest::new(old, &proof, signed)?.encode())
+    }
+
+    /// Update the replaceable representation only. The caller serializes
+    /// publication and discards replies from superseded rounds.
+    pub fn renew(&mut self, id: Identity, reply: &[u8]) -> Result<bool, Error> {
+        if self.pending.is_some() {
+            return Err(Error::RoundInProgress);
+        }
+        let key = self
+            .policy
+            .trusted()
+            .get(&id)
+            .ok_or(Error::UnknownWitness)?;
+        let published = self.published.as_mut().ok_or(Error::NoPendingRound)?;
+        Ok(published.renew(key, reply)?)
     }
 
     /// Verify a 200 response against the requested witness and the pending

@@ -4,7 +4,11 @@ use crate::{
     https::{self, Endpoint},
 };
 use actual_trash_https::{BINARY, binary};
-use actual_trash_keys::{Identity, checkpoint::Signature, log};
+use actual_trash_keys::{
+    Identity,
+    checkpoint::{CosignResponse, WITNESS_RENEWAL},
+    log,
+};
 use axum::{
     body::{Body, Bytes, to_bytes},
     http::{
@@ -19,25 +23,25 @@ use std::{
 };
 use tokio::{
     task::{JoinSet, spawn_blocking},
-    time::{Instant, sleep},
+    time::{Instant, sleep_until},
 };
 use tokio_rustls::TlsConnector;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WitnessReply<'a> {
-    Signature(&'a Signature),
+    Signature(CosignResponse<'a>),
     Stale([u8; 8]),
 }
 
 impl<'a> WitnessReply<'a> {
     /// Only these two status, media type and length combinations carry
-    /// protocol data. The pending checkpoint still has to verify the signature.
+    /// protocol data. Verify the response against the requested checkpoint.
     pub fn parse(status: StatusCode, headers: &HeaderMap, body: &'a [u8]) -> Option<Self> {
         if !binary(headers) {
             return None;
         }
         match status {
-            StatusCode::OK => Some(Self::Signature(body.try_into().ok()?)),
+            StatusCode::OK => Some(Self::Signature(CosignResponse::parse(body).ok()?)),
             StatusCode::CONFLICT => Some(Self::Stale(body.try_into().ok()?)),
             _ => None,
         }
@@ -48,6 +52,8 @@ impl<'a> WitnessReply<'a> {
 pub enum Outcome {
     NoGrowth,
     Pending,
+    /// Retry renewal with backoff while continuing to check for growth.
+    RenewalPending,
     Published,
 }
 
@@ -55,6 +61,7 @@ pub struct Publisher {
     log: Arc<LogService>,
     tls: Option<TlsConnector>,
     next_attempt: BTreeMap<Identity, Instant>,
+    renewal_due: Instant,
 }
 
 impl LogService {
@@ -83,15 +90,25 @@ impl Publisher {
             log,
             tls,
             next_attempt: BTreeMap::new(),
+            renewal_due: Instant::now(),
         })
     }
 
     /// One publication attempt, with one immediate proof retry per witness.
     pub async fn step(&mut self) -> https::Result<Outcome> {
+        self.step_with_interval(Duration::from_secs(WITNESS_RENEWAL))
+            .await
+    }
+
+    async fn step_with_interval(&mut self, interval: Duration) -> https::Result<Outcome> {
         let signer = self.log.clone();
+        let start = Instant::now();
+        let renew = start >= self.renewal_due;
         let round = match self
             .log
-            .update(move |store| store.start_or_resume(|msg, ctx| signer.key.sign(msg, ctx).ok()))
+            .update(move |store| {
+                store.start_or_resume(renew, |msg, ctx| signer.key.sign(msg, ctx).ok())
+            })
             .await
         {
             Ok(Some(round)) => round,
@@ -99,6 +116,10 @@ impl Publisher {
             Err(Error::Log(log::Error::NoGrowth)) => return Ok(Outcome::NoGrowth),
             Err(e) => return Err(e.into()),
         };
+        let next_renewal = start + Duration::from_secs(WITNESS_RENEWAL);
+        let mut replies = 0;
+        let mut published = round.renewal;
+        let mut deadline = start + interval;
         let tls = &self.tls;
         let mut requests = JoinSet::new();
         let mut ids = round.witnesses.into_iter();
@@ -117,20 +138,53 @@ impl Publisher {
                 let tls = tls.clone();
                 let wire = initial.clone();
                 requests.spawn(async move {
-                    let reply = cosign(&log, id, &log.peers[&id].1, tls.as_ref(), wire).await;
+                    let reply =
+                        cosign(&log, id, &log.peers[&id].1, tls.as_ref(), wire, round.size).await;
                     (id, reply)
                 });
             }
-            let Some(reply) = requests.join_next().await else {
+            // A slow renewal may span several growth checks on an idle log.
+            // Prefer the check even when there is a backlog of ready replies.
+            let next = tokio::select! {
+                biased;
+                _ = sleep_until(deadline), if published => {
+                    if deadline >= next_renewal {
+                        break;
+                    }
+                    let size = self.log.update(|store| Ok(store.frontier()?.size())).await?;
+                    if size != round.size {
+                        break;
+                    }
+                    deadline = (Instant::now() + interval).min(next_renewal);
+                    continue;
+                }
+                reply = requests.join_next() => reply,
+            };
+            let Some(reply) = next else {
                 break;
             };
             let (id, result) = reply?;
             match result {
                 Ok(Attempt::Signature(sig)) => {
                     // Serialize compare-and-swap commits while requests run concurrently.
-                    match self.log.update(move |store| store.accept(id, &sig)).await {
-                        Ok(true) => return Ok(Outcome::Published),
-                        Ok(false) => (),
+                    match self
+                        .log
+                        .update(move |store| {
+                            if published {
+                                store.renew(id, &sig)?;
+                                Ok(true)
+                            } else {
+                                store.accept(id, &sig)
+                            }
+                        })
+                        .await
+                    {
+                        Ok(visible) => {
+                            // Commit at quorum. Keep useful later replies in memory
+                            // even when an expired signature helped reach quorum.
+                            published = visible;
+                            replies += 1;
+                        }
                         Err(Error::Log(log::Error::Checkpoint(e))) => {
                             eprintln!("invalid witness reply from {id}: {e}");
                         }
@@ -143,7 +197,20 @@ impl Publisher {
                 Err(e) => eprintln!("witness {id} unavailable: {e}"),
             }
         }
-        Ok(Outcome::Pending)
+        Ok(if !published {
+            Outcome::Pending
+        } else if round.renewal && replies < self.log.threshold {
+            Outcome::RenewalPending
+        } else {
+            // A resumed advance may rely on old durable replies. If fewer
+            // than k witnesses answered this round, refresh them immediately.
+            self.renewal_due = if replies < self.log.threshold {
+                Instant::now()
+            } else {
+                next_renewal
+            };
+            Outcome::Published
+        })
     }
 
     /// Publish immediately on startup. Back off incomplete rounds separately
@@ -158,21 +225,41 @@ impl Publisher {
 
     async fn publish_loop(&mut self, interval: Duration) {
         let mut failures = 0;
+        let cadence = Duration::from_secs(WITNESS_RENEWAL);
+        let interval = interval.min(cadence);
         loop {
-            let outcome = self.step().await.unwrap_or_else(|e| {
+            let start = Instant::now();
+            let outcome = self.step_with_interval(interval).await.unwrap_or_else(|e| {
                 eprintln!("publication failed: {e}");
                 Outcome::Pending
             });
-            sleep(next_delay(outcome, &mut failures, interval)).await;
+            let delay = next_delay(outcome, &mut failures, interval);
+            let retry = (Instant::now() + delay).min(start + cadence);
+            if outcome == Outcome::Pending {
+                sleep_until(retry).await;
+                continue;
+            }
+            if outcome == Outcome::RenewalPending {
+                self.renewal_due = retry;
+            }
+            let mut next = start + interval;
+            if self.renewal_due > start {
+                next = next.min(self.renewal_due);
+            }
+            sleep_until(next).await;
         }
     }
 }
 
 fn next_delay(outcome: Outcome, failures: &mut usize, interval: Duration) -> Duration {
     const RETRIES: [u64; 7] = [1, 2, 4, 8, 16, 32, 60];
-    if outcome != Outcome::Pending {
-        *failures = 0;
-        return interval;
+    match outcome {
+        Outcome::NoGrowth => return interval,
+        Outcome::Published => {
+            *failures = 0;
+            return interval;
+        }
+        Outcome::Pending | Outcome::RenewalPending => (),
     }
     let delay = RETRIES[*failures];
     *failures = (*failures + 1).min(RETRIES.len() - 1);
@@ -188,7 +275,7 @@ enum Attempt {
 async fn read_cosign(response: Response<Body>) -> https::Result<Response<Bytes>> {
     let (parts, body) = response.into_parts();
     let data = match (parts.status, binary(&parts.headers)) {
-        (StatusCode::OK, true) => to_bytes(body, 4627).await?,
+        (StatusCode::OK, true) => to_bytes(body, CosignResponse::SIZE).await?,
         // A malformed 409 is just a diagnostic. Keep its retry headers.
         (StatusCode::CONFLICT, true) => to_bytes(body, 8).await.unwrap_or_default(),
         _ => Bytes::new(),
@@ -215,6 +302,7 @@ async fn cosign(
     peer: &Endpoint,
     tls: Option<&TlsConnector>,
     mut wire: Bytes,
+    target: u64,
 ) -> https::Result<Attempt> {
     let session = peer.session(tls);
     let mut retried = false;
@@ -232,7 +320,7 @@ async fn cosign(
             Some(WitnessReply::Stale(size)) if !retried => {
                 retried = true;
                 wire = log
-                    .update(move |store| store.request(id, Some(&size)))
+                    .update(move |store| store.retry_cosign(id, target, size))
                     .await?
                     .into();
             }
@@ -313,7 +401,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_exact_binary_cosign_replies_are_protocol_data() {
-        for (code, size) in [(200, 4627), (409, 8)] {
+        for (code, size) in [(200, CosignResponse::SIZE), (409, 8)] {
             for length in [size - 1, size, size + 1] {
                 let reply = Response::builder()
                     .status(code)
@@ -380,11 +468,12 @@ mod tests {
             let mut failures = 0;
             for n in rounds {
                 for i in 0..n {
-                    prop_assert_eq!(next_delay(Outcome::Pending, &mut failures, interval),
+                    let pending = if n % 2 == 0 { Outcome::Pending } else { Outcome::RenewalPending };
+                    prop_assert_eq!(next_delay(pending, &mut failures, interval),
                         Duration::from_secs((1 << i).min(60)));
+                    prop_assert_eq!(next_delay(Outcome::NoGrowth, &mut failures, interval), interval);
                 }
-                let done = if n % 2 == 0 { Outcome::NoGrowth } else { Outcome::Published };
-                prop_assert_eq!(next_delay(done, &mut failures, interval), interval);
+                prop_assert_eq!(next_delay(Outcome::Published, &mut failures, interval), interval);
             }
         }
     }

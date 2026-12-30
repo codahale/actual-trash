@@ -91,6 +91,7 @@ fn failure(error: Error) -> Response {
         Error::Witness(W::Malformed | W::InvalidGenesis | W::InvalidLogSignature) => {
             StatusCode::BAD_REQUEST
         }
+        Error::Witness(W::ClockError) => StatusCode::SERVICE_UNAVAILABLE,
         Error::Witness(W::Stale(old)) => {
             return bytes(StatusCode::CONFLICT, old.to_be_bytes().to_vec());
         }
@@ -110,6 +111,10 @@ static WORKERS: Semaphore = Semaphore::const_new(16);
 // are busy. Only one targeting an active identity can use reserved verification.
 static LOOKUPS: Semaphore = Semaphore::const_new(2);
 static REVOCATIONS: Semaphore = Semaphore::const_new(2);
+
+// Router tests share the process-wide pools. Only the overload test drains them.
+#[cfg(test)]
+pub(crate) static TEST_WORKERS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 enum Permit {
     Worker(SemaphorePermit<'static>),
@@ -178,7 +183,7 @@ pub struct LogService {
     shared: OnceLock<Arc<crate::log_store::Shared>>,
     pub(crate) key: SigningKey87,
     pub(crate) peers: BTreeMap<Identity, (VerifyingKey87, Endpoint)>,
-    threshold: usize,
+    pub(crate) threshold: usize,
     faults: usize,
     admission: Admission,
     token: Option<https::SubmissionToken>,
@@ -388,8 +393,6 @@ impl WitnessService {
             stores.insert(id, store);
         }
         Ok(Router::new()
-            .route("/checkpoint/", get(last_signed))
-            .route("/checkpoint/{*id}", get(last_signed))
             .route("/cosign", post(cosign))
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(middleware::map_response(default_cache_control))
@@ -408,30 +411,6 @@ impl ServingWitness {
     }
 }
 
-async fn last_signed(
-    State(witness): State<Arc<ServingWitness>>,
-    req: Request,
-) -> std::result::Result<Response, StatusCode> {
-    if req.method() != Method::GET {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
-    }
-    let request = read_request(req).await?;
-    let id = request
-        .uri
-        .path()
-        .strip_prefix("/checkpoint/")
-        .ok_or(StatusCode::BAD_REQUEST)?
-        .parse()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(execute(move || {
-        Ok(match witness.store(id)?.last_signed()? {
-            Some(data) => bytes(StatusCode::OK, data),
-            None => StatusCode::NOT_FOUND.into_response(),
-        })
-    })
-    .await)
-}
-
 async fn cosign(
     State(witness): State<Arc<ServingWitness>>,
     req: Request,
@@ -444,9 +423,16 @@ async fn cosign(
     Ok(execute(move || {
         let request = CosignRequest::parse(&wire)?;
         let id = request.log_id();
-        let result = witness
-            .store(id)?
-            .cosign_request(request, |msg, ctx| witness.key.sign(msg, ctx).ok());
+        let result = witness.store(id)?.cosign_request(
+            request,
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|t| t.as_secs())
+            },
+            |msg, ctx| witness.key.sign(msg, ctx).ok(),
+        );
         if matches!(result, Err(Error::Witness(checkpoint::Error::Equivocation))) {
             eprintln!("verified conflicting checkpoints for log {id}");
         }
@@ -461,8 +447,15 @@ mod tests {
     use actual_trash_keys::SigningRequest;
     use tower::ServiceExt;
 
+    #[test]
+    fn unreliable_witness_time_is_retryable() {
+        let reply = failure(Error::Witness(checkpoint::Error::ClockError));
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn reserved_workers_only_verify_revocations_of_active_identities() {
+        let _exclusive = TEST_WORKERS.write().await;
         let dir = tempfile::tempdir().unwrap();
         let log = Arc::new(
             LogService::new(

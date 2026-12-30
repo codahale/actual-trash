@@ -47,32 +47,21 @@ ca = "roots.pem"
 threshold = 2
 faults = 0
 stale_after_seconds = 86400
+witnesses = ["w0.vk", "w1.vk", "w2.vk"]
 # budget_bytes = 67108864
 # submission_token = "submit.token"
 
 [log]
 url = "https://log.example/keys"
 key = "log.vk"
-
-[[witnesses]]
-url = "https://w0.example/keys"
-key = "w0.vk"
-
-[[witnesses]]
-url = "https://w1.example/keys"
-key = "w1.vk"
-
-[[witnesses]]
-url = "https://w2.example/keys"
-key = "w2.vk"
 ```
 
 Obtain the raw 2,592-byte ML-DSA-87 verification keys and the PEM TLS trust
 roots through a trusted channel. Use HTTPS base URLs without a trailing
-slash. The store binds each key to its URL and records the witness
-policy. Changing those pins requires a separate policy transition. The CLI
-reads the public keys on every invocation. It loads TLS roots separately
-at initialization and for network operations.
+slash. The store binds the log key and URL, witness keys and threshold
+policy. Only the log needs witness addresses. Changing those pins requires a
+separate policy transition. The CLI reads the public keys on every invocation.
+It loads TLS roots separately at initialization and for network operations.
 
 For HTTPS the client races HTTP/3 over QUIC against HTTP/2 or HTTP/1.1
 over TCP on the configured port. Both handshakes verify the configured
@@ -83,12 +72,12 @@ no early data or automatic replay after dispatch.
 For a [trusted development cluster](../qa/README.md), use explicit
 `http://` URLs and omit `ca` if every endpoint is plaintext. Clients use
 HTTP/2 with prior knowledge on these URLs. Plaintext exposes bearer
-tokens and relies on the network for witness freshness. The client never
+tokens and traffic to network observers. The client never
 falls back from HTTPS to HTTP.
 
 The example requires two of three witnesses and assumes zero compromised
 witnesses. `faults` defaults to zero. For an explicitly unwitnessed
-deployment, omit the witness tables and set `threshold = 0`. A successful
+deployment, omit the witness list and set `threshold = 0`. A successful
 sync then warns about disabled witnessing and reports `no-witnesses`.
 
 For an [invitation-only log](../server/README.md#optional-submission-authentication),
@@ -109,30 +98,35 @@ actual-trash --config current.toml check-policy --shared-faults 1 proposed.toml 
 ```
 
 Supply a bound on the number of shared witnesses that could be compromised
-or lose their durable state across the transition. The same bound applies
-to every pair in this invocation. All profiles must pin the same log key.
+or lose their durable state across the transition. For freshness, include
+witnesses whose clocks could exceed the assumed error bound when signing.
+A shared time source can affect several witnesses at once. The same bound
+applies to every pair in this invocation. All profiles must pin the same log key.
 Profile 0 is the selected configuration. The remaining profiles are
 numbered from 1 in argument order.
 
 The command compares every pair of profiles. It reports the minimum number
-of shared keys between two signing quorums and between each profile's
-minimum fresh response set and the other's signing quorum. All three
-minima must exceed the bound. An incompatible pair or an unwitnessed
-policy gives exit code 3. Invalid pins or configuration give exit code 2.
+of shared keys between two signing quorums. That minimum must exceed the
+bound. An incompatible pair or an unwitnessed policy gives exit code 3.
+Invalid pins or configuration give exit code 2.
 The command only reads profiles and public keys. It leaves stores and
 pins unchanged. It cannot establish that witnesses actually retained
-their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-cadence-cdn-caching-and-witness-cross-check-retries).
+their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-publication-clocks-and-witness-operations).
 
 ## Operation and recovery
 
 - `init` creates a new store. `status` reports local log size, freshness,
-  last verified sync time in Unix seconds, staleness and identity state.
+  last verified quorum observation in Unix seconds, staleness and identity state.
   `sync --budget N` overrides the optional per-invocation download budget.
   If updates are deferred, repeat with a sufficient budget.
-  `freshness=witness-lag,budget-deferred` blocks encryption until a
-  completed sync resolves the lag, even across restarts. Per-witness
-  warnings are reported even if a later step fails. Check for
-  `freshness=verified` and the expected confirmations.
+- `sync` checks the log's checkpoint and event tiles. Check for
+  `freshness=verified` and the expected confirmations. A quorum must have
+  signed within five minutes of commit. Future signatures do not count.
+  A sync that reports `stale-checkpoint` or `clock-error` exits with code 4.
+  It still commits valid updates, including revocations, and preserves the
+  previous observation time. Offline staleness uses `stale_after_seconds`
+  independently. Check the system clock if it
+  regresses or the observed age looks wrong.
 - `identity generate` creates a software key and prints the new ID.
   For device keys, see [Hardware signing](#hardware-signing).
   `identity import [FILE]` takes exactly 32 raw signing seed bytes.

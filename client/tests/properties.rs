@@ -63,12 +63,15 @@ proptest! {
     #[test]
     fn stale_threshold(then in any::<u64>(), now in any::<u64>(), threshold in any::<u64>()) {
         let mut client = offline::receiver();
-        sync(&mut client, 0, then, 401);
+        sync(&mut client, 0, 1, 401);
+        let mut state = client.snapshot().clone();
+        state.last_verified_sync_time = Some(then);
+        let client = actual_trash_keys::client::Client::restore(&crate::key_events::checkpoints::DATA.log, client.policy().clone(), state).unwrap();
         let view = Messages::new(&client, [HISTORY.owner], [(HISTORY.peer, &*PEER)],
             Mode::Interactive, now, threshold);
         let report = view.authenticate(FRAME.as_slice()).unwrap().report;
         prop_assert_eq!(report.last_verified_sync_time, Some(then));
-        prop_assert_eq!(report.stale, u128::from(now) > u128::from(then) + u128::from(threshold));
+        prop_assert_eq!(report.stale, now < then || u128::from(now) > u128::from(then) + u128::from(threshold));
         prop_assert_eq!(report.status, Sender::Valid);
     }
 }

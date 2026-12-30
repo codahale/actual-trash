@@ -218,8 +218,8 @@ fn check_policies(profiles: &[Profile], bound: usize, out: &mut impl Write) -> R
             let ok = overlap.tolerates(bound);
             writeln!(
                 out,
-                "pair={a},{b} quorums={} responses_a_quorum_b={} responses_b_quorum_a={} shared_faults={bound} compatible={ok}",
-                overlap.quorums, overlap.responses_a_quorum_b, overlap.responses_b_quorum_a
+                "pair={a},{b} quorums={} shared_faults={bound} compatible={ok}",
+                overlap.quorums
             )?;
             accepted &= ok;
         }
@@ -293,14 +293,6 @@ fn certificate(path: &Path) -> Result<Revocation<'static>> {
         .ok_or_else(|| Error::reject("invalid revocation certificate"))
 }
 
-fn witness_warnings(
-    warnings: impl IntoIterator<Item = (Identity, actual_trash_keys::client::WitnessWarning)>,
-) {
-    for (id, warning) in warnings {
-        eprintln!("warning: witness {id} {warning:?}");
-    }
-}
-
 async fn online(
     store: &mut ClientStore<'_>,
     profile: &Profile,
@@ -321,14 +313,7 @@ async fn online(
     let id = match command {
         Command::Sync { budget } => {
             let mut remaining = budget.or(profile.config.budget_bytes).unwrap_or(u64::MAX);
-            let sync = store
-                .freshen(&ca, &mut remaining, now)
-                .await
-                .map_err(|failure| {
-                    witness_warnings(failure.warnings);
-                    failure.error
-                })?;
-            witness_warnings(sync.report.warnings);
+            let sync = store.freshen(&ca, &mut remaining, now).await?;
             let state = store.client()?.snapshot();
             writeln!(
                 out,

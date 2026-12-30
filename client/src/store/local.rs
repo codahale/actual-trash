@@ -147,7 +147,12 @@ impl Local<'_> {
 
     /// Resolve all contacts and locally available receiver keys offline.
     /// Time units follow [Messages::new].
-    pub fn messages(&self, mode: Mode, now: u64, threshold: u64) -> Messages<'_> {
+    pub fn messages(
+        &self,
+        mode: Mode,
+        now: impl Into<Option<u64>>,
+        threshold: u64,
+    ) -> Messages<'_> {
         Messages::new(
             self.client,
             self.contacts().values().copied(),
