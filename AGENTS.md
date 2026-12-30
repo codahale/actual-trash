@@ -1,3 +1,7 @@
+# Backwards compatibility
+
+This project has no actual users and is not deployed anywhere. As such, when changing either the specs or the codebase, no backwards compatibility is needed. No one will need to migrate old data. No one will need to refer to previous designs. Make all changes in place.
+
 # Fuzz targets
 
 When adding, renaming, moving, or removing a `cargo-fuzz` target in

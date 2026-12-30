@@ -22,8 +22,6 @@ The key words "MUST", "MUST NOT", "SHOULD", and "MAY" in this document are to be
 
 [MESSAGES.md](MESSAGES.md) assumes that callers already have trusted keys. Once a user verifies a contact's identity out of band, the key distribution layer lets them determine which encryption key to use and whether the identity has been revoked.
 
-The requirements below guide the evaluation of alternative designs. Version 1 (v1) provides additional guarantees. All v1 conformance rules still apply where the protocol exceeds these requirements.
-
 **Design requirements**
 
 - **Identity and key lifecycle.** Users can rotate or retire an encryption key without changing their identity, use a signing-only identity, and keep their signing key in non-exportable hardware. They can permanently revoke an identity after loss or compromise of that hardware and distribute the revocation even if the log censors it.
@@ -41,11 +39,11 @@ These requirements apply under the threat model in §2.2, including adaptive qua
 - Hide how many contacts users have and when they add or remove them.
 - Let owners detect unauthorized signed publications recorded in the log even if they never took effect.
 - Prevent clients from accepting conflicting histories in the first place.
-- With sufficient server resources, support 10 million or more active identities while keeping bandwidth, computation and storage practical for ordinary clients. Section 2.5 gives the cost of v1 at different scales.
+- With sufficient server resources, support 10 million or more active identities while keeping bandwidth, computation and storage practical for ordinary clients. Section 2.5 estimates the cost of full replication at different scales.
 
 ### 1.1 Design overview
 
-Version 1 uses `ML-DSA-87` [FIPS204] for identity, log and witness signatures and `ML-KEM-1024` [FIPS203] for confidentiality. An identity is a 64-byte fingerprint `id = pkh_mldsa(vk)` of the verification key. Human-readable names stay in the user's private contact map. Public events carry no names, timestamps, validity windows, device identifiers or revocation reasons.
+The protocol uses `ML-DSA-87` [FIPS204] for identity, log and witness signatures and `ML-KEM-1024` [FIPS203] for confidentiality. An identity is a 64-byte fingerprint `id = pkh_mldsa(vk)` of the verification key. Human-readable names stay in the user's private contact map. Public events carry no names, timestamps, validity windows, device identifiers or revocation reasons.
 
 1. **Key events (§4).** Each event carries its verification key and signature. `Publish` sets the identity's one active encapsulation key `ek` or indicates signing only. Its 201-byte signed transcript includes a sequence number and, after the first publication, the hash of the preceding valid publication. `Revoke` signs only the 64-byte identity, so a certificate prepared in advance remains usable after any number of rotations. Revocation is terminal.
 
@@ -106,39 +104,39 @@ As in [MESSAGES.md](MESSAGES.md) §2.2, the adversary knows the protocol and all
 
 ### 2.3 Security targets
 
-Each target states the intended protection, followed by the guarantee v1 provides under §2.2. Appendix B explains how the protocol achieves these guarantees.
+Appendix B explains how the protocol meets these targets under the threat model in §2.2.
 
 1. **Authenticity.** Infrastructure operators cannot forge key changes or revocations for an uncompromised identity.
 
-   In v1, even if the log and every witness collude, a client accepts a `Publish` or `Revoke` for an honest identity only if its signing key produced the event. A valid signature alone cannot tell the owner whether someone used the signing key without permission (Target 4).
+   Even if the log and every witness collude, a client accepts a `Publish` or `Revoke` for an honest identity only if its signing key produced the event. A valid signature alone cannot tell the owner whether someone used the signing key without permission (Target 4).
 
 2. **Rollback protection.** Replaying or racing an older valid update cannot restore a superseded encryption key or reverse an observed revocation.
 
-   In v1, a returning client with intact local state independently verifies that the new history extends its committed prefix. It checks each transition against the previous accepted state for that identity (§§4.2, 8.2). These checks hold even if the log and every witness collude. A locally imported revocation also remains effective regardless of subsequent log responses.
+   A returning client with intact local state independently verifies that the new history extends its committed prefix. It checks each transition against the previous accepted state for that identity (§§4.2, 8.2). These checks hold even if the log and every witness collude. A locally imported revocation also remains effective regardless of subsequent log responses.
 
 3. **History integrity and bounded selective freezing.** An independent auditor can check that the directory reflects the published history. Conflicting histories must be preventable or detectable. Even where detection can be delayed, a client must stop accepting a selectively frozen view as fresh within a bounded time.
 
-   - **Completeness.** In v1, every client verifies every entry in `[old_size, cp.tree_size)` by extending its committed Merkle frontier to `cp.log_root` and applying the state machine (§8.2). Anyone can replay the public history. Replay alone cannot reveal a separate history shown only to other clients.
+   - **Completeness.** Every client verifies every entry in `[old_size, cp.tree_size)` by extending its committed Merkle frontier to `cp.log_root` and applying the state machine (§8.2). Anyone can replay the public history. Replay alone cannot reveal a separate history shown only to other clients.
    - **Consistency.** Under quorum intersection (§6.1), a malicious log cannot obtain accepted quorums for conflicting histories. Two log-signed checkpoints with different roots at the same size provide evidence of equivocation.
    - **Freshness.** Let `T` be the real time when a checkpoint first obtains a valid quorum. Under §2.2, every sync committed as `Verified` more than `300 + ε_W + ε_C` seconds after `T` includes at least that prefix (Appendix B.2). Within this window a client can accept an older prefix even after a rotation or revocation has reached quorum. Submission alone starts no such deadline. With `k = 0`, clients opt out of both quorum protections (§6.1). Offline use follows a separate user-configurable staleness policy (§8.3).
 
 4. **Owner auditing and recovery from signing-key compromise.** Owners can detect every unauthorized transition, including a temporary substitution followed by restoration of their original key. They can permanently revoke the identity even after an attacker has used the signing key to change its encryption key.
 
-   In v1, the owner's client checks every standalone-valid `Publish` for its own identities in the verified history, even when it failed the transition rules. The check distinguishes exact replays from different signed events. Alerts persist across subsequent rotations. Detection depends on periodic synchronization and retention of the local authorization record (§§2.5, 8.2).
+   The owner's client checks every standalone-valid `Publish` for its own identities in the verified history, even when it failed the transition rules. The check distinguishes exact replays from different signed events. Alerts persist across subsequent rotations. Detection depends on periodic synchronization and retention of the local authorization record (§§2.5, 8.2).
 
    A pre-generated `Revoke` remains admissible at any sequence number and permanently revokes the identity as soon as a client applies it from the log or imports it locally. An honest rotation prevents dormant pre-signed `Publish` chains from succeeding later. Any suspected transient signing-only compromise of `sk` MUST still be remediated by immediately revoking `id`. The attacker could also have pre-signed a revocation, messages or detached signatures while holding signing access (§2.5).
 
 5. **Bounded forward secrecy.** Once an owner securely deletes an old decryption key, later compromise of current keys should leave messages protected by the deleted key confidential.
 
-   In v1, compromising a decapsulation key `dk` exposes only messages encapsulated to its corresponding `ek`. After rotation, senders switch to the new `ek`. Once the owner deletes the old `dk`, messages encrypted to the old `ek` remain confidential against later compromise of the remaining decapsulation keys or the identity signing key. On suspected compromise of a `dk`, the owner deletes it immediately and rotates to a fresh `ek` or retires encryption (§§8.1, 10.3).
+   Compromising a decapsulation key `dk` exposes only messages encapsulated to its corresponding `ek`. After rotation, senders switch to the new `ek`. Once the owner deletes the old `dk`, messages encrypted to the old `ek` remain confidential against later compromise of the remaining decapsulation keys or the identity signing key. On suspected compromise of a `dk`, the owner deletes it immediately and rotates to a fresh `ek` or retires encryption (§§8.1, 10.3).
 
 6. **Contact membership and usage privacy.** Even colluding infrastructure operators cannot infer from key distribution traffic which identities a user tracks or when the user encrypts to a contact, decrypts a message from them or verifies their signature. Computational privacy against quantum-capable adversaries suffices.
 
-   In v1, lookup privacy is information-theoretic. Across arbitrary epochs and log growth, the log, witnesses, CDNs and active network or write-side adversaries learn nothing from synchronization about contact membership, usage, count or changes, even together. Reads, cache use and retries are independent of contacts. Adding a contact and using [MESSAGES.md](MESSAGES.md) trigger no lookups (§8.3). Public writes, IP addresses, synchronization times and progress remain observable (§2.5).
+   Full replication provides information-theoretic lookup privacy. Across arbitrary epochs and log growth, the log, witnesses, CDNs and active network or write-side adversaries learn nothing from synchronization about contact membership, usage, count or changes, even together. Reads, cache use and retries are independent of contacts. Adding a contact and using [MESSAGES.md](MESSAGES.md) trigger no lookups (§8.3). Public writes, IP addresses, synchronization times and progress remain observable (§2.5).
 
 7. **Remote timing resistance.** Adaptive remote timing measurements against honest online servers should not reveal their signing keys.
 
-   V1 relies on constant-time secret processing and fresh hedged signing randomness for log and witness signatures. Witnesses also reuse recent cosignatures for duplicate requests. This protection depends on the implementation (§§2.5, 6.2, 9 and Appendix B.1).
+   Logs and witnesses rely on constant-time secret processing and fresh hedged signing randomness. Witnesses also reuse recent cosignatures for duplicate requests. This protection depends on the implementation (§§2.5, 6.2, 9 and Appendix B.1).
 
 ### 2.4 Statement of possession and sidewalk revocation
 
@@ -148,7 +146,7 @@ Each target states the intended protection, followed by the guarantee v1 provide
 ### 2.5 Known limitations
 
 **Availability, scaling, and monitoring:**
-- **Full-stream bandwidth and cold bootstrap.** Every new client downloads the full log history, and every returning client downloads each additional entry. This multiplies the cost of admitted spam across all clients. Full replication in v1 targets communities and organizations with roughly 1,000–10,000 active users. At four rotations per year, each encryption-enabled identity adds `4 × (8,861 + 4) = 35,460` bytes per year including framing. The following estimates count only new rotation data, with no repeated downloads.
+- **Full-stream bandwidth and cold bootstrap.** Every new client downloads the full log history, and every returning client downloads each additional entry. This multiplies the cost of admitted spam across all clients. Full replication targets communities and organizations with roughly 1,000–10,000 active users. At four rotations per year, each encryption-enabled identity adds `4 × (8,861 + 4) = 35,460` bytes per year including framing. The following estimates count only new rotation data, with no repeated downloads.
 
   | Active identities | Average per client per day | Per client per year | Bootstrap after three years |
   |---:|---:|---:|---:|
@@ -156,7 +154,7 @@ Each target states the intended protection, followed by the guarantee v1 provide
   | 10,000 | 972 KB | 354.60 MB | 1.06 GB |
   | 10,000,000 | 972 MB | 354.60 GB | 1.06 TB |
 
-  The last row illustrates the gap between v1 and the scaling objective in §1. Additional server capacity alone cannot reduce these per-client downloads. The local reduced `ID` cache requires roughly 1.6 KB per active encryption-enabled identity, 136 B per active signing-only identity and 64 B per revoked identity (about 16 MB at 10,000 active encryption-enabled identities). Sections 10.1 and 10.3 discuss abuse controls and client sync byte budgets.
+  At 10 million identities, full replication falls short of the scaling objective in §1. Additional server capacity alone cannot reduce these per-client downloads. The local reduced `ID` cache requires roughly 1.6 KB per active encryption-enabled identity, 136 B per active signing-only identity and 64 B per revoked identity (about 16 MB at 10,000 active encryption-enabled identities). Sections 10.1 and 10.3 discuss abuse controls and client sync byte budgets.
 
 - **Repeated partial tiles.** Fetching the entire starting tile on each sync repeats up to 255 previously verified frames. Model an initially empty log with `⌊day · 4N / 365⌋` cumulative encryption-enabled publishes on each day from 1 through 365 for `N` users. With daily syncs, full responses transfer 441.80 MB at `N = 1,000` and 773.99 MB at `N = 10,000` over the year. Reusing each verified partial tile with byte ranges (§§7.2, 8.2) reduces those totals to 35.46 MB and 354.60 MB (92% and 54% savings). These modeled totals count event bodies only and assume successful transfers, an intact cache and honored ranges. Cold bootstrap still requires every frame.
 - **Blind witnesses and permanent availability loss on `log_sk` compromise.** Because witnesses verify only RFC 9162 append-only consistency and never inspect user events or check data availability, a compromised `log_sk` can permanently halt availability (for example, by withholding a single leaf's bytes or committing an unparseable or `> MAX_TILE_ENTRY_SIZE` leaf to witnesses that refuse rollback), requiring out-of-band migration to a new `log_vk`. The `u32` entry framing (§5) lets clients hash and ignore malformed or state-violating entries `≤ MAX_TILE_ENTRY_SIZE` without mutating `ID` (§8.2), so a compromised log can never forge keys or alter honest identities.
