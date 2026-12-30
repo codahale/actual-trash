@@ -5,10 +5,7 @@ use hyper::http::{
     HeaderMap,
     header::{CONTENT_ENCODING, CONTENT_TYPE},
 };
-use hyper::{
-    Request, Response,
-    body::{Bytes, Incoming},
-};
+use hyper::{Request, Response, body::Bytes};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -25,6 +22,13 @@ use tokio::{
     time::timeout,
 };
 pub use tokio_rustls::TlsConnector;
+
+mod http3;
+pub use http3::http3_request_body;
+
+/// A streaming response with the same read limits on all HTTP versions.
+pub type Incoming =
+    http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 pub const BINARY: &str = "application/octet-stream";
 
@@ -105,16 +109,45 @@ impl Endpoint {
             .authority
             .port_u16()
             .unwrap_or(if self.is_https() { 443 } else { 80 });
-        let tcp = TcpStream::connect((host, port)).await?;
-        tcp.set_nodelay(true)?;
         if !self.is_https() {
-            // Development servers support cleartext HTTP/2 with prior knowledge.
+            let tcp = TcpStream::connect((host, port)).await?;
+            tcp.set_nodelay(true)?;
             return Connection::http2(tcp).await;
         }
-        let stream = tls
-            .ok_or("missing TLS trust anchors")?
-            .connect(self.name.clone(), tcp)
-            .await?;
+        let tls = tls.ok_or("missing TLS trust anchors")?;
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        let address = *addresses.first().ok_or("no addresses for HTTPS origin")?;
+
+        // Race authenticated handshakes only. No application bytes (including
+        // credentials) are handed to either candidate until we have a winner.
+        let quic = http3::connect(tls, host, address);
+        let tcp = self.connect_tcp(tls, &addresses);
+        tokio::pin!(quic, tcp);
+        tokio::select! {
+            biased;
+            result = &mut quic => match result {
+                Ok(conn) => Ok(conn),
+                Err(_) => tcp.await,
+            },
+            result = &mut tcp => match result {
+                Ok(conn) => Ok(conn),
+                // A closed UDP port can remain silent after TCP has failed.
+                Err(error) => match timeout(Duration::from_secs(1), quic).await {
+                    Ok(Ok(conn)) => Ok(conn),
+                    _ => Err(error),
+                },
+            },
+        }
+    }
+
+    async fn connect_tcp(
+        &self,
+        tls: &TlsConnector,
+        addresses: &[std::net::SocketAddr],
+    ) -> Result<Connection> {
+        let tcp = TcpStream::connect(addresses).await?;
+        tcp.set_nodelay(true)?;
+        let stream = tls.connect(self.name.clone(), tcp).await?;
         match stream.get_ref().1.alpn_protocol() {
             Some(b"h2") => Connection::http2(stream).await,
             Some(b"http/1.1") | None => Connection::http1(stream).await,
@@ -162,6 +195,7 @@ impl Session<'_> {
 enum Sender {
     Http1(http1::SendRequest<Full<Bytes>>),
     Http2(http2::SendRequest<Full<Bytes>>),
+    Http3(http3::Sender),
 }
 
 struct Connection {
@@ -202,6 +236,7 @@ impl Connection {
         match &mut self.sender {
             Sender::Http1(sender) => sender.ready().await.is_ok(),
             Sender::Http2(sender) => sender.ready().await.is_ok(),
+            Sender::Http3(sender) => sender.ready() && !self.driver.is_finished(),
         }
     }
 
@@ -212,28 +247,32 @@ impl Connection {
     ) -> Result<Response<Incoming>> {
         let (mut parts, bytes) = request.into_parts();
         let path = format!("{}{}", endpoint.prefix, parts.uri.path());
-        let body = Full::new(bytes);
-        Ok(match &mut self.sender {
+        if matches!(self.sender, Sender::Http1(_)) {
+            parts.uri = path.parse()?;
+            parts
+                .headers
+                .insert("host", endpoint.authority.as_str().parse()?);
+        } else {
+            parts.uri = http::Uri::builder()
+                .scheme(endpoint.scheme.clone())
+                .authority(endpoint.authority.clone())
+                .path_and_query(path)
+                .build()?;
+        }
+        let response = match &mut self.sender {
             Sender::Http1(sender) => {
-                parts.uri = path.parse()?;
-                parts
-                    .headers
-                    .insert("host", endpoint.authority.as_str().parse()?);
                 sender
-                    .send_request(Request::from_parts(parts, body))
+                    .send_request(Request::from_parts(parts, Full::new(bytes)))
                     .await?
             }
             Sender::Http2(sender) => {
-                parts.uri = http::Uri::builder()
-                    .scheme(endpoint.scheme.clone())
-                    .authority(endpoint.authority.clone())
-                    .path_and_query(path)
-                    .build()?;
                 sender
-                    .send_request(Request::from_parts(parts, body))
+                    .send_request(Request::from_parts(parts, Full::new(bytes)))
                     .await?
             }
-        })
+            Sender::Http3(sender) => return sender.send(parts, bytes).await,
+        };
+        Ok(response.map(|body| body.map_err(Into::into).boxed_unsync()))
     }
 }
 

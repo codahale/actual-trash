@@ -11,9 +11,13 @@ actual-trash-keys = { path = "../keys" }
 axum = { version = "0.8", default-features = false, features = ["original-uri"] }
 clap.workspace = true
 getrandom.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http-body-util.workspace = true
 httpdate = "1"
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["server-auto"] }
+quinn.workspace = true
 rustls.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync"] }

@@ -8,15 +8,19 @@ publish.workspace = true
 [features]
 default = ["transport"]
 transport = [
+    "dep:h3", "dep:h3-quinn", "dep:quinn",
     "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls",
     "dep:subtle", "dep:tokio", "dep:tokio-rustls", "dep:zeroize",
 ]
 
 [dependencies]
+h3 = { workspace = true, optional = true }
+h3-quinn = { workspace = true, optional = true }
 http = "1"
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["client"], optional = true }
 hyper-util = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }

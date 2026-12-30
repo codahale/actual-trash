@@ -95,17 +95,25 @@ actual-trash-log --db log.db --signing-seed log.seed --threshold 2 \
 ```
 
 Both roles accept an optional `--base-path /keys` after `serve`. They use
-HTTP/2 or HTTP/1.1 over TLS 1.3 with the AWS-LC provider. The log contacts
-witnesses directly and checks their hostnames. Publication starts immediately
-and normally repeats every 60 seconds (`--interval-seconds`). Pending rounds
+TLS 1.3 with the AWS-LC provider. HTTPS binds TCP for HTTP/2 and HTTP/1.1
+and UDP on the same address and port for HTTP/3. Both binds must succeed
+before startup reports readiness. With port zero, the server selects one
+port for both transports. Allow inbound UDP to make HTTP/3 reachable.
+A reverse proxy can terminate each transport independently.
+
+The log contacts witnesses directly and checks their hostnames. Publication
+starts immediately and normally repeats every 60 seconds
+(`--interval-seconds`). Pending rounds
 retry with backoff. A successful event submission confirms durable admission.
 Clients confirm inclusion during witnessed freshening.
 
 A client reuses its log connection within one sync. Each witness cross-check
 opens a fresh connection. A publisher can reuse the connection to a witness
 when retrying with a consistency proof. Transport errors never trigger an
-automatic replay. Servers bound handshakes to 10 seconds and requests,
-idle time and shutdown draining to 30 seconds each.
+automatic replay. Both servers limit TCP and QUIC to 128 connections in
+total, with up to 16 concurrent requests per HTTP/2 or HTTP/3 connection.
+The handshake timeout is 10 seconds. Requests, idle connections and
+shutdown draining each have a 30 second limit.
 
 ## Development without TLS
 

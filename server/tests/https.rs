@@ -44,7 +44,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -704,10 +703,12 @@ async fn start_cluster(root: &Path) -> (Cluster, Publisher) {
     let log = Arc::new(LogService::new(root.join("log.db"), key, peers, 2, 0).unwrap());
     log.initialize().unwrap();
     let router = axum::Router::new().nest("/keys", log.router().unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("https://{}/keys", listener.local_addr().unwrap());
     let tls = https::acceptor(&TLS.bytes_vec("chain"), &TLS.bytes_vec("key")).unwrap();
-    let server = tokio::spawn(https::serve(listener, tls, router, std::future::pending()));
+    let listener = https::Listener::bind("127.0.0.1:0".parse().unwrap(), Some(tls))
+        .await
+        .unwrap();
+    let url = format!("https://{}/keys", listener.local_addr().unwrap());
+    let server = tokio::spawn(listener.serve(router, std::future::pending()));
     let cluster = Cluster {
         url,
         witnesses,

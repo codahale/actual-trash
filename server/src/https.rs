@@ -1,4 +1,5 @@
-//! Bounded HTTP/1.1 and HTTP/2 connections for both server roles.
+//! Bounded HTTP/1.1, HTTP/2 and HTTP/3 connections for both server roles.
+mod http3;
 pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::{
     Router,
@@ -19,7 +20,7 @@ use rustls::{
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{Notify, watch},
     task::JoinSet,
     time::{sleep, timeout},
@@ -27,6 +28,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
+const CONNECTIONS: usize = 128;
+const STREAMS: u32 = 16;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const REQUEST: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(30);
@@ -44,59 +47,126 @@ pub fn acceptor(chain: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Pass no acceptor for a plaintext development listener. Bound handshakes and the
-/// number of open connections. On shutdown drain already accepted requests.
+/// Bind both transports before announcing readiness. Plaintext uses only TCP.
+pub struct Listener {
+    tcp: TcpListener,
+    tls: Option<TlsAcceptor>,
+    quic: Option<quinn::Endpoint>,
+}
+
+impl Listener {
+    pub async fn bind(addr: SocketAddr, tls: Option<TlsAcceptor>) -> io::Result<Self> {
+        // An ephemeral TCP port may already be in use by a UDP socket.
+        let mut attempts = 8;
+        loop {
+            let tcp = TcpListener::bind(addr).await?;
+            match Self::new(tcp, tls.clone()) {
+                Err(e)
+                    if addr.port() == 0 && attempts > 1 && e.kind() == io::ErrorKind::AddrInUse =>
+                {
+                    attempts -= 1
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn new(tcp: TcpListener, tls: Option<TlsAcceptor>) -> io::Result<Self> {
+        let addr = tcp.local_addr()?;
+        let quic = tls.as_ref().map(|tls| http3::bind(addr, tls)).transpose()?;
+        Ok(Self { tcp, tls, quic })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+
+    /// Bound TCP and QUIC connections together and drain accepted requests on shutdown.
+    pub async fn serve(self, router: Router, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        let Self {
+            tcp: listener,
+            tls,
+            quic,
+        } = self;
+        let mut tasks = JoinSet::new();
+        let (stop, _) = watch::channel(());
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => result?,
+                Some(incoming) = async { quic.as_ref()?.accept().await }, if quic.is_some() && tasks.len() < CONNECTIONS => {
+                    tasks.spawn(http3::serve(incoming, router.clone(), stop.subscribe()));
+                }
+                conn = listener.accept(), if tasks.len() < CONNECTIONS => {
+                    let (tcp, peer) = conn?;
+                    tasks.spawn(accept_tcp(tcp, peer, tls.clone(), router.clone(), stop.subscribe()));
+                }
+            }
+        }
+        drop(listener);
+        drop(stop);
+        if let Some(endpoint) = &quic {
+            endpoint.set_server_config(None);
+        }
+        while let Some(result) = tasks.join_next().await {
+            result?;
+        }
+        if let Some(endpoint) = quic {
+            endpoint.close(0u32.into(), b"shutdown");
+            let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+        }
+        Ok(())
+    }
+}
+
+/// Start with an already bound TCP socket, adding UDP on its port for HTTPS.
 pub async fn serve(
     listener: TcpListener,
     tls: impl Into<Option<TlsAcceptor>>,
     router: Router,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let tls = tls.into();
-    let mut tasks = JoinSet::new();
-    let (stop, _) = watch::channel(());
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => result?,
-            conn = listener.accept(), if tasks.len() < 128 => {
-                let (tcp, peer) = conn?;
-                let tls = tls.clone();
-                let router = router.clone();
-                let mut stopping = stop.subscribe();
-                tasks.spawn(async move {
-                    let mut builder = auto::Builder::new(TokioExecutor::new());
-                    builder.http1().max_buf_size(32768).timer(TokioTimer::new()).header_read_timeout(HANDSHAKE);
-                    builder.http2().max_concurrent_streams(16).max_header_list_size(32768);
-                    let _ = tcp.set_nodelay(true);
-                    if let Some(tls) = tls {
-                        let stream = tokio::select! {
-                            _ = stopping.changed() => return,
-                            result = timeout(HANDSHAKE, tls.accept(tcp)) => match result {
-                                Ok(Ok(stream)) => stream,
-                                _ => return,
-                            },
-                        };
-                        let builder = match stream.get_ref().1.alpn_protocol() {
-                            Some(b"h2") => builder.http2_only(),
-                            Some(b"http/1.1") | None => builder.http1_only(),
-                            _ => return,
-                        };
-                        serve_tcp(builder, stream, peer, router, stopping).await;
-                    } else {
-                        serve_tcp(builder, tcp, peer, router, stopping).await;
-                    }
-                });
-            }
-        }
+    Listener::new(listener, tls.into())?
+        .serve(router, shutdown)
+        .await
+}
+
+async fn accept_tcp(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    tls: Option<TlsAcceptor>,
+    router: Router,
+    mut stopping: watch::Receiver<()>,
+) {
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .max_buf_size(32768)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HANDSHAKE);
+    builder
+        .http2()
+        .max_concurrent_streams(STREAMS)
+        .max_header_list_size(32768);
+    let _ = tcp.set_nodelay(true);
+    if let Some(tls) = tls {
+        let stream = tokio::select! {
+            _ = stopping.changed() => return,
+            result = timeout(HANDSHAKE, tls.accept(tcp)) => match result {
+                Ok(Ok(stream)) => stream,
+                _ => return,
+            },
+        };
+        let builder = match stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => builder.http2_only(),
+            Some(b"http/1.1") | None => builder.http1_only(),
+            _ => return,
+        };
+        serve_tcp(builder, stream, peer, router, stopping).await;
+    } else {
+        serve_tcp(builder, tcp, peer, router, stopping).await;
     }
-    drop(listener);
-    drop(stop);
-    while let Some(result) = tasks.join_next().await {
-        result?;
-    }
-    Ok(())
 }
 
 async fn serve_tcp(
@@ -142,106 +212,4 @@ async fn dispatch(router: Router, peer: SocketAddr, mut request: Request) -> Res
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rustls::{NamedGroup, ProtocolVersion};
-
-    fn fixture(name: &str) -> Vec<u8> {
-        let data = include_str!("../../vectors/https.txt")
-            .lines()
-            .find_map(|s| s.strip_prefix(&format!("{name} = ")))
-            .unwrap();
-        (0..data.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&data[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn reuse_is_scoped_to_a_session_and_shutdown_closes_idle_connections() {
-        use axum::{
-            Extension,
-            body::{Bytes, to_bytes},
-            http::Version,
-            routing::get,
-        };
-        use tokio::sync::oneshot;
-
-        for version in [Version::HTTP_11, Version::HTTP_2] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url: Endpoint = format!("https://{}", listener.local_addr().unwrap())
-                .parse()
-                .unwrap();
-            let mut config = acceptor(&fixture("chain"), &fixture("key"))
-                .unwrap()
-                .config()
-                .as_ref()
-                .clone();
-            if version == Version::HTTP_11 {
-                config.alpn_protocols.remove(0);
-            }
-            let client = connector(&fixture("ca")).unwrap();
-            let router = Router::new().route(
-                "/",
-                get(|Extension(peer): Extension<SocketAddr>| async move { peer.to_string() }),
-            );
-            let (stop, wait) = oneshot::channel();
-            let task = tokio::spawn(serve(
-                listener,
-                TlsAcceptor::from(Arc::new(config)),
-                router,
-                async { wait.await.unwrap() },
-            ));
-            let session = url.session(Some(&client));
-            let read = |r: Response<hyper::body::Incoming>| async move {
-                assert_eq!(r.version(), version);
-                to_bytes(Body::new(r.into_body()), 100).await.unwrap()
-            };
-            let request = Request::<Bytes>::default;
-            let first = session.request(request(), read).await.unwrap();
-            assert_eq!(first, session.request(request(), read).await.unwrap());
-            assert_ne!(
-                first,
-                url.request(Some(&client), request(), read).await.unwrap()
-            );
-            stop.send(()).unwrap();
-            timeout(Duration::from_secs(2), task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn verified_tls13_and_hostname_checks() {
-        let server = acceptor(&fixture("chain"), &fixture("key")).unwrap();
-        let client = connector(&fixture("ca")).unwrap();
-        for host in ["localhost", "other.test"] {
-            let (a, b) = tokio::io::duplex(32768);
-            let (server, client) = tokio::join!(
-                server.accept(a),
-                client.connect(host.try_into().unwrap(), b)
-            );
-            if host == "localhost" {
-                assert_eq!(
-                    client.unwrap().get_ref().1.protocol_version(),
-                    Some(ProtocolVersion::TLSv1_3)
-                );
-                let stream = server.unwrap();
-                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-                assert_eq!(
-                    stream
-                        .get_ref()
-                        .1
-                        .negotiated_key_exchange_group()
-                        .unwrap()
-                        .name(),
-                    NamedGroup::X25519MLKEM768
-                );
-            } else {
-                assert!(client.is_err());
-            }
-        }
-    }
-}
+mod tests;

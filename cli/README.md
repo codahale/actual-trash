@@ -74,6 +74,12 @@ policy. Changing those pins requires a separate policy transition. The CLI
 reads the public keys on every invocation. It loads TLS roots separately
 at initialization and for network operations.
 
+For HTTPS the client races HTTP/3 over QUIC against HTTP/2 or HTTP/1.1
+over TCP on the configured port. Both handshakes verify the configured
+hostname with the supplied roots. Only the winning connection carries
+the request. UDP can be blocked without preventing TCP access. There is
+no early data or automatic replay after dispatch.
+
 For a [trusted development cluster](../qa/README.md), use explicit
 `http://` URLs and omit `ca` if every endpoint is plaintext. Clients use
 HTTP/2 with prior knowledge on these URLs. Plaintext exposes bearer

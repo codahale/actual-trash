@@ -27,7 +27,7 @@ mod scenarios;
 mod tests;
 
 pub use actual_trash_https::{Endpoint, SubmissionToken};
-use actual_trash_https::{Session, TlsConnector, connector};
+use actual_trash_https::{Incoming, Session, TlsConnector, connector};
 use actual_trash_keys::{
     Identity, Revocation,
     client::{Client, Pending},
@@ -37,10 +37,7 @@ pub(crate) async fn submit(net: &Network, raw: &[u8]) -> Result<Admission> {
     driver::submit(&net.operation(), raw).await
 }
 pub use driver::{Admission, Change, Error, Result, SyncFailure, SyncReport, SyncResult};
-use hyper::{
-    Request, Response,
-    body::{Bytes, Incoming},
-};
+use hyper::{Request, Response, body::Bytes};
 use std::collections::BTreeMap;
 
 /// Bind locally configured origins to pinned log and witness identities.

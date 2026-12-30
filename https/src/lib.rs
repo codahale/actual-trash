@@ -18,7 +18,9 @@ mod transport;
 #[cfg(feature = "transport")]
 pub use token::SubmissionToken;
 #[cfg(feature = "transport")]
-pub use transport::{BINARY, Session, TlsConnector, binary, connector};
+pub use transport::{
+    BINARY, Incoming, Session, TlsConnector, binary, connector, http3_request_body,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use tokio::{net::TcpListener, signal};
+use tokio::signal;
 use verified_garbage::mldsa87::SigningKey87;
 use zeroize::Zeroizing;
 
@@ -87,7 +87,7 @@ impl Listen {
             #[cfg(not(unix))]
             let _ = signal::ctrl_c().await;
         };
-        let listener = TcpListener::bind(self.listen).await?;
+        let listener = https::Listener::bind(self.listen, tls).await?;
         eprintln!(
             "listening on {}://{}{}",
             if self.plaintext { "http" } else { "https" },
@@ -95,7 +95,7 @@ impl Listen {
             self.base_path
         );
         tokio::select! {
-            result = https::serve(listener, tls, router, stop) => result?,
+            result = listener.serve(router, stop) => result?,
             _ = worker => return Err("publication worker stopped".into()),
         }
         Ok(())
