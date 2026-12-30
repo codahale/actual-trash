@@ -38,7 +38,7 @@ logs. Each log must have a distinct public key. The witness serves only
 `POST /cosign`. Clients pin its verification key and receive timestamped
 cosignatures from the log. Protect and monitor the witness clock. If time
 is unavailable or earlier than the previous signing time for that log, the
-witness returns HTTP 503. See [KEYS.md §6.2](../KEYS.md#62-blind-witness-procedure).
+witness returns HTTP 503. See [KEYS.md §6.2](../KEYS.md#62-validating-witness-procedure).
 
 ### Witness storage
 
@@ -302,4 +302,4 @@ reopening. Restoring both files to an older snapshot defeats rollback
 detection. If the latest durable state cannot be established, stop signing
 under that witness key for the affected logs. Retire the key for all logs
 when the extent of the loss is unknown. Never use `init` or the log's
-public checkpoint to recover state. See [§6.2](../KEYS.md#62-blind-witness-procedure).
+public checkpoint to recover state. See [§6.2](../KEYS.md#62-validating-witness-procedure).

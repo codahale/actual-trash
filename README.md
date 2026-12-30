@@ -177,9 +177,12 @@ and state transitions before accepting updates. With these checks alone,
 a malicious log could show two clients different histories, each internally
 consistent.
 
-[Blind witnesses](KEYS.md#6-checkpoints-and-blind-witnesses) keep one
-checkpoint per log and check proofs of append-only growth before cosigning.
-They never inspect events. To rule out conflicting histories, any two
+The current witness implementation checks append-only growth without
+inspecting events. The [validating witness design](KEYS.md#6-checkpoints-and-validating-witnesses)
+also requires witnesses to verify events and recompute the directory and
+audit roots before cosigning.
+
+To rule out conflicting histories, any two
 accepted quorums must share a witness that stayed honest and retained its
 state across both signatures. With a common `k`-of-`n` policy and at most
 `f` compromised witnesses, this requires `2k − n > f`. A 2-of-3 policy
