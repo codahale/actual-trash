@@ -1,4 +1,6 @@
 //! Axum adapters for KEYS.md §§7.2–7.4.
+mod cache;
+
 use crate::{
     Error, LogStore, Result, WitnessStore,
     admission::{self, Admission},
@@ -19,11 +21,9 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{
-        HeaderMap, Method, StatusCode,
-        header::{
-            ACCEPT_RANGES, CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE,
-            RETRY_AFTER, WWW_AUTHENTICATE,
-        },
+        HeaderValue, Method, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE},
+        request::Parts,
     },
     middleware,
     response::{IntoResponse, Response},
@@ -40,7 +40,14 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use verified_garbage::mldsa87::SigningKey87;
 
 use actual_trash_https::{BINARY, binary};
-const NO_STORE: &str = "no-store";
+
+async fn default_cache_control(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
 
 async fn payload(request: Request, max: usize) -> std::result::Result<Bytes, StatusCode> {
     if request.uri().query().is_some() || !binary(request.headers()) {
@@ -51,25 +58,17 @@ async fn payload(request: Request, max: usize) -> std::result::Result<Bytes, Sta
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-async fn read_path(request: Request) -> std::result::Result<String, StatusCode> {
-    if request.method() != Method::GET {
-        return Err(StatusCode::METHOD_NOT_ALLOWED);
-    }
+async fn read_request(request: Request) -> std::result::Result<Parts, StatusCode> {
     let (parts, body) = request.into_parts();
     if parts.uri.query().is_some() || to_bytes(body, 0).await.is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
     // Path<T> would percent-decode the input before the canonical syntax check.
-    Ok(parts.uri.path().to_owned())
+    Ok(parts)
 }
 
-fn bytes(status: StatusCode, cache: &'static str, data: impl Into<Body>) -> Response {
-    (
-        status,
-        [(CONTENT_TYPE, BINARY), (CACHE_CONTROL, cache)],
-        data.into(),
-    )
-        .into_response()
+fn bytes(status: StatusCode, data: impl Into<Body>) -> Response {
+    (status, [(CONTENT_TYPE, BINARY)], data.into()).into_response()
 }
 
 fn failure(error: Error) -> Response {
@@ -77,19 +76,12 @@ fn failure(error: Error) -> Response {
     use log::Error as L;
     let status = match error {
         Error::Unauthorized => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, "Bearer"), (CACHE_CONTROL, NO_STORE)],
-            )
-                .into_response();
+            return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response();
         }
         Error::RateLimited(delay) => {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
-                [
-                    (RETRY_AFTER, delay.to_string()),
-                    (CACHE_CONTROL, NO_STORE.into()),
-                ],
+                [(RETRY_AFTER, delay.to_string())],
             )
                 .into_response();
         }
@@ -100,7 +92,7 @@ fn failure(error: Error) -> Response {
             StatusCode::BAD_REQUEST
         }
         Error::Witness(W::Stale(old)) => {
-            return bytes(StatusCode::CONFLICT, NO_STORE, old.to_be_bytes().to_vec());
+            return bytes(StatusCode::CONFLICT, old.to_be_bytes().to_vec());
         }
         Error::Witness(W::Equivocation | W::Rollback | W::InvalidProof) => {
             StatusCode::UNPROCESSABLE_ENTITY
@@ -279,70 +271,20 @@ impl LogService {
             .route("/tile/", get(log_get))
             .route("/tile/{*tail}", get(log_get))
             .route("/submit/event", post(submit))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(middleware::map_response(default_cache_control))
             .with_state(self.clone()))
     }
-}
-
-// Support only the single open-ended request used by §7.2. There are no
-// validators for If-Range. Other forms get the ordinary complete response.
-fn range_start(headers: &HeaderMap) -> Option<usize> {
-    let mut values = headers.get_all(RANGE).iter();
-    let (unit, range) = values.next()?.to_str().ok()?.split_once('=')?;
-    if !unit.eq_ignore_ascii_case("bytes")
-        || values.next().is_some()
-        || headers.contains_key(IF_RANGE)
-    {
-        return None;
-    }
-    let start = range.strip_suffix('-')?;
-    if start.is_empty() || !start.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // A decimal offset too large for usize is beyond any tile.
-    Some(start.parse().unwrap_or(usize::MAX))
-}
-
-fn event_response(cache: &'static str, data: Bytes, start: Option<usize>) -> Response {
-    let len = data.len();
-    let mut response = match start {
-        None => bytes(StatusCode::OK, cache, data),
-        Some(offset) if offset < len => {
-            let mut response = bytes(StatusCode::PARTIAL_CONTENT, cache, data.slice(offset..));
-            let range = format!("bytes {offset}-{}/{len}", len - 1);
-            response
-                .headers_mut()
-                .insert(CONTENT_RANGE, range.parse().unwrap());
-            response
-        }
-        Some(_) => (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            [(CONTENT_RANGE, format!("bytes */{len}"))],
-        )
-            .into_response(),
-    };
-    response
-        .headers_mut()
-        .insert(ACCEPT_RANGES, "bytes".parse().unwrap());
-    response
 }
 
 async fn log_get(
     State(log): State<Arc<LogService>>,
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let start = range_start(req.headers());
-    let path = read_path(req).await?;
+    let request = read_request(req).await?;
     Ok(execute(move || {
-        let cache = if path == "/checkpoint" {
-            "public, max-age=5"
-        } else {
-            "public, max-age=31536000, immutable"
-        };
-        let data = log.store().get(&path)?;
-        if path.starts_with("/tile/entries/") {
-            return Ok(event_response(cache, data.into(), start));
-        }
-        Ok(bytes(StatusCode::OK, cache, data))
+        let data = log.store().get(request.uri.path())?;
+        Ok(cache::response(&request, data.into()))
     })
     .await)
 }
@@ -450,14 +392,7 @@ impl WitnessService {
             .route("/checkpoint/{*id}", get(last_signed))
             .route("/cosign", post(cosign))
             .fallback(|| async { StatusCode::NOT_FOUND })
-            .layer(middleware::map_response(
-                |mut response: Response| async move {
-                    response
-                        .headers_mut()
-                        .insert(CACHE_CONTROL, NO_STORE.parse().unwrap());
-                    response
-                },
-            ))
+            .layer(middleware::map_response(default_cache_control))
             .with_state(Arc::new(ServingWitness {
                 key: self.key,
                 stores,
@@ -477,15 +412,20 @@ async fn last_signed(
     State(witness): State<Arc<ServingWitness>>,
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let path = read_path(req).await?;
-    let id = path
+    if req.method() != Method::GET {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let request = read_request(req).await?;
+    let id = request
+        .uri
+        .path()
         .strip_prefix("/checkpoint/")
         .ok_or(StatusCode::BAD_REQUEST)?
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(execute(move || {
         Ok(match witness.store(id)?.last_signed()? {
-            Some(data) => bytes(StatusCode::OK, NO_STORE, data),
+            Some(data) => bytes(StatusCode::OK, data),
             None => StatusCode::NOT_FOUND.into_response(),
         })
     })
@@ -510,7 +450,7 @@ async fn cosign(
         if matches!(result, Err(Error::Witness(checkpoint::Error::Equivocation))) {
             eprintln!("verified conflicting checkpoints for log {id}");
         }
-        Ok(bytes(StatusCode::OK, NO_STORE, result?.to_vec()))
+        Ok(bytes(StatusCode::OK, result?.to_vec()))
     })
     .await)
 }

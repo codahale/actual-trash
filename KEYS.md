@@ -469,6 +469,7 @@ Upon receiving a `CosignRequest` (`u64(req_old_size) ‖ u8(proof_len) ‖ proof
 - Servers MUST reject unexpected trailing bytes in request bodies with HTTP `400`.
 - HTTP `4xx` and `5xx` error response bodies are non-normative diagnostics (MAY be empty or plain text), except that HTTP `409` from `POST /cosign` with `Content-Type: application/octet-stream` and exact length `8` bytes carries the witness's normative `u64(old_size)` (§§6.2, 7.4); otherwise clients MUST base protocol decisions solely on HTTP status codes (and standard `Retry-After` headers).
 - Operator-configured submission abuse controls (such as rate limiting, authentication, Privacy Pass tokens, or HTTP-layer challenges; §10.1) SHOULD use standard HTTP status codes (`401`, `403`, `429`).
+- Servers MUST send `Cache-Control: no-store` on errors, submission responses and all witness responses. In particular, a `404` for a tile or checkpoint can become a `200` at the same URL as soon as the log advances.
 
 ### 7.2 Log read endpoints (`GET`)
 
@@ -480,19 +481,25 @@ Upon receiving a `CosignRequest` (`u64(req_old_size) ‖ u8(proof_len) ‖ proof
 | `GET /tile/entries/{index}` | Full event tile (256 `u32`-framed events, §5) | `immutable` |
 | `GET /tile/entries/{index}.p/{width}` | Partial event tile (`1 ≤ width ≤ 255` `u32`-framed events) | `immutable` |
 
+**Caching and validation** ([RFC 9110 §13](https://www.rfc-editor.org/rfc/rfc9110.html#section-13), [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html)):
+- Logs SHOULD mark successful reads `public` and `no-transform`. Use a long `max-age` with `immutable` for both full tiles and fixed-width prefixes, and a short `max-age` with `must-revalidate` for the published checkpoint. The reference server uses one year and five seconds respectively.
+- Logs SHOULD support `HEAD` with the same metadata as `GET` and no body, and provide a strong `ETag` for each representation. The validator covers all bytes at the requested width or the entire published checkpoint including signatures. It MUST remain the same for ranges of that representation and change when the representation changes.
+- Check availability before evaluating preconditions. For an available representation, evaluate `If-Match` and `If-None-Match` before processing any range. A failed `If-Match` returns `412 Precondition Failed`. A matching `If-None-Match` returns `304 Not Modified` with the same validator and cache policy as `200` and no body.
+
 **Checkpoint endpoint details (`GET /checkpoint`):**
 - Logs SHOULD publish `GET /checkpoint` on a discrete cadence with a short positive shared-cache TTL so clients align on shared `tree_size` epochs and witnesses cosign the same `checkpoint_body` values (§10.2).
 - Honest logs MUST durably track any in-progress `checkpoint_body` that has been submitted to one or more witnesses via `POST /cosign` (§7.4) and retry incomplete cosigning rounds until their witness quorum is satisfied and `GET /checkpoint` is updated, rather than abandoning a partially cosigned `checkpoint_body` while continuing to serve an older checkpoint (which would otherwise leave cosigning witnesses ahead of `GET /checkpoint` and trigger persistent `NotFresh(WitnessLag)` states on clients, §8.2).
 
 **Tile endpoint details (`GET /tile/...`):**
 - Let `cur_size` be the log's current `tree_size`. For hash tiles at `level = L` (`0 ≤ L ≤ MAX_TILE_LEVEL`), let `n_L = ⌊cur_size / 2^(8·L)⌋` and `avail = min(256, max(0, n_L − 256·index))`. For event tiles, let `avail = min(256, max(0, cur_size − 256·index))`.
-- Determine availability and select the representation **before** processing a range. The following status and body rules apply unless the server honors a range on an available event tile.
+- The following status and body rules apply to unconditional `GET` requests without a range.
 - Full tile paths (`/tile/{level}/{index}` and `/tile/entries/{index}`) MUST return `200 OK` iff `avail = 256`, and `404` whenever `avail < 256` (servers MUST NOT return a short body for a full tile path).
 - Partial tile paths (`.p/{width}`, with `1 ≤ width ≤ 255`) MUST return `200 OK` containing the first `width` hashes or events whenever `avail ≥ width`—including after the tile has grown wider than `width` or become full—and `404` whenever `avail < width`. Serving the prefix slice of any grown tile keeps every partial tile path genuinely immutable for CDN caching and consistency proofs (§5).
 
 **Optional byte ranges for event tiles** ([RFC 9110 §14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14)):
+- Logs MAY serve a single bounded, open-ended or suffix byte range on `GET`. If `If-Range` is present, honor the range only when its validator strongly matches the selected representation. A `206` carries the same strong `ETag` and cache policy as the corresponding `200`.
 - A client with a verified starting prefix of `B` bytes (§8.2) MAY send `Range: bytes=B-` and `Accept-Encoding: identity` on the required full or partial event tile URL. The offset includes every four-byte length prefix. The client MUST use the URL for the **target** width and MUST NOT use validators from a different URL.
-- The server MAY ignore the range and return the ordinary `200` response. A server honoring the range SHOULD advertise `Accept-Ranges: bytes`. For a selected representation of length `L`, return `206 Partial Content` with one `Content-Range: bytes B-(L−1)/L` and exactly bytes `[B, L)` if `B < L`. Otherwise return `416 Range Not Satisfiable` with `Content-Range: bytes */L`. The immutable caching policy applies to successful responses.
+- The server MAY ignore the range and return the ordinary `200` response. A server honoring the range SHOULD advertise `Accept-Ranges: bytes`. For `bytes=B-` on a selected representation of length `L`, return `206 Partial Content` with one `Content-Range: bytes B-(L−1)/L` and exactly bytes `[B, L)` if `B < L`. Otherwise return `416 Range Not Satisfiable` with `Content-Range: bytes */L`.
 - Let `w` be the requested width (256 for a full tile). Accept `206` only for a requested range. Require a single binary body, a single matching `Content-Range` with known total `B < L ≤ w · (4 + MAX_TILE_ENTRY_SIZE)`, and exactly `L − B` bytes, including when streamed. Any `Content-Length` MUST agree. On `200`, process the entire response without prepending local bytes. The client MUST abort on `416` or an unsolicited, malformed, truncated or inconsistent range response. A growing tile with a valid prefix always has additional bytes.
 
 ### 7.3 Log submission endpoint (`POST /submit/event`)

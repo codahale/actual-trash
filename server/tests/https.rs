@@ -52,6 +52,8 @@ use tokio::{
 const TLS: Vector = Vector(include_str!("../../vectors/https.txt"));
 const LOG: &str = env!("CARGO_BIN_EXE_actual-trash-log");
 const WITNESS: &str = env!("CARGO_BIN_EXE_actual-trash-witness");
+const TILE_CACHE: &str = "public, max-age=31536000, immutable, no-transform";
+const CHECKPOINT_CACHE: &str = "public, max-age=5, must-revalidate, no-transform";
 
 struct Process {
     child: Child,
@@ -320,6 +322,7 @@ async fn restart_partial_round_and_converge() {
         (Ok(Admission::Admitted), 409) | (Err(Error::Http { status: 409, .. }), 200)
     );
     assert!(b.body().is_empty());
+    assert_eq!(b.headers()["cache-control"], "no-store");
     assert!(alice.snapshot().own[&h.owner].pending.is_some());
     assert_eq!(
         net.publish(&mut bob, &h.entries[1], |_, _| true)
@@ -355,14 +358,9 @@ async fn restart_partial_round_and_converge() {
     );
     let tile = get(&log, "/tile/entries/0.p/2").await;
     assert_eq!(tile.headers()["accept-ranges"], "bytes");
-    assert!(
-        tile.headers()["cache-control"]
-            .to_str()
-            .unwrap()
-            .contains("immutable")
-    );
+    assert_eq!(tile.headers()["cache-control"], TILE_CACHE);
     let old = get(&log, "/checkpoint").await;
-    assert_eq!(old.headers()["cache-control"], "public, max-age=5");
+    assert_eq!(old.headers()["cache-control"], CHECKPOINT_CACHE);
     for w in &mut witnesses[1..] {
         w.child.kill().unwrap();
         w.child.wait().unwrap();
@@ -435,6 +433,7 @@ async fn restart_partial_round_and_converge() {
     let len = tile.body().len();
     let suffix = ranged_get(&log, path, &format!("bytes={start}-")).await;
     assert_eq!(suffix.status(), 206);
+    assert_eq!(suffix.headers()["etag"], tile.headers()["etag"]);
     assert_eq!(
         suffix.headers()["content-range"],
         format!("bytes {start}-{}/{len}", len - 1)
@@ -450,6 +449,7 @@ async fn restart_partial_round_and_converge() {
     assert_eq!(suffix.body(), &tile.body().slice(start..));
     let past = ranged_get(&log, path, &format!("bytes={len}-")).await;
     assert_eq!(past.status(), 416);
+    assert_eq!(past.headers()["cache-control"], "no-store");
     assert_eq!(past.headers()["content-range"], format!("bytes */{len}"));
     assert_eq!(
         ranged_get(&log, "/tile/entries/0", "bytes=1-")
@@ -591,6 +591,8 @@ async fn exact_cosign_wire_and_cached_response() {
     assert_eq!(post(&server, "/cosign", &wire).await.status(), 422);
     let signed = get(&server, &path).await;
     assert_eq!(signed.body().len(), 9390);
+    assert_eq!(signed.headers()["cache-control"], "no-store");
+    assert!(!signed.headers().contains_key("etag"));
     assert_eq!(&signed.body()[4763..], signature.body().as_ref());
     let duplicate = [&5u64.to_be_bytes()[..], &[0], &signed.body()[..4763]].concat();
     assert_eq!(
@@ -715,6 +717,81 @@ async fn start_cluster(root: &Path) -> (Cluster, Publisher) {
         Publisher::new(log, Some(connector(&TLS.bytes_vec("ca")).unwrap())).unwrap();
     cluster.publish(&mut publisher, 0).await;
     (cluster, publisher)
+}
+
+#[tokio::test]
+async fn log_cache_validation_across_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, mut publisher) = start_cluster(dir.path()).await;
+    let url = &cluster.url;
+    let send =
+        |request: axum::http::request::Builder| exchange(url, request.body(Bytes::new()).unwrap());
+    let checkpoint = "/checkpoint";
+    let events = "/tile/entries/0.p/1";
+    let hashes = "/tile/0/0.p/1";
+    let old = get_url(url, checkpoint).await;
+    for path in [events, hashes, "/tile/entries/0", "/unknown"] {
+        let missing = send(Request::get(path).header("if-none-match", "*")).await;
+        assert_eq!(missing.status(), 404);
+        assert_eq!(missing.headers()["cache-control"], "no-store");
+        assert!(!missing.headers().contains_key("etag"));
+    }
+    let wrong_method = send(Request::post(events)).await;
+    assert_eq!(wrong_method.status(), 405);
+    assert_eq!(wrong_method.headers()["cache-control"], "no-store");
+    let post = Request::post("/submit/event")
+        .header("content-type", "application/octet-stream")
+        .body(Bytes::copy_from_slice(&HISTORY.entries[0]))
+        .unwrap();
+    let receipt = exchange(url, post).await;
+    assert_eq!(receipt.status(), 200);
+    assert_eq!(receipt.headers()["cache-control"], "no-store");
+
+    for (path, policy) in [
+        (events, TILE_CACHE),
+        (hashes, TILE_CACHE),
+        (checkpoint, CHECKPOINT_CACHE),
+    ] {
+        let full = get_url(url, path).await;
+        assert_eq!(full.status(), 200);
+        let tag = full.headers()["etag"].to_str().unwrap();
+        assert!(tag.starts_with('"') && tag.ends_with('"'));
+        assert_eq!(full.headers()["cache-control"], policy);
+        let head = send(Request::head(path).header("range", "bytes=1-")).await;
+        assert_eq!(head.status(), 200);
+        assert!(head.body().is_empty());
+        for name in ["etag", "content-length", "content-type", "cache-control"] {
+            assert_eq!(head.headers()[name], full.headers()[name]);
+        }
+        let check = send(
+            Request::get(path)
+                .header("if-none-match", r#""old,tag""#)
+                .header("if-none-match", format!(r#""other", W/{tag}"#))
+                .header("range", "bytes=1-"),
+        )
+        .await;
+        assert_eq!(check.status(), 304);
+        assert!(check.body().is_empty());
+        assert_eq!(check.headers()["etag"], tag);
+        assert_eq!(check.headers()["cache-control"], policy);
+        if let Some(length) = check.headers().get("content-length") {
+            assert_eq!(length, full.headers()["content-length"]);
+        }
+    }
+
+    let revalidate = || {
+        send(
+            Request::get(checkpoint)
+                .header("cache-control", "no-cache")
+                .header("if-none-match", &old.headers()["etag"]),
+        )
+    };
+    assert_eq!(revalidate().await.status(), 304);
+    cluster.publish(&mut publisher, 1).await;
+    let new = revalidate().await;
+    assert_eq!(new.status(), 200);
+    assert_ne!(new.headers()["etag"], old.headers()["etag"]);
+    assert_ne!(new.body(), old.body());
 }
 
 #[tokio::test]

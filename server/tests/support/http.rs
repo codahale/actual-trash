@@ -156,9 +156,9 @@ pub fn check_request(mode: u8, input: &[u8]) {
     let response = RUNTIME.block_on(router.oneshot(req)).unwrap();
     assert_eq!(response.status().as_u16(), if query { 400 } else { status });
     let success = response.status() == StatusCode::OK;
-    if op & 1 == 1 {
-        assert_eq!(response.headers()["cache-control"], "no-store");
-    }
+    // Reads against the empty log are errors. Witness replies and both
+    // submission endpoints must also bypass caches, even on success.
+    assert_eq!(response.headers()["cache-control"], "no-store");
     if op == 3 && (success || response.status() == 409) {
         assert_eq!(response.headers()["content-type"], BINARY);
     }
