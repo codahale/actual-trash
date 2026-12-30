@@ -11,11 +11,14 @@ use actual_trash_client::{
 };
 use actual_trash_keys::{
     DecapsulationKey1024, Identity,
+    checkpoint::WitnessedCheckpoint,
     client::{Client, Freshness, Reason, Report, Sender, WitnessWarning},
 };
 use actual_trash_server::{
-    LogStore,
-    https::{Endpoint, connector},
+    LogService, LogStore,
+    https::{self, Endpoint, connector},
+    provision,
+    publication::{Outcome, Publisher},
 };
 use axum::{
     body::Bytes,
@@ -33,10 +36,14 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    net::TcpListener,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 
 const TLS: Vector = Vector(include_str!("../../vectors/https.txt"));
 const LOG: &str = env!("CARGO_BIN_EXE_actual-trash-log");
@@ -143,8 +150,8 @@ fn log_cmd(dir: &Path, witnesses: &[Process; 3]) -> Command {
     cmd
 }
 
-async fn exchange(process: &Process, request: Request<Bytes>) -> Response<Bytes> {
-    let url: Endpoint = process.url.parse().unwrap();
+async fn exchange(url: &str, request: Request<Bytes>) -> Response<Bytes> {
+    let url: Endpoint = url.parse().unwrap();
     let tls = connector(&TLS.bytes_vec("ca")).unwrap();
     let target = format!("{} {}", request.method(), request.uri().path());
     url.exchange(&tls, request, 100_000)
@@ -153,8 +160,12 @@ async fn exchange(process: &Process, request: Request<Bytes>) -> Response<Bytes>
 }
 
 async fn get(process: &Process, path: &str) -> Response<Bytes> {
+    get_url(&process.url, path).await
+}
+
+async fn get_url(url: &str, path: &str) -> Response<Bytes> {
     exchange(
-        process,
+        url,
         Request::get(path)
             .header(
                 "cache-control",
@@ -172,7 +183,7 @@ async fn get(process: &Process, path: &str) -> Response<Bytes> {
 
 async fn ranged_get(process: &Process, path: &str, range: &str) -> Response<Bytes> {
     exchange(
-        process,
+        &process.url,
         Request::get(path)
             .header("accept-encoding", "identity")
             .header("range", range)
@@ -184,7 +195,7 @@ async fn ranged_get(process: &Process, path: &str, range: &str) -> Response<Byte
 
 async fn post(process: &Process, path: &str, bytes: &[u8]) -> Response<Bytes> {
     exchange(
-        process,
+        &process.url,
         Request::post(path)
             .header("content-type", "application/octet-stream")
             .body(Bytes::copy_from_slice(bytes))
@@ -596,51 +607,109 @@ async fn exact_cosign_wire_and_cached_response() {
     )
     .unwrap();
     assert!(matches!(
-        std::sync::Arc::new(old).router(),
+        Arc::new(old).router(),
         Err(actual_trash_server::Error::Rollback)
     ));
 }
 
-async fn start_cluster(root: &Path) -> (Process, [Process; 3]) {
+// Recovery tests control when the log publishes. The process restart test
+// above exercises the production timer and retries independently.
+struct Cluster {
+    url: String,
+    witnesses: [Process; 3],
+    server: JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Cluster {
+    fn pins(&self) -> Deployment<'_> {
+        Deployment {
+            log: (&DATA.log, &self.url),
+            witnesses: DATA
+                .keys
+                .iter()
+                .zip(self.witnesses.iter().map(|w| w.url.as_str()))
+                .collect(),
+            threshold: 2,
+            faults: 0,
+        }
+    }
+
+    async fn publish(&self, publisher: &mut Publisher, size: u64) {
+        let mut phase = "publishing";
+        timeout(Duration::from_secs(15), async {
+            let outcome = publisher
+                .step()
+                .await
+                .unwrap_or_else(|e| panic!("publishing checkpoint {size} failed: {e}"));
+            assert_eq!(outcome, Outcome::Published, "checkpoint {size}");
+
+            // Publication has committed. The first HTTPS read must see it.
+            phase = "reading";
+            let reply = get_url(&self.url, "/checkpoint").await;
+            assert_eq!(reply.status(), 200, "checkpoint {size}");
+            assert_eq!(reply.headers()["content-type"], "application/octet-stream");
+            let cp = WitnessedCheckpoint::parse(reply.body())
+                .unwrap()
+                .verify(&DATA.log, &policy(), None)
+                .unwrap();
+            assert_eq!(cp.body().tree_size(), size);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out {phase} checkpoint {size}"));
+    }
+}
+
+async fn start_cluster(root: &Path) -> (Cluster, Publisher) {
     files(root);
     for i in 0..3 {
         assert!(witness_cmd(root, i).arg("init").status().unwrap().success());
     }
     let witnesses = start_witnesses(root);
-    assert!(
-        log_cmd(root, &witnesses)
-            .arg("init")
-            .status()
-            .unwrap()
-            .success()
-    );
-    let log = run(
-        &mut log_cmd(root, &witnesses),
-        &["--ca", "ca", "--interval-seconds", "1"],
-    );
-    wait_for(&log, "/checkpoint", 0).await;
-    (log, witnesses)
-}
-
-fn pins<'a>(log: &'a Process, witnesses: &'a [Process; 3]) -> Deployment<'a> {
-    Deployment {
-        log: (&DATA.log, &log.url),
-        witnesses: DATA
-            .keys
-            .iter()
-            .zip(witnesses.iter().map(|w| w.url.as_str()))
-            .collect(),
-        threshold: 2,
-        faults: 0,
-    }
+    let peers = witnesses
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let key =
+                provision::verifying_key(fs::File::open(root.join(format!("w{i}_vk"))).unwrap())
+                    .unwrap();
+            (key, w.url.parse().unwrap())
+        })
+        .collect();
+    let key = provision::signing_key(
+        fs::File::open(root.join("log_seed")).unwrap(),
+        Some(&DATA.log),
+    )
+    .unwrap();
+    let log = Arc::new(LogService::new(root.join("log.db"), key, peers, 2, 0).unwrap());
+    log.initialize().unwrap();
+    let router = axum::Router::new().nest("/keys", log.router().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/keys", listener.local_addr().unwrap());
+    let tls = https::acceptor(&TLS.bytes_vec("chain"), &TLS.bytes_vec("key")).unwrap();
+    let server = tokio::spawn(https::serve(listener, tls, router, std::future::pending()));
+    let cluster = Cluster {
+        url,
+        witnesses,
+        server,
+    };
+    let mut publisher =
+        Publisher::new(log, Some(connector(&TLS.bytes_vec("ca")).unwrap())).unwrap();
+    cluster.publish(&mut publisher, 0).await;
+    (cluster, publisher)
 }
 
 #[tokio::test]
 async fn durable_client_reopens_between_admission_and_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (log, witnesses) = start_cluster(root).await;
-    let deployment = pins(&log, &witnesses);
+    let (cluster, mut publisher) = start_cluster(root).await;
+    let deployment = cluster.pins();
     let path = root.join("client.db");
     let reopen = || ClientStore::open(&path, deployment.clone()).unwrap();
     let ca = TLS.bytes_vec("ca");
@@ -670,7 +739,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
         Admission::Admitted
     );
     drop(store);
-    wait_for(&log, "/checkpoint", 1).await;
+    cluster.publish(&mut publisher, 1).await;
 
     let mut store = reopen();
     let mut budget = 100;
@@ -704,7 +773,7 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
             .unwrap(),
         Admission::Admitted
     );
-    wait_for(&log, "/checkpoint", 2).await;
+    cluster.publish(&mut publisher, 2).await;
     let mut expected = store.client().unwrap().snapshot().clone();
     budget = 100;
     let deferred = store.freshen(&ca, &mut budget, || 101).await.unwrap();
@@ -727,8 +796,8 @@ async fn durable_client_reopens_between_admission_and_confirmation() {
 async fn two_local_identities_rotate_restart_and_revoke() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (log, witnesses) = start_cluster(root).await;
-    let config = || pins(&log, &witnesses);
+    let (cluster, mut publisher) = start_cluster(root).await;
+    let config = || cluster.pins();
     let ca = TLS.bytes_vec("ca");
     let mut budget = u64::MAX;
     let mut alice = ClientStore::create(root.join("alice"), config()).unwrap();
@@ -752,7 +821,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
             Admission::Admitted
         );
     }
-    wait_for(&log, "/checkpoint", 2).await;
+    cluster.publish(&mut publisher, 2).await;
     for (client, id) in [(&mut alice, a), (&mut bob, b)] {
         let sync = client.freshen(&ca, &mut budget, || 20).await.unwrap();
         assert!(sync.report.confirmed.contains(&id));
@@ -808,7 +877,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     // Submission must not write a new generation or invalidate other readers.
     assert_eq!(observer.pending_publish(b).unwrap(), Some(rotation));
     drop(observer);
-    wait_for(&log, "/checkpoint", 3).await;
+    cluster.publish(&mut publisher, 3).await;
     drop(alice);
     let mut alice = ClientStore::open(root.join("alice"), config()).unwrap();
     assert_freshness(
@@ -845,7 +914,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
             .unwrap(),
         Admission::Admitted
     );
-    wait_for(&log, "/checkpoint", 4).await;
+    cluster.publish(&mut publisher, 4).await;
     assert_freshness(
         &bob.freshen(&ca, &mut budget, || 22).await.unwrap(),
         Freshness::Verified,
@@ -880,7 +949,7 @@ async fn peer_limit_uses_socket_address_and_separates_active_revocations() {
     assert_eq!(post(&log, path, &HISTORY.entries[0]).await.status(), 200);
     for i in [1, 7] {
         let blocked = exchange(
-            &log,
+            &log.url,
             Request::post(path)
                 .header("content-type", "application/octet-stream")
                 .header("x-forwarded-for", format!("192.0.2.{i}"))
