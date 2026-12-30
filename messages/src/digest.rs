@@ -81,7 +81,7 @@ pub(crate) const fn node_count(len: u64) -> u64 {
 /// Largest power of two strictly less than `leaves` (`leaves > 1`, §3.3).
 pub(crate) const fn left_count(leaves: u64) -> u64 {
     debug_assert!(leaves > 1);
-    1 << (leaves - 1).ilog2()
+    (leaves - 1).isolate_highest_one()
 }
 
 // Each set bit of the leaf count corresponds to one complete subtree,

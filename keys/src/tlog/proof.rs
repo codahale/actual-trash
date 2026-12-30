@@ -16,7 +16,7 @@ fn subproof(old: u64, range: Range<u64>, include_old: bool, out: &mut Vec<Range<
         }
         return;
     }
-    let left = 1 << (len - 1).ilog2();
+    let left = (len - 1).isolate_highest_one();
     let mid = range.start + left;
     if old <= left {
         subproof(old, range.start..mid, include_old, out);

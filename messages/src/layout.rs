@@ -34,7 +34,7 @@ const fn padme_mask(len: u64) -> u64 {
         return 0;
     }
     let e = len.ilog2();
-    let b = e.ilog2() + 1;
+    let b = e.bit_width();
     (1u64 << (e - b)) - 1
 }
 
