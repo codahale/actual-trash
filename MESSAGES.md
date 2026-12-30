@@ -790,7 +790,7 @@ To generate additional independent test vectors for encrypted messages, record e
 - Compare intermediate keys, `H_R`, chunk offsets, leaf hashes `d_i`, inline tree-node indices/offsets and ciphertexts, `body_root`, chunk headers, ciphertext, padding, `H_pad`, `σ_end`, trailer, manifest, and complete message.
 - Include empty files (`L = 0`), an exact zero-padding boundary (`L = 206` at `s = 8`), partial, full, and multi-subtree chunk boundaries (`L = S`, `L = S + 1`, `L = 2·S + 1`, `L = 4·S + 1`), identity-misbinding rejections (`ek_R` paired with wrong `id_R`), cross-context signature rejections (`sig:message` vs. `sig:detached`), corrupted chunk headers, corrupted inline tree nodes (both power-of-two merges and right-spine merges), corrupted padding or trailers, and truncation before and after the last plaintext byte.
 
-These layout examples use byte lengths with mandatory Padmé padding (`s = max(8, Padmé(r))` and `P = Padmé(M)`). Adding one plaintext byte past any chunk boundary introduces a single 21-byte chunk header and a single 128-byte inline internal tree node (`149` bytes total), which is absorbed within the same Padmé bucket—for example, at 1 MiB (`s = 8`, `P = 1,081,344`, 32 KiB bucket) and at 1 GiB (`s = 10`, `P = 1,107,296,256`, 32 MiB bucket).
+These layout examples use byte lengths with mandatory Padmé padding (`s = max(8, Padmé(r))` and `P = Padmé(M)`). When `L` is a positive multiple of `S` below `MAX_LENGTH`, adding one plaintext byte increases `M` by 150 bytes, including a 21-byte chunk header and a 128-byte inline internal tree node. The 1 MiB example with `s = 8` and the 1 GiB example with `s = 10` stay in the same Padmé bucket. At 1 MiB with `s = 448`, only 142 bytes of padding remain, so `P` increases by 32,768 bytes.
 
 | Padded recipient count s | Plaintext L | Header h | Chunks | Tree nodes | Body B | Trailer T | Unpadded M | Total P | Padding p |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -800,6 +800,8 @@ These layout examples use byte lengths with mandatory Padmé padding (`s = max(8
 | 8 | 1048577 | 19570 | 2 | 1 | 1048747 | 4779 | 1073096 | 1081344 | 8248 |
 | 10 | 1073741824 | 23778 | 1024 | 1023 | 1073894272 | 4779 | 1073922829 | 1107296256 | 33373427 |
 | 10 | 1073741825 | 23778 | 1025 | 1024 | 1073894422 | 4779 | 1073922979 | 1107296256 | 33373277 |
+| 448 | 1048576 | 945330 | 1 | 0 | 1048597 | 4779 | 1998706 | 1998848 | 142 |
+| 448 | 1048577 | 945330 | 2 | 1 | 1048747 | 4779 | 1998856 | 2031616 | 32760 |
 | 4096 | 281474976710656 | 8620722 | 268435456 | 268435455 | 281514973593472 | 4779 | 281514982218973 | 285873023221760 | 4358041002787 |
 
 ## Appendix B. Security model and supporting arguments

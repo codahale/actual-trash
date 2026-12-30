@@ -335,8 +335,8 @@ fn reader_seeks_in_plaintext_and_only_rereads_requested_chunks() {
 fn empty_range_allows_incidental_ciphertext_and_padding_read_ahead() {
     let (sk, dk) = generate_key();
     let senders = [Identity::from(sk.verifying_key())];
-    // All ten slots are real. Try each identity to cover the last slot
-    // independently of the sender's random permutation.
+    // All ten entries are real recipients. Try each identity to cover the
+    // last entry regardless of the sender's random permutation.
     let targets = (0..10)
         .map(|i| (Identity::from_bytes([i; 64]), dk.encapsulation_key()))
         .collect::<Vec<_>>();

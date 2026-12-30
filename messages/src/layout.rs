@@ -277,6 +277,12 @@ mod tests {
                 33_373_277,
             ),
             (
+                448, 1_048_576, 945_330, 1, 0, 1_048_597, 4_779, 1_998_706, 1_998_848, 142,
+            ),
+            (
+                448, 1_048_577, 945_330, 2, 1, 1_048_747, 4_779, 1_998_856, 2_031_616, 32_760,
+            ),
+            (
                 4_096,
                 MAX_PAYLOAD_LEN,
                 8_620_722,
@@ -289,6 +295,7 @@ mod tests {
                 4_358_041_002_787,
             ),
         ];
+        let layouts = crate::vectors::Vector(include_str!("../../vectors/layout.txt"));
         for (s, l, h, c, nodes, b, t, m, p, pad) in rows {
             assert_eq!(header_len(s).unwrap(), h);
             assert_eq!(chunk_count(l), c);
@@ -298,6 +305,10 @@ mod tests {
             assert_eq!(unpadded_message_len(h, l).unwrap(), m);
             assert_eq!(padding_len(m), pad);
             assert_eq!(padme(m), p);
+            assert_eq!(
+                layouts.bytes_vec(&format!("s{s}_l{l}")),
+                [m.to_be_bytes(), p.to_be_bytes()].concat()
+            );
         }
         assert!(body_len(MAX_PAYLOAD_LEN + 1).is_err());
         assert_eq!(chunk_size(0, 0).unwrap(), 0);

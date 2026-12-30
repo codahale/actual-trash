@@ -403,6 +403,21 @@ def stream_vectors():
     return fields
 
 
+def layout_vectors():
+    fields = {}
+    for recipients, length in [
+        (8, 0), (8, 206), (8, S), (8, S + 1),
+        (10, 1 << 30), (10, (1 << 30) + 1),
+        (448, S), (448, S + 1), (MAX_RECIPIENTS, 1 << 48),
+    ]:
+        s = max(MIN_PADDED_RECIPIENTS, padme(recipients))
+        chunks = max(1, (length + S - 1) // S)
+        body = length + chunks * CHUNK_HEADER_SIZE + (chunks - 1) * D
+        size = PREFIX + s * ENTRY_SIZE + body + TRAILER_SIZE
+        fields[f"s{s}_l{length}"] = u64(size) + u64(padme(size))
+    return fields
+
+
 def encrypt(name, body, vk_s, private_pem, slots):
     s = len(slots)
     if not (MIN_PADDED_RECIPIENTS <= s <= MAX_RECIPIENTS) or s != padme(s):
@@ -1068,6 +1083,7 @@ def generate(output):
     vk_s, private_s = mldsa_keypair(SENDER_MLDSA_SEED)
     material = keys(vk_s)
     save("keys.txt", material)
+    save("layout.txt", layout_vectors())
     events = key_events(material, private_s)
     save("key-events.txt", events)
     tlog = tlog_vectors()

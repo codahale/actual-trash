@@ -266,6 +266,11 @@ even while the sender's earlier signatures still verify.
 
 ## Encrypted messages
 
+`layout.txt` records the unpadded and padded lengths `u64(M) ‖ u64(P)` for
+each row of MESSAGES.md Appendix A, keyed by padded recipient count and
+plaintext length. At `s = 448`, starting the second chunk crosses a Padmé
+bucket boundary. These calculations require no payload allocation.
+
 Each `encrypt-<case>.txt` records the complete header, intermediate values,
 per-chunk headers and leaf digests, inline postorder tree-node offsets and
 ciphertexts, `body_root`, `msg_transcript`, EOF signature `trailer_sig`,
