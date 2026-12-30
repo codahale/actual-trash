@@ -264,7 +264,7 @@ fn sample_u(input: &[u8; 352], rand_bits: &[u8; 32], out: &mut [u64; ENCODE_ROWS
             lo >> 22,
             lo >> 33,
             lo >> 44,
-            (lo >> 55) | (hi << 9),
+            hi.funnel_shr(lo, 55),
             hi >> 2,
             hi >> 13,
         ];
