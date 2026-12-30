@@ -8,7 +8,6 @@ default-members = ["cli", "client", "https", "identity", "keys", "messages", "se
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
 edition = "2024"
-rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]

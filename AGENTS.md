@@ -29,4 +29,4 @@ checks formatting (including `fuzz/`), runs Clippy with warnings denied
 (including `fuzz/` on Unix), builds library rustdoc with
 `RUSTDOCFLAGS="-D warnings"`, runs `.github/test_weekly_fuzz.py`, and runs the
 workspace test suite in debug and release modes. Run `cargo xtask --help`
-for additional checks (`cov`, `msrv`, `vectors`, `properties`, and `bench`).
+for additional checks (`cov`, `vectors`, `properties`, and `bench`).

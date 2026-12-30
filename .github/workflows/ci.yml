@@ -120,25 +120,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: git diff --exit-code -- Cargo.lock
 
-  msrv:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-${{ runner.arch }}-msrv-1.95.0-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-msrv-1.95.0-
-      - run: cargo +1.95.0 test --locked --workspace --exclude actual-trash-fuzz --all-targets
-
   vectors:
     runs-on: ubuntu-24.04
     steps:

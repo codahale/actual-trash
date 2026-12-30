@@ -41,8 +41,6 @@ enum Task {
     Clippy,
     /// Build library API docs with warnings denied.
     Doc,
-    /// Test all workspace targets with Rust 1.95.0.
-    Msrv,
     /// Measure workspace line and region coverage with `cargo-llvm-cov`.
     Cov {
         /// Generate an HTML report under `target/llvm-cov/html/`.
@@ -180,7 +178,6 @@ fn execute(task: Task) -> io::Result<()> {
         Task::Fmt => fmt(),
         Task::Clippy => clippy(),
         Task::Doc => doc(),
-        Task::Msrv => run(workspace(&["+1.95.0", "test"]).arg("--all-targets")),
         Task::Cov { html, lcov } => run(&mut cov_command(html, lcov.as_deref())),
         Task::Ci => {
             fmt()?;
