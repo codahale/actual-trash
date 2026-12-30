@@ -274,16 +274,14 @@ fn worker(op: &str, n: u64, dir: &Path, recipients: usize) {
         "encrypt" => {
             // Keep recipient key setup outside the timing loop (reuse one identity
             // with distinct ML-KEM keys to avoid 1024 ML-DSA keygens in setup).
-            let eks: Vec<_> = (0..recipients)
-                .map(|idx| {
-                    let mut kem_seed = [0; 64];
-                    kem_seed[..8].copy_from_slice(&(idx as u64).to_le_bytes());
-                    DecapsulationKey1024::from_seed(&kem_seed)
-                        .unwrap()
-                        .encapsulation_key()
-                        .clone()
-                })
-                .collect();
+            let eks = Vec::from_fn(recipients, |idx| {
+                let mut kem_seed = [0; 64];
+                kem_seed[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                DecapsulationKey1024::from_seed(&kem_seed)
+                    .unwrap()
+                    .encapsulation_key()
+                    .clone()
+            });
             let targets: Vec<_> = eks.iter().map(|ek| (id, ek)).collect();
             measure(|| encrypt(&sk, &targets, body(n), io::sink()).unwrap());
         }

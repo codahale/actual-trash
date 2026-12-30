@@ -15,11 +15,8 @@ struct TrackedReader {
 
 impl TrackedReader {
     fn new(len: usize, step: usize, interrupt_every: usize) -> Self {
-        let data = (0..len)
-            .map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8)
-            .collect();
         Self {
-            data,
+            data: Vec::from_fn(len, |i| (i.wrapping_mul(31) ^ 0x5a) as u8),
             pos: 0,
             step: step.max(1),
             interrupt_every,

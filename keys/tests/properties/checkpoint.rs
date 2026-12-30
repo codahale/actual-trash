@@ -232,7 +232,7 @@ proptest! {
 
     #[test]
     fn threshold_model(n in 0usize..=10, k in 0usize..=11, f in 0usize..=10) {
-        let keys: Vec<_> = (0..n).map(|i| VerifyingKey87::from_bytes(&[i as u8; 2592])).collect();
+        let keys = Vec::from_fn(n, |i| VerifyingKey87::from_bytes(&[i as u8; 2592]));
         let result = WitnessPolicy::new(&keys, k, f);
         let valid = (k == 0 && f == 0) || (k <= n && f < k && 2 * k > n + f);
         prop_assert_eq!(result.is_ok(), valid);

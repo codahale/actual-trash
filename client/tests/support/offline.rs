@@ -225,7 +225,7 @@ pub static FILES: LazyLock<[File; 2]> = LazyLock::new(|| {
     [EMPTY, MULTI].map(|v| {
         let n = u64::from_be_bytes(v.bytes("length")) as usize;
         File {
-            body: (0..n).map(|i| (i % 251) as u8).collect(),
+            body: Vec::from_fn(n, |i| (i % 251) as u8),
             flat: v.bytes_vec("flat"),
             indexed: v.bytes_vec("indexed"),
         }

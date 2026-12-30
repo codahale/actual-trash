@@ -394,9 +394,7 @@ fn every_recipient_opens_messages_across_batches_and_worker_counts() {
     let dks: Vec<_> = (0u8..33)
         .map(|i| DecapsulationKey1024::from_seed(&[100 + i; 64]).unwrap())
         .collect();
-    let targets: Vec<_> = (0..33)
-        .map(|i| (ids[i % 4], dks[i].encapsulation_key()))
-        .collect();
+    let targets = Vec::from_fn(33, |i| (ids[i % 4], dks[i].encapsulation_key()));
     let senders = [sender_id];
     for (writer, reader) in [(&one, &four), (&four, &one)] {
         let mut frame = Vec::new();
