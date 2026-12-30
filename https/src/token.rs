@@ -16,7 +16,7 @@ impl SubmissionToken {
     pub fn read(input: impl Read) -> io::Result<Self> {
         let mut buf = Zeroizing::new(Vec::with_capacity(66));
         input.take(66).read_to_end(&mut buf)?;
-        let raw = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let raw = buf.trim_suffix(b"\n");
         if raw.len() != 64 || !raw.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
