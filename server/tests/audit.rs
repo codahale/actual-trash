@@ -28,11 +28,11 @@ const AUDIT: Vector = Vector(include_str!("../../vectors/audit.txt"));
 const ORDER: [usize; 5] = [0, 1, 5, 8, 7];
 
 fn create(path: &Path, n: usize) -> LogStore<'static> {
-    let mut db = LogStore::create(path, &DATA.log, policy()).unwrap();
+    let mut store = LogStore::create(path, &DATA.log, policy()).unwrap();
     for &i in &ORDER[..n] {
-        db.submit(&HISTORY.entries[i]).unwrap();
+        store.submit(&HISTORY.entries[i]).unwrap();
     }
-    db
+    store
 }
 
 fn audit(path: &Path, retained: Option<&[u8]>) -> Result<Report, Error> {
@@ -86,33 +86,36 @@ fn public_only_cli_sees_committed_journal_and_matches_every_reference_prefix() {
     for (i, key) in DATA.keys.iter().enumerate() {
         fs::write(root.join(format!("w{i}.vk")), key.as_bytes()).unwrap();
     }
-    let mut db = create(&path, 0);
+    let mut store = create(&path, 0);
     check_report(root, &["audit"], "report_0");
     let cp2 = LOG.bytes_vec("checkpoint_2");
     let cp5 = LOG.bytes_vec("checkpoint_5");
     for (n, event) in (1..).zip(ORDER) {
-        db.submit(&HISTORY.entries[event]).unwrap();
+        store.submit(&HISTORY.entries[event]).unwrap();
         if n == 2 || n == 5 {
             let cp = if n == 2 { &cp2 } else { &cp5 };
-            db.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
+            store
+                .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
                 .unwrap();
-            db.accept(witness(2), &cp[4829..9456]).unwrap();
+            store.accept(witness(2), &cp[4829..9456]).unwrap();
             if n == 2 {
                 assert!(
-                    db.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+                    store
+                        .accept(witness(0), cp.last_chunk::<4627>().unwrap())
                         .unwrap()
                 );
-                fs::write(root.join("retained"), db.get("/checkpoint").unwrap()).unwrap();
+                fs::write(root.join("retained"), store.get("/checkpoint").unwrap()).unwrap();
             }
         }
         assert_eq!(
-            db.frontier().unwrap().roots().as_flattened(),
+            store.frontier().unwrap().roots().as_flattened(),
             AUDIT.bytes_vec(&format!("frontier_{n}"))
         );
         check_report(root, &["audit"], &format!("report_{n}"));
     }
     assert!(
-        db.accept(witness(0), cp5.last_chunk::<4627>().unwrap())
+        store
+            .accept(witness(0), cp5.last_chunk::<4627>().unwrap())
             .unwrap()
     );
     let args = ["audit", "--checkpoint", "retained"];
@@ -142,17 +145,17 @@ fn older_backup_and_publication_rollback_require_independent_evidence() {
     let path = dir.path().join("log");
     let cp2 = LOG.bytes_vec("checkpoint_2");
     let cp5 = LOG.bytes_vec("checkpoint_5");
-    let mut db = create(&path, 2);
+    let mut store = create(&path, 2);
     fails(&path, Some(&cp2), "missing published");
-    publish(&mut db, &cp2);
+    publish(&mut store, &cp2);
     assert_eq!(audit(&path, None).unwrap().size, 2);
     fails(&path, Some(&cp5), "rollback");
     for &i in &ORDER[2..] {
-        db.submit(&HISTORY.entries[i]).unwrap();
+        store.submit(&HISTORY.entries[i]).unwrap();
     }
     assert_eq!(audit(&path, Some(&cp2)).unwrap().size, 5);
     fails(&path, Some(&cp5), "rollback");
-    publish(&mut db, &cp5);
+    publish(&mut store, &cp5);
     // A different witness subset signed the same body at size two.
     assert_eq!(
         audit(&path, Some(&HISTORY.checkpoints[2]))
@@ -180,14 +183,16 @@ fn older_backup_and_publication_rollback_require_independent_evidence() {
     );
 }
 
-fn publish(db: &mut LogStore<'_>, cp: &[u8]) {
+fn publish(store: &mut LogStore<'_>, cp: &[u8]) {
     assert!(
-        !db.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
+        !store
+            .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
             .unwrap()
     );
-    assert!(!db.accept(witness(2), &cp[4829..9456]).unwrap());
+    assert!(!store.accept(witness(2), &cp[4829..9456]).unwrap());
     assert!(
-        db.accept(witness(0), cp.last_chunk::<4627>().unwrap())
+        store
+            .accept(witness(0), cp.last_chunk::<4627>().unwrap())
             .unwrap()
     );
 }
@@ -208,19 +213,20 @@ fn damage(path: &Path, start: usize, change: impl FnOnce(&mut [u8])) -> Vec<u8> 
 fn checks_log_and_witness_signatures_and_pending_prefix_before_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let mut db = create(&path, 2);
+    let mut store = create(&path, 2);
     let len = || fs::metadata(&path).unwrap().len() as usize;
     let cp = LOG.bytes_vec("checkpoint_2");
     let checkpoint = len();
-    db.begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
+    store
+        .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
         .unwrap();
     let signed = fs::read(&path).unwrap();
     let witness_start = len();
-    db.accept(witness(2), &cp[4829..9456]).unwrap();
+    store.accept(witness(2), &cp[4829..9456]).unwrap();
     let partial = fs::read(&path).unwrap();
-    db.submit(&HISTORY.entries[5]).unwrap();
-    db.submit(&HISTORY.entries[8]).unwrap();
-    drop(db);
+    store.submit(&HISTORY.entries[5]).unwrap();
+    store.submit(&HISTORY.entries[8]).unwrap();
+    drop(store);
     assert_eq!(audit(&path, None).unwrap().pending, Some(2));
     for (start, bytes) in [(checkpoint, &signed), (witness_start, &partial)] {
         fs::write(&path, bytes).unwrap();
@@ -263,10 +269,10 @@ fn never_creates_migrates_or_repairs_and_requires_the_configured_pins() {
 fn rejects_invalid_counts_framing_sequence_and_signed_event_transitions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let mut db = create(&path, 1);
+    let mut store = create(&path, 1);
     let start = fs::metadata(&path).unwrap().len() as usize;
-    db.submit(&HISTORY.entries[1]).unwrap();
-    drop(db);
+    store.submit(&HISTORY.entries[1]).unwrap();
+    drop(store);
     let valid = fs::read(&path).unwrap();
     for pos in [2, 10, 11, 12, 20, valid.len() - 65 - start] {
         fs::write(&path, &valid).unwrap();
@@ -286,19 +292,19 @@ fn rejects_invalid_counts_framing_sequence_and_signed_event_transitions() {
 fn complete_tile_and_first_slot_of_next_tile() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let mut db = create(&path, 0);
+    let mut store = create(&path, 0);
     for n in 0..257u32 {
         let mut seed = [0; 32];
         seed[..4].copy_from_slice(&n.to_be_bytes());
         let key = SigningKey87::from_seed(&seed).unwrap();
         let req = SigningRequest::revoke(key.verifying_key());
         let sig = mldsa_sign_with_rnd(&key, req.context(), req.message(), &[0; 32]);
-        db.submit(&req.finish(&sig).unwrap()).unwrap();
+        store.submit(&req.finish(&sig).unwrap()).unwrap();
     }
     let report = audit(&path, None).unwrap();
     assert_eq!((report.size, report.active, report.revoked), (257, 0, 257));
-    assert_eq!(db.frontier().unwrap().root(), report.root);
-    assert_eq!(db.get("/tile/1/0.p/1").unwrap().len(), 64);
+    assert_eq!(store.frontier().unwrap().root(), report.root);
+    assert_eq!(store.get("/tile/1/0.p/1").unwrap().len(), 64);
 }
 
 #[test]
@@ -306,14 +312,15 @@ fn unpublished_suffix_and_explicit_zero_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
     let policy = WitnessPolicy::new([], 0, 0).unwrap();
-    let mut db = LogStore::create(&path, &DATA.log, policy.clone()).unwrap();
+    let mut store = LogStore::create(&path, &DATA.log, policy.clone()).unwrap();
     let genesis = &HISTORY.checkpoints[0];
     assert!(
-        db.begin(|_, _| Some(genesis[136..4763].try_into().unwrap()))
+        store
+            .begin(|_, _| Some(genesis[136..4763].try_into().unwrap()))
             .unwrap()
     );
-    let cp = db.get("/checkpoint").unwrap();
-    db.submit(&HISTORY.entries[0]).unwrap();
+    let cp = store.get("/checkpoint").unwrap();
+    store.submit(&HISTORY.entries[0]).unwrap();
     let report = audit_log(&path, &DATA.log, policy, Some(&cp)).unwrap();
     assert_eq!(
         (report.size, report.published, report.retained),

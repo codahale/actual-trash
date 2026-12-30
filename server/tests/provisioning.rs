@@ -173,5 +173,24 @@ fn provisioning_refuses_mismatched_pins_and_role_reuse_before_writing() {
         ],
         true,
     );
-    assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 1);
+    assert_eq!(
+        fs::metadata(root.join("w.db")).unwrap().len(),
+        2 * 16 * 1024
+    );
+    let records: Vec<_> = fs::read_dir(root.join("records"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .any(|p| p.extension().is_none() && fs::metadata(p).unwrap().len() == 2 * 4 * 1024)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|p| p.extension().is_some_and(|ext| ext == "lock")
+                && fs::metadata(p).unwrap().len() == 0)
+    );
 }

@@ -64,18 +64,18 @@ fn headers(mode: u8) -> HeaderMap {
 pub fn check_request(mode: u8, input: &[u8]) {
     let op = mode & 3;
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state");
+    let state_path = dir.path().join("state");
     let router = if op & 1 == 0 {
         let key = SigningKey87::from_seed(&VECTORS.bytes("log_seed")).unwrap();
-        let log = Arc::new(LogService::new(db.clone(), key, vec![], 0, 0).unwrap());
+        let log = Arc::new(LogService::new(state_path.clone(), key, vec![], 0, 0).unwrap());
         log.initialize().unwrap();
         log.router().unwrap()
     } else {
         let key = SigningKey87::from_seed(&VECTORS.bytes("w0_seed")).unwrap();
         let log = actual_trash_keys::VerifyingKey87::from_bytes(DATA.log.as_bytes());
-        let witness = Arc::new(
-            WitnessService::new(key, vec![(log, db.clone())], dir.path().to_owned()).unwrap(),
-        );
+        let witness =
+            WitnessService::new(key, vec![(log, state_path.clone())], dir.path().to_owned())
+                .unwrap();
         witness.initialize().unwrap();
         witness.router().unwrap()
     };
@@ -167,13 +167,24 @@ pub fn check_request(mode: u8, input: &[u8]) {
         .unwrap();
     match op {
         2 => {
-            let store =
-                LogStore::open(&db, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
+            let store = LogStore::open(
+                &state_path,
+                &DATA.log,
+                WitnessPolicy::new([], 0, 0).unwrap(),
+            )
+            .unwrap();
             assert_eq!(store.frontier().unwrap().size(), u64::from(success));
             assert!(data.is_empty());
         }
         3 => {
-            let store = WitnessStore::open(&db, &DATA.log, &DATA.keys[0]).unwrap();
+            let store = WitnessStore::open(
+                &state_path,
+                dir.path()
+                    .join(actual_trash_keys::Identity::from(&DATA.log).to_string()),
+                &DATA.log,
+                &DATA.keys[0],
+            )
+            .unwrap();
             let cached = store.last_signed().unwrap();
             assert_eq!(cached.is_some(), success);
             if let Some(bytes) = cached {
@@ -267,15 +278,16 @@ pub fn check_submission_auth(mode: u8, data: &[u8]) {
     }
     service.initialize().unwrap();
     let state = mode & 3;
-    let mut db = LogStore::open(&path, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
+    let mut store =
+        LogStore::open(&path, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
     match state {
         0 => (),
-        1 => db.submit(&HISTORY.entries[0]).unwrap(),
-        2 => db.submit(&crate::key_events::HISTORY[0]).unwrap(),
-        _ => db.submit(&HISTORY.entries[8]).unwrap(),
+        1 => store.submit(&HISTORY.entries[0]).unwrap(),
+        2 => store.submit(&crate::key_events::HISTORY[0]).unwrap(),
+        _ => store.submit(&HISTORY.entries[8]).unwrap(),
     }
-    let old = db.frontier().unwrap();
-    drop(db);
+    let old = store.frontier().unwrap();
+    drop(store);
     let event = (mode >> 2) & 3;
     let mut raw = HISTORY.entries[[0, 5, 8, 8][event as usize]].clone();
     if mode & 16 != 0 {
@@ -334,14 +346,15 @@ pub fn check_submission_auth(mode: u8, data: &[u8]) {
         assert_eq!(reply.headers()["www-authenticate"], "Bearer");
         assert_eq!(reply.headers()["cache-control"], "no-store");
     }
-    let mut db = LogStore::open(&path, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
+    let mut store =
+        LogStore::open(&path, &DATA.log, WitnessPolicy::new([], 0, 0).unwrap()).unwrap();
     assert_eq!(
-        db.frontier().unwrap().size(),
+        store.frontier().unwrap().size(),
         old.size() + u64::from(status == 200)
     );
     // A second identity can use the only slot iff the first request wasn't charged.
-    let probe = db.prepare(&HISTORY.entries[1]).unwrap();
-    let result = db.commit_limited(
+    let probe = store.prepare(&HISTORY.entries[1]).unwrap();
+    let result = store.commit_limited(
         probe,
         Limits {
             publications: NonZeroU32::new(1),

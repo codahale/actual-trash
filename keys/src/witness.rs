@@ -143,16 +143,16 @@ impl<'a> WitnessCheckpoint<'a> {
 
 /// One configured log. The signed response may lag the durable body after
 /// a crash or a signer failure. Keep the two records separate.
-pub struct WitnessState<'key> {
-    witness: &'key VerifyingKey87,
+pub struct WitnessState {
+    witness: Box<VerifyingKey87>,
     last: CheckpointBody,
     last_signed: Option<Box<[u8; RESPONSE_SIZE]>>,
 }
 
-impl<'key> WitnessState<'key> {
-    pub fn genesis(log: &VerifyingKey87, witness: &'key VerifyingKey87) -> Self {
+impl WitnessState {
+    pub fn genesis(log: &VerifyingKey87, witness: &VerifyingKey87) -> Self {
         Self {
-            witness,
+            witness: Box::new(witness.clone()),
             last: CheckpointBody::from_frontier(log, &Frontier::default()),
             last_signed: None,
         }
@@ -162,7 +162,7 @@ impl<'key> WitnessState<'key> {
     /// older response is still served until a newer one is persisted.
     pub fn restore(
         log: &VerifyingKey87,
-        witness: &'key VerifyingKey87,
+        witness: &VerifyingKey87,
         last: CheckpointBody,
         last_signed: Option<&[u8]>,
     ) -> Result<Self, Error> {
@@ -177,7 +177,7 @@ impl<'key> WitnessState<'key> {
             None
         };
         Ok(Self {
-            witness,
+            witness: Box::new(witness.clone()),
             last,
             last_signed,
         })
@@ -194,10 +194,7 @@ impl<'key> WitnessState<'key> {
 
     /// Evaluate a verified request against the locked, current state. An
     /// invalid proof is distinct from signed evidence of equivocation.
-    pub fn plan<'a>(
-        &'a mut self,
-        request: VerifiedRequest<'a>,
-    ) -> Result<Decision<'a, 'key>, Error> {
+    pub fn plan<'a>(&'a mut self, request: VerifiedRequest<'a>) -> Result<Decision<'a>, Error> {
         let new = request.signed.body;
         new.check_successor(&self.last)?;
         let old = self.last.tree_size();
@@ -234,22 +231,22 @@ impl<'key> WitnessState<'key> {
 }
 
 /// Only genesis and recovery can sign an already committed body directly.
-pub enum Decision<'a, 'key> {
+pub enum Decision<'a> {
     Cached(&'a Signature),
-    Sign(SigningRequest<'a, 'key>),
-    Advance(Advance<'a, 'key>),
+    Sign(SigningRequest<'a>),
+    Advance(Advance<'a>),
 }
 
 /// A proposed durable advance. No signing request is available until commit.
 #[must_use]
-pub struct Advance<'a, 'key>(SigningRequest<'a, 'key>);
+pub struct Advance<'a>(SigningRequest<'a>);
 
-impl<'a, 'key> Advance<'a, 'key> {
+impl<'a> Advance<'a> {
     /// Compare and replace the old durable body, preserving `last_signed`.
     pub fn commit(
         self,
         replace: impl FnOnce(&CheckpointBody, &CheckpointBody) -> bool,
-    ) -> Result<SigningRequest<'a, 'key>, Error> {
+    ) -> Result<SigningRequest<'a>, Error> {
         let request = self.0;
         if !replace(&request.state.last, &request.signed.body) {
             return Err(Error::CommitFailed);
@@ -261,12 +258,12 @@ impl<'a, 'key> Advance<'a, 'key> {
 
 /// A committed body ready for an external hedged ML-DSA-87 witness signer.
 #[must_use]
-pub struct SigningRequest<'a, 'key> {
-    state: &'a mut WitnessState<'key>,
+pub struct SigningRequest<'a> {
+    state: &'a mut WitnessState,
     signed: SignedCheckpoint<'a>,
 }
 
-impl<'a> SigningRequest<'a, '_> {
+impl<'a> SigningRequest<'a> {
     pub fn message(&self) -> &[u8] {
         self.signed.body.as_bytes()
     }
@@ -284,7 +281,7 @@ impl<'a> SigningRequest<'a, '_> {
     ) -> Result<&'a Signature, Error> {
         self.signed
             .body
-            .verify_witness(self.state.witness, signature)?;
+            .verify_witness(&self.state.witness, signature)?;
         let mut bytes = Vec::with_capacity(RESPONSE_SIZE);
         bytes.extend_from_slice(self.message());
         bytes.extend_from_slice(self.signed.signature);

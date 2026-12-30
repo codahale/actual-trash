@@ -123,9 +123,11 @@ pub fn check_log_storage(ops: &[u8]) {
 pub fn check_witness_recovery(ops: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("witness");
-    let mut disk = WitnessStore::create(&path, &DATA.log, &DATA.keys[0]).unwrap();
+    let record = dir.path().join("record");
+    let mut disk = WitnessStore::create(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
     let mut durable = 0;
     let mut signed = None;
+    let mut generation = 0;
     for &op in ops {
         let n = usize::from(op & 3);
         let old = if op & 4 != 0 { 0 } else { n.min(durable) };
@@ -163,6 +165,7 @@ pub fn check_witness_recovery(ops: &[u8]) {
         if let Some(expected) = rejection {
             assert!(matches!(result, Err(Error::Witness(e)) if e == expected));
         } else {
+            generation += usize::from(durable != n);
             durable = n;
             if called && op & 32 != 0 {
                 assert!(matches!(result, Err(Error::Signing)));
@@ -173,19 +176,25 @@ pub fn check_witness_recovery(ops: &[u8]) {
                 ));
             } else {
                 assert_eq!(result.unwrap().as_slice(), DATA.signatures[n]);
+                generation += usize::from(called);
                 signed = Some(n);
             }
         }
         if op & 128 != 0 {
             drop(disk);
-            disk = WitnessStore::open(&path, &DATA.log, &DATA.keys[0]).unwrap();
+            if generation != 0 && op & 4 != 0 {
+                // Lose the final independent write. Recovery must finish it
+                // using the intact primary and its exact predecessor.
+                let mut bytes = std::fs::read(&record).unwrap();
+                let start = (generation % 2) * (bytes.len() / 2);
+                bytes[start + usize::from(op)] ^= 1;
+                std::fs::write(&record, bytes).unwrap();
+            }
+            disk = WitnessStore::open(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
         }
-        let state = disk.state().unwrap();
-        assert_eq!(state.last_body(), DATA.bodies[durable]);
+        let (body, response) = disk.state().unwrap();
+        assert_eq!(body, DATA.bodies[durable]);
         let expected = signed.map(|i| [&DATA.request(i, i)[9..], &DATA.signatures[i]].concat());
-        assert_eq!(
-            state.last_signed().map(|s| s.as_slice()),
-            expected.as_deref()
-        );
+        assert_eq!(response.as_deref(), expected.as_deref());
     }
 }

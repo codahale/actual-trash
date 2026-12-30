@@ -30,10 +30,10 @@ fn one() -> Limits {
 fn competing_writers_share_the_last_slot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let db = create(&path);
+    let store = create(&path);
     let barrier = Barrier::new(2);
     let submit = |index: usize| {
-        let mut writer = db.clone();
+        let mut writer = store.clone();
         let prepared = writer.prepare(&HISTORY.entries[index]).unwrap();
         barrier.wait();
         writer.commit_limited(prepared, one(), || 10)
@@ -50,73 +50,80 @@ fn competing_writers_share_the_last_slot() {
             .count(),
         1
     );
-    assert_eq!(db.frontier().unwrap().size(), 1);
+    assert_eq!(store.frontier().unwrap().size(), 1);
     let loser = usize::from(results[0].is_err());
-    drop(db);
-    let mut db = open(&path);
-    let prepared = db.prepare(&HISTORY.entries[loser]).unwrap();
+    drop(store);
+    let mut store = open(&path);
+    let prepared = store.prepare(&HISTORY.entries[loser]).unwrap();
     assert_matches!(
-        db.commit_limited(prepared, one(), || 0),
+        store.commit_limited(prepared, one(), || 0),
         Err(Error::RateLimited(20))
     );
-    db.commit_limited(db.prepare(&HISTORY.entries[loser]).unwrap(), one(), || 20)
+    store
+        .commit_limited(
+            store.prepare(&HISTORY.entries[loser]).unwrap(),
+            one(),
+            || 20,
+        )
         .unwrap();
-    assert_eq!(db.frontier().unwrap().size(), 2);
+    assert_eq!(store.frontier().unwrap().size(), 2);
 }
 
 #[test]
 fn failed_append_rolls_back_both_charges() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let mut db = create(&path);
+    let mut store = create(&path);
     let event = &HISTORY.entries[0];
     let mut journal = std::fs::read(&path).unwrap();
     journal.push(0); // A changed file length blocks the write.
     std::fs::write(&path, journal).unwrap();
     assert_matches!(
-        db.commit_limited(db.prepare(event).unwrap(), one(), || 1),
+        store.commit_limited(store.prepare(event).unwrap(), one(), || 1),
         Err(Error::JournalCommit(_))
     );
-    assert_matches!(db.submit(event), Err(Error::JournalStopped));
-    drop(db);
-    let mut db = open(&path);
-    assert_eq!(db.frontier().unwrap().size(), 0);
-    db.commit_limited(db.prepare(event).unwrap(), one(), || 2)
+    assert_matches!(store.submit(event), Err(Error::JournalStopped));
+    drop(store);
+    let mut store = open(&path);
+    assert_eq!(store.frontier().unwrap().size(), 0);
+    store
+        .commit_limited(store.prepare(event).unwrap(), one(), || 2)
         .unwrap();
-    assert_eq!(db.frontier().unwrap().size(), 1);
+    assert_eq!(store.frontier().unwrap().size(), 1);
 }
 
 #[test]
 fn priority_is_rechecked_under_the_append_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let mut db = create(&path);
-    let revocation = db.prepare(&HISTORY.entries[8]).unwrap();
-    let mut other = db.clone();
+    let mut store = create(&path);
+    let revocation = store.prepare(&HISTORY.entries[8]).unwrap();
+    let mut other = store.clone();
     let publication = other.prepare(&HISTORY.entries[0]).unwrap();
     other.commit_limited(publication, one(), || 1).unwrap();
     // The originally absent identity is now active and the ordinary cap is full.
-    db.commit_limited(revocation, one(), || panic!("emergency path touched quota"))
+    store
+        .commit_limited(revocation, one(), || panic!("emergency path touched quota"))
         .unwrap();
-    assert_eq!(db.identity(HISTORY.owner).unwrap(), Some(State::Revoked));
-    assert_eq!(db.frontier().unwrap().size(), 2);
+    assert_eq!(store.identity(HISTORY.owner).unwrap(), Some(State::Revoked));
+    assert_eq!(store.frontier().unwrap().size(), 2);
 }
 
 #[test]
 fn disabled_limits_and_emergency_revocations_leave_the_window_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
-    let mut db = create(&path);
-    let first = db.prepare(&HISTORY.entries[0]).unwrap();
-    db.commit_limited(first, one(), || 10).unwrap();
-    db.submit(&HISTORY.entries[1]).unwrap();
-    let revoke = db.prepare(&HISTORY.entries[7]).unwrap();
-    db.commit_limited(revoke, one(), || panic!()).unwrap();
-    drop(db);
-    let mut db = open(&path);
-    let rotation = db.prepare(&HISTORY.entries[5]).unwrap();
+    let mut store = create(&path);
+    let first = store.prepare(&HISTORY.entries[0]).unwrap();
+    store.commit_limited(first, one(), || 10).unwrap();
+    store.submit(&HISTORY.entries[1]).unwrap();
+    let revoke = store.prepare(&HISTORY.entries[7]).unwrap();
+    store.commit_limited(revoke, one(), || panic!()).unwrap();
+    drop(store);
+    let mut store = open(&path);
+    let rotation = store.prepare(&HISTORY.entries[5]).unwrap();
     assert_matches!(
-        db.commit_limited(rotation, one(), || 1),
+        store.commit_limited(rotation, one(), || 1),
         Err(Error::RateLimited(19))
     );
 }

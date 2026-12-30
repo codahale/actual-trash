@@ -24,7 +24,7 @@ fn start(store: &Store, publisher: &mut Publisher<'_>, saved: &mut SavedPublicat
 
 fn cosign(
     i: usize,
-    witness: &mut WitnessState<'_>,
+    witness: &mut WitnessState,
     wire: &[u8],
 ) -> Result<Box<Signature>, checkpoint::Error> {
     let request = CosignRequest::parse(wire)?.verify(&DATA.log)?;
@@ -43,7 +43,7 @@ fn reply(
     store: &Store,
     publisher: &Publisher<'_>,
     i: usize,
-    state: &mut WitnessState<'_>,
+    state: &mut WitnessState,
 ) -> Box<Signature> {
     let id = witness(i);
     let wire = publisher.request(id, None, |_| None).unwrap();
@@ -64,7 +64,7 @@ fn freshen(
     client: &mut Client<'_>,
     store: &Store,
     publisher: &Publisher<'_>,
-    witnesses: &[WitnessState<'_>],
+    witnesses: &[WitnessState],
 ) {
     let cp = store.get(publisher, "/checkpoint").unwrap();
     let mut round = client.begin(cp).unwrap();

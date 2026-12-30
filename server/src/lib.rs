@@ -6,10 +6,10 @@
 //! snapshot against trusted public pins. After [Error::JournalCommit], stop
 //! the service and establish storage health before reopening.
 //!
-//! Each [WitnessStore] owns a SQLite connection in WAL mode. After
-//! [Error::CommitUnknown], close and reopen it before retrying. Preserve the
-//! WAL, locks and independent witness records. Use one canonical path per
-//! store in a trusted local directory. Older backups may roll back state.
+//! A [WitnessStore] owns two files with alternating slots. Keep the independent
+//! record outside the primary backup's restore domain. Stop on a storage failure
+//! and establish storage health before reopening. Use canonical paths in
+//! trusted local directories. Older backups may roll back state.
 //!
 //! Signing callbacks take the message followed by the domain separation
 //! context. Supply a hedged ML-DSA-87 signer and return None on failure.
@@ -17,13 +17,12 @@
 #![forbid(unsafe_code)]
 
 mod admission;
-mod db;
 pub mod https;
 mod log_store;
 pub mod provision;
 pub mod publication;
-mod record;
 mod service;
+mod slots;
 pub use service::{LogService, WitnessService};
 mod witness_store;
 
@@ -31,19 +30,23 @@ pub use log_store::{LogStore, Replay, Report, audit_log};
 pub use witness_store::WitnessStore;
 
 use actual_trash_keys::{checkpoint, log};
-use std::{fmt, io};
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io,
+    path::Path,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
-    Sql(rusqlite::Error),
     /// An append may or may not have reached stable storage.
     JournalCommit(io::Error),
     JournalStopped,
-    /// The commit was not confirmed. Reopen and inspect durable state before retrying.
-    CommitUnknown(rusqlite::Error),
+    /// An I/O or consistency failure disabled this witness store.
+    WitnessStopped,
     Schema,
     Configuration,
     /// Ordinary admission requires a valid submission credential.
@@ -53,7 +56,7 @@ pub enum Error {
     Corrupt,
     /// Location and cause of a failure during full log verification.
     Audit(String),
-    /// The witness database disagrees with its independent signing record.
+    /// The witness state disagrees with its independent signing record.
     Rollback,
     /// A competing writer changed the expected records.
     Stale,
@@ -66,8 +69,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Io(e) => return e.fmt(f),
-            Self::Sql(e) => return e.fmt(f),
-            Self::CommitUnknown(e) => return write!(f, "unconfirmed SQLite commit ({e})"),
+            Self::WitnessStopped => "witness stopped after storage failure",
             Self::JournalCommit(e) => return write!(f, "unconfirmed journal commit ({e})"),
             Self::JournalStopped => "journal stopped after storage failure",
             Self::Schema => "unsupported storage format",
@@ -91,7 +93,6 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) | Self::JournalCommit(e) => Some(e),
-            Self::Sql(e) | Self::CommitUnknown(e) => Some(e),
             Self::Log(e) => Some(e),
             Self::Witness(e) => Some(e),
             _ => None,
@@ -105,12 +106,6 @@ impl From<io::Error> for Error {
     }
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(e: rusqlite::Error) -> Self {
-        Self::Sql(e)
-    }
-}
-
 impl From<log::Error> for Error {
     fn from(e: log::Error) -> Self {
         Self::Log(e)
@@ -121,6 +116,43 @@ impl From<checkpoint::Error> for Error {
     fn from(e: checkpoint::Error) -> Self {
         Self::Witness(e)
     }
+}
+
+// Lock a separate, empty file so readers can still open the data on Windows.
+struct Ownership(File);
+
+impl Ownership {
+    fn acquire(canonical: &Path) -> io::Result<Self> {
+        let mut name = canonical.as_os_str().to_owned();
+        name.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(name)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Ownership {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the file description past close.
+        let _ = self.0.unlock();
+    }
+}
+
+fn sync_parent(parent: &Path) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS allows a writable directory handle.
+        opts.write(true).custom_flags(0x0200_0000);
+    }
+    opts.open(parent)?.sync_all()
 }
 
 // Keep the underlying storage error across the core's boolean commit callbacks.

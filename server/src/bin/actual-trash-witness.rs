@@ -3,7 +3,7 @@ mod common;
 
 use actual_trash_server::{WitnessService, provision::Result};
 use clap::{Parser, Subcommand};
-use std::{future::pending, path::PathBuf, sync::Arc};
+use std::{future::pending, path::PathBuf};
 
 /// Operate an Actual Trash blind witness.
 #[derive(Parser)]
@@ -14,11 +14,11 @@ struct Args {
     /// Require the seed to match this pinned raw verification key.
     #[arg(long)]
     signing_vk: Option<PathBuf>,
-    /// Existing directory for independent signing records. Never roll it back with the databases.
+    /// Existing directory for independent signing records. Never roll it back with the primary files.
     #[arg(long)]
     checkpoint_dir: PathBuf,
-    /// Repeat for each pinned log, with a distinct database for each.
-    #[arg(long, required = true, value_name = "KEY_FILE=DB")]
+    /// Repeat for each pinned log, with a distinct state file for each.
+    #[arg(long, required = true, value_name = "KEY_FILE=STATE")]
     log: Vec<String>,
     #[command(subcommand)]
     command: Command,
@@ -43,11 +43,11 @@ async fn main() -> Result<()> {
             Ok((key, PathBuf::from(path)))
         })
         .collect::<Result<Vec<_>>>()?;
-    let witness = Arc::new(WitnessService::new(
+    let witness = WitnessService::new(
         common::signer(&args.signing_seed, args.signing_vk.as_deref())?,
         logs,
         args.checkpoint_dir,
-    )?);
+    )?;
     match args.command {
         Command::Init => witness.initialize(),
         Command::Serve(listen) => listen.run(witness.router()?, pending()).await,

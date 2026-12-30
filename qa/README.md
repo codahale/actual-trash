@@ -41,11 +41,11 @@ and syncs both clients. It checks the published root against offline replay
 and saves a verified checkpoint in `target/qa/retained`.
 
 **Use disposable data.** The private directory contains plaintext keys,
-tokens, the log journal, databases and backups. Anyone holding a revocation
-certificate can revoke that identity. Storing all records on one host lets
-you exercise restart and recovery but provides no independent protection
-against a rollback of the whole directory. Never install the QA CA as a
-system root.
+tokens, the log journal, witness files, client databases and backups. Anyone
+holding a revocation certificate can revoke that identity. Storing all
+records on one host lets you exercise restart and recovery but provides no
+independent protection against a rollback of the whole directory. Never
+install the QA CA as a system root.
 
 ## Try a rotation
 
@@ -86,8 +86,8 @@ Press Ctrl-C in the first terminal to stop all four services. Run
 `qa/run.py` again to audit the log journal and reopen the services on
 their original ports. Startup fails if a port is occupied or the checkpoint
 fails verification. Use a new directory for an independent setup or if the
-old setup used a SQLite log. The default `target/qa` is disposable and
-removed by `cargo clean`.
+old setup used SQLite for a log or witness. The default `target/qa` is
+disposable and removed by `cargo clean`.
 
 ```sh
 qa/run.py --dir target/another-qa --check

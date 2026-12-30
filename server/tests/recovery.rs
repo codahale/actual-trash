@@ -2,6 +2,8 @@
 
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
+#[path = "support/slots.rs"]
+mod slots;
 
 use actual_trash_keys::{
     State,
@@ -17,8 +19,7 @@ use key_events::{
     server::policy,
     vector::Vector,
 };
-use rusqlite::{Connection, params};
-use std::{assert_matches, path::Path, process::Command, sync::Barrier, thread};
+use std::{assert_matches, fs, path::Path, process::Command, sync::Barrier, thread};
 use tempfile::tempdir;
 use verified_garbage::{hashes::sha512::Sha512, mldsa87::SigningKey87};
 
@@ -29,8 +30,14 @@ fn open_log(root: &Path) -> LogStore<'static> {
     LogStore::open(root.join("log"), &DATA.log, policy()).unwrap()
 }
 
-fn open_witness(root: &Path, i: usize) -> WitnessStore<'static> {
-    WitnessStore::open(root.join(format!("w{i}")), &DATA.log, &DATA.keys[i]).unwrap()
+fn open_witness(root: &Path, i: usize) -> WitnessStore {
+    WitnessStore::open(
+        root.join(format!("w{i}")),
+        root.join(format!("record{i}")),
+        &DATA.log,
+        &DATA.keys[i],
+    )
+    .unwrap()
 }
 
 fn digest(bytes: &[u8], name: &str) {
@@ -62,8 +69,8 @@ fn freshen(client: &mut Client<'_>, root: &Path, n: usize) {
     assert_eq!(client.snapshot().checkpoint.as_ref(), Some(&cp));
 }
 
-// Exit inside the signer, without running destructors or closing SQLite.
-// The parent must be able to recover the WAL and acquire the witness lock.
+// Exit inside the signer without running destructors. The parent must
+// reacquire both files and recover the committed advance.
 fn interrupt_witness(root: &Path, n: usize, i: usize) {
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "deployment_restarts"])
@@ -84,7 +91,7 @@ fn deployment_restarts() {
             .parse()
             .unwrap();
         let n = std::env::var("ACTUAL_TRASH_TEST_SIZE").unwrap();
-        let mut server = open_witness(root, i);
+        let server = open_witness(root, i);
         let log = open_log(root);
         let mut wire = log.request(witness(i), None).unwrap();
         if n == "5" {
@@ -109,7 +116,13 @@ fn deployment_restarts() {
     let root = dir.path();
     LogStore::create(root.join("log"), &DATA.log, policy()).unwrap();
     for i in [0, 2] {
-        WitnessStore::create(root.join(format!("w{i}")), &DATA.log, &DATA.keys[i]).unwrap();
+        WitnessStore::create(
+            root.join(format!("w{i}")),
+            root.join(format!("record{i}")),
+            &DATA.log,
+            &DATA.keys[i],
+        )
+        .unwrap();
     }
     let mut returning = new_client();
     let mut previous = None;
@@ -152,16 +165,18 @@ fn deployment_restarts() {
             }
 
             interrupt_witness(root, n, i);
-            let state = open_witness(root, i).state().unwrap();
+            let store = open_witness(root, i);
+            let (body, signed_response) = store.state().unwrap();
             assert_eq!(
-                state.last_body().as_bytes().as_slice(),
+                body.as_bytes().as_slice(),
                 RECOVERY.bytes_vec(&format!("body_{n}"))
             );
             if n == 2 {
-                assert!(state.last_signed().is_none());
+                assert!(signed_response.is_none());
             } else {
-                digest(state.last_signed().unwrap(), &format!("get_w{i}_2"));
+                digest(&signed_response.unwrap(), &format!("get_w{i}_2"));
             }
+            drop(store);
             let retry = open_log(root)
                 .request(witness(i), Some(&(n as u64).to_be_bytes()))
                 .unwrap();
@@ -290,16 +305,18 @@ fn admission_during_signing_preserves_the_frozen_prefix() {
 fn concurrent_witnesses_return_one_committed_signature() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    WitnessStore::create(root.join("w0"), &DATA.log, &DATA.keys[0]).unwrap();
+    let path = root.join("w0");
+    let record = root.join("record");
+    let writer = WitnessStore::create(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
+    assert!(WitnessStore::open(&path, &record, &DATA.log, &DATA.keys[0]).is_err());
     let barrier = Barrier::new(2);
     let request = || {
-        let mut writer = open_witness(root, 0);
         let mut called = false;
         barrier.wait();
         let sig = writer
             .cosign(DATA.request(0, 0), |_, _| {
                 called = true;
-                assert!(open_witness(root, 0).last_signed().unwrap().is_none());
+                assert!(writer.last_signed().unwrap().is_none());
                 Some(DATA.signatures[0].as_slice().try_into().unwrap())
             })
             .unwrap();
@@ -310,12 +327,11 @@ fn concurrent_witnesses_return_one_committed_signature() {
         let other = scope.spawn(request);
         assert_ne!(request(), other.join().unwrap());
     });
-    let previous = open_witness(root, 0).last_signed().unwrap().unwrap();
-    let mut writer = open_witness(root, 0);
+    let previous = writer.last_signed().unwrap().unwrap();
     writer
         .cosign(DATA.request(0, 1), |_, _| {
-            let reader = open_witness(root, 0);
-            assert_eq!(reader.state().unwrap().last_body(), DATA.bodies[1]);
+            let reader = &writer;
+            assert_eq!(reader.state().unwrap().0, DATA.bodies[1]);
             assert_eq!(reader.last_signed().unwrap().unwrap(), previous);
             Some(DATA.signatures[1].as_slice().try_into().unwrap())
         })
@@ -353,54 +369,34 @@ fn ownership_and_incomplete_final_append() {
 }
 
 #[test]
-fn witness_checks_both_writes_and_never_returns_an_unsaved_signature() {
+fn witness_refuses_changed_state_before_or_during_signing() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("w0");
-    let mut server = WitnessStore::create(&path, &DATA.log, &DATA.keys[0]).unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER interrupt BEFORE UPDATE OF body ON witness
-        BEGIN SELECT RAISE(IGNORE); END;",
-    )
-    .unwrap();
-    assert!(matches!(
-        server.cosign(DATA.request(0, 1), |_, _| panic!("premature signature")),
-        Err(Error::Stale)
-    ));
-    assert_eq!(server.state().unwrap().last_body(), DATA.bodies[0]);
-    db.execute_batch(
-        "DROP TRIGGER interrupt;
-        CREATE TRIGGER interrupt BEFORE UPDATE OF last_signed ON witness
-        BEGIN SELECT RAISE(ABORT, 'response interrupted'); END;",
-    )
-    .unwrap();
-    let sign = |_: &[u8], _: &[u8]| Some(DATA.signatures[1].as_slice().try_into().unwrap());
-    assert!(matches!(
-        server.cosign(DATA.request(0, 1), sign),
-        Err(Error::Sql(_))
-    ));
-    drop(server);
-    db.execute_batch("DROP TRIGGER interrupt").unwrap();
-    let mut server = open_witness(dir.path(), 0);
-    assert_eq!(server.state().unwrap().last_body(), DATA.bodies[1]);
-    assert!(server.last_signed().unwrap().is_none());
-    server.cosign(DATA.request(1, 1), sign).unwrap();
-    // A stale writer must not replace a different durable response.
-    let previous = server.last_signed().unwrap();
-    let result = server.cosign(DATA.request(1, 2), |_, _| {
-        db.execute(
-            "UPDATE witness SET body = ?, log_sig = ?",
-            params![
-                DATA.bodies[3].as_bytes(),
-                DATA.request(0, 3).last_chunk::<4627>().unwrap()
-            ],
-        )
-        .unwrap();
-        Some(DATA.signatures[2].as_slice().try_into().unwrap())
+    let root = dir.path();
+    let path = root.join("w0");
+    let record = root.join("record");
+    let store = WitnessStore::create(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
+    let genesis = fs::read(&path).unwrap();
+    let result = store.cosign(DATA.request(0, 1), |_, _| {
+        // Replace a valid advance with a different, formerly valid snapshot.
+        fs::write(&path, &genesis).unwrap();
+        Some(DATA.signatures[1].as_slice().try_into().unwrap())
     });
     assert_matches!(result, Err(Error::Stale));
-    assert_eq!(server.last_signed().unwrap(), previous);
-    assert_eq!(server.state().unwrap().last_body(), DATA.bodies[3]);
+    assert_matches!(store.last_signed(), Err(Error::WitnessStopped));
+    drop(store);
+    assert!(matches!(
+        WitnessStore::open(&path, &record, &DATA.log, &DATA.keys[0]),
+        Err(Error::Rollback)
+    ));
+
+    let other = root.join("other");
+    let store =
+        WitnessStore::create(&other, root.join("other-record"), &DATA.log, &DATA.keys[1]).unwrap();
+    fs::write(&other, genesis).unwrap();
+    assert_matches!(
+        store.cosign(DATA.request(0, 1), |_, _| panic!("premature signature")),
+        Err(Error::Stale)
+    );
 }
 
 #[test]
@@ -412,7 +408,7 @@ fn initialization_binds_role_keys_policy_and_schema() {
         Err(Error::Configuration)
     ));
     assert!(matches!(
-        WitnessStore::create(&path, &DATA.log, &DATA.log),
+        WitnessStore::create(&path, dir.path().join("record"), &DATA.log, &DATA.log),
         Err(Error::Configuration)
     ));
     assert!(!path.exists());
@@ -431,7 +427,9 @@ fn initialization_binds_role_keys_policy_and_schema() {
         LogStore::open(&path, &DATA.keys[0], policy()),
         Err(Error::Configuration)
     ));
-    assert!(WitnessStore::open(&path, &DATA.log, &DATA.keys[0]).is_err());
+    assert!(
+        WitnessStore::open(&path, dir.path().join("record"), &DATA.log, &DATA.keys[0]).is_err()
+    );
     let mut header = std::fs::read(&path).unwrap();
     header[4] += 1;
     std::fs::write(&path, header).unwrap();
@@ -441,21 +439,26 @@ fn initialization_binds_role_keys_policy_and_schema() {
     ));
 
     let path = dir.path().join("w0");
-    WitnessStore::create(&path, &DATA.log, &DATA.keys[0]).unwrap();
+    WitnessStore::create(&path, dir.path().join("record"), &DATA.log, &DATA.keys[0]).unwrap();
     assert!(matches!(
-        WitnessStore::open(&path, &DATA.log, &DATA.keys[1]),
+        WitnessStore::open(&path, dir.path().join("record"), &DATA.log, &DATA.keys[1]),
         Err(Error::Configuration)
     ));
     assert!(matches!(
-        WitnessStore::open(&path, &DATA.keys[1], &DATA.keys[0]),
+        WitnessStore::open(
+            &path,
+            dir.path().join("record"),
+            &DATA.keys[1],
+            &DATA.keys[0]
+        ),
         Err(Error::Configuration)
     ));
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("PRAGMA user_version = 2")
-        .unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4] += 1;
+    slots::rechecksum_first(&mut bytes);
+    fs::write(&path, bytes).unwrap();
     assert!(matches!(
-        WitnessStore::open(&path, &DATA.log, &DATA.keys[0]),
+        WitnessStore::open(&path, dir.path().join("record"), &DATA.log, &DATA.keys[0]),
         Err(Error::Schema)
     ));
     let bytes = std::fs::read(&path).unwrap();
@@ -466,8 +469,12 @@ fn initialization_binds_role_keys_policy_and_schema() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     let path = dir.path().join("truncated");
     std::fs::File::create_new(&path).unwrap();
-    assert!(WitnessStore::open(&path, &DATA.log, &DATA.keys[0]).is_err());
-    assert!(WitnessStore::create(&path, &DATA.log, &DATA.keys[0]).is_err());
+    assert!(
+        WitnessStore::open(&path, dir.path().join("record"), &DATA.log, &DATA.keys[0]).is_err()
+    );
+    assert!(
+        WitnessStore::create(&path, dir.path().join("record"), &DATA.log, &DATA.keys[0]).is_err()
+    );
 }
 
 #[test]
@@ -498,28 +505,25 @@ fn inconsistent_records_fail_closed() {
     }
 
     let path = dir.path().join("w0");
-    let mut writer = WitnessStore::create(&path, &DATA.log, &DATA.keys[0]).unwrap();
+    let record = dir.path().join("record");
+    let writer = WitnessStore::create(&path, &record, &DATA.log, &DATA.keys[0]).unwrap();
     writer
         .cosign(DATA.request(0, 1), |_, _| {
             Some(DATA.signatures[1].as_slice().try_into().unwrap())
         })
         .unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE witness SET last_signed = zeroblob(9390)")
-        .unwrap();
-    assert!(matches!(writer.last_signed(), Err(Error::Corrupt)));
-    db.execute_batch("UPDATE witness SET last_signed = NULL, log_sig = NULL")
-        .unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[1000] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert_matches!(writer.last_signed(), Err(Error::Stale));
+    drop(writer);
+    // The intact unsigned slot at the same size must not mask the loss of
+    // the response committed in the independent record.
     assert!(matches!(
-        WitnessStore::open(&path, &DATA.log, &DATA.keys[0]),
-        Err(Error::Corrupt)
+        WitnessStore::open(&path, &record, &DATA.log, &DATA.keys[0]),
+        Err(Error::Rollback)
     ));
-    db.execute_batch("UPDATE witness SET log_sig = zeroblob(4627)")
-        .unwrap();
-    assert!(matches!(
-        WitnessStore::open(&path, &DATA.log, &DATA.keys[0]),
-        Err(Error::Corrupt)
-    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
@@ -658,4 +662,107 @@ fn recover_committed_prefix_after_exit_during_append() {
             .unwrap()
     );
     assert_eq!(log.get("/checkpoint").unwrap(), cp);
+}
+
+#[test]
+fn repair_checks_the_prior_record_against_the_carried_response() {
+    let dir = tempdir().unwrap();
+    let primary = dir.path().join("state");
+    let record = dir.path().join("record");
+    let writer = WitnessStore::create(&primary, &record, &DATA.log, &DATA.keys[0]).unwrap();
+    writer
+        .cosign(DATA.request(0, 1), |_, _| {
+            Some(DATA.signatures[1].as_slice().try_into().unwrap())
+        })
+        .unwrap();
+    assert_matches!(
+        writer.cosign(DATA.request(1, 2), |_, _| None),
+        Err(Error::Signing)
+    );
+    let mut records = fs::read(&record).unwrap();
+    writer
+        .cosign(DATA.request(2, 2), |_, _| {
+            Some(DATA.signatures[2].as_slice().try_into().unwrap())
+        })
+        .unwrap();
+    drop(writer);
+
+    // Generation 3 carries the response signed in generation 2. Alter that
+    // independent record at the same tree size, keeping its primary digest.
+    slots::conflict_first_record(&mut records);
+    fs::write(&record, &records).unwrap();
+    assert!(matches!(
+        WitnessStore::open(&primary, &record, &DATA.log, &DATA.keys[0]),
+        Err(Error::Rollback)
+    ));
+    assert_eq!(fs::read(&record).unwrap(), records);
+}
+
+#[test]
+fn interrupted_slot_writes_recover_only_the_attested_history() {
+    let dir = tempdir().unwrap();
+    let primary = dir.path().join("state");
+    let record = dir.path().join("record");
+    let writer = WitnessStore::create(&primary, &record, &DATA.log, &DATA.keys[0]).unwrap();
+    let reopen = || WitnessStore::open(&primary, &record, &DATA.log, &DATA.keys[0]);
+    let files = || (fs::read(&primary).unwrap(), fs::read(&record).unwrap());
+    let genesis = files();
+    let sign = |_: &[u8], _: &[u8]| Some(DATA.signatures[1].as_slice().try_into().unwrap());
+    assert_matches!(
+        writer.cosign(DATA.request(0, 1), |_, _| None),
+        Err(Error::Signing)
+    );
+    let advanced = files();
+    writer.cosign(DATA.request(1, 1), sign).unwrap();
+    let signed = files();
+    drop(writer);
+
+    for (old, next, index) in [(&genesis, &advanced, 1), (&advanced, &signed, 0)] {
+        for first in [true, false] {
+            let (mut p, mut r) = if first {
+                old.clone()
+            } else {
+                (next.0.clone(), old.1.clone())
+            };
+            let (file, complete) = if first {
+                (&mut p, &next.0)
+            } else {
+                (&mut r, &next.1)
+            };
+            let size = file.len() / 2;
+            let start = size * index;
+            file[start..start + size / 2].copy_from_slice(&complete[start..start + size / 2]);
+            fs::write(&primary, &p).unwrap();
+            fs::write(&record, &r).unwrap();
+            let store = reopen().unwrap();
+            let (body, signed_response) = store.state().unwrap();
+            let expected = if first { old } else { next };
+            assert_eq!(body, DATA.bodies[usize::from(expected != &genesis)]);
+            assert_eq!(signed_response.is_some(), expected == &signed);
+            if !first {
+                assert_eq!(files(), *expected);
+            }
+        }
+    }
+
+    // Only the primary can have an interrupted first write while both
+    // files still report genesis.
+    let mut premature = genesis.1.clone();
+    let second_slot = premature.len() / 2;
+    premature[second_slot] = advanced.1[second_slot];
+    fs::write(&primary, &genesis.0).unwrap();
+    fs::write(&record, premature).unwrap();
+    assert!(matches!(reopen(), Err(Error::Rollback)));
+
+    // Independent record two generations behind, or both newest slots
+    // damaged: neither can result from one interrupted write.
+    fs::write(&primary, &signed.0).unwrap();
+    fs::write(&record, &genesis.1).unwrap();
+    assert!(matches!(reopen(), Err(Error::Rollback)));
+    let (mut p, mut r) = signed;
+    p[5] ^= 1;
+    r[5] ^= 1;
+    fs::write(&primary, p).unwrap();
+    fs::write(&record, r).unwrap();
+    assert!(matches!(reopen(), Err(Error::Rollback)));
 }

@@ -14,6 +14,7 @@
 
 use super::{Error, Result};
 use crate::admission::{CHARGE_SIZE, Charge};
+use crate::{Ownership, sync_parent};
 use actual_trash_keys::{
     Event,
     checkpoint::{COSIGNATURE_SIZE, SIGNED_SIZE},
@@ -207,16 +208,9 @@ fn scan(
 // No state is kept in it. The journal itself is locked only for a mutation.
 pub(super) struct Journal {
     file: File,
-    owner: File,
+    _owner: Ownership,
     pub cursor: Cursor,
     pub failed: bool,
-}
-
-impl Drop for Journal {
-    fn drop(&mut self) {
-        // A concurrent fork can briefly retain the file description past close.
-        let _ = self.owner.unlock();
-    }
 }
 
 pub(super) fn audit(
@@ -259,15 +253,7 @@ impl Journal {
             file.rewind()?;
         }
         let canonical = path.canonicalize()?;
-        let mut lock = canonical.as_os_str().to_owned();
-        lock.push(".lock");
-        let owner = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock)?;
-        owner.try_lock().map_err(io::Error::from)?;
+        let owner = Ownership::acquire(&canonical)?;
         file.lock()?;
         if create {
             file.write_all(&header(binding))?;
@@ -292,7 +278,7 @@ impl Journal {
         file.unlock()?;
         Ok(Self {
             file,
-            owner,
+            _owner: owner,
             cursor,
             failed: false,
         })
@@ -352,18 +338,6 @@ impl Journal {
         }
         Ok(out)
     }
-}
-
-fn sync_parent(parent: &Path) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_BACKUP_SEMANTICS allows a writable directory handle.
-        opts.write(true).custom_flags(0x0200_0000);
-    }
-    opts.open(parent)?.sync_all()
 }
 
 #[cfg(test)]

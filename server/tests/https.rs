@@ -3,6 +3,8 @@
 
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
+#[path = "support/slots.rs"]
+mod slots;
 
 use actual_trash_client::{
     KeyUse, Messages, Mode,
@@ -513,24 +515,33 @@ async fn signing_record_failure_requires_retry_after_restart() {
     files(root);
     assert!(witness_cmd(root, 0).arg("init").status().unwrap().success());
     let id = actual_trash_keys::Identity::from(&DATA.log);
-    let record = rusqlite::Connection::open(root.join("records-0").join(id.to_string())).unwrap();
-    record
-        .execute_batch(
-            "CREATE TRIGGER interrupt BEFORE UPDATE ON checkpoint
-         BEGIN SELECT RAISE(ABORT, 'record write failed'); END;",
-        )
-        .unwrap();
-
+    let record = root.join("records-0").join(id.to_string());
+    let genesis = fs::read(&record).unwrap();
     let server = run(&mut witness_cmd(root, 0), &[]);
+    fs::rename(&record, root.join("saved")).unwrap();
     let wire = TLS.bytes_vec("cosign_request");
     let failed = post(&server, "/cosign", &wire).await;
     assert_eq!(failed.status(), 500);
     assert!(failed.body().is_empty());
-    assert_eq!(get(&server, &witness_path()).await.status(), 404);
+    assert_eq!(get(&server, &witness_path()).await.status(), 500);
+    fs::rename(root.join("saved"), &record).unwrap();
+    assert_eq!(post(&server, "/cosign", &wire).await.status(), 500);
     drop(server);
 
-    // The primary advance is durable even though the signer never ran.
-    record.execute_batch("DROP TRIGGER interrupt").unwrap();
+    // Simulate interruption after the advance reached the primary file.
+    let store = actual_trash_server::WitnessStore::open(
+        root.join("w0.db"),
+        &record,
+        &DATA.log,
+        &DATA.keys[0],
+    )
+    .unwrap();
+    assert_matches!(
+        store.cosign(&wire, |_, _| None),
+        Err(actual_trash_server::Error::Signing)
+    );
+    drop(store);
+    fs::write(&record, genesis).unwrap();
     let server = run(&mut witness_cmd(root, 0), &[]);
     let stale = post(&server, "/cosign", &wire).await;
     assert_eq!(stale.status(), 409);
@@ -587,24 +598,19 @@ async fn exact_cosign_wire_and_cached_response() {
     retry.push(0);
     assert_eq!(post(&server, "/cosign", &retry).await.status(), 400);
     // A conflicting record after startup must block both GET and a cache hit.
-    let record = rusqlite::Connection::open(
-        root.join("records-0")
-            .join(actual_trash_keys::Identity::from(&DATA.log).to_string()),
-    )
-    .unwrap();
-    let mut conflicting = signed.body()[..136].to_vec();
-    conflicting[135] ^= 1;
-    record
-        .execute("UPDATE checkpoint SET body=?", [&conflicting])
-        .unwrap();
+    let record = root
+        .join("records-0")
+        .join(actual_trash_keys::Identity::from(&DATA.log).to_string());
+    let valid = fs::read(&record).unwrap();
+    let mut conflicting = valid.clone();
+    // Two advances and responses put the latest checkpoint in the first slot.
+    slots::conflict_first_record(&mut conflicting);
+    fs::write(&record, conflicting).unwrap();
     assert_eq!(get(&server, &path).await.status(), 500);
     assert_eq!(post(&server, "/cosign", &duplicate).await.status(), 500);
-    record
-        .execute("UPDATE checkpoint SET body=?", [&signed.body()[..136]])
-        .unwrap();
-    drop(record);
+    fs::write(&record, valid).unwrap();
     drop(server);
-    // A properly bound, formerly valid database is still unsafe after a restore.
+    // A properly bound, formerly valid state file is still unsafe after a restore.
     let old = actual_trash_server::WitnessService::new(
         verified_garbage::mldsa87::SigningKey87::from_seed(&VECTORS.bytes("w0_seed")).unwrap(),
         vec![(
@@ -614,10 +620,7 @@ async fn exact_cosign_wire_and_cached_response() {
         root.join("records-0"),
     )
     .unwrap();
-    assert_matches!(
-        Arc::new(old).router(),
-        Err(actual_trash_server::Error::Rollback)
-    );
+    assert_matches!(old.router(), Err(actual_trash_server::Error::Rollback));
 }
 
 // Recovery tests control when the log publishes. The process restart test

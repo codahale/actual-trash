@@ -124,7 +124,7 @@ def exercise(stack, root, bins):
         assert not run("bob", "sync", expect=(1,), diagnostic=b"warning: witness ")
         db.execute("DROP TRIGGER fail_sync")
     # Stop the remaining servers without a graceful shutdown. Keep their original
-    # keys, addresses, databases and independent witness records.
+    # keys, addresses, log journal, witness state and independent records.
     stack.close()
     assert services(stack, root, bins, (url, witnesses), children=[], limits=limits, crash=True) == (url, witnesses)
     assert b"pending=true" in run("bob", "status")

@@ -7,7 +7,7 @@ This exercise runs the shipped binaries on loopback. Each service gets a
 fresh ML-DSA-87 signing seed. The two-of-three policy assumes zero compromised
 witnesses. A single host is useful for testing. For an operational deployment,
 use independently administered witnesses and protect their checkpoint records
-separately from database backups. See [KEYS.md §10](../KEYS.md#10-operational-guidance-non-normative).
+separately from primary state backups. See [KEYS.md §10](../KEYS.md#10-operational-guidance-non-normative).
 
 ## Prerequisites
 
@@ -60,8 +60,10 @@ against the configured peer pins.
 
 The log uses one [journal](README.md#journal-and-backups) at `log.db`
 and an empty writer lock at `log.db.lock`. Run only one log process.
-Each witness uses SQLite and a separate directory for its independent
-signing records.
+Each [witness](README.md#witness-storage) uses a primary state file and an
+independent record in a separate checkpoint directory. Keep that directory
+outside the primary backup's restore domain. Each file has an empty
+ownership lock. Provision both locations on durable local storage.
 These two small launch scripts keep the pins the same for initialization
 and restart.
 
@@ -218,4 +220,4 @@ stop_services
 Both clients should report the same verified size. See the
 [client guide](../cli/README.md) for rotation, alert review and revocation.
 Follow the [recovery guidance](README.md#restart-and-recovery) if a witness
-cannot reconcile its database with its independent signing record.
+cannot reconcile its primary state with its independent signing record.

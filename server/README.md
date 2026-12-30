@@ -19,9 +19,11 @@ against a trusted copy of the public key before initialization or startup.
 
 ## Witness
 
-Provision a new witness and log pair exactly once. Use a separate database
-per log and an existing, private checkpoint directory per witness. Keep
-that directory on durable storage independent of the database backups.
+Provision a new witness and log pair exactly once. Use a separate state
+file per log and an existing, private checkpoint directory per witness.
+Keep that directory on durable storage independent of primary backups.
+Existing SQLite witness files are incompatible. Never initialize a
+previously used pair to replace missing or incompatible state.
 
 ```sh
 actual-trash-witness --signing-seed w0.seed --checkpoint-dir /records/w0 \
@@ -32,18 +34,44 @@ actual-trash-witness --signing-seed w0.seed --checkpoint-dir /records/w0 \
   --tls-cert w0-chain.pem --tls-key w0-key.pem
 ```
 
-Repeat `--log KEY_FILE=DB` at serve time to witness additional provisioned
+Repeat `--log KEY_FILE=STATE` at serve time to witness additional provisioned
 logs. Each log must have a distinct public key. Clients must reach the
 witness over direct, end-to-end HTTPS. Terminate TLS at the witness
 origin and bypass shared caches.
+
+### Witness storage
+
+Each pair uses two fixed-size files. The primary file at the configured
+`--log` path has two 16 KiB slots containing the latest checkpoint body,
+its log signature when present, and the last complete signed response.
+The independent file at `--checkpoint-dir/<log-id>` has two 4 KiB slots
+containing the checkpoint body and the corresponding primary slot digest.
+Both files bind the log and witness keys. Each has an adjacent empty
+`.lock` file for exclusive ownership. Use canonical paths in trusted local
+directories without hard links. Leave the files and locks in place while
+serving. Use only one writer for each pair.
+
+Slots alternate by generation. Each slot has a SHA-512 checksum. An advance
+writes and synchronizes the primary slot, then writes and synchronizes its
+independent record before signing. Saving the signed response repeats that
+sequence with the next generation at the same tree size. Readers can still
+retrieve the previous response while the signer runs. A retry returns the
+exact committed signature.
+
+Use storage that honors flushes and protects the other slot during an
+interrupted overwrite. Initialization synchronizes the files and parent
+directories. Normal commits neither resize nor rename the files. Checksums
+detect damage but cannot authenticate backups.
+
+Stop the writer before copying the primary file. Preserve the independent
+record separately and keep it current. The locks contain no backup state.
 
 ## Log
 
 The example uses two signatures from three witnesses, tolerating zero
 compromised witnesses. The journal header binds the log key and witness
 policy. The `--db` argument names this journal. Existing SQLite log files
-are incompatible and are rejected. Witness and client databases still use
-SQLite.
+are incompatible and are rejected. Client databases still use SQLite.
 
 Use the same configuration on restart. Before planning a change, run
 [`actual-trash check-policy`](../cli/README.md#comparing-witness-policies)
@@ -159,8 +187,8 @@ publication cost once.
 
 To back up the log, stop the writer and copy the journal at `--db`.
 The ownership lock contains no backup state. Keep the public pins and
-recent verified checkpoint evidence separately. Use the witness and
-client procedures for their SQLite files.
+recent verified checkpoint evidence separately. See [witness storage](#witness-storage)
+for the separate witness backup procedure.
 
 ## Offline log audit
 
@@ -221,17 +249,21 @@ synchronized bytes. A clean truncation at a record boundary can also go
 undetected. If loss is suspected, reconcile independent evidence before
 resuming signing. Never recreate a missing journal under the same log key.
 
-Keep SQLite WAL files and locks with the active witness stores and use
-consistent backups for those stores.
+### Witness recovery
 
-A witness commits the new body to its main database, records it independently
-in the checkpoint directory, signs, then commits the response. An interrupted
-advance can leave the main database ahead of the independent record. The
-previous signed response remains readable until the new response commits.
+The witness checks both files before listening. A torn inactive slot can
+be ignored when the surviving primary and independent record agree. If
+the primary is exactly one generation ahead, recovery checks the transition
+and every intact independent record against the available primary history,
+including any saved signed response. Only then does it write and synchronize
+the missing independent update. An unsigned advance remains binding even
+when the last GET response is older.
 
-A missing record, a database behind the signing record, or a conflicting
-body at the same size prevents startup. Restoring both stores to an older
-snapshot defeats this check. If the latest durable state cannot be established,
-stop signing under that witness key for the affected logs. Retire the key for
-all logs when the extent of the loss is unknown. Never use `init` or the log's
+An independent record ahead of the primary, conflicting digests, missing
+files, or an ambiguous history prevent startup. A storage failure during
+service disables that pair until restart. Establish storage health before
+reopening. Restoring both files to an older snapshot defeats rollback
+detection. If the latest durable state cannot be established, stop signing
+under that witness key for the affected logs. Retire the key for all logs
+when the extent of the loss is unknown. Never use `init` or the log's
 public checkpoint to recover state. See [§6.2](../KEYS.md#62-blind-witness-procedure).

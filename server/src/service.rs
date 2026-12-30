@@ -1,5 +1,4 @@
 //! Axum adapters for KEYS.md §§7.2–7.4.
-use crate::record::Record;
 use crate::{
     Error, LogStore, Result, WitnessStore,
     admission::{self, Admission},
@@ -390,6 +389,11 @@ pub struct WitnessService {
     records: PathBuf,
 }
 
+struct ServingWitness {
+    key: SigningKey87,
+    stores: BTreeMap<Identity, WitnessStore>,
+}
+
 impl WitnessService {
     pub fn new(
         key: SigningKey87,
@@ -420,24 +424,26 @@ impl WitnessService {
         if self.logs.len() != 1 {
             return Err("initialize one log at a time".into());
         }
-        let (log, path) = self.logs.values().next().unwrap();
-        if path.try_exists()? {
-            return Err("witness database already exists".into());
-        }
-        Record::create(&self.records, log, self.key.verifying_key())?;
-        WitnessStore::create(path, log, self.key.verifying_key())?;
+        let (id, (log, path)) = self.logs.first_key_value().unwrap();
+        WitnessStore::create(
+            path,
+            self.records.join(id.to_string()),
+            log,
+            self.key.verifying_key(),
+        )?;
         Ok(())
     }
 
-    fn connect(&self, id: Identity) -> Result<WitnessStore<'_>> {
-        let (log, path) = self.logs.get(&id).ok_or(checkpoint::Error::WrongLog)?;
-        let record = Record::open(&self.records, id, self.key.verifying_key())?;
-        WitnessStore::connect_recorded(path, log, self.key.verifying_key(), record)
-    }
-
-    pub fn router(self: &Arc<Self>) -> Result<Router> {
-        for &id in self.logs.keys() {
-            self.connect(id)?.state()?;
+    pub fn router(self) -> Result<Router> {
+        let mut stores = BTreeMap::new();
+        for (id, (log, path)) in self.logs {
+            let store = WitnessStore::open(
+                path,
+                self.records.join(id.to_string()),
+                &log,
+                self.key.verifying_key(),
+            )?;
+            stores.insert(id, store);
         }
         Ok(Router::new()
             .route("/checkpoint/", get(last_signed))
@@ -452,12 +458,23 @@ impl WitnessService {
                     response
                 },
             ))
-            .with_state(self.clone()))
+            .with_state(Arc::new(ServingWitness {
+                key: self.key,
+                stores,
+            })))
+    }
+}
+
+impl ServingWitness {
+    fn store(&self, id: Identity) -> Result<&WitnessStore> {
+        self.stores
+            .get(&id)
+            .ok_or_else(|| checkpoint::Error::WrongLog.into())
     }
 }
 
 async fn last_signed(
-    State(witness): State<Arc<WitnessService>>,
+    State(witness): State<Arc<ServingWitness>>,
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let path = read_path(req).await?;
@@ -467,7 +484,7 @@ async fn last_signed(
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(execute(move || {
-        Ok(match witness.connect(id)?.last_signed()? {
+        Ok(match witness.store(id)?.last_signed()? {
             Some(data) => bytes(StatusCode::OK, NO_STORE, data),
             None => StatusCode::NOT_FOUND.into_response(),
         })
@@ -476,7 +493,7 @@ async fn last_signed(
 }
 
 async fn cosign(
-    State(witness): State<Arc<WitnessService>>,
+    State(witness): State<Arc<ServingWitness>>,
     req: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let wire = payload(
@@ -488,7 +505,7 @@ async fn cosign(
         let request = CosignRequest::parse(&wire)?;
         let id = request.log_id();
         let result = witness
-            .connect(id)?
+            .store(id)?
             .cosign_request(request, |msg, ctx| witness.key.sign(msg, ctx).ok());
         if matches!(result, Err(Error::Witness(checkpoint::Error::Equivocation))) {
             eprintln!("verified conflicting checkpoints for log {id}");
