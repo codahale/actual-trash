@@ -323,6 +323,69 @@ fn expired(log: &Log, round: &Round, signers: &[SigningKey87]) {
 }
 
 #[tokio::test]
+async fn queued_witnesses_receive_the_initial_advance_when_the_first_wave_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, key, _) = fixture(dir.path());
+    let witnesses: Vec<_> = (20..32)
+        .map(|n| SigningKey87::from_seed(&[n; 32]).unwrap())
+        .collect();
+    config.witnesses = witnesses
+        .iter()
+        .map(|w| w.verifying_key().clone())
+        .collect();
+    config.threshold = 7;
+    config.faults = 1;
+    config.initialize().unwrap();
+    let log = Arc::new(Log::open(config).unwrap());
+    expired(
+        &log,
+        &log.prepare(&key, false).unwrap().unwrap(),
+        &witnesses[..7],
+    );
+    admit(&log, 12);
+    let round = log.prepare(&key, false).unwrap().unwrap();
+    let wire = log.request(&round, None, false).unwrap().unwrap();
+
+    let mut endpoints = BTreeMap::new();
+    let mut first = JoinSet::new();
+    for witness in witnesses {
+        let mut server = Server::new().await;
+        endpoints.insert(
+            Identity::from(witness.verifying_key()),
+            server.endpoint.clone(),
+        );
+        first.spawn(async move {
+            let request = server.next().await;
+            (server, witness, request)
+        });
+    }
+    let worker = Publisher::new(log.clone(), key, endpoints, None).unwrap();
+    let mut jobs = JoinSet::new();
+    jobs.spawn(worker.run(Duration::from_millis(30)));
+    // More failures than the four simultaneous uploads. A retry cannot
+    // substitute for an initial request to a distinct witness.
+    let mut servers = Vec::new();
+    while let Some(result) = first.join_next().await {
+        let (server, witness, request) = result.unwrap();
+        assert_eq!(request.wire, wire);
+        let response = if servers.len() < 5 {
+            Response::builder()
+                .status(503)
+                .header(RETRY_AFTER, "3600")
+                .body(Body::empty())
+        } else {
+            Response::builder()
+                .header(CONTENT_TYPE, BINARY)
+                .body(Body::from(reply(&round.body, &witness, 2)))
+        };
+        request.respond.send(response.unwrap()).unwrap();
+        servers.push(server);
+    }
+    published(&log, 1).await;
+    assert!(servers.iter().all(|s| s.requests.is_empty()));
+}
+
+#[tokio::test]
 async fn idle_renewal_restores_freshness_after_restart_with_a_new_quorum() {
     for remembered in [false, true] {
         let dir = tempfile::tempdir().unwrap();
