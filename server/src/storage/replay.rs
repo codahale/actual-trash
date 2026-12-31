@@ -1,11 +1,12 @@
 //! Persist authenticated input before the checks whose failure must halt
 //! replay. Resolve interrupted checks locally before starting the poller.
 
-use super::{Role, Store, events, recover_progress, reduce};
+use super::{Role, State, Store, events, recover_progress, reduce};
 use crate::{Error, Result};
 use actual_trash_keys::{
     Event,
     certificate::{Body, Error as Verification},
+    directory::Value,
     tlog::{Frontier, Hash, REPLAY_WIDTH, leaf_hash},
 };
 use redb::{
@@ -259,11 +260,7 @@ impl Store<'_> {
 
     // A reset can only repair a private suffix. Check the serving roots
     // and that event keys form a dense prefix before considering a reset.
-    pub(super) fn check_private(
-        &mut self,
-        db: &ReadTransaction,
-        base: &super::State,
-    ) -> Result<()> {
+    pub(super) fn check_private(&mut self, db: &ReadTransaction, base: &State) -> Result<()> {
         let start = base.body.tree_size();
         base.paths(db, &[])?;
         let events = db.open_table(events::EVENTS)?;
@@ -289,16 +286,7 @@ impl Store<'_> {
             if count != end {
                 return Err(Error::Corrupt);
             }
-            progress.state.paths(db, &[])?;
-            let mut frontier = base.frontier.clone();
-            for index in start..end {
-                let raw = events::event(db, end, index)?;
-                frontier.append(leaf_hash(&raw))?;
-            }
-            if frontier != progress.state.frontier {
-                return Err(Error::Corrupt);
-            }
-            Ok(())
+            check_indexes(db, base.frontier.clone(), &progress.state)
         })();
         match result {
             // Retain the exact prefix needed to resolve authenticated input.
@@ -308,6 +296,67 @@ impl Store<'_> {
             other => other,
         }
     }
+}
+
+// The frontier and root alone do not establish that the suffix can serve
+// arbitrary extensions, owner audits and progressive openings after promotion.
+fn check_indexes(db: &ReadTransaction, mut frontier: Frontier, state: &State) -> Result<()> {
+    let subtrees = db.open_table(events::SUBTREES)?;
+    let owners = db.open_table(events::OWNERS)?;
+    let history = db.open_table(events::HISTORY)?;
+    let heads = db.open_table(events::HEADS)?;
+    let end = state.body.tree_size();
+    let mut batch = Vec::with_capacity(REPLAY_WIDTH as usize);
+    while frontier.size() < end {
+        let start = frontier.size();
+        for index in start..start.saturating_add(REPLAY_WIDTH).min(end) {
+            let raw = events::event(db, end, index)?;
+            let event = Event::parse(&raw).map_err(|_| Error::Corrupt)?;
+            batch.push((event.identity(), event.is_revoke()));
+            frontier.append_indexed(leaf_hash(&raw), |_, height, hash| -> Result<()> {
+                if height != 0
+                    && subtrees
+                        .get((index, height))?
+                        .is_none_or(|row| *row.value() != hash)
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            })?;
+        }
+        let mut ids = batch.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        let view = state.paths(db, &ids)?;
+        for (index, (id, revoke)) in (start..).zip(batch.drain(..)) {
+            let leaf = view.leaf(id)?;
+            let owner = owners.get(index)?;
+            let row = history.get((id.as_bytes(), index))?;
+            // The first revocation is terminal, so its index in the final
+            // leaf distinguishes repeated revokes from history appends.
+            if revoke && matches!(leaf.value, Value::Revoked { index: first, .. } if first < index)
+            {
+                if owner.is_some() || row.is_some() {
+                    return Err(Error::Corrupt);
+                }
+                continue;
+            }
+            let head = row.ok_or(Error::Corrupt)?;
+            if leaf.modified <= index
+                || (leaf.modified == index + 1 && head.value() != &leaf.head)
+                || owner.is_none_or(|entry| entry.value() != id.as_bytes())
+                || heads
+                    .get((id.as_bytes(), head.value()))?
+                    .is_none_or(|entry| entry.value() != index)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    if frontier != state.frontier {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

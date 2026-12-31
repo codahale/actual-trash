@@ -8,7 +8,9 @@ use actual_trash_keys::{
     directory::Leaf,
     tlog::{Frontier, Hash, cover, event_end, leaf_hash},
 };
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+};
 use std::borrow::Cow;
 
 // A single 8,861-byte value would use four 4 KiB pages. Leave room for
@@ -53,6 +55,17 @@ pub(super) fn discard_after(db: &WriteTransaction, size: u64) -> Result<()> {
     let mut owners = db.open_table(OWNERS)?;
     let mut history = db.open_table(HISTORY)?;
     let mut heads = db.open_table(HEADS)?;
+    // Missing cross-references make the usual suffix walk incomplete.
+    // Only in this case scan both owner-keyed tables by event position.
+    if owners.len()? != history.len()? || owners.len()? != heads.len()? {
+        owners.retain_in(size.., |_, _| false)?;
+        history.retain(|(_, index), _| index < size)?;
+        heads.retain(|_, index| index < size)?;
+        if owners.len()? != history.len()? || owners.len()? != heads.len()? {
+            return Err(Error::Corrupt);
+        }
+        return Ok(());
+    }
     for row in owners.extract_if(size.., |_, _| true)? {
         let (index, owner) = row?;
         let head = history

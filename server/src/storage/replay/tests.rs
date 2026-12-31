@@ -82,6 +82,121 @@ fn wrong_first_pointer_discards_only_the_private_suffix() -> Result<()> {
 }
 
 #[test]
+fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> {
+    use actual_trash_keys::SigningRequest;
+    use verified_garbage::mldsa87::SigningKey87;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("directory");
+    let raw = publication(14, None);
+    let id = Event::parse(&raw).unwrap().identity();
+    let key = SigningKey87::from_seed(&[13; 32]).unwrap();
+    let revoke = SigningRequest::revoke(key.verifying_key());
+    let signature = key.sign(revoke.message(), revoke.context()).unwrap();
+    let revoke = revoke.finish(&signature).unwrap();
+    let mut all = [raw.as_slice(); 258];
+    all[15] = &revoke;
+    all[16] = &revoke; // Repeated revocations have no history row.
+    let mut store = stage(&path, &all)?;
+    let serving = store.reader().current()?.unwrap().certificate().to_vec();
+    let cert = store.pending()?.unwrap().2;
+    #[derive(Debug)]
+    enum Missing {
+        Subtree,
+        Owner,
+        History,
+        Head,
+    }
+    for damage in [
+        Missing::Subtree,
+        Missing::Owner,
+        Missing::History,
+        Missing::Head,
+    ] {
+        let tx = store.owned.write()?;
+        match damage {
+            Missing::Subtree => {
+                tx.open_table(events::SUBTREES)?.remove((3, 1))?.unwrap();
+            }
+            Missing::Owner => {
+                tx.open_table(events::OWNERS)?.remove(3)?.unwrap();
+            }
+            Missing::History => {
+                tx.open_table(events::HISTORY)?
+                    .remove((id.as_bytes(), 3))?
+                    .unwrap();
+            }
+            Missing::Head => {
+                let head = *tx
+                    .open_table(events::HISTORY)?
+                    .get((id.as_bytes(), 3))?
+                    .unwrap()
+                    .value();
+                tx.open_table(events::HEADS)?
+                    .remove((id.as_bytes(), &head))?
+                    .unwrap();
+            }
+        }
+        tx.commit()?;
+        drop(store);
+        store = Store::open(&path, Role::Directory, pins())?;
+        assert_eq!(store.reader().current()?.unwrap().certificate(), serving);
+        assert!(store.pending()?.is_none(), "{damage:?}");
+        store.replay(&cert, 1, &all[1..256], &suffix(&all, 256), 3)?;
+    }
+    drop(store);
+    let mut store = Store::open(&path, Role::Directory, pins())?;
+    assert!(store.pending()?.is_some());
+    store.replay(&cert, 256, &all[256..], &[], 4)?;
+    let snapshot = store.reader().current()?.unwrap();
+    assert_eq!(snapshot.certificate(), cert);
+    assert_eq!(snapshot.roots(2, 4)?, suffix(&all[..4], 2));
+    let initial = actual_trash_keys::directory::Leaf::empty(id).head;
+    let mut positions = vec![];
+    assert!(
+        snapshot.history(id, &initial, &snapshot.leaf(id)?.head, |i, _| {
+            positions.push(i);
+            Ok(())
+        })?
+    );
+    assert_eq!(
+        positions,
+        (0..258).filter(|&i| i != 15 && i != 16).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn wrong_private_subtree_cannot_promote_an_interrupted_final_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("directory");
+    let raw = publication(14, None);
+    let all = [raw.as_slice(); 258];
+    let store = stage(&path, &all)?;
+    let cert = store.pending()?.unwrap().2;
+    let last = all[256..].concat();
+    interrupt(&store, &cert, 256, &last, &[])?;
+    let tx = store.owned.write()?;
+    tx.open_table(events::SUBTREES)?
+        .insert((3, 1), &[0; 64])?
+        .unwrap();
+    tx.commit()?;
+    drop(store);
+    assert!(matches!(
+        Store::open(&path, Role::Directory, pins()),
+        Err(Error::Corrupt)
+    ));
+    let db = redb::Database::open(&path)?;
+    let read = db.begin_read()?;
+    assert_eq!(
+        read.open_table(INPUT)?.get(0)?.unwrap().value(),
+        (cert.as_slice(), 256, last.as_slice(), &[][..])
+    );
+    assert!(read.open_table(PROGRESS)?.get(0)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn damaged_serving_prefix_cannot_trigger_a_private_reset() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("directory");
