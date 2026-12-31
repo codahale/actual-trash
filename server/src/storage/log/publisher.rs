@@ -2,7 +2,7 @@
 //! A witness's progress selects only the next catch-up proof. All retries
 //! must obtain fresh permission from the log before sending anything.
 
-use super::{Log, Round};
+use super::{Log, Payload, Round};
 use crate::https::{self, Endpoint};
 use actual_trash_https::{BINARY, TlsConnector, binary};
 use actual_trash_keys::{
@@ -18,7 +18,7 @@ use axum::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -96,6 +96,7 @@ impl Publisher {
         let renewals = Arc::new(Semaphore::new(64));
         let mut tasks = JoinSet::new();
         let mut active = None;
+        let mut queued = Weak::new();
         let mut next = Instant::now();
         let mut renewal = next;
         loop {
@@ -110,12 +111,17 @@ impl Publisher {
             let renew = now >= renewal;
             let log = self.log.clone();
             let key = self.key.clone();
-            let round = spawn_blocking(move || log.prepare(&key, renew)).await??;
+            // Only one batch may be waiting for its first uploads. Neither
+            // publication nor renewal waits for these witnesses to reply.
+            let grow = queued.strong_count() == 0;
+            let round = spawn_blocking(move || log.prepare_round(&key, renew, grow)).await??;
             next = Instant::now() + interval;
             if renewal > now {
                 next = next.min(renewal);
             }
-            let Some(round) = round else { continue };
+            let Some((round, initial)) = round else {
+                continue;
+            };
             let end = round.body.tree_size();
             if !round.renewal && matches!(active, Some((size, _)) if size == end) {
                 // Existing tasks keep retrying this reservation independently.
@@ -123,9 +129,13 @@ impl Publisher {
             }
             renewal = Instant::now() + CADENCE;
             let permits = if round.renewal { &renewals } else { &advances };
+            let initial = initial.map(Arc::new);
+            if let Some(payload) = &initial {
+                queued = Arc::downgrade(payload);
+            }
             let round = Arc::new(round);
-            // Closing the previous channel wakes waiters. In-flight requests
-            // still deliver late signatures and hints for the original body.
+            // Supersede retries and probes, preserving first uploads and
+            // accepting late signatures and hints for the original body.
             let (cancel, stopped) = watch::channel(());
             active = Some((end, cancel));
             for peer in &self.peers {
@@ -138,6 +148,7 @@ impl Publisher {
                     self.tls.clone(),
                     permits.clone(),
                     stopped.clone(),
+                    initial.clone(),
                 ));
             }
         }
@@ -157,6 +168,7 @@ impl Peer {
         tls: Option<TlsConnector>,
         permits: Arc<Semaphore>,
         mut stopped: watch::Receiver<()>,
+        mut initial: Option<Arc<Payload>>,
     ) -> https::Result<()> {
         let session = self.endpoint.session(tls.as_ref());
         let end = round.body.tree_size();
@@ -165,9 +177,11 @@ impl Peer {
         let mut conflict = None;
         let mut backoff = Duration::from_secs(1);
         loop {
+            let first = initial.take();
+            let cancellable = first.is_none();
             let permit = tokio::select! {
                 biased;
-                _ = stopped.changed() => return Ok(()),
+                _ = stopped.changed(), if cancellable => return Ok(()),
                 permit = permits.acquire() => permit?,
             };
             // A conflict overrides even a greater remembered size for this
@@ -175,9 +189,11 @@ impl Peer {
             let old = conflict.or_else(|| *self.hint.lock().unwrap());
             let store = log.clone();
             let target = round.clone();
-            let wire = spawn_blocking(move || store.request(&target, old, probe)).await??;
+            let wire =
+                spawn_blocking(move || store.build_request(&target, old, probe, first.as_deref()))
+                    .await??;
             let Some(wire) = wire else { return Ok(()) };
-            if stopped.has_changed().is_err() {
+            if cancellable && stopped.has_changed().is_err() {
                 return Ok(());
             }
             let request = Request::post("/cosign")

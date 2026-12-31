@@ -100,6 +100,11 @@ prefix or HTTP 404 if none exists. The log can continue admitting events.
 `--interval-seconds` controls growth checks (1–60 seconds, default 60).
 An idle log requests fresh cosignatures every minute.
 
+The log sends each new proposal to every witness, with up to four advance
+uploads at a time. Queued first attempts continue after quorum. The next
+reservation waits until all first attempts have obtained upload capacity.
+Admission and idle renewal can continue during that wait.
+
 `serve --max-batch-bytes` caps each new reservation at 4 MiB by default.
 Specify a byte count from 2,097,152 through 67,108,864. The limit includes
 the header and room for the largest catch-up proof under the witness policy.

@@ -324,6 +324,15 @@ fn expired(log: &Log, round: &Round, signers: &[SigningKey87]) {
 
 #[tokio::test]
 async fn queued_witnesses_receive_the_initial_advance_when_the_first_wave_fails() {
+    queued_advance(false).await;
+}
+
+#[tokio::test]
+async fn early_quorum_publishes_without_cancelling_queued_initial_uploads() {
+    queued_advance(true).await;
+}
+
+async fn queued_advance(early_quorum: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (mut config, key, _) = fixture(dir.path());
     let witnesses: Vec<_> = (20..32)
@@ -354,34 +363,113 @@ async fn queued_witnesses_receive_the_initial_advance_when_the_first_wave_fails(
             Identity::from(witness.verifying_key()),
             server.endpoint.clone(),
         );
+        let expected = wire.clone();
         first.spawn(async move {
             let request = server.next().await;
+            assert_eq!(request.wire, expected);
             (server, witness, request)
         });
     }
     let worker = Publisher::new(log.clone(), key, endpoints, None).unwrap();
+    let peers = worker.peers.clone();
     let mut jobs = JoinSet::new();
     jobs.spawn(worker.run(Duration::from_millis(30)));
-    // More failures than the four simultaneous uploads. A retry cannot
-    // substitute for an initial request to a distinct witness.
+    let mut held = Vec::new();
     let mut servers = Vec::new();
-    while let Some(result) = first.join_next().await {
-        let (server, witness, request) = result.unwrap();
-        assert_eq!(request.wire, wire);
-        let response = if servers.len() < 5 {
-            Response::builder()
-                .status(503)
-                .header(RETRY_AFTER, "3600")
-                .body(Body::empty())
-        } else {
-            Response::builder()
-                .header(CONTENT_TYPE, BINARY)
-                .body(Body::from(reply(&round.body, &witness, 2)))
-        };
-        request.respond.send(response.unwrap()).unwrap();
+    if early_quorum {
+        // Leave just one upload permit free. At quorum at most eleven
+        // uploads can have started, with another still queued.
+        for _ in 0..3 {
+            held.push(first.join_next().await.unwrap().unwrap());
+        }
+    } else {
+        // More failures than the four simultaneous uploads. A retry cannot
+        // substitute for an initial request to a distinct witness.
+        for _ in 0..5 {
+            let (server, _, request) = first.join_next().await.unwrap().unwrap();
+            request
+                .respond
+                .send(
+                    Response::builder()
+                        .status(503)
+                        .header(RETRY_AFTER, "3600")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .unwrap();
+            servers.push(server);
+        }
+    }
+    let sign = |witness: SigningKey87, request: Exchange| {
+        request
+            .respond
+            .send(
+                Response::builder()
+                    .header(CONTENT_TYPE, BINARY)
+                    .body(Body::from(reply(&round.body, &witness, 2)))
+                    .unwrap(),
+            )
+            .unwrap();
+    };
+    let collected = async |n| {
+        timeout(Duration::from_secs(5), async {
+            while peers
+                .iter()
+                .filter(|p| *p.hint.lock().unwrap() == Some(1))
+                .count()
+                < n
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    for n in 1..=7 {
+        let (server, witness, request) = first.join_next().await.unwrap().unwrap();
+        sign(witness, request);
         servers.push(server);
+        // Pace successful replies by committed progress.
+        collected(n).await;
     }
     published(&log, 1).await;
+    if early_quorum {
+        // A late conflict releases one permit. The queued peer still
+        // gets its first request, but the conflict must not trigger a retry.
+        let (mut server, _, request) = held.pop().unwrap();
+        request
+            .respond
+            .send(
+                Response::builder()
+                    .status(409)
+                    .header(CONTENT_TYPE, BINARY)
+                    .body(Body::from(0u64.to_be_bytes().to_vec()))
+                    .unwrap(),
+            )
+            .unwrap();
+        while let Some(result) = first.join_next().await {
+            held.push(result.unwrap());
+        }
+        for (late, witness, request) in held {
+            sign(witness, request);
+            servers.push(late);
+        }
+        collected(11).await;
+        let snapshot = log.snapshot().unwrap().unwrap();
+        assert_eq!(
+            log.pins()
+                .verify(snapshot.certificate())
+                .unwrap()
+                .replies()
+                .len(),
+            11
+        );
+        assert!(
+            timeout(Duration::from_millis(100), server.requests.recv())
+                .await
+                .is_err()
+        );
+    }
     assert!(servers.iter().all(|s| s.requests.is_empty()));
 }
 
@@ -544,6 +632,7 @@ async fn recover(interrupt: bool) {
         None,
         Arc::new(Semaphore::new(1)),
         stopped,
+        None,
     ));
     let probe = server.next().await;
     probe.header_only(2);

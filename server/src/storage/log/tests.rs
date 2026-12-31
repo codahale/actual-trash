@@ -68,6 +68,27 @@ async fn submission_waits_for_durable_append() -> Result<()> {
 }
 
 #[test]
+fn queued_first_uploads_defer_growth_but_allow_renewal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize()?;
+    let log = Log::open(config)?;
+    let (genesis, initial) = log.prepare_round(&key, false, true)?.unwrap();
+    confirm(&log, &genesis, &witness, 1);
+    admit(&log, &published(&witness));
+    assert!(log.prepare_round(&key, false, false)?.is_none());
+    let (renewal, payload) = log.prepare_round(&key, true, false)?.unwrap();
+    assert!(renewal.renewal && payload.is_none());
+    assert_eq!(renewal.body, genesis.body);
+    assert_eq!(
+        log.build_request(&genesis, None, false, initial.as_ref())?,
+        log.request(&renewal, None, false)?
+    );
+    assert_eq!(log.prepare(&key, false)?.unwrap().body.tree_size(), 1);
+    Ok(())
+}
+
+#[test]
 fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut config, key, d) = fixture(dir.path());
@@ -114,7 +135,7 @@ fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()
     let conflicting = published(&owner);
     assert_ne!(conflicting, raw);
     assert_eq!(admit(&log, &conflicting), 1);
-    let second = log.prepare(&key, false)?.unwrap();
+    let (second, initial) = log.prepare_round(&key, false, true)?.unwrap();
     assert!(log.request(&renew, None, false)?.is_none());
     let small = log.request(&second, Some(0), false)?.unwrap();
     confirm(&log, &first, &d, 1000);
@@ -133,6 +154,13 @@ fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()
     confirm(&log, &first, &a, 2000);
     let current = log.snapshot()?.unwrap();
     assert_eq!(current.body(), &second.body);
+    // After publication the original base certificate and proof are still
+    // available for a queued first upload, never for a retry.
+    assert!(log.request(&second, Some(0), false)?.is_none());
+    assert_eq!(
+        log.build_request(&second, Some(0), false, initial.as_ref())?,
+        Some(small)
+    );
     assert_eq!(frozen.body(), &first.body);
     assert_eq!(
         current.interval(0, 2)?,

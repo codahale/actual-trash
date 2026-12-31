@@ -16,7 +16,7 @@ use crate::{Error, Result};
 pub use access::{Limits, router};
 use actual_trash_keys::{
     Identity, VerifiedEvent, VerifyingKey87,
-    certificate::{Body, CosignResponse, MAX_BATCH_BYTES, Pins},
+    certificate::{Body, CosignResponse, MAX_BATCH_BYTES, Pins, Signature},
     tlog::Frontier,
 };
 use anchor::Anchor;
@@ -141,6 +141,24 @@ pub struct Round {
     pub recovered: bool,
 }
 
+// Publication replaces both the pending proposal and the certified base.
+// Share them until each witness has built its first request.
+struct Payload {
+    signature: Arc<Signature>,
+    validation: Bytes,
+    certificate: Bytes,
+}
+
+impl Payload {
+    fn new(target: &Proposal, certificate: &Bytes) -> Result<Self> {
+        Ok(Self {
+            signature: target.signature.clone().ok_or(Error::Signing)?,
+            validation: target.validation.clone(),
+            certificate: certificate.clone(),
+        })
+    }
+}
+
 impl Log {
     /// Maximum cosign request size for new reservations by default.
     pub const DEFAULT_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -229,6 +247,17 @@ impl Log {
     /// Keep admissions available during proof construction. Recheck the
     /// base after reacquiring the lock, then reserve and sign separately.
     pub fn prepare(&self, key: &SigningKey87, renew: bool) -> Result<Option<Round>> {
+        Ok(self
+            .prepare_round(key, renew, true)?
+            .map(|(round, _)| round))
+    }
+
+    fn prepare_round(
+        &self,
+        key: &SigningKey87,
+        renew: bool,
+        allow_growth: bool,
+    ) -> Result<Option<(Round, Option<Payload>)>> {
         if Identity::from(key.verifying_key()) != Identity::from(&self.config.log) {
             return Err(Error::Configuration);
         }
@@ -236,8 +265,9 @@ impl Log {
         if writer.head.pending.is_none() {
             let published = writer.head.published.as_ref().ok_or(Error::Corrupt)?;
             let size = writer.head.admitted.size();
-            if published.body.tree_size() == size {
-                return Ok(renew.then(|| published.round(size, true)));
+            let base = published.body.tree_size();
+            if !allow_growth || base == size {
+                return Ok(renew.then(|| (published.round(base, true), None)));
             }
             let db = self.owned.db.begin_read()?;
             drop(writer);
@@ -268,50 +298,70 @@ impl Log {
             .published
             .as_ref()
             .map_or(0, |p| p.body.tree_size());
-        Ok(Some(
-            writer.head.pending.as_ref().unwrap().round(base, false),
-        ))
+        let target = writer.head.pending.as_ref().unwrap();
+        let round = target.round(base, false);
+        let initial = (!round.recovered)
+            .then(|| Payload::new(target, &writer.head.certificate))
+            .transpose()?;
+        Ok(Some((round, initial)))
     }
 
     /// Recheck the live target on every retry. A probe recovers a missing
     /// response and cannot carry a proof to an uncertified body.
     pub fn request(&self, round: &Round, old: Option<u64>, probe: bool) -> Result<Option<Bytes>> {
+        self.build_request(round, old, probe, None)
+    }
+
+    fn build_request(
+        &self,
+        round: &Round,
+        old: Option<u64>,
+        probe: bool,
+        initial: Option<&Payload>,
+    ) -> Result<Option<Bytes>> {
         let writer = self.lock()?;
         let head = &writer.head;
-        let current = if round.renewal {
-            head.published.as_ref().filter(|_| head.pending.is_none())
+        let base = round.base;
+        let live;
+        let payload = if let Some(first) = initial {
+            first
         } else {
-            head.pending.as_ref()
+            let current = if round.renewal {
+                head.published.as_ref().filter(|_| head.pending.is_none())
+            } else {
+                head.pending.as_ref()
+            };
+            let Some(target) = current.filter(|p| p.body == round.body) else {
+                return Ok(None);
+            };
+            if head.published.as_ref().map_or(0, |p| p.body.tree_size()) != base {
+                return Err(Error::Stale);
+            }
+            live = Payload::new(target, &head.certificate)?;
+            &live
         };
-        let Some(target) = current.filter(|p| p.body == round.body) else {
-            return Ok(None);
-        };
-        let base = head.published.as_ref().map_or(0, |p| p.body.tree_size());
-        if base != round.base {
-            return Err(Error::Stale);
-        }
         let old = old.filter(|n| !probe && *n < base);
-        let start = if probe { target.body.tree_size() } else { base };
+        let start = if probe { round.body.tree_size() } else { base };
         let mut header = start.to_be_bytes().to_vec();
-        header.extend(target.body.encode());
-        header.extend_from_slice(target.signature.as_deref().ok_or(Error::Signing)?);
+        header.extend(round.body.encode());
+        header.extend_from_slice(payload.signature.as_ref());
         header.push(u8::from(old.is_some()));
         if let Some(old) = old {
             header.extend(old.to_be_bytes());
-            header.extend_from_slice(&head.certificate);
+            header.extend_from_slice(&payload.certificate);
             let db = self.owned.db.begin_read()?;
             header.extend_from_slice(events::roots(&db, base, old, base)?.as_flattened());
         }
-        let data = if probe || round.renewal {
-            Bytes::new()
-        } else {
-            target.validation.clone()
-        };
         drop(writer);
+        let data = if probe || round.renewal {
+            &[][..]
+        } else {
+            &payload.validation[..]
+        };
         if header.len() + data.len() > MAX_BATCH_BYTES {
             return Err(Error::Corrupt);
         }
-        header.extend_from_slice(&data);
+        header.extend_from_slice(data);
         Ok(Some(header.into()))
     }
 
