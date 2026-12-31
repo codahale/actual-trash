@@ -58,6 +58,33 @@ async fn error(api: &Router, path: &str, status: u16) {
 }
 
 #[tokio::test]
+async fn empty_reads_accept_decimal_zero_lengths_only() -> Result<()> {
+    let (_dir, _, api) = setup()?;
+    for method in [Method::GET, Method::HEAD] {
+        for (length, status) in [
+            ("0", MISSING),
+            ("00", MISSING),
+            ("", BAD),
+            ("+0", BAD),
+            ("01", BAD),
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri("/checkpoint")
+                .header(CONTENT_LENGTH, length)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                api.clone().oneshot(request).await.unwrap().status(),
+                status,
+                "{method} {length:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reject_noncanonical_paths_and_extra_input() -> Result<()> {
     let (_dir, _, api) = setup()?;
     let digest = "ab".repeat(64);

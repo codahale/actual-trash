@@ -310,7 +310,7 @@ async fn read(State(access): State<Access>, request: Request) -> Http<Response> 
             .headers()
             .get_all(CONTENT_LENGTH)
             .iter()
-            .any(|v| v != "0")
+            .any(|v| v.is_empty() || !v.as_bytes().iter().all(|&b| b == b'0'))
     {
         return Err(BAD);
     }
