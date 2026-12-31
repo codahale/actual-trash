@@ -20,39 +20,6 @@ const STAGING: &str = ".actual-trash-profile.tmp";
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "sync"))]
-pub(super) mod fault {
-    use std::{cell::Cell, io};
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum Point {
-        BeforePersist,
-        AfterPersist,
-    }
-
-    // The recovery tests use a single-threaded runtime. Each fault fires once,
-    // including when a recovery write happens while opening a new handle.
-    thread_local! {
-        static NEXT: Cell<Option<(Point, usize)>> = const { Cell::new(None) };
-    }
-
-    pub fn arm(point: Point, skip: usize) {
-        assert!(NEXT.replace(Some((point, skip))).is_none());
-    }
-
-    pub(super) fn check(point: Point) -> io::Result<()> {
-        if let Some((target, skip)) = NEXT.get()
-            && target == point
-        {
-            NEXT.set(skip.checked_sub(1).map(|n| (target, n)));
-            if skip == 0 {
-                return Err(io::Error::other("injected profile write failure"));
-            }
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Storage {
     path: PathBuf,
     binding: Hash,
@@ -293,16 +260,49 @@ impl Storage {
         let mut tmp = stage(&self.path)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        #[cfg(all(test, feature = "sync"))]
+        #[cfg(test)]
         fault::check(fault::Point::BeforePersist)?;
         self.stamp = None;
         tmp.persist(self.path.join(PROFILE))
             .map_err(|e| Error::CommitUnknown(e.error))?;
-        #[cfg(all(test, feature = "sync"))]
+        #[cfg(test)]
         fault::check(fault::Point::AfterPersist).map_err(Error::CommitUnknown)?;
         sync_dir(&self.path).map_err(Error::CommitUnknown)?;
         self.stamp = Some(Sha512::digest(&bytes));
         self.generation = id;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod fault {
+    use std::{cell::Cell, io};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Point {
+        BeforePersist,
+        AfterPersist,
+    }
+
+    // The recovery tests use a single-threaded runtime. Each fault fires once,
+    // including when a recovery write happens while opening a new handle.
+    thread_local! {
+        static NEXT: Cell<Option<(Point, usize)>> = const { Cell::new(None) };
+    }
+
+    pub fn arm(point: Point, skip: usize) {
+        assert!(NEXT.replace(Some((point, skip))).is_none());
+    }
+
+    pub(super) fn check(point: Point) -> io::Result<()> {
+        if let Some((target, skip)) = NEXT.get()
+            && target == point
+        {
+            NEXT.set(skip.checked_sub(1).map(|n| (target, n)));
+            if skip == 0 {
+                return Err(io::Error::other("injected profile write failure"));
+            }
+        }
         Ok(())
     }
 }

@@ -1,4 +1,7 @@
-use super::super::{Deployment, Entry, Flags};
+use super::super::{
+    Deployment, Entry, Flags, codec,
+    storage::fault::{self, Point},
+};
 use super::*;
 use actual_trash_keys::directory::Effect;
 use std::{assert_matches, path::Path, sync::LazyLock};
@@ -46,6 +49,96 @@ fn complete(owner: &mut Owner, id: Identity, raw: &[u8], index: u64) {
     }
     owner.audit.size = Some(index + 1);
     owner.reconcile();
+}
+
+fn assert_write_failed(point: Point, result: Result<impl std::fmt::Debug>) {
+    match point {
+        Point::BeforePersist => assert_matches!(result, Err(Error::Io(_))),
+        Point::AfterPersist => assert_matches!(result, Err(Error::CommitUnknown(_))),
+    }
+}
+
+#[test]
+fn publication_write_failure_never_releases_event() -> Result<()> {
+    for point in [Point::BeforePersist, Point::AfterPersist] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("store");
+        let (mut store, id, key) = create(&path);
+        let before = codec::encode(&store.profile);
+        fault::arm(point, 0);
+        assert_write_failed(point, store.prepare_publish(&*key, Publication::Rotate));
+        drop(store);
+
+        let store = ClientStore::open(&path, deployment())?;
+        if point == Point::BeforePersist {
+            assert!(codec::encode(&store.profile) == before);
+            continue;
+        }
+        let [hash] = store.retry_hashes(id)?[..] else {
+            panic!("expected a single retry")
+        };
+        let raw = store.retry(id, hash)?;
+        let owner = &store.owners()[&id];
+        assert_eq!(leaf_hash(&raw), hash);
+        assert_eq!(owner.publications.len(), 1);
+        assert_eq!(
+            owner.publications[&hash],
+            Flags {
+                authorized: true,
+                ..Flags::default()
+            }
+        );
+        assert!(owner.authorized_encryption);
+        assert_eq!(owner.receivers.len(), 1);
+        let receiver = &owner.receivers[0];
+        assert_eq!(receiver.retired, None);
+        assert_eq!(receiver.key, public(&raw));
+        assert_eq!(
+            Secret::from_seed(&receiver.seed)
+                .unwrap()
+                .encapsulation_key(),
+            receiver.key.as_ref()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn revocation_write_failure_never_reports_success() -> Result<()> {
+    for point in [Point::BeforePersist, Point::AfterPersist] {
+        for offline in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("store");
+            let (mut store, id, key) = create(&path);
+            let pending = store.prepare_publish(&*key, Publication::Rotate)?;
+            let backup = offline
+                .then(|| store.revoke_certificate(&*key))
+                .transpose()?;
+            let mut expected = store.profile.clone();
+            fault::arm(point, 0);
+            if let Some(cert) = &backup {
+                assert_write_failed(point, store.activate_revoke(id, cert.as_bytes()));
+            } else {
+                assert_write_failed(point, store.revoke(&*key));
+            }
+            drop(store);
+
+            let store = ClientStore::open(&path, deployment())?;
+            if point == Point::AfterPersist {
+                let raw = store.revocation(id).unwrap();
+                assert_eq!(Revocation::verify(raw)?.identity(), id);
+                if let Some(cert) = backup {
+                    assert_eq!(raw, cert.as_bytes());
+                }
+                expected.revocations.insert(id, vec![raw.to_vec()]);
+                assert_matches!(store.retry(id, leaf_hash(&pending)), Err(Error::Revoked));
+            } else {
+                assert_eq!(store.retry(id, leaf_hash(&pending))?, pending);
+            }
+            assert!(codec::encode(&store.profile) == codec::encode(&expected));
+        }
+    }
+    Ok(())
 }
 
 #[test]
