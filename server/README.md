@@ -234,6 +234,14 @@ A new directory can initialize against an existing log at any time.
   to replay that exact target from the last serving checkpoint. Only a
   successful installation clears the halt.
 
+  On startup the directory checks the saved cursor against its event
+  prefix, map root and target. If only the private replay state is
+  inconsistent, the directory can discard it and resume from the last
+  complete snapshot. If the serving state is damaged or a pending
+  authenticated check cannot be resolved, startup fails. Preserve the
+  database and restore a consistent copy that includes any outstanding
+  check or halt before retrying.
+
 Restoring a primary file and its independent record to the same older
 point defeats rollback detection. If loss or rollback cannot be ruled out,
 retire the affected signing key. Never initialize replacement state under

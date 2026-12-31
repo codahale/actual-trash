@@ -170,8 +170,10 @@ fn recover_progress(
     {
         return Err(Error::Corrupt);
     }
+    // Both extend the serving state. A disagreement between the target
+    // and the private reduction must reach the durable halt at completion.
     state.body.check_successor(base)?;
-    verified.body().check_successor(&state.body)?;
+    verified.body().check_successor(base)?;
     Ok(Some(Progress {
         state,
         target: target.to_vec(),
@@ -229,11 +231,10 @@ impl<'a> Store<'a> {
             return Err(Error::Configuration);
         }
         let state = store.base(&db)?;
-        if role == Role::Directory {
+        if role == Role::Directory && !create {
+            store.check_private(&db, &state)?;
             if replay::outstanding(&db)? {
                 store.resolve(directory::now()?)?;
-            } else if !create {
-                store.check_private(&db, &state)?;
             }
         }
         Ok(store)

@@ -7,7 +7,8 @@ use crate::{
 use actual_trash_client::{
     KeyUse, Mode, Sender,
     thin::{
-        ClientStore, Coverage, Error as StoreError, Network, Owner, Publication, Selection, Status,
+        ClientStore, Coverage, Error as StoreError, Network, Owner, Publication, RefreshWarning,
+        Selection, Status,
     },
 };
 use actual_trash_identity::pkh_kem;
@@ -396,7 +397,27 @@ async fn sync(
         _ => (),
     }
     let network = network(profile, false)?;
-    let result = store.refresh(&network, directory, selection, now).await;
+    let result = store
+        .refresh_with_warnings(
+            &network,
+            directory,
+            selection,
+            now,
+            |warning| match warning {
+                RefreshWarning::Lookup(error) => {
+                    eprintln!("warning: failed directory lookup ({error})")
+                }
+                RefreshWarning::Contact(id, status) => eprintln!(
+                    "warning: contact {id} freshness={}",
+                    messages::freshness(Some(status))
+                ),
+                RefreshWarning::Owner(id, status) => eprintln!(
+                    "warning: owner {id} freshness={}",
+                    messages::freshness(Some(status))
+                ),
+            },
+        )
+        .await;
     // An earlier bucket, owner audit or immediate protection can have
     // committed even when a later request failed.
     alerts(store, &mut io::stderr().lock())?;

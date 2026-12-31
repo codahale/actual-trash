@@ -1,11 +1,18 @@
 use super::*;
-use crate::thin::{Deployment, Publication, StoredSigner, net::tests::deployment};
+use crate::{
+    Messages, Mode,
+    thin::{
+        Deployment, Network, Publication, Selection, Status, StoredSigner,
+        net::tests::{Origin, binary_response, deployment},
+        storage::fault::{self, Point},
+    },
+};
 use actual_trash_keys::{
     certificate::{Body, CosignResponse},
     directory::{Directory, Prefix, verify_group},
     tlog::{Frontier, leaf_hash},
 };
-use std::{cell::Cell, path::Path, process::Command};
+use std::{cell::Cell, path::Path, process::Command, time::Duration};
 use verified_garbage::mldsa87::SigningKey87;
 
 thread_local! { pub(super) static CRASH:Cell<bool>=const {Cell::new(false)}; }
@@ -14,19 +21,10 @@ fn config() -> Deployment<'static> {
     deployment("https://log.test", "https://directory.test")
 }
 
-fn opening(
-    store: &mut ClientStore<'_>,
-    id: Identity,
-    key: &SigningKey87,
-) -> Result<(Openings, Leaf, Vec<u8>)> {
-    let raw = store.prepare_publish(key, Publication::SigningOnly)?;
-    let mut tree = Directory::default();
-    tree.append(&Event::parse(&raw)?.verify()?)?;
-    let mut frontier = Frontier::default();
-    frontier.append(leaf_hash(&raw))?;
+fn certificate(tree: &Directory, frontier: &Frontier) -> Result<Vec<u8>> {
     let log = SigningKey87::from_seed(&[1; 32]).unwrap();
     let witness = SigningKey87::from_seed(&[2; 32]).unwrap();
-    let body = Body::from_replay(Identity::from(log.verifying_key()), &frontier, &tree)?;
+    let body = Body::from_replay(Identity::from(log.verifying_key()), frontier, tree)?;
     let sig = log.sign(&body.encode(), Body::LOG_CONTEXT).unwrap();
     let mut reply = 1u64.to_be_bytes().to_vec();
     reply.extend(
@@ -43,6 +41,20 @@ fn opening(
         )]
         .into(),
     )?;
+    Ok(cert)
+}
+
+fn opening(
+    store: &mut ClientStore<'_>,
+    id: Identity,
+    key: &SigningKey87,
+) -> Result<(Openings, Leaf, Vec<u8>)> {
+    let raw = store.prepare_publish(key, Publication::SigningOnly)?;
+    let mut tree = Directory::default();
+    tree.append(&Event::parse(&raw)?.verify()?)?;
+    let mut frontier = Frontier::default();
+    frontier.append(leaf_hash(&raw))?;
+    let cert = certificate(&tree, &frontier)?;
     store.restore_pin(&cert, Some(frontier))?;
     let group = Prefix::new(id, 0)?;
     let bucket = verify_group(
@@ -186,5 +198,216 @@ fn torn_pin_and_frontier_preserve_pending_owner_and_authorizations() -> Result<(
         recovering.prepare_publish(&*key, Publication::Rotate),
         Err(Error::Restricted)
     ));
+    Ok(())
+}
+
+fn assert_stale(store: &mut ClientStore<'_>, key: &SigningKey87, raw: &[u8]) {
+    let id = Identity::from(key.verifying_key());
+    let messages = Messages::new(store, Mode::Interactive, || Some(2), 30);
+    assert!(matches!(
+        messages.sign(key, std::io::empty()),
+        Err(crate::Error::Policy(Error::Stale))
+    ));
+    assert!(matches!(
+        store.prepare_publish(key, Publication::SigningOnly),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(store.retry(id, leaf_hash(raw)), Err(Error::Stale)));
+}
+
+// Start at a completed audit and contact observation so the checks below
+// catch a reset of earlier coverage as well as a premature advancement.
+async fn observe_genesis(
+    origin: &mut Origin,
+    network: &Network,
+    store: &mut ClientStore<'_>,
+    id: Identity,
+) -> Result<()> {
+    let tree = Directory::default();
+    let cert = certificate(&tree, &Frontier::default())?;
+    let proof = tree.group_proof(Prefix::new(id, 0)?)?;
+    let route = format!("/proof/{}/-", Identity::from(tree.root().digest));
+    let (result, ()) = tokio::join!(
+        store.refresh(network, 0, Selection::All, || Some(1)),
+        async {
+            origin.respond("/checkpoint", binary_response(cert)).await;
+            origin.respond(&route, binary_response(proof)).await;
+        }
+    );
+    let report = result?;
+    assert_eq!(report.contacts[&id], Status::Verified);
+    assert_eq!(report.audits[0].status, Status::Verified);
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Pin,
+    Intent,
+    Protection,
+}
+
+async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()> {
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let cfg = deployment("http://log.test", &url);
+    let network = Network::new(&cfg, &[])?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let mut store = ClientStore::create(&path, cfg.clone())?;
+    let id = store.generate_identity()?;
+    store.pin_contact("me", id)?;
+    observe_genesis(&mut origin, &network, &mut store, id).await?;
+    let signer = store.signer(id)?;
+    let key = signer.software()?;
+    let raw = store.prepare_publish(key, Publication::SigningOnly)?;
+    let hash = leaf_hash(&raw);
+    assert_eq!(store.retry(id, hash)?, raw);
+    let before = store.profile.clone();
+    let mut older = ClientStore::open(&path, cfg.clone())?;
+
+    // Either a standalone Revoke or the authenticated owner opening for
+    // this pending Publish must be the first decisive check after pinning.
+    let event = if revoke {
+        store.revoke_certificate(key)?.as_bytes().to_vec()
+    } else {
+        raw.clone()
+    };
+    let mut tree = Directory::default();
+    tree.append(&Event::parse(&event)?.verify()?)?;
+    let mut frontier = Frontier::default();
+    let root = leaf_hash(&event);
+    frontier.append(root)?;
+    let cert = certificate(&tree, &frontier)?;
+    let digest = Identity::from(tree.root().digest);
+    let proof = tree.group_proof(Prefix::new(id, 0)?)?;
+    let mut opening = event.clone();
+    opening.extend(0u64.to_be_bytes());
+    if revoke {
+        opening.extend(1u64.to_be_bytes());
+    }
+    opening.extend(tree.leaf(id)?.head);
+    opening.extend([0; 64]); // no siblings in a single-leaf directory
+
+    let serve = async {
+        origin
+            .respond("/checkpoint", binary_response(cert.clone()))
+            .await;
+        origin
+            .respond("/extension/0/1", binary_response(root.to_vec()))
+            .await;
+        if write != Write::Pin {
+            origin
+                .respond(&format!("/proof/{digest}/-"), binary_response(proof))
+                .await;
+            origin
+                .respond(&format!("/bucket/-/{digest}/1"), binary_response(opening))
+                .await;
+        }
+    };
+    let samples = Cell::new(0);
+    let clock = || {
+        samples.set(samples.get() + 1);
+        Some(2)
+    };
+    fault::arm(
+        point,
+        match write {
+            Write::Pin => 0,
+            Write::Intent => 1,
+            Write::Protection => 2,
+        },
+    );
+    let (result, ()) = tokio::join!(store.refresh(&network, 0, Selection::All, clock), serve);
+    drop(origin);
+    let replaced = point == Point::AfterPersist;
+    match result {
+        Err(Error::Io(_)) => assert!(!replaced),
+        Err(Error::CommitUnknown(_)) => assert!(replaced),
+        other => panic!("unexpected refresh result {other:?}"),
+    }
+    assert_eq!(samples.get(), usize::from(write != Write::Pin));
+    let pinned = replaced || write != Write::Pin;
+    let protected = write == Write::Protection || write == Write::Intent && replaced;
+    if pinned {
+        assert_stale(&mut older, key, &raw);
+    }
+    if replaced || write == Write::Protection {
+        assert_stale(&mut store, key, &raw);
+    }
+
+    // Interrupt recovery too. An outstanding intent must not yield a
+    // usable handle if the recovery write itself fails.
+    if (write == Write::Intent && replaced) || (write == Write::Protection && !replaced) {
+        fault::arm(point, 0);
+        assert!(matches!(
+            ClientStore::open(&path, cfg.clone()),
+            Err(Error::Io(_) | Error::CommitUnknown(_))
+        ));
+    }
+    for _ in 0..2 {
+        let mut recovered = ClientStore::open(&path, cfg.clone())?;
+        let pin = &recovered.profile.pin;
+        assert_eq!(pin.highest, Some(u64::from(pinned)));
+        if pinned {
+            assert_eq!(recovered.checkpoint(), Some(cert.as_slice()));
+            assert_eq!(pin.frontier.as_ref(), Some(&frontier));
+        } else {
+            assert_eq!(pin.certificate, before.pin.certificate);
+            assert_eq!(pin.frontier, before.pin.frontier);
+        }
+        let own = &recovered.owners()[&id];
+        let old = &before.owners[&id];
+        assert_eq!(recovered.profile.contacts, before.contacts);
+        assert_eq!(own.audit, old.audit);
+        assert_eq!(own.checkpoint, old.checkpoint);
+        assert_eq!(own.publications, old.publications);
+        assert_eq!(own.unresolved, old.unresolved);
+        assert_eq!(own.recovery, old.recovery);
+        assert_eq!(own.pending, u64::from(protected && !revoke));
+        assert_eq!(
+            recovered.revocation(id),
+            (protected && revoke).then_some(event.as_slice())
+        );
+        let messages = Messages::new(&recovered, Mode::Interactive, || Some(2), 30);
+        if protected {
+            assert!(matches!(
+                messages.sign(key, std::io::empty()),
+                Err(crate::Error::Policy(Error::Restricted | Error::Revoked))
+            ));
+            assert!(matches!(
+                recovered.prepare_publish(key, Publication::SigningOnly),
+                Err(Error::Restricted | Error::Revoked)
+            ));
+            assert!(matches!(
+                recovered.retry(id, hash),
+                Err(Error::Restricted | Error::Revoked)
+            ));
+        } else {
+            assert!(messages.sign(key, std::io::empty()).is_ok());
+            assert_eq!(recovered.retry(id, hash)?, raw);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pin_and_protection_writes_recover_at_both_sides_of_replacement() -> Result<()> {
+    for point in [Point::BeforePersist, Point::AfterPersist] {
+        for (write, revoke) in [
+            (Write::Pin, false),
+            (Write::Intent, false),
+            (Write::Protection, false),
+            (Write::Intent, true),
+            (Write::Protection, true),
+        ] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                interrupt_write(write, point, revoke),
+            )
+            .await
+            .unwrap()?;
+        }
+    }
     Ok(())
 }

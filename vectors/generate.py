@@ -790,6 +790,23 @@ def certificate_vectors(events, client, reduction, directory, operators):
         signed, replies = certify(operators, body, (100, 100, 200, 460))
         fields[f"quorum_{n}"] = signed + u8(0xe0) + b"".join(replies[:3])
         fields[f"all_{n}"] = signed + u8(0xf0) + b"".join(replies)
+
+    # Two independent proof groups with one opaque, ranked bucket. Only
+    # group authentication is exercised, so no bucket opening is supplied.
+    size = u64(32768)
+    digest = h(b"opaque bucket content")
+    ranks = u64(30000) + u64(29000)
+    node = size + h(LABEL + b"hash:dir:ranked" + digest + ranks)
+    fields["group_bucket"] = node[8:]
+    for depth in reversed(range(1, 6)):
+        node = directory_parent(depth, node, DIRECTORY_EMPTY[depth + 1])
+    root = directory_parent(0, node, DIRECTORY_EMPTY[1])
+    fields["group_left"] = size + digest + DIRECTORY_EMPTY[6]*31 + b"\x00" + ranks
+    fields["group_right"] = DIRECTORY_EMPTY[6]*32 + b"\x80" + node
+    body = log_id + size + h(b"opaque log subtree") + root + u64(25600)
+    body += b"".join(u64(800 << i) for i in range(6))
+    signed, replies = certify(operators, body, (100, 100, 200, 460))
+    fields["group_checkpoint"] = signed + u8(0xe0) + b"".join(replies[:3])
     return fields
 
 

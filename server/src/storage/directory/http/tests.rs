@@ -103,6 +103,55 @@ async fn reject_noncanonical_paths_and_extra_input() -> Result<()> {
 }
 
 #[tokio::test]
+async fn maximum_extension_in_wire_order() -> Result<()> {
+    use crate::storage::{State as Version, events};
+    use actual_trash_keys::{certificate::Body as Checkpoint, tlog::Frontier};
+
+    let (_dir, store, api) = setup()?;
+    let raw = EVENTS.bytes_vec("revoke");
+    let (_, one) = replay(&[&raw]);
+    // Distinct roots expose reversals even where the heights are symmetric.
+    let roots: [Hash; 126] = std::array::from_fn(|i| [i as u8; 64]);
+
+    // Populate only the rows for [1, 2^63) and [2^63, 2^64 - 1).
+    let tx = store.owned.write()?;
+    let mut frontier = Frontier::restore(1, &[leaf_hash(&raw)])?;
+    for (height, root) in (0..63).chain((0..63).rev()).zip(&roots) {
+        frontier.append_subtree(height, *root)?;
+        let last = frontier.size() - 1;
+        if height == 0 {
+            tx.open_table(events::EVENTS)?
+                .insert(last, (root, &[][..]))?;
+        } else {
+            tx.open_table(events::SUBTREES)?
+                .insert((last, height), root)?;
+        }
+    }
+    assert_eq!(frontier.size(), u64::MAX);
+    let body = Checkpoint::from_parts(
+        one.log_id(),
+        u64::MAX,
+        frontier.root(),
+        one.directory_root(),
+        one.population().clone(),
+    )?;
+    let cert = certificate(&body, 1);
+    let first = Some(Prefix::new(Event::parse(&raw).unwrap().identity(), 512)?);
+    Version {
+        body,
+        frontier,
+        first,
+    }
+    .install(&tx, &cert, 1)?;
+    tx.commit()?;
+
+    let bytes = fetch(&api, "/extension/1/18446744073709551615", 200, IMMUTABLE).await;
+    assert_eq!(bytes.len(), 8064);
+    assert_eq!(bytes.as_ref(), roots.as_flattened());
+    Ok(())
+}
+
+#[tokio::test]
 async fn private_prefix_cannot_raise_the_serving_limit() -> Result<()> {
     let (_dir, mut store, api) = setup()?;
     let raw = publication(1, None);

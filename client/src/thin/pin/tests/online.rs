@@ -22,7 +22,8 @@ async fn fetch(
     let network = Network::new(&store.deployment, &[])?;
     let session = network.directory(&store.deployment, 0)?;
     timeout(Duration::from_secs(10), async {
-        let (result, ()) = tokio::join!(pin(store, &session), async {
+        let mut bytes = Default::default();
+        let (result, ()) = tokio::join!(pin(store, &session, &mut bytes), async {
             origin
                 .respond("/checkpoint", binary_response(checkpoint.to_vec()))
                 .await;
@@ -30,7 +31,7 @@ async fn fetch(
                 origin.respond(path, binary_response(bytes.clone())).await;
             }
         });
-        result
+        result.map(|certificate| certificate.body().clone())
     })
     .await
     .unwrap()

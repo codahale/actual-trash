@@ -50,6 +50,19 @@ fn target(size: u64) -> Body {
     .unwrap()
 }
 
+// Authenticate the exact candidate bytes even if the event is invalid.
+fn single(event: &[u8]) -> Body {
+    let one = target(1);
+    Body::from_parts(
+        one.log_id(),
+        1,
+        leaf_hash(event),
+        one.directory_root(),
+        one.population().clone(),
+    )
+    .unwrap()
+}
+
 fn roots(start: u64, end: u64) -> Vec<Hash> {
     cover(start, end)
         .unwrap()
@@ -270,12 +283,128 @@ async fn covered_intervals_and_lost_or_damaged_cache() {
 }
 
 #[tokio::test]
+async fn maximum_interval_and_final_event() {
+    use actual_trash_keys::{
+        DecapsulationKey1024, Identity,
+        directory::{Population, Summary},
+        tlog::Error,
+    };
+    const LIMIT: usize = 2_275_968;
+    const PATH: &str = "/events/0/18446744073709551615";
+    let key = DecapsulationKey1024::from_seed(&[91; 64]).unwrap();
+    let mut bytes = Vec::with_capacity(LIMIT + 1);
+    let mut prior = Frontier::default();
+    for i in 0..256 {
+        let event = publication(i, Some(&key));
+        assert_eq!(event.len(), 8861);
+        prior.append(leaf_hash(&event)).unwrap();
+        bytes.extend(event);
+    }
+    // Cover [256, 2^63) left to right, then [2^63, 2^64 - 1).
+    // Make the final height-zero root an event we can fetch separately.
+    let mut proof = Vec::new();
+    for height in (8..=62).chain((1..=62).rev()) {
+        let root = [proof.len() as u8; 64];
+        prior.append_subtree(height, root).unwrap();
+        proof.push(root);
+    }
+    assert_eq!(prior.size(), u64::MAX - 1);
+    let mut full = prior.clone();
+    let last_leaf = leaf_hash(&EVENT);
+    proof.push(last_leaf);
+    full.append(last_leaf).unwrap();
+    assert_eq!(proof.len(), 118);
+    assert_eq!(full.size(), u64::MAX);
+    let target = Body::from_parts(
+        Identity::from(pins().log()),
+        u64::MAX,
+        full.root(),
+        Summary {
+            modified: u64::MAX,
+            digest: [9; 64],
+        },
+        Population::new(257, vec![], u64::MAX).unwrap(),
+    )
+    .unwrap();
+    let offset = bytes.len();
+    bytes.extend_from_slice(proof.as_flattened());
+    assert_eq!(bytes.len(), LIMIT);
+    bytes.push(0);
+    let bytes = Bytes::from(bytes);
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    let empty = Frontier::default();
+    let fetch = || events(&session, &empty, &target, &[], false);
+    for declared in [false, true] {
+        let response = |len: usize| {
+            // Hide the size hint so the transport won't infer Content-Length.
+            let stream = HttpBody::from(bytes.slice(..len)).into_data_stream();
+            let mut response = ok(HttpBody::from_stream(stream));
+            if declared {
+                response.headers_mut().insert(CONTENT_LENGTH, len.into());
+            }
+            response
+        };
+        let batch = origin
+            .exchange(PATH, false, response(LIMIT), fetch())
+            .await
+            .unwrap();
+        assert_eq!(batch.raw.len(), 256);
+        for (event, expected) in batch.raw.iter().zip(bytes[..offset].as_chunks::<8861>().0) {
+            assert_eq!(event.as_ref(), expected);
+        }
+        assert_eq!(batch.remaining, proof);
+        let error = origin
+            .exchange(PATH, false, response(LIMIT + 1), fetch())
+            .await
+            .err()
+            .unwrap();
+        if declared {
+            assert_eq!(error.to_string(), "oversized log response");
+        } else {
+            assert!(
+                error
+                    .source()
+                    .unwrap()
+                    .is::<http_body_util::LengthLimitError>()
+            );
+        }
+    }
+    let mut reordered = bytes[..LIMIT].to_vec();
+    reordered[offset..].as_chunks_mut::<64>().0.swap(0, 1);
+    let error = origin
+        .exchange(PATH, false, ok(reordered), fetch())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.downcast_ref::<Error>(), Some(&Error::InvalidProof));
+
+    let last = origin
+        .exchange(
+            "/events/18446744073709551614/18446744073709551615",
+            false,
+            ok(EVENT.clone()),
+            events(&session, &prior, &target, &[], false),
+        )
+        .await
+        .unwrap();
+    assert!(last.remaining.is_empty());
+    assert_eq!(last.raw.len(), 1);
+    prior.append(leaf_hash(&last.raw[0])).unwrap();
+    assert_eq!(prior, full);
+    assert_eq!(prior.append([0; 64]), Err(Error::TreeFull));
+    assert_eq!(prior, full);
+}
+
+#[tokio::test]
 async fn nonaligned_start_and_short_final_interval() {
     let mut origin = Origin::new().await;
     let endpoint = origin.endpoint.clone();
     let session = endpoint.session(None);
     for (start, end, count, proof) in [
         (255, 257, 2, 0),
+        (255, 511, 256, 0),
         (255, 513, 1, 2),
         (10_000, 10_260, 240, 2),
         (10_240, 10_260, 20, 0),
@@ -332,16 +461,6 @@ async fn revalidation_preserves_cursor_and_checks_all_authenticated_bytes() {
     assert_eq!(f, frontier(512));
     assert_eq!(cached, roots(512, 1024));
 
-    let single = |event: &[u8]| {
-        Body::from_parts(
-            target.log_id(),
-            1,
-            leaf_hash(event),
-            target.directory_root(),
-            target.population().clone(),
-        )
-        .unwrap()
-    };
     let mut bad_flag = publication(1, None);
     bad_flag[Event::SIZES[1] - size_of::<actual_trash_keys::certificate::Signature>() - 1] = 2;
     for malformed in [bad_flag, EVENT[..100].to_vec()] {
@@ -433,6 +552,50 @@ async fn replay_resumes_a_private_target_before_polling_and_preserves_renewals()
     assert_eq!(newer.certificate(), fresh);
     assert_eq!(newer.frontier(), prior.frontier());
     assert_eq!(prior.certificate(), saved);
+}
+
+#[tokio::test]
+async fn halted_replica_never_polls_the_origin_after_restart() {
+    use crate::{
+        Error,
+        storage::{directory::Replica, replay::Mode},
+    };
+    let mut origin = Origin::new().await;
+    let session = origin.endpoint.session(None);
+    let dir = tempfile::tempdir().unwrap();
+    let config = replica_config(dir.path());
+    config.initialize().unwrap();
+    let prior = certificate(&Body::genesis(pins().log()), 0);
+    let mut bad = EVENT.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let target = single(&bad);
+    {
+        let replica = Replica::open(config.clone()).unwrap();
+        let mut store = replica.store().unwrap();
+        store.replay(&prior, 0, &[], &[], 0).unwrap();
+        let cert = certificate(&target, 1);
+        assert!(matches!(
+            store.replay(&cert, 0, &[&bad], &[], 1),
+            Err(Error::Verification(
+                actual_trash_keys::certificate::Error::InvalidEvent
+            ))
+        ));
+        assert_eq!(replica.halted().unwrap(), Some((target.clone(), 0)));
+    }
+    let mut replica = Replica::open(config).unwrap();
+    let poll = timeout(Duration::from_secs(6), replica.sync(&session, Mode::Poll));
+    tokio::select! {
+        result = poll => {
+            let error = result.unwrap().unwrap_err();
+            assert!(matches!(error.downcast_ref::<Error>(), Some(Error::ReplayHalted)));
+        }
+        _ = origin.requests.recv() => panic!("halted directory contacted the log"),
+    }
+    assert_eq!(replica.halted().unwrap(), Some((target, 0)));
+    assert_eq!(
+        replica.reader().current().unwrap().unwrap().certificate(),
+        prior
+    );
 }
 
 #[tokio::test]

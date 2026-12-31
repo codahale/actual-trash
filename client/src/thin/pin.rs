@@ -167,12 +167,20 @@ async fn extend(
     Ok(new.extend(old, frontier, raw.as_chunks::<64>().0)?)
 }
 
+/// The caller retains the same bytes as the profile, so a single signature
+/// check supplies the target and observation times for every commit.
 #[cfg(feature = "sync")]
-pub(super) async fn pin(store: &mut ClientStore<'_>, session: &Session<'_>) -> Result<Body> {
+pub(super) async fn pin<'a>(
+    store: &mut ClientStore<'_>,
+    session: &Session<'_>,
+    bytes: &'a mut std::sync::Arc<[u8]>,
+) -> Result<Certificate<'a>> {
     let pins = store.deployment.pins()?;
     let old = store.profile.pinned_body(&pins)?;
-    let bytes = get(session, "/checkpoint", pins.max_certificate_len()).await?;
-    let certificate = pins.verify(&bytes)?;
+    *bytes = get(session, "/checkpoint", pins.max_certificate_len())
+        .await?
+        .into();
+    let certificate = pins.verify(bytes)?;
     let body = certificate.body();
     store.profile.check_size(body.tree_size())?;
     body.check_successor(&old)?;
@@ -193,18 +201,17 @@ pub(super) async fn pin(store: &mut ClientStore<'_>, session: &Session<'_>) -> R
     if body.tree_size() > old.tree_size() {
         frontier = extend(session, &old, &frontier, body).await?;
     }
-    let body = body.clone();
     store.update(|profile| {
         profile.check_size(body.tree_size())?;
         profile.pin = Pin {
             highest: Some(body.tree_size()),
-            certificate: Some(bytes.into()),
+            certificate: Some(bytes.clone()),
             frontier: Some(frontier),
             reset: false,
         };
         Ok(())
     })?;
-    Ok(body)
+    Ok(certificate)
 }
 
 #[cfg(test)]

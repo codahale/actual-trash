@@ -8,7 +8,10 @@ use actual_trash_keys::{
     certificate::{Body, Error as Verification},
     tlog::{Frontier, Hash, REPLAY_WIDTH, leaf_hash},
 };
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 
 type Evidence<'a> = (&'a [u8], u64, &'a [u8], &'a [u8]);
 const INPUT: TableDefinition<u8, Evidence<'_>> = TableDefinition::new("authenticated_batch");
@@ -23,7 +26,7 @@ pub(super) fn init(tx: &WriteTransaction) -> Result<()> {
 }
 
 pub(super) fn outstanding(db: &ReadTransaction) -> Result<bool> {
-    Ok(db.open_table(INPUT)?.get(0)?.is_some())
+    Ok(db.open_table(INPUT)?.get(0)?.is_some() || db.open_table(HALT)?.get(0)?.is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,20 +257,41 @@ impl Store<'_> {
         Ok((!complete).then_some(next.frontier))
     }
 
-    // If the cursor and its indexed prefix disagree, restart at the
-    // intact serving version. Never discard a halt.
+    // A reset can only repair a private suffix. Check the serving roots
+    // and that event keys form a dense prefix before considering a reset.
     pub(super) fn check_private(
         &mut self,
         db: &ReadTransaction,
         base: &super::State,
     ) -> Result<()> {
+        let start = base.body.tree_size();
+        base.paths(db, &[])?;
+        let events = db.open_table(events::EVENTS)?;
+        let count = events.len()?;
+        if count < start
+            || events.last()?.map(|(key, _)| key.value()) != count.checked_sub(1)
+            || events::roots(db, start, 0, start)? != base.frontier.roots()
+        {
+            return Err(Error::Corrupt);
+        }
+        // Only operator recovery can change a halted replay.
+        if db.open_table(HALT)?.get(0)?.is_some() {
+            return Ok(());
+        }
         let result = (|| {
             let Some(progress) = recover_progress(db, &self.pins, &base.body)? else {
+                if count != start {
+                    return Err(Error::Corrupt);
+                }
                 return Ok(());
             };
             let end = progress.state.body.tree_size();
+            if count != end {
+                return Err(Error::Corrupt);
+            }
+            progress.state.paths(db, &[])?;
             let mut frontier = base.frontier.clone();
-            for index in base.body.tree_size()..end {
+            for index in start..end {
                 let raw = events::event(db, end, index)?;
                 frontier.append(leaf_hash(&raw))?;
             }
@@ -277,7 +301,10 @@ impl Store<'_> {
             Ok(())
         })();
         match result {
-            Err(Error::Corrupt | Error::Verification(_)) => self.reset_private(),
+            // Retain the exact prefix needed to resolve authenticated input.
+            Err(Error::Corrupt | Error::Verification(_)) if !outstanding(db)? => {
+                self.reset_private()
+            }
             other => other,
         }
     }

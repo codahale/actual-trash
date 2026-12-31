@@ -61,6 +61,147 @@ async fn replicated(reader: &Reader, size: u64) {
     .unwrap_or_else(|_| panic!("directory failed to reach {size}"));
 }
 
+fn log_fixture(root: &Path) -> (SigningKey87, SigningKey87, log::Config) {
+    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let cosigner = SigningKey87::from_seed(&[2; 32]).unwrap();
+    let config = log::Config {
+        log: key.verifying_key().clone(),
+        witnesses: vec![cosigner.verifying_key().clone()],
+        threshold: 1,
+        faults: 0,
+        db: root.join("log"),
+        independent: root.join("log.record"),
+    };
+    config.initialize().unwrap();
+    (key, cosigner, config)
+}
+
+#[tokio::test]
+async fn submission_redirects_leave_one_retryable_event() -> actual_trash_client::thin::Result<()> {
+    use actual_trash_https::SubmissionToken;
+    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir()?;
+    let (_, _, config) = log_fixture(dir.path());
+    let token = || SubmissionToken::read(&[b'a'; 64][..]).unwrap();
+    let mut tasks = JoinSet::new();
+    // Any request to either destination is a failure, even without the bearer token.
+    let redirected = Arc::new(AtomicUsize::new(0));
+    let hits = redirected.clone();
+    let trap = Router::new().fallback(move || async move {
+        hits.fetch_add(1, Ordering::Relaxed);
+    });
+    let other = listen(&mut tasks, trap.clone()).await;
+    let cross = format!("{other}/elsewhere");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let trace = requests.clone();
+    let db = config.clone();
+    // Try each origin and status before and after admission. A final lost
+    // acknowledgement precedes the change to the owner's retry eligibility.
+    const BEFORE: usize = 4;
+    const REPLIES: [(u16, bool); 9] = [
+        (307, false),
+        (308, false),
+        (307, true),
+        (308, true),
+        (307, false),
+        (308, false),
+        (307, true),
+        (200, false),
+        (308, true),
+    ];
+    let proxy = move |req: Request| async move {
+        assert!(token().accepts(req.headers()));
+        let (parts, body) = req.into_parts();
+        let raw = to_bytes(body, actual_trash_keys::Event::MAX_SIZE)
+            .await
+            .unwrap();
+        let attempt = {
+            let mut requests = trace.lock().unwrap();
+            requests.push(raw.clone());
+            requests.len() - 1
+        };
+        let (code, cross_origin) = REPLIES[attempt];
+        let status = StatusCode::from_u16(code).unwrap();
+        if attempt >= BEFORE {
+            let log = Arc::new(log::Log::open(db).unwrap());
+            let response = log::router(log, Some(token()), log::Limits::default())
+                .oneshot(Request::from_parts(parts, axum::body::Body::from(raw)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            if status == StatusCode::OK {
+                return response;
+            }
+        }
+        let location = if cross_origin { &cross } else { "/elsewhere" };
+        (
+            status,
+            [("location", location), ("cache-control", "no-store")],
+        )
+            .into_response()
+    };
+    let app = Router::new()
+        .route("/submit/event", post(proxy))
+        .fallback_service(trap);
+    let url = listen(&mut tasks, app).await;
+    let deployment = Deployment {
+        log: (&config.log, &url),
+        witnesses: config.witnesses.iter().collect(),
+        threshold: config.threshold,
+        faults: config.faults,
+        directories: vec![&other],
+    };
+    let network = Network::new(&deployment, &[])?.with_submission_token(token());
+    let path = dir.path().join("client");
+    let mut client = ClientStore::create(&path, deployment.clone())?;
+    let id = client.generate_identity()?;
+    client.pin_contact("self", id)?;
+    let raw = client.prepare_publish(client.signer(id)?.software()?, Publication::Rotate)?;
+    let hash = leaf_hash(&raw);
+    let initial = client.publication(id, hash)?;
+    for (i, (code, _)) in REPLIES.into_iter().enumerate() {
+        let result = client.submit_publish(&network, id, hash).await;
+        if code == 200 {
+            result?;
+        } else {
+            assert!(matches!(result, Err(Error::Http(status)) if status == code));
+        }
+        assert_eq!(redirected.load(Ordering::Relaxed), 0);
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), i + 1);
+            assert_eq!(requests[i], raw);
+        }
+        assert_eq!(config.audit(None).unwrap().admitted, u64::from(i >= BEFORE));
+        client = ClientStore::open(&path, deployment.clone())?;
+        assert_eq!(client.retry_hashes(id)?, [hash]);
+        assert_eq!(client.retry(id, hash)?, raw);
+        assert_eq!(client.publication(id, hash)?, initial);
+        assert!(client.checkpoint().is_none());
+        assert_eq!(client.owners()[&id].publications.len(), 1);
+        assert_eq!(client.owners()[&id].receiver_keys().count(), 1);
+        assert_eq!(client.owners()[&id].audit, Default::default());
+        assert_eq!(client.contact(id).unwrap(), &Default::default());
+    }
+    let mut changed = ClientStore::open(&path, deployment)?;
+    changed.begin_recovery(id)?;
+    assert!(matches!(
+        client.submit_publish(&network, id, hash).await,
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        changed.submit_publish(&network, id, hash).await,
+        Err(Error::Restricted)
+    ));
+    assert_eq!(requests.lock().unwrap().len(), REPLIES.len());
+    tasks.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn contacts_restrict_an_owner_until_the_history_is_audited() {
     let dir = tempfile::tempdir().unwrap();
@@ -72,8 +213,7 @@ async fn contacts_restrict_an_owner_until_the_history_is_audited() {
 
 async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     let mut tasks = JoinSet::new();
-    let key = SigningKey87::from_seed(&[1; 32]).unwrap();
-    let cosigner = SigningKey87::from_seed(&[2; 32]).unwrap();
+    let (key, cosigner, log_config) = log_fixture(root);
     let public = key.verifying_key().clone();
     let witness = cosigner.verifying_key().clone();
     let config = validating::Config {
@@ -88,16 +228,7 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     let service = validating::Service::open(cosigner, vec![config]).unwrap();
     let witness_url = listen(&mut tasks, service.router()).await;
 
-    let config = log::Config {
-        log: public.clone(),
-        witnesses: vec![witness.clone()],
-        threshold: 1,
-        faults: 0,
-        db: root.join("log"),
-        independent: root.join("log.record"),
-    };
-    config.initialize().unwrap();
-    let server = Arc::new(log::Log::open(config).unwrap());
+    let server = Arc::new(log::Log::open(log_config).unwrap());
     let peers = [(Identity::from(&witness), witness_url.parse().unwrap())].into();
     let publisher = log::Publisher::new(server.clone(), key, peers, None).unwrap();
     let log_url = listen(

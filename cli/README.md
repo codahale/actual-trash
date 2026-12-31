@@ -119,10 +119,12 @@ A changed owner history requires a separate request that reveals the full
 ID and both history heads. Even a contact refresh can discover an
 unaudited change to a local identity. Run `sync --owner ID` to check it.
 
-The client pins the verified checkpoint before any bucket lookup. A later
-failure can leave that pin, successful bucket commits and completed audits
-in place. Verified revocations and evidence of new owner history take
-effect immediately, including on an interrupted refresh.
+The client pins the verified checkpoint before any bucket lookup. A failed
+group proof, bucket read or audit triggers a warning. The client continues
+independent lookups at the same checkpoint and exits with code 4. A local
+write failure stops the refresh. The pin, successful bucket commits and
+completed audits survive either failure. Verified revocations and evidence
+of new owner history take effect even on an interrupted refresh.
 
 Use `status` to inspect local state. The first `size` is the pinned log
 size. Each contact and owner has its own coverage size, `freshness`,

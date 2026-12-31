@@ -82,6 +82,26 @@ def serve(stack, root, command, *args, previous=None, children, crash, plaintext
     return url
 
 
+def serve_witness(stack, root, bins, index, previous=None, **options):
+    records = f"records-{index}"
+    command = [bins["actual-trash-witness"], "--checkpoint-dir", records,
+               "--signing-seed", f"w{index}.seed", "--signing-vk", WITNESSES[index],
+               "--log", f"log.vk=w{index}.db", *PINS]
+    if previous is None:
+        (root / records).mkdir()
+        subprocess.run([*command, "init"], cwd=root, check=True, timeout=15)
+    return serve(stack, root, command, previous=previous, **options)
+
+
+def serve_directory(stack, root, bins, log, previous=None, *, db="directory.db", **options):
+    command = [bins["actual-trash-directory"], "--db", db, "--log-key", "log.vk", *PINS]
+    if previous is None:
+        subprocess.run([*command, "init"], cwd=root, check=True, timeout=15)
+    ca = ["--ca", "ca"] if log.startswith("https://") else []
+    return serve(stack, root, command, *ca, "--log-url", log, "--interval-seconds", "1",
+                 previous=previous, **options)
+
+
 def services(stack, root, bins, previous=None, *, children, limits=(), crash=False, plaintext=False):
     log = [bins["actual-trash-log"], "--signing-seed", "log.seed", "--signing-vk", "log.vk",
            "--db", "log.db", "--independent", "log.guard", *POLICY]
@@ -89,27 +109,17 @@ def services(stack, root, bins, previous=None, *, children, limits=(), crash=Fal
     ca = [] if plaintext else ["--ca", "ca"]
     witnesses = []
     for i, key in enumerate(WITNESSES):
-        cmd = [bins["actual-trash-witness"], "--checkpoint-dir", f"records-{i}",
-               "--signing-seed", f"w{i}.seed", "--signing-vk", key, "--log", f"log.vk=w{i}.db",
-               *PINS]
-        if previous is None:
-            (root / f"records-{i}").mkdir()
-            subprocess.run([*cmd, "init"], cwd=root, check=True, timeout=15)
-        url = serve(stack, root, cmd, previous=previous[1][i] if previous else None, **options)
+        url = serve_witness(stack, root, bins, i, previous[1][i] if previous else None, **options)
         witnesses.append(url)
         log.extend(["--witness", f"{key}={url}"])
-    directory = [bins["actual-trash-directory"], "--db", "directory.db",
-                 "--log-key", "log.vk", *PINS]
     if previous is None:
-        for command in (log, directory):
-            subprocess.run([*command, "init"], cwd=root, check=True, timeout=15)
+        subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
     url = serve(stack, root, log, *ca, "--interval-seconds", "1",
                 "--submission-token", "server.token", *limits,
                 previous=previous[0] if previous else None, **options)
     if previous is None:
         published(root, url, 0)
-    replica = serve(stack, root, directory, *ca, "--log-url", url, "--interval-seconds", "1",
-                    previous=previous[2] if previous else None, **options)
+    replica = serve_directory(stack, root, bins, url, previous[2] if previous else None, **options)
     return url, witnesses, replica
 
 
@@ -136,11 +146,11 @@ def published(root, url, size):
     raise RuntimeError(f"{url} did not serve size {size}")
 
 
-def write_profile(root, user, url, directory):
+def write_profile(root, user, url, *directories):
     ca = "ca='ca'\n" if url.startswith("https://") else ""
     profile = (f"store='{user}.store'\n{ca}threshold=2\nfaults=0\nstale_after_seconds=3600\n"
                "submission_token='client.token'\n"
-               f"witnesses={list(WITNESSES)!r}\ndirectories=['{directory}']\n"
+               f"witnesses={list(WITNESSES)!r}\ndirectories={list(directories)!r}\n"
                f"[log]\nkey='log.vk'\nurl='{url}'\n")
     (root / f"{user}.toml").write_text(profile, encoding="utf-8")
 

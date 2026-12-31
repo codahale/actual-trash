@@ -16,7 +16,8 @@ use std::{
 };
 
 pub(super) const CLIENT: Vector = Vector(include_str!("../../../../vectors/client-local.txt"));
-const CERTS: Vector = Vector(include_str!("../../../../vectors/certificates.txt"));
+pub(in crate::thin) const CERTS: Vector =
+    Vector(include_str!("../../../../vectors/certificates.txt"));
 const EVENTS: Vector = Vector(include_str!("../../../../vectors/key-events.txt"));
 static LOG: LazyLock<VerifyingKey87> =
     LazyLock::new(|| VerifyingKey87::from_bytes(&CERTS.bytes("log_vk")));
@@ -24,7 +25,7 @@ static WITNESSES: LazyLock<[VerifyingKey87; 4]> = LazyLock::new(|| {
     std::array::from_fn(|i| VerifyingKey87::from_bytes(&CERTS.bytes(&format!("w{i}_vk"))))
 });
 
-pub(super) fn deployment(directory: &str) -> Deployment<'_> {
+pub(in crate::thin) fn deployment(directory: &str) -> Deployment<'_> {
     Deployment {
         log: (&LOG, "http://log.test"),
         witnesses: WITNESSES.iter().collect(),

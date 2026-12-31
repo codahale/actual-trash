@@ -43,7 +43,7 @@ use verified_garbage::hashes::sha512::Sha512;
 #[cfg(feature = "sync")]
 mod refresh;
 #[cfg(feature = "sync")]
-pub use refresh::{Report, Selection};
+pub use refresh::{RefreshWarning, Report, Selection};
 
 use crate::{KeyUse, Sender};
 use actual_trash_keys::{

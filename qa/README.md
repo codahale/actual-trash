@@ -114,5 +114,24 @@ qa/at.py --dir target/another-qa demo
 
 `--check` stops the services after startup verification. Use
 `python3 -B qa/test.py` to exercise the lifecycle in a temporary directory,
-including refusal to reopen damaged state. For a manual deployment with
-your own credentials, see the [deployment guide](../server/DEPLOYMENT.md).
+including refusal to reopen damaged state.
+
+Run `python3 -B cli/tests/live.py` to exercise a second, independently
+polling directory. The test publishes with both directories and one
+witness offline, then requires that witness in the next quorum. It checks
+that selecting an unavailable or lagging directory preserves the pin,
+switches explicitly to the current directory and exchanges a message
+during a full outage.
+
+The larger directory tests run separately from `cargo xtask ci`. The first
+command compares a split and restart at 800 active identities with full
+replay and checks cold and incremental reads through 1,200 revocations.
+The second measures disk replay and proof generation on 4,096 signed events.
+
+```sh
+cargo test --locked --release -p actual-trash-server --test coverage -- --ignored
+cargo test --locked --release -p actual-trash-server --lib signed_replay_scale -- --ignored --nocapture
+```
+
+For a manual deployment with your own credentials, see the
+[deployment guide](../server/DEPLOYMENT.md).

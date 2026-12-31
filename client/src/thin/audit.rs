@@ -4,7 +4,10 @@
 
 use super::{AuditReport, ClientStore, Entry, Error, Owner, Result, Status, Value, net};
 use actual_trash_https::Session;
-use actual_trash_keys::{Event, Identity, VerifiedEvent, directory::Effect, leaf_hash, tlog::Hash};
+use actual_trash_keys::{
+    Event, Identity, VerifiedEvent, certificate::Certificate, directory::Effect, leaf_hash,
+    tlog::Hash,
+};
 use std::collections::BTreeMap;
 
 struct Replay {
@@ -77,16 +80,10 @@ pub(super) async fn audit(
     session: &Session<'_>,
     id: Identity,
     target: Entry,
+    checkpoint: &Certificate<'_>,
     clock: &dyn Fn() -> Option<u64>,
     sample: Option<u64>,
 ) -> Result<AuditReport> {
-    let pinned = store
-        .profile
-        .pin
-        .certificate
-        .clone()
-        .ok_or(Error::PinLost)?;
-    let checkpoint = store.deployment.pins()?.verify(&pinned)?;
     let size = checkpoint.body().tree_size();
     let owner = store.profile.owners.get(&id).ok_or(Error::UnknownOwner)?;
     let mut replay = Replay::new(owner, id, &target, size)?;
@@ -133,12 +130,14 @@ pub(super) async fn audit(
     // update holds the profile lock and rejects any intervening generation.
     store.update(|profile| {
         let owner = profile.owners.get_mut(&id).ok_or(Error::UnknownOwner)?;
-        if profile.pin.certificate.as_ref() != Some(&pinned) || owner.pending > replay.end {
+        if profile.pin.certificate.as_deref() != Some(checkpoint.as_bytes())
+            || owner.pending > replay.end
+        {
             return Err(Error::Stale);
         }
         owner.audit.size = Some(size);
         owner.audit.entry = Some(target);
-        owner.checkpoint = Some(pinned.clone());
+        owner.checkpoint.clone_from(&profile.pin.certificate);
         owner.pending = 0;
         for (hash, effective) in replay.publications {
             let flags = owner.publications.entry(hash).or_default();
@@ -147,7 +146,7 @@ pub(super) async fn audit(
         }
         owner.unresolved.extend(replay.unknown.iter().copied());
         owner.reconcile();
-        let status = owner.audit.freshness.commit(&checkpoint, sample, clock());
+        let status = owner.audit.freshness.commit(checkpoint, sample, clock());
         if status == Status::Verified {
             owner.unresolved.retain(|(_, hash)| {
                 !owner

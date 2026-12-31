@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "qa"))
-from cluster import ROOT, audit, build, published, services, write_profile
+from cluster import (ROOT, audit, build, published, serve_directory, serve_witness, services,
+                     stop, write_profile)
 
 if not __debug__:
     raise RuntimeError("The live CLI test requires Python assertions")
@@ -49,10 +50,14 @@ def exercise(stack, root, bins):
     limits = ("--window-seconds", "4294967295", "--max-publications", "6",
               "--max-per-identity", "3", "--max-revocations", "2")
     children = []
-    endpoints = services(stack, root, bins, children=children, limits=limits, crash=True)
-    url, _, directory = endpoints
+    options = {"children": children, "crash": True}
+    endpoints = services(stack, root, bins, limits=limits, **options)
+    url, witnesses, directory = endpoints
+    second = serve_directory(stack, root, bins, url, db="second.db", **options)
+    directories = (directory, second)
+    witness0, witness1, _, log, replica0, replica1 = children
     for user in ("alice", "bob", "monitor"):
-        write_profile(root, user, url, directory)
+        write_profile(root, user, url, *directories)
 
     def run(user, *args, data=b"", expect=(0,), diagnostic=None):
         result = subprocess.run([cli, "--config", f"{user}.toml", *args],
@@ -65,9 +70,10 @@ def exercise(stack, root, bins):
             raise RuntimeError(f"{user} {args} missing {diagnostic!r} in {result.stderr!r}")
         return result.stdout
 
-    def sync(user, size, *args, confirm=None):
-        checkpoint = published(root, directory, size)
-        lines = run(user, "sync", *args).splitlines()
+    def sync(user, size, *args, confirm=None, index=0):
+        checkpoint = published(root, directories[index], size)
+        selection = ("--directory", str(index)) if index else ()
+        lines = run(user, "sync", *selection, *args).splitlines()
         assert lines[0] == f"size={size}".encode(), lines
         records = [line for line in lines if line.startswith((b"contact ", b"owner "))]
         assert records and all(line.endswith(b" freshness=verified") for line in records), lines
@@ -77,6 +83,14 @@ def exercise(stack, root, bins):
             assert run(user, "publication", owner, event) == (
                 b"authorized=true included=true effective=true current=true confirmed=true\n")
         return checkpoint
+
+    def failed_read(size, diagnostic):
+        status = run("alice", "status")
+        pin = run("alice", "export-pin", "-o", "-")
+        assert int.from_bytes(pin[64:72], "big") == size
+        assert not run("alice", "sync", "--directory", "0", expect=(4,), diagnostic=diagnostic)
+        assert run("alice", "export-pin", "-o", "-") == pin
+        assert run("alice", "status") == status
 
     def event_hash(output):
         result, = re.findall(rb"\bhash=([0-9a-f]{128})\b", output)
@@ -106,19 +120,30 @@ def exercise(stack, root, bins):
     status = run("bob", "status")
     assert b"pending=true" in status and b"audit-incomplete=true" in status
     sync("bob", 2, confirm=(bob, initial))
+    # Both directories caught up independently. Publication must proceed
+    # with neither online and only witnesses 1 and 2 available.
+    published(root, second, 2)
+    for process in (replica0, replica1, witness0):
+        stop(process, crash=True)
     # A second device signs against the same predecessor. Both events are
     # admitted, but only the first registration takes effect. Both devices
     # must resolve the other's publication, including the ineffective one.
     conflict = event_hash(run("monitor", "publish", alice))
+    published(root, url, 3)
+    serve_directory(stack, root, bins, url, second, db="second.db", **options)
+    published(root, second, 3)
+    # The other configured origin is current. A failed selection must not
+    # use it implicitly. Select it explicitly to extend the current pin.
+    failed_read(2, b"transport failure")
     for user in ("alice", "monitor"):
         run(user, "identity", "export-authorizations", alice, "-o", user + ".auth")
     for user, other, index in (("monitor", "alice", 0), ("alice", "monitor", 2)):
-        sync(user, 3)
+        sync(user, 3, index=1)
         assert f"index={index}".encode() in run(user, "alerts")
         run(user, "rotate", alice, expect=(3,))
         assert run(user, "identity", "import-authorizations", alice, other + ".auth") == b"added=1\n"
         run(user, "sign", "--from", alice, data=b"test", expect=(3,))
-        sync(user, 3, "--owner", alice, confirm=(alice, first))
+        sync(user, 3, "--owner", alice, confirm=(alice, first), index=1)
         assert not run(user, "alerts")
     assert run("monitor", "publication", alice, conflict) == (
         b"authorized=true included=true effective=false current=false confirmed=false\n")
@@ -128,13 +153,20 @@ def exercise(stack, root, bins):
         return run("alice", "encrypt", "--from", alice, "--to", "Bob", data=body)
 
     old = send(b"delayed")
+    # Witness 0 missed size 3. With witness 1 stopped, a certificate for
+    # size 4 requires witness 0 to catch up and validate the rotation.
+    stop(witness1, crash=True)
     rotated = event_hash(run("bob", "rotate", bob))
-    sync("alice", 4)
+    serve_witness(stack, root, bins, 0, witnesses[0], **options)
+    sync("alice", 4, index=1)
     new = send(b"after rotation")
-    # Loss of a witness does not block sync against a recent quorum.
-    children[0].kill()
-    children[0].wait(timeout=10)
-    sync("alice", 4)
+    # With the log offline, the restarted directory can serve only its
+    # previous certificate. No race against its next poll is possible.
+    stop(log, crash=True)
+    serve_directory(stack, root, bins, url, directory, **options)
+    published(root, directory, 2)
+    failed_read(4, b"verification failed")
+    sync("alice", 4, index=1)
     profile = root / "bob.store" / "profile"
     offline = profile.with_name("offline")
     profile.rename(offline)
@@ -145,10 +177,16 @@ def exercise(stack, root, bins):
     # Stop the remaining servers without a graceful shutdown. Keep their original
     # keys, addresses, databases and independent records.
     stack.close()
-    assert services(stack, root, bins, endpoints, children=[], limits=limits, crash=True) == endpoints
-    assert b"pending=true" in run("bob", "status")
+    # During a full outage Alice can still use the last verified binding.
+    # Bob has the matching receiver but has not yet audited his rotation.
+    run("alice", "export-pin", "-o", "catchup")
+    assert run("bob", "decrypt", data=send(b"offline"), diagnostic=b"key=Pending") == b"offline"
     assert run("bob", "decrypt", data=new, diagnostic=b"key=Pending") == b"after rotation"
+    assert services(stack, root, bins, endpoints, limits=limits, **options) == endpoints
+    serve_directory(stack, root, bins, url, second, db="second.db", **options)
+    assert b"pending=true" in run("bob", "status")
     sync("bob", 4, confirm=(bob, rotated))
+    sync("alice", 4)
     assert run("bob", "decrypt", data=old, diagnostic=b"warning: message encrypted to a retired key") == b"delayed"
     assert b"pruned=1" in run("bob", "prune", bob)
     run("bob", "decrypt", data=old, expect=(3,))
@@ -188,7 +226,8 @@ def exercise(stack, root, bins):
         expect=(4,), diagnostic=b"HTTP 429")
     assert f"{bob} state=revoked".encode() in run("bob", "status")
     stack.close()
-    for checkpoint in ("retained", "latest"):
+    # Include the pin from the second directory with the recovered witness.
+    for checkpoint in ("retained", "catchup", "latest"):
         assert audit(root, bins, checkpoint) == "admitted=8 published=8 pending=none"
 
 
@@ -198,4 +237,4 @@ if __name__ == "__main__":
         work = Path(directory)
         provision(work, binaries)
         exercise(cleanup, work, binaries)
-    print("Provisioning, authenticated submission, restart, priority revocation and offline audit passed")
+    print("Directory switching, witness catch-up, restart, submission, revocation and offline audit passed")

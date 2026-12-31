@@ -115,6 +115,12 @@ signatures (bitmap `e0`) and `all_N` includes all four (bitmap `f0`).
 The two equal timestamps at 100 and the later timestamps at 200 and 460
 exercise freshness independently of certificate validity.
 
+`group_checkpoint` is a synthetic depth-six checkpoint with two groups.
+`group_left` authenticates one opaque ranked bucket (digest `group_bucket`)
+and 31 empty buckets. `group_right` authenticates 32 empty buckets. The
+log and bucket contents are opaque so clients can test independent progress
+after a damaged group proof or interrupted bucket read without a large log.
+
 ## Log admission
 
 `admission.txt` describes ten-second windows for three histories.

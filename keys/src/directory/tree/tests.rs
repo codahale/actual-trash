@@ -162,6 +162,66 @@ fn splits_during_witness_updates() {
 }
 
 #[test]
+fn historical_and_current_ranks_in_postorder() {
+    let mut tree = Directory::default();
+    for i in 0..1597 {
+        update(&mut tree, id(i));
+    }
+    let key = |byte| Identity::from_bytes([byte; 64]);
+    // The last three positions at depth one belong to 00, 01 and 00.
+    // Leave their parent untouched after the split and alternate 10 and 11.
+    for byte in [0x00, 0x40, 0x20, 0x80, 0xc0, 0x90, 0xd0, 0xa0, 0xe0] {
+        update(&mut tree, key(byte));
+    }
+    assert_eq!(tree.population.splits(), [800, 1600]);
+    assert_eq!(tree.root, rebuild(&tree));
+
+    let group = Prefix::new(key(0), 0).unwrap();
+    let proof = tree.group_proof(group).unwrap();
+    let verify = |wire: &[u8]| verify_group(tree.size, tree.root, &tree.population, group, wire);
+    let buckets = verify(&proof).unwrap();
+    assert_eq!(buckets[0].positions(), [1600, 0, 0]);
+    assert_eq!(buckets[1].positions(), [1599, 0, 0]);
+    assert_eq!(buckets[2].positions(), [1605, 1603, 1601]);
+    assert_eq!(buckets[3].positions(), [1606, 1604, 1602]);
+    let mut openings = buckets[0].openings();
+    let (leaf, _) = tree.next_opening(&mut openings).unwrap().unwrap();
+    assert_eq!(leaf.id, key(0x20));
+    assert_eq!(openings.newest_remaining(), 1598);
+    let mut reordered = proof.clone();
+    reordered[..2 * 72].rotate_left(72);
+    assert!(verify(&reordered).is_err());
+
+    let ids = [key(0x20), key(0xa0), key(0xe0)];
+    let witness = tree.witness_proof(&ids).unwrap();
+    let open =
+        |wire: &[u8]| Directory::open(tree.size, tree.root, tree.population.clone(), &ids, wire);
+    let pairs = [1599u64, 1598, 1603, 1601, 1604, 1602].map(u64::to_be_bytes);
+    assert_eq!(&proof[4 * 72..], pairs.as_flattened());
+    assert!(witness.ends_with(pairs.as_flattened()));
+    // Swapping the two current pairs preserves both local ordering bounds.
+    for offset in [0, 16] {
+        let swapped = |wire: &[u8]| {
+            let mut bad = wire.to_vec();
+            let start = bad.len() - pairs.as_flattened().len() + offset;
+            bad[start..start + 32].rotate_left(16);
+            bad
+        };
+        assert!(verify(&swapped(&proof)).is_err());
+        assert!(open(&swapped(&witness)).is_err());
+    }
+
+    let mut partial = open(&witness).unwrap();
+    for changed in [ids[1], ids[0]] {
+        update(&mut partial, changed);
+        update(&mut tree, changed);
+        assert_eq!(partial.root, tree.root);
+        assert_eq!(partial.ranks, tree.ranks);
+    }
+    assert_eq!(tree.ranks[&buckets[0].prefix()], [1608, 0, 0]);
+}
+
+#[test]
 fn population_limits_and_group_shapes() {
     assert_eq!(Population::depth_for(u64::MAX), MAX_PREFIX_BITS);
     assert!(Population::new(800, vec![799], 800).is_err());

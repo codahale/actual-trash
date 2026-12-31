@@ -143,6 +143,19 @@ fn stage(store: &mut ClientStore<'_>, raw: &[&[u8]]) -> Result<(Entry, String, V
     Ok((Entry { leaf, key }, path, history))
 }
 
+async fn audit_staged(
+    store: &mut ClientStore<'_>,
+    session: &Session<'_>,
+    id: Identity,
+    target: Entry,
+    clock: &dyn Fn() -> Option<u64>,
+    sample: Option<u64>,
+) -> Result<AuditReport> {
+    let bytes = store.profile.pin.certificate.clone().unwrap();
+    let certificate = store.deployment.pins()?.verify(&bytes)?;
+    audit(store, session, id, target, &certificate, clock, sample).await
+}
+
 #[tokio::test]
 async fn effects_occurrences_and_verified_recovery() -> Result<()> {
     let mut origin = Origin::new().await;
@@ -169,7 +182,7 @@ async fn effects_occurrences_and_verified_recovery() -> Result<()> {
         .exchange(
             &path,
             binary_response(wire),
-            audit(
+            audit_staged(
                 &mut store,
                 &session,
                 id,
@@ -198,7 +211,7 @@ async fn effects_occurrences_and_verified_recovery() -> Result<()> {
     authorize(&mut store, id, rotation)?;
     // An unchanged head needs no network request. An unverified commit
     // cannot resolve even restored authorizations.
-    let report = audit(
+    let report = audit_staged(
         &mut store,
         &session,
         id,
@@ -210,7 +223,7 @@ async fn effects_occurrences_and_verified_recovery() -> Result<()> {
     assert_eq!(report.status, Status::ClockError);
     assert!(report.missing_receiver);
     assert_eq!(store.owners()[&id].unresolved.len(), 4);
-    let report = audit(
+    let report = audit_staged(
         &mut store,
         &session,
         id,
@@ -224,7 +237,7 @@ async fn effects_occurrences_and_verified_recovery() -> Result<()> {
     assert!(store.owners()[&id].recovery);
     authorize(&mut store, id, conflict)?;
     store.import_receiver(id, &key)?;
-    let report = audit(&mut store, &session, id, target, &|| Some(105), Some(104)).await?;
+    let report = audit_staged(&mut store, &session, id, target, &|| Some(105), Some(104)).await?;
     assert!(!report.missing_receiver);
     assert!(!store.owners()[&id].restricted());
     Ok(())
@@ -252,7 +265,7 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
         .exchange(
             &path,
             binary_response(wire),
-            audit(
+            audit_staged(
                 &mut store,
                 &session,
                 id,
@@ -294,7 +307,7 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
                 .exchange(
                     &path,
                     binary_response(bad),
-                    audit(
+                    audit_staged(
                         &mut store,
                         &session,
                         id,
@@ -327,7 +340,7 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
             .exchange(
                 &path,
                 binary_response(wrong),
-                audit(
+                audit_staged(
                     &mut store,
                     &session,
                     id,
@@ -348,7 +361,7 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
         .exchange(
             &path,
             binary_response(wire),
-            audit(&mut store, &session, id, target, &|| Some(102), Some(100)),
+            audit_staged(&mut store, &session, id, target, &|| Some(102), Some(100)),
         )
         .await?;
     assert_eq!(report.unknown, [(3, leaf_hash(&later))]);

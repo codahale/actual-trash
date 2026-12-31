@@ -145,8 +145,14 @@ async fn more_than_4096_events_in_a_single_advance() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn advance_during_a_stalled_request() {
+async fn stalled(
+    app: &Router,
+    prefix: Vec<u8>,
+    expected: StatusCode,
+) -> (
+    tokio::sync::oneshot::Sender<Bytes>,
+    tokio::task::JoinHandle<Bytes>,
+) {
     use hyper::body::Frame;
     use std::{
         pin::Pin,
@@ -154,10 +160,11 @@ async fn advance_during_a_stalled_request() {
     };
 
     struct Held {
-        header: Option<Bytes>,
+        prefix: Option<Bytes>,
         waiting: Option<tokio::sync::oneshot::Sender<()>>,
         resume: tokio::sync::oneshot::Receiver<Bytes>,
         done: bool,
+        expect_eof: bool,
     }
     impl hyper::body::Body for Held {
         type Data = Bytes;
@@ -166,10 +173,11 @@ async fn advance_during_a_stalled_request() {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
-            if let Some(bytes) = self.header.take() {
+            if let Some(bytes) = self.prefix.take() {
                 return Poll::Ready(Some(Ok(Frame::data(bytes))));
             }
             if self.done {
+                assert!(self.expect_eof, "read past the certificate");
                 return Poll::Ready(None);
             }
             if let Some(signal) = self.waiting.take() {
@@ -180,30 +188,168 @@ async fn advance_during_a_stalled_request() {
             Poll::Ready(Some(Ok(Frame::data(tail))))
         }
     }
-    let root = tempfile::tempdir().unwrap();
-    setup(root.path());
-    let app = router(root.path(), || Some(100));
-    let (_, mut header, data) = advance(2);
     let (waiting, started) = tokio::sync::oneshot::channel();
     let (resume, tail) = tokio::sync::oneshot::channel();
     let held = HttpBody::new(Held {
-        header: Some(header.clone().into()),
+        prefix: Some(prefix.into()),
         waiting: Some(waiting),
         resume: tail,
         done: false,
+        expect_eof: expected == StatusCode::OK,
     });
     let other = app.clone();
-    let task = tokio::spawn(async move { post_bytes(&other, held, StatusCode::OK).await });
+    let task = tokio::spawn(async move { post_bytes(&other, held, expected).await });
     tokio::time::timeout(Duration::from_secs(5), started)
         .await
         .unwrap()
         .unwrap();
+    (resume, task)
+}
+
+#[tokio::test]
+async fn renewal_installs_the_full_126_root_extension() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut signers = [1, 2, 3, 4].map(|s| SigningKey87::from_seed(&[s; 32]).unwrap());
+    signers.sort_by_key(|k| Identity::from(k.verifying_key()));
+    let witnesses = signers.each_ref().map(|k| k.verifying_key().clone());
+    let configured = || Config {
+        witnesses: witnesses.to_vec(),
+        threshold: 3,
+        faults: 1,
+        ..config(dir.path())
+    };
+    let [a, b, c, own] = signers;
+    configured().initialize(&witnesses[3])?;
+    let mut service = Service::open(own, vec![configured()])?;
+    service.clock = || Some(100);
+    let app = service.router();
+    let (first, mut request, data) = advance(1);
+    request.extend(data);
+    post_bytes(&app, request, StatusCode::OK).await;
+
+    // Cover [1, 2^63) in ascending heights and [2^63, 2^64 - 1)
+    // in descending heights. Distinct synthetic roots expose reordering.
+    let mut expected = Frontier::restore(1, &[*first.log_root()])?;
+    let mut roots = Vec::new();
+    for (i, height) in (0..63).chain((0..63).rev()).enumerate() {
+        let root = [i as u8; 64];
+        expected.append_subtree(height, root)?;
+        roots.extend(root);
+    }
+    assert_eq!(roots.len(), 8064);
+    let target = Body::from_parts(
+        first.log_id(),
+        u64::MAX,
+        expected.root(),
+        first.directory_root(),
+        first.population().clone(),
+    )?;
+    let mut renewal = header(&target, u64::MAX, true);
+    let signed_end = renewal.len() - 1;
+    renewal.extend(1u64.to_be_bytes());
+    renewal.extend_from_within(8..signed_end);
+    renewal.push(0xe0);
+    for signer in [a, b, c] {
+        renewal.extend(1u64.to_be_bytes());
+        renewal.extend(
+            signer
+                .sign(&target.timestamped(1), Body::WITNESS_CONTEXT)
+                .unwrap(),
+        );
+    }
+    let last = roots.pop().unwrap();
+    renewal.extend(roots);
+    let (resume, task) = stalled(&app, renewal, StatusCode::OK).await;
+    resume.send(Bytes::from(vec![last])).unwrap();
+    let reply = task.await.unwrap();
+    target.verify_reply(&witnesses[3], CosignResponse::parse(&reply)?)?;
+    drop(app);
+    let reopened = configured().open(&witnesses[3])?;
+    assert_eq!(reopened.record().body, target);
+    assert_eq!(reopened.record().frontier, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn advance_during_a_stalled_request() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path());
+    let app = router(root.path(), || Some(100));
+    let (_, mut header, data) = advance(2);
+    let (resume, task) = stalled(&app, header.clone(), StatusCode::OK).await;
     header.extend(data);
     let reply = post_bytes(&app, header, StatusCode::OK).await;
     // The stale request is now an opaque duplicate, even though the
     // bytes remaining in it would never pass direct validation.
     resume.send(Bytes::from_static(b"bad")).unwrap();
     assert_eq!(task.await.unwrap(), reply);
+}
+
+#[tokio::test]
+async fn self_signature_rechecks_durable_progress_after_a_stalled_certificate() {
+    static NOW: AtomicU64 = AtomicU64::new(40);
+    let genesis = header(&Body::genesis(LOG.verifying_key()), 0, false);
+    let (base, mut direct, data) = advance(2);
+    let mut proof = header(&base, 2, true);
+    proof.extend(0u64.to_be_bytes());
+    proof.extend(&direct[8..direct.len() - 1]); // signed base
+    proof.push(0x80); // this witness is the single signer
+    proof.extend(100u64.to_be_bytes());
+    proof.extend(
+        key()
+            .sign(&base.timestamped(100), Body::WITNESS_CONTEXT)
+            .unwrap(),
+    );
+    let last = proof.pop().unwrap();
+    direct.extend(data);
+
+    for advanced in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        setup(root.path());
+        NOW.store(40, Ordering::SeqCst);
+        let app = router(root.path(), || Some(NOW.load(Ordering::SeqCst)));
+        post_bytes(&app, genesis.clone(), StatusCode::OK).await;
+        let expected = if advanced {
+            StatusCode::OK
+        } else {
+            UNAVAILABLE
+        };
+        // The initial assessment requires a proof from zero. Pause one byte
+        // before the witness can process its own signature.
+        let (resume, task) = stalled(&app, proof.clone(), expected).await;
+        NOW.store(100, Ordering::SeqCst);
+        let request = if advanced { &direct } else { &genesis };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_bytes(&app, request.clone(), StatusCode::OK),
+        )
+        .await
+        .unwrap();
+        assert_eq!(CosignResponse::parse(&reply).unwrap().timestamp(), 100);
+        let mut suffix = vec![last];
+        if advanced {
+            // The redundant proof still occupies one root for [0, 2).
+            // Its contents must now be ignored.
+            suffix.extend([0; 64]);
+        }
+        resume.send(suffix.into()).unwrap();
+        let resumed = task.await.unwrap();
+        if advanced {
+            assert_eq!(resumed, reply);
+        }
+        drop(app);
+        let app = router(root.path(), || Some(100));
+        if advanced {
+            assert_eq!(
+                post_bytes(&app, header(&base, 2, false), StatusCode::OK).await,
+                reply
+            );
+        } else {
+            // A concurrent renewal changed the generation at size zero.
+            // Halt before polling for roots and refuse even the cached reply.
+            post_bytes(&app, genesis.clone(), UNAVAILABLE).await;
+        }
+    }
 }
 
 #[tokio::test]

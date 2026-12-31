@@ -78,18 +78,33 @@ struct Exchange {
     respond: oneshot::Sender<Response<Body>>,
 }
 
+async fn post(validator: &Router, wire: Bytes) -> Response<Body> {
+    validator
+        .clone()
+        .oneshot(
+            Request::post("/cosign")
+                .header(CONTENT_TYPE, BINARY)
+                .body(Body::from(wire))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 impl Exchange {
     async fn validate(&self, validator: &Router) -> Response<Body> {
-        validator
-            .clone()
-            .oneshot(
-                Request::post("/cosign")
-                    .header(CONTENT_TYPE, BINARY)
-                    .body(Body::from(self.wire.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap()
+        post(validator, self.wire.clone()).await
+    }
+
+    async fn conflict(self, validator: &Router, size: u64) {
+        let response = self.validate(validator).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let (parts, body) = response.into_parts();
+        let hint = to_bytes(body, 8).await.unwrap();
+        assert_eq!(hint.as_ref(), size.to_be_bytes());
+        self.respond
+            .send(Response::from_parts(parts, Body::from(hint)))
+            .unwrap();
     }
 
     fn redirect(self) {
@@ -285,10 +300,8 @@ async fn stalled_renewal_does_not_block_growth_or_retry_after_publication() {
     published(&log, 2).await;
 }
 
-#[tokio::test]
-async fn missing_reply_after_restart_probes_then_catches_up_only_to_certified_base() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut config, key, late) = fixture(dir.path());
+fn four_witnesses(dir: &Path) -> (Config, SigningKey87, [SigningKey87; 3], SigningKey87) {
+    let (mut config, key, late) = fixture(dir);
     let peers = [2, 3, 4].map(|seed| SigningKey87::from_seed(&[seed; 32]).unwrap());
     config
         .witnesses
@@ -296,24 +309,159 @@ async fn missing_reply_after_restart_probes_then_catches_up_only_to_certified_ba
     config.threshold = 3;
     config.faults = 1;
     config.initialize().unwrap();
-    let log = Log::open(config.clone()).unwrap();
-    let signatures = |round: &Round, count: usize| {
-        for signer in &peers[..count] {
-            let id = Identity::from(signer.verifying_key());
-            assert!(
-                log.collect(&round.body, id, &reply(&round.body, signer, 1))
-                    .unwrap()
-            );
+    (config, key, peers, late)
+}
+
+fn expired(log: &Log, round: &Round, signers: &[SigningKey87]) {
+    for signer in signers {
+        let id = Identity::from(signer.verifying_key());
+        assert!(
+            log.collect(&round.body, id, &reply(&round.body, signer, 1))
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_renewal_restores_freshness_after_restart_with_a_new_quorum() {
+    for remembered in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, key, mut peers, late) = four_witnesses(dir.path());
+        let log = Log::open(config.clone()).unwrap();
+        expired(&log, &log.prepare(&key, false).unwrap().unwrap(), &peers);
+        admit(&log, 23);
+        let advance = log.prepare(&key, false).unwrap().unwrap();
+        let direct = log.request(&advance, None, false).unwrap().unwrap();
+        expired(&log, &advance, &peers);
+        let cert = log.snapshot().unwrap().unwrap().certificate().to_vec();
+        let pins = config.pins().unwrap();
+        let old = pins.verify(&cert).unwrap();
+        let now = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert!(old.observed_at(now()).is_none());
+        drop(log);
+
+        // Rotate the unavailable member. Recreate the other two witnesses'
+        // installed prefix by direct validation. Discard the replies, leaving
+        // only the expired certificate at the log.
+        if remembered {
+            peers.rotate_left(1);
         }
-    };
-    signatures(&log.prepare(&key, false).unwrap().unwrap(), 3);
+        let [a, b, c] = peers;
+        let [a_id, b_id, c_id, d_id] =
+            [&a, &b, &c, &late].map(|w| Identity::from(w.verifying_key()));
+        let mut earlier = Vec::new();
+        for (name, signer) in [("a", a), ("b", b)] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let app = validator(&path, &config, signer);
+            assert_eq!(post(&app, direct.clone()).await.status(), StatusCode::OK);
+            earlier.push((Server::new().await, app));
+        }
+        let app = validator(dir.path(), &config, late);
+        let mut d = Server::new().await;
+        // Bind the offline address without accepting requests.
+        let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = format!("http://{}", offline.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let endpoints = [
+            (a_id, earlier[0].0.endpoint.clone()),
+            (b_id, earlier[1].0.endpoint.clone()),
+            (c_id, unreachable),
+            (d_id, d.endpoint.clone()),
+        ];
+        let log = Arc::new(Log::open(config.clone()).unwrap());
+        let renewal = log.prepare(&key, true).unwrap().unwrap();
+        let bare = log.request(&renewal, None, false).unwrap().unwrap();
+        let worker = Publisher::new(log.clone(), key, endpoints.into(), None).unwrap();
+        let peer = |id| worker.peers.iter().find(|p| p.id == id).unwrap().clone();
+        let active = [a_id, b_id, d_id].map(peer);
+        if remembered {
+            active[2].remember(0);
+        }
+        d.jobs.spawn(worker.run(Duration::from_millis(30)));
+        if !remembered {
+            let first = d.next().await;
+            first.header_only(1);
+            assert_eq!(first.wire, bare);
+            first.conflict(&app, 0).await;
+        }
+        let proof = d.next().await;
+        let mut expected = bare.to_vec();
+        *expected.last_mut().unwrap() = 1;
+        expected.extend(0u64.to_be_bytes());
+        expected.extend_from_slice(&cert);
+        expected.extend_from_slice(old.body().log_root());
+        assert_eq!(proof.wire.as_ref(), expected);
+        let signed = proof.validate(&app).await;
+        assert_eq!(signed.status(), StatusCode::OK);
+        for (server, validator) in &mut earlier {
+            let request = server.next().await;
+            assert_eq!(request.wire, bare);
+            let response = request.validate(validator).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            request.respond.send(response).unwrap();
+        }
+        let wait = async |count| {
+            timeout(Duration::from_secs(5), async {
+                while active[..count]
+                    .iter()
+                    .any(|p| *p.hint.lock().unwrap() != Some(1))
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait(2).await;
+        let partial = log.snapshot().unwrap().unwrap();
+        assert!(
+            pins.verify(partial.certificate())
+                .unwrap()
+                .observed_at(now())
+                .is_none()
+        );
+        proof.respond.send(signed).unwrap();
+        wait(3).await;
+        let current = log.snapshot().unwrap().unwrap();
+        let fresh = pins.verify(current.certificate()).unwrap();
+        assert_eq!(fresh.body(), old.body());
+        assert_eq!(fresh.signature(), old.signature());
+        assert_eq!(fresh.replies()[&c_id], old.replies()[&c_id]);
+        let times = [a_id, b_id, d_id].map(|id| fresh.replies()[&id].timestamp());
+        assert_eq!(fresh.observed_at(now()), times.into_iter().min());
+        assert!(d.requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn missing_reply_after_restart_probes_then_catches_up_only_to_certified_base() {
+    recover(false).await;
+}
+
+#[tokio::test]
+async fn lost_contact_after_base_installation_retries_without_catchup() {
+    recover(true).await;
+}
+
+async fn recover(interrupt: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, key, peers, late) = four_witnesses(dir.path());
+    let log = Log::open(config.clone()).unwrap();
+    expired(&log, &log.prepare(&key, false).unwrap().unwrap(), &peers);
     admit(&log, 15);
-    signatures(&log.prepare(&key, false).unwrap().unwrap(), 3);
+    expired(&log, &log.prepare(&key, false).unwrap().unwrap(), &peers);
     let cert = log.snapshot().unwrap().unwrap().certificate().to_vec();
     admit(&log, 16);
     let pending = log.prepare(&key, false).unwrap().unwrap();
     let original = log.request(&pending, None, false).unwrap().unwrap();
-    signatures(&pending, 2);
+    expired(&log, &pending, &peers[..2]);
     drop(log);
 
     let id = Identity::from(late.verifying_key());
@@ -336,16 +484,33 @@ async fn missing_reply_after_restart_probes_then_catches_up_only_to_certified_ba
     ));
     let probe = server.next().await;
     probe.header_only(2);
-    let behind = probe.validate(&validator).await;
-    assert_eq!(behind.status(), StatusCode::CONFLICT);
-    probe.respond.send(behind).unwrap();
+    let header = probe.wire.clone();
+    probe.conflict(&validator, 0).await;
 
-    let retry = server.next().await;
+    let mut retry = server.next().await;
     assert_eq!(&retry.wire[..4851], &original[..4851]);
     assert_eq!(retry.wire[4851], 1);
     assert_eq!(retry.wire[4852..4860], 0u64.to_be_bytes());
     assert_eq!(retry.wire[4860..4860 + cert.len()], cert);
     assert_eq!(&retry.wire[4860 + cert.len() + 64..], &original[4852..]);
+    if interrupt {
+        // Transport stops after the final extension root. Hide the witness's
+        // response so the log cannot infer which installation committed.
+        retry.wire.truncate(4860 + cert.len() + 64);
+        assert_eq!(
+            retry.validate(&validator).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        retry
+            .respond
+            .send(Response::builder().status(502).body(Body::empty()).unwrap())
+            .unwrap();
+        let probe = server.next().await;
+        assert_eq!(probe.wire, header);
+        probe.conflict(&validator, 1).await;
+        retry = server.next().await;
+        assert_eq!(retry.wire, original);
+    }
     let success = retry.validate(&validator).await;
     assert_eq!(success.status(), StatusCode::OK);
     retry.respond.send(success).unwrap();

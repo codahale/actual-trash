@@ -440,3 +440,131 @@ fn admitted_suffix_and_independent_replica() -> Result<()> {
     assert_eq!(published.leaf(id)?, other.leaf(id)?);
     Ok(())
 }
+
+#[tokio::test]
+async fn independent_owner_audits_survive_snapshot_eviction()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::https::Listener;
+    use actual_trash_client::thin::{
+        ClientStore, Deployment, Error as ClientError, Network, Publication, Selection,
+    };
+    use axum::{extract::Request, http::StatusCode, middleware, response::IntoResponse};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir()?;
+    let mut store = Store::create(&tmp.path().join("directory"), Role::Directory, pins())?;
+    let reader = store.reader();
+    let listener = Listener::bind("127.0.0.1:0".parse()?, None).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let config = Deployment {
+        log: (LOG.verifying_key(), "http://log.test"),
+        witnesses: vec![WITNESS.verifying_key()],
+        threshold: 1,
+        faults: 0,
+        directories: vec![&url],
+    };
+    let network = Network::new(&config, &[])?;
+    let path = tmp.path().join("client");
+    let mut client = ClientStore::create(&path, config.clone())?;
+    let mut ids = [client.generate_identity()?, client.generate_identity()?];
+    ids.sort();
+    let [a, b] = ids;
+    client.pin_contact("first", a)?;
+    client.pin_contact("second", b)?;
+    let key_a = client.signer(a)?;
+    let key_b = client.signer(b)?;
+    let first = client.prepare_publish(key_a.software()?, Publication::Rotate)?;
+    let second = client.prepare_publish(key_b.software()?, Publication::Rotate)?;
+    let mut events: Vec<&[u8]> = vec![&first, &second];
+    let (initial, body) = replay(&events);
+    store.replay(&certificate(&body, 1), 0, &events, &[], 1)?;
+    let snapshot = reader.current()?.unwrap();
+    let expired = format!("/proof/{}/-", Identity::from(body.directory_root().digest));
+
+    // Fail only the first owner's suffix, after the shared contact commit.
+    let fail = Arc::new(AtomicBool::new(true));
+    let app = directory::router(reader.clone()).layer(middleware::from_fn(
+        move |request: Request, next: middleware::Next| {
+            let fail = fail.clone();
+            async move {
+                if request.uri().path().starts_with(&format!("/audit/{a}/"))
+                    && fail.swap(false, Ordering::Relaxed)
+                {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let task = tokio::spawn(listener.serve(app, std::future::pending()));
+    assert!(matches!(
+        client
+            .refresh(&network, 0, Selection::All, || Some(1))
+            .await,
+        Err(ClientError::Http(404))
+    ));
+    drop(client);
+    let mut client = ClientStore::open(&path, config.clone())?;
+    for id in ids {
+        let record = client.contact(id).unwrap();
+        assert_eq!(record.size, Some(2));
+        assert_eq!(record.entry.as_ref().unwrap().leaf, initial.leaf(id)?);
+    }
+    assert_eq!(client.owners()[&a].pending, 1);
+    assert!(!client.publication(a, leaf_hash(&first))?.flags.included);
+    assert_eq!(client.owners()[&b].pending, 0);
+    assert!(client.publication(b, leaf_hash(&second))?.confirmed);
+    client
+        .refresh(&network, 0, Selection::Owner(a), || Some(1))
+        .await?;
+    assert!(client.publication(a, leaf_hash(&first))?.confirmed);
+
+    // Both rotations use the same predecessor. The later one changes only history.
+    let winner = client.prepare_publish(key_a.software()?, Publication::Rotate)?;
+    let loser = client.prepare_publish(key_a.software()?, Publication::Rotate)?;
+    let revoke = client.revoke_certificate(key_b.software()?)?;
+    events.extend([winner.as_slice(), loser.as_slice(), revoke.as_bytes()]);
+    let (full, body) = replay(&events);
+    let cert = certificate(&body, 2);
+    store.replay(&cert, 2, &events[2..], &[], 2)?;
+    store.prune(RETENTION + 2)?;
+    assert!(reader.at(2)?.is_none());
+    assert_eq!(snapshot.leaf(a)?, initial.leaf(a)?);
+    assert_eq!(reader.current()?.unwrap().body(), &body);
+    let missing = directory::router(reader)
+        .oneshot(Request::get(expired).body(axum::body::Body::empty())?)
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()["cache-control"], "no-store");
+
+    client
+        .refresh(&network, 0, Selection::All, || Some(2))
+        .await?;
+    drop(client);
+    let client = ClientStore::open(&path, config.clone())?;
+    let mut cold = ClientStore::create(tmp.path().join("cold"), config)?;
+    cold.pin_contact("first", a)?;
+    cold.pin_contact("second", b)?;
+    cold.refresh(&network, 0, Selection::Contacts, || Some(2))
+        .await?;
+    for id in ids {
+        let owner = &client.owners()[&id];
+        assert_eq!(owner.checkpoint.as_deref(), Some(cert.as_slice()));
+        assert_eq!(owner.audit.entry.as_ref().unwrap().leaf, full.leaf(id)?);
+        assert_eq!(Some(&owner.audit), client.contact(id));
+        assert_eq!(client.contact(id), cold.contact(id));
+        assert!(owner.unresolved.is_empty());
+        assert_eq!(owner.pending, 0);
+    }
+    let won = client.publication(a, leaf_hash(&winner))?;
+    let lost = client.publication(a, leaf_hash(&loser))?;
+    assert!(won.flags.included && won.flags.effective && won.current && won.confirmed);
+    assert!(lost.flags.included && !lost.flags.effective && !lost.current && !lost.confirmed);
+    assert_eq!(
+        client.logged_revocation(b),
+        Some(leaf_hash(revoke.as_bytes()))
+    );
+    task.abort();
+    Ok(())
+}
