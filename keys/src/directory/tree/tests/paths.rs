@@ -132,6 +132,61 @@ fn reload_changed_rows_and_generate_identical_proofs() {
 }
 
 #[test]
+fn reload_untouched_descendant_after_two_splits() {
+    let events = owner_events();
+    let initial = Event::parse(&events[1]).unwrap().verify().unwrap();
+    let revoke = Event::parse(&events[2]).unwrap().verify().unwrap();
+    let owner = initial.event().identity();
+    let parent = Prefix::new(owner, 1).unwrap();
+    let mut tree = Directory::default();
+    for i in 0..1598 {
+        update(&mut tree, id(i));
+    }
+    tree.append(&initial).unwrap();
+    let before = tree.summary(parent);
+    let ranks = tree.ranks[&parent];
+
+    // Trigger both splits with changes confined to the opposite half.
+    let mut others = (1598..).map(id).filter(|&key| !parent.contains(key));
+    for size in [1600, 3200] {
+        while tree.size < size {
+            update(&mut tree, others.next().unwrap());
+        }
+        assert_eq!(tree.summary(parent), before);
+        assert_eq!(tree.ranks[&parent], ranks);
+    }
+    assert_eq!(tree.population.splits(), [800, 1600, 3200]);
+
+    let mut rows = Rows::from_tree(&tree);
+    let mut view = rows.load(&tree, &[owner]).unwrap();
+    assert_eq!(
+        view.witness_proof(&[owner]).unwrap(),
+        tree.witness_proof(&[owner]).unwrap()
+    );
+    view.append(&revoke).unwrap();
+    tree.append(&revoke).unwrap();
+    let rebuilt = rebuild(&tree);
+    assert_eq!(view.root(), rebuilt);
+    assert!(!tree.ranks.contains_key(&parent));
+    assert_eq!(tree.ranks[&Prefix::new(owner, 3).unwrap()], [3201, 0, 0]);
+
+    rows.persist(&view);
+    let restored = rows.load(&tree, &[owner]).unwrap();
+    assert_eq!(
+        restored.witness_proof(&[owner]).unwrap(),
+        tree.witness_proof(&[owner]).unwrap()
+    );
+    let targets = group_targets(root_path(), tree.population.depth()).unwrap();
+    let group = rows
+        .load(&tree, &targets)
+        .unwrap()
+        .group_proof(root_path())
+        .unwrap();
+    assert_eq!(group, tree.group_proof(root_path()).unwrap());
+    verify_group(tree.size, rebuilt, &tree.population, root_path(), &group).unwrap();
+}
+
+#[test]
 fn corrupted_paths_cannot_be_used_for_replay() {
     let mut tree = Directory::default();
     let left = Identity::from_bytes([0; 64]);
