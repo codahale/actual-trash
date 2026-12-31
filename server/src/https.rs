@@ -4,25 +4,35 @@ use actual_trash_https::Progress;
 pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::Request,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use hyper::service::service_fn;
+use hyper::{
+    body::{Body as HttpBody, Frame, SizeHint},
+    service::service_fn,
+};
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    rt::{TokioIo, TokioTimer},
     server::conn::auto,
 };
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -140,7 +150,7 @@ async fn accept_tcp(
     router: Router,
     mut stopping: watch::Receiver<()>,
 ) {
-    let mut builder = auto::Builder::new(TokioExecutor::new());
+    let mut builder = auto::Builder::new(StreamExecutor);
     builder
         .http1()
         .max_buf_size(32768)
@@ -170,8 +180,82 @@ async fn accept_tcp(
     }
 }
 
+// Hyper runs each HTTP/2 stream on its executor. Bound the entire stream
+// future because flow control can stop Hyper polling the response body.
+#[derive(Clone)]
+struct StreamExecutor;
+
+tokio::task_local! {
+    static STREAM: Progress;
+}
+
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for StreamExecutor {
+    fn execute(&self, stream: F) {
+        let progress = Progress::new(REQUEST);
+        tokio::spawn(STREAM.scope(progress.clone(), async move {
+            let _ = progress.run(stream).await;
+        }));
+    }
+}
+
+// Hyper can finish its stream future with the last DATA frame still queued
+// behind flow control. Delay EOF until that frame releases the allocation
+// (and any reader permit) so the stream deadline still covers that wait.
+struct LastFrame {
+    data: Bytes,
+    _sent: oneshot::Sender<()>,
+}
+
+impl AsRef<[u8]> for LastFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+struct StreamBody<B> {
+    body: B,
+    sent: Option<oneshot::Receiver<()>>,
+}
+
+impl<B: HttpBody<Data = Bytes> + Unpin> HttpBody for StreamBody<B> {
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, B::Error>>> {
+        if let Some(sent) = &mut self.sent {
+            let _ = ready!(Pin::new(sent).poll(cx));
+            return Poll::Ready(None);
+        }
+        let Some(frame) = ready!(Pin::new(&mut self.body).poll_frame(cx)) else {
+            return Poll::Ready(None);
+        };
+        let frame = frame?;
+        let frame = if self.body.is_end_stream() {
+            frame.map_data(|data| {
+                let (tx, rx) = oneshot::channel();
+                self.sent = Some(rx);
+                Bytes::from_owner(LastFrame { data, _sent: tx })
+            })
+        } else {
+            frame
+        };
+        Poll::Ready(Some(Ok(frame)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.sent.is_none() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 async fn serve_tcp(
-    builder: auto::Builder<TokioExecutor>,
+    builder: auto::Builder<StreamExecutor>,
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     peer: SocketAddr,
     router: Router,
@@ -187,7 +271,20 @@ async fn serve_tcp(
             let request = request.map(|body| Body::new(activity.track(body)));
             let response = dispatch(router, peer, request).await;
             activity.restart();
-            Ok::<_, std::convert::Infallible>(response.map(|body| activity.track(body)))
+            let stream = STREAM.try_with(Clone::clone).ok();
+            Ok::<_, std::convert::Infallible>(response.map(|body| {
+                let body = match stream {
+                    Some(progress) => {
+                        progress.restart();
+                        Body::new(StreamBody {
+                            body: progress.track(body),
+                            sent: None,
+                        })
+                    }
+                    None => body,
+                };
+                activity.track(body)
+            }))
         }
     });
     let connection = builder.serve_connection(TokioIo::new(stream), service);
@@ -204,7 +301,9 @@ async fn dispatch(router: Router, peer: SocketAddr, mut request: Request) -> Res
     request.extensions_mut().insert(peer.ip());
     request.extensions_mut().insert(peer);
     // Each multiplexed request must make progress independently.
-    let progress = Progress::new(REQUEST);
+    let progress = STREAM
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| Progress::new(REQUEST));
     let request = request.map(|body| Body::new(progress.track(body)));
     match progress.run(router.oneshot(request)).await {
         Ok(Ok(response)) => response,

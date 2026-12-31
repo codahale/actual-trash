@@ -10,6 +10,7 @@ use axum::{
     http::Version,
     routing::get,
 };
+use hyper_util::rt::TokioExecutor;
 use rustls::{NamedGroup, ProtocolVersion};
 use tokio::{sync::oneshot, time::sleep};
 use verified_garbage::mldsa87::SigningKey87;
@@ -440,6 +441,84 @@ async fn plaintext_leaves_udp_free_and_tls_requires_both_ports() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stalled_http2_response_releases_its_permit_while_another_stream_progresses() {
+    use http_body_util::BodyExt;
+    use hyper::client::conn::http2;
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+    const CHUNK: usize = 65536;
+    struct Buffer {
+        data: Vec<u8>,
+        _permit: OwnedSemaphorePermit,
+    }
+    impl AsRef<[u8]> for Buffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    // Stop one byte short of the last frame, then in the middle of a body.
+    for size in [CHUNK, 4 * CHUNK] {
+        let slots = Arc::new(Semaphore::new(1));
+        let pool = slots.clone();
+        let router = Router::new()
+            .route(
+                "/stalled",
+                get(move || async move {
+                    Bytes::from_owner(Buffer {
+                        data: vec![1; size],
+                        _permit: pool.try_acquire_owned().unwrap(),
+                    })
+                }),
+            )
+            .route("/active", get(|| async { vec![2u8; 4 * CHUNK] }));
+        let (server, peer) = tokio::io::duplex(8192);
+        let (_stop, wait) = watch::channel(());
+        let task = tokio::spawn(serve_tcp(
+            auto::Builder::new(StreamExecutor).http2_only(),
+            server,
+            "127.0.0.1:80".parse().unwrap(),
+            router,
+            wait,
+        ));
+        let (mut client, connection) = http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(65535)
+            .initial_connection_window_size(1024 * 1024)
+            .handshake(TokioIo::new(peer))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let request = |uri: &'static str| Request::get(uri).body(Body::empty()).unwrap();
+        let stalled = client
+            .send_request(request("http://localhost/stalled"))
+            .await
+            .unwrap();
+        assert_eq!(stalled.status(), 200);
+        assert_eq!(slots.available_permits(), 0);
+        let mut active = client
+            .send_request(request("http://localhost/active"))
+            .await
+            .unwrap()
+            .into_body();
+        // Read 64 KiB every 12 s and never read the other response.
+        let mut received = 0;
+        for window in 1..=4 {
+            sleep(Duration::from_secs(12)).await;
+            assert_eq!(slots.available_permits(), usize::from(window >= 3));
+            while received < window * CHUNK {
+                let data = active.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert!(data.iter().all(|&n| n == 2));
+                received += data.len();
+            }
+        }
+        assert!(active.collect().await.unwrap().to_bytes().is_empty());
+        drop(stalled);
+        driver.abort();
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn slow_upload_extends_both_stream_and_connection_deadlines() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -448,7 +527,7 @@ async fn slow_upload_extends_both_stream_and_connection_deadlines() {
         let (server, mut peer) = tokio::io::duplex(8192);
         let (_stop, wait) = watch::channel(());
         let task = tokio::spawn(serve_tcp(
-            auto::Builder::new(TokioExecutor::new()).http1_only(),
+            auto::Builder::new(StreamExecutor).http1_only(),
             server,
             "127.0.0.1:80".parse().unwrap(),
             Router::new().route("/", axum::routing::post(|body: Bytes| async move { body })),
