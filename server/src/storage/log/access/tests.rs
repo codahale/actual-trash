@@ -392,6 +392,51 @@ async fn published_prefix_only_and_exact_concurrent_retries() -> Result<()> {
 }
 
 #[tokio::test]
+async fn published_intervals_stay_immutable_across_the_replay_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize()?;
+    let log = Arc::new(Log::open(config)?);
+    let app = router(log.clone(), None, Limits::default());
+    let publish = |size| -> Result<()> {
+        let body = log.prepare(&key, false)?.unwrap().body;
+        assert_eq!(body.tree_size(), size);
+        assert!(log.collect(
+            &body,
+            Identity::from(witness.verifying_key()),
+            &reply(&body, &witness, 2),
+        )?);
+        Ok(())
+    };
+    // Batch the fixture writes around the one admission under test.
+    let append = |batch: &[Vec<u8>]| -> Result<()> {
+        let mut writer = log.lock()?;
+        let mut next = writer.head.clone();
+        let tx = log.owned.write()?;
+        for raw in batch {
+            super::super::events::append(&tx, &mut next.admitted, raw)?;
+        }
+        writer.commit(tx, next)
+    };
+    let events: Vec<_> = (0..513).map(|_| signed(8, false)).collect();
+    let prefix = events[..255].concat();
+    publish(0)?;
+    append(&events[..255])?;
+    publish(255)?;
+    accepted(&app, &events[255]).await;
+    representation(&app, "/events/0/255", EVENTS, &prefix).await;
+    let request = Request::get("/events/0/256").body(Body::empty()).unwrap();
+    send(&app, request, 404).await;
+
+    append(&events[256..])?;
+    publish(513)?;
+    representation(&app, "/events/0/255", EVENTS, &prefix).await;
+    representation(&app, "/events/0/256", EVENTS, &events[..256].concat()).await;
+    representation(&app, "/events/255/257", EVENTS, &events[255..257].concat()).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn uncertain_log_state_rejects_retries_and_new_events() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (config, _, _) = fixture(dir.path());
