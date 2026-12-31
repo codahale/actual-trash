@@ -27,6 +27,7 @@ use record::{Head, Proposal};
 use redb::{ReadableDatabase, WriteTransaction};
 use std::{
     collections::BTreeSet,
+    io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -104,6 +105,7 @@ impl Writer {
 
 pub struct Log {
     config: Config,
+    max_batch_bytes: usize,
     owned: Arc<Owned>,
     writer: Mutex<Writer>,
 }
@@ -118,7 +120,26 @@ pub struct Round {
 }
 
 impl Log {
+    /// Maximum cosign request size for new reservations by default.
+    pub const DEFAULT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+    // Even the largest policy needs at most 1,251,261 bytes for one event
+    // with its validation data, maximum header and full catch-up reserve (§10.2).
+    const MIN_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
     pub fn open(config: Config) -> Result<Self> {
+        Self::open_with_batch_limit(config, Self::DEFAULT_BATCH_BYTES)
+    }
+
+    /// Limit new cosign requests to 2–64 MiB, including the catch-up reserve.
+    /// A pending reservation always recovers under the full protocol budget.
+    pub fn open_with_batch_limit(config: Config, max_batch_bytes: usize) -> Result<Self> {
+        if !(Self::MIN_BATCH_BYTES..=MAX_BATCH_BYTES).contains(&max_batch_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max batch size must be between 2 and 64 MiB",
+            )
+            .into());
+        }
         let store = Store::open(&config.db, Role::Log, config.pins()?)?;
         let db = store.owned.db.begin_read()?;
         let head = Head::recover(&db, &store.pins, None)?;
@@ -138,6 +159,7 @@ impl Log {
         }
         Ok(Self {
             config,
+            max_batch_bytes,
             owned,
             writer: Mutex::new(writer),
         })
@@ -198,7 +220,7 @@ impl Log {
             let db = self.owned.db.begin_read()?;
             drop(writer);
             let (base, _) = snapshot::current(&db)?.ok_or(Error::Corrupt)?;
-            let batch = Batch::select(&db, &base, size, &self.pins())?;
+            let batch = Batch::select(&db, &base, size, &self.pins(), self.max_batch_bytes)?;
             writer = self.lock()?;
             if writer.head.pending.is_none() {
                 if writer.head.published.as_ref().map(|p| &p.body) != Some(&base.body) {

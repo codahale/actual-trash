@@ -11,7 +11,7 @@ use axum::{
     routing::get,
 };
 use rustls::{NamedGroup, ProtocolVersion};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::sleep};
 use verified_garbage::mldsa87::SigningKey87;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -437,4 +437,40 @@ async fn plaintext_leaves_udp_free_and_tls_requires_both_ports() {
     let tls = acceptor(&fixture("chain"), &fixture("key")).unwrap();
     let err = Listener::bind(addr, Some(tls)).await.err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_upload_extends_both_stream_and_connection_deadlines() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let chunk = vec![42; 65536];
+    for stalled in [false, true] {
+        let (server, mut peer) = tokio::io::duplex(8192);
+        let (_stop, wait) = watch::channel(());
+        let task = tokio::spawn(serve_tcp(
+            auto::Builder::new(TokioExecutor::new()).http1_only(),
+            server,
+            "127.0.0.1:80".parse().unwrap(),
+            Router::new().route("/", axum::routing::post(|body: Bytes| async move { body })),
+            wait,
+        ));
+        peer.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 196608\r\nConnection: close\r\n\r\n").await.unwrap();
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            if stalled {
+                let _ = peer.write_all(&[42]).await;
+            } else {
+                peer.write_all(&chunk).await.unwrap();
+            }
+        }
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        task.await.unwrap();
+        if stalled {
+            assert!(reply.is_empty() || reply.starts_with(b"HTTP/1.1 408"));
+        } else {
+            assert!(reply.starts_with(b"HTTP/1.1 200"));
+            assert!(reply.ends_with(&chunk.repeat(3)));
+        }
+    }
 }

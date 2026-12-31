@@ -7,7 +7,7 @@ use crate::{
 };
 use actual_trash_keys::{
     Event,
-    certificate::{Body, Pins, validate_batch},
+    certificate::{Body, MAX_BATCH_BYTES, Pins, validate_batch},
     tlog::leaf_hash,
 };
 use axum::body::Bytes;
@@ -24,9 +24,11 @@ impl Batch {
         base: &State,
         admitted: u64,
         pins: &Pins<'_>,
+        max_batch_bytes: usize,
     ) -> Result<Self> {
+        let reduction = MAX_BATCH_BYTES - max_batch_bytes;
         Self::build(db, base, admitted, false, |body| {
-            pins.validation_budget(body)
+            pins.validation_budget(body) - reduction
         })
     }
 

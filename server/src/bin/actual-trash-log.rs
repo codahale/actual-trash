@@ -69,6 +69,9 @@ enum Command {
         /// Seconds between growth checks. Idle checkpoints renew every minute.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=60))]
         interval_seconds: u64,
+        /// Maximum bytes per new cosign request including catch-up reserve (2–64 MiB).
+        #[arg(long, default_value_t = Log::DEFAULT_BATCH_BYTES)]
+        max_batch_bytes: usize,
         /// Fixed admission window in seconds, aligned to Unix time.
         #[arg(long, default_value_t = Limits::default().window_seconds)]
         window_seconds: NonZeroU32,
@@ -155,6 +158,7 @@ async fn main() -> Result<()> {
             ca,
             submission_token,
             interval_seconds,
+            max_batch_bytes,
             window_seconds,
             max_publications,
             max_revocations,
@@ -173,7 +177,10 @@ async fn main() -> Result<()> {
                 .transpose()?;
             let tls = ca.map(|path| connector(&fs::read(path)?)).transpose()?;
             let key = signer()?;
-            let log = Arc::new(Log::open(config(key.verifying_key().clone()))?);
+            let log = Arc::new(Log::open_with_batch_limit(
+                config(key.verifying_key().clone()),
+                max_batch_bytes,
+            )?);
             let publisher = Publisher::new(log.clone(), key, peers, tls)?;
             listen
                 .run(

@@ -29,5 +29,5 @@ zeroize.workspace = true
 
 [dev-dependencies]
 actual-trash-client = { path = "../client", features = ["sync"] }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 proptest.workspace = true

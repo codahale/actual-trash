@@ -87,6 +87,16 @@ prefix or HTTP 404 if none exists. The log can continue admitting events.
 `--interval-seconds` controls growth checks (1–60 seconds, default 60).
 An idle log requests fresh cosignatures every minute.
 
+`serve --max-batch-bytes` caps each new reservation at 4 MiB by default.
+Specify a byte count from 2,097,152 through 67,108,864. The limit includes
+the header and room for the largest catch-up proof under the witness policy.
+Use smaller batches for slower links and shorter growth intervals if the
+admission backlog grows. A restart with a lower limit still finishes the
+exact pending reservation, which can require up to 64 MiB per request.
+Connection setup has a 10 second deadline. During a transfer, each 64 KiB
+of body data renews the 30 second timeout. Allow for both transfer time and
+witness validation when sizing batches.
+
 A successful submission is an empty HTTP 200 after durable admission or
 recognition of the same bytes. After a lost response, retry the exact
 event at the same log. A competing or ineffective publication can enter

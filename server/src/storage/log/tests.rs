@@ -138,7 +138,7 @@ fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
         let mut writer = log.lock()?;
         let db = log.owned.db.begin_read()?;
         let (base, _) = snapshot::current(&db)?.unwrap();
-        let batch = Batch::select(&db, &base, 1, &config.pins()?)?;
+        let batch = Batch::select(&db, &base, 1, &config.pins()?, log.max_batch_bytes)?;
         let mut next = writer.head.clone();
         next.pending = Some(Proposal::reserve(batch.body.clone(), batch.data));
         writer.commit(log.owned.write()?, next)?;
@@ -201,6 +201,51 @@ fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
             pending: None
         }
     );
+    Ok(())
+}
+
+#[test]
+fn lower_batch_limit_preserves_pending_request_across_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, w) = fixture(dir.path());
+    config.initialize()?;
+    for limit in [Log::MIN_BATCH_BYTES - 1, MAX_BATCH_BYTES + 1] {
+        assert!(matches!(
+            Log::open_with_batch_limit(config.clone(), limit),
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+    let cap = Log::MIN_BATCH_BYTES + 64 * 1024;
+    let log = Log::open_with_batch_limit(config.clone(), cap)?;
+    let genesis = log.prepare(&key, false)?.unwrap();
+    confirm(&log, &genesis, &w, 1);
+    // Stage a backlog just beyond the configured limit in one write.
+    let count = cap.div_ceil(Event::SIZES[1]);
+    {
+        let mut writer = log.lock()?;
+        let mut next = writer.head.clone();
+        let tx = log.owned.write()?;
+        for _ in 0..count {
+            events::append(&tx, &mut next.admitted, &published(&w))?;
+        }
+        writer.commit(tx, next)?;
+    }
+    let round = log.prepare(&key, false)?.unwrap();
+    let wire = log.request(&round, None, false)?.unwrap();
+    assert!(round.body.tree_size() < count as u64);
+    assert!(wire.len() + config.pins()?.max_catchup_len() <= cap);
+    assert!(wire.len() > Log::MIN_BATCH_BYTES);
+    drop(log);
+
+    let log = Log::open_with_batch_limit(config, Log::MIN_BATCH_BYTES)?;
+    let recovered = log.prepare(&key, false)?.unwrap();
+    assert!(recovered.recovered);
+    assert_eq!(log.request(&recovered, None, false)?.unwrap(), wire);
+    confirm(&log, &recovered, &w, 2);
+    assert_eq!(log.snapshot()?.unwrap().body(), &round.body);
+    let suffix = log.prepare(&key, false)?.unwrap();
+    assert_eq!(suffix.base, round.body.tree_size());
+    assert_eq!(suffix.body.tree_size(), count as u64);
     Ok(())
 }
 

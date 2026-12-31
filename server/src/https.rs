@@ -1,5 +1,6 @@
 //! Bounded HTTP/1.1, HTTP/2 and HTTP/3 connections for key distribution services.
 mod http3;
+use actual_trash_https::Progress;
 pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::{
     Router,
@@ -21,9 +22,9 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{Notify, watch},
+    sync::watch,
     task::JoinSet,
-    time::{sleep, timeout},
+    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
@@ -176,27 +177,24 @@ async fn serve_tcp(
     router: Router,
     mut stopping: watch::Receiver<()>,
 ) {
-    let activity = Arc::new(Notify::new());
-    let notify = activity.clone();
+    let idle = Progress::new(IDLE);
+    let activity = idle.clone();
     let service = service_fn(move |request: Request<hyper::body::Incoming>| {
         let router = router.clone();
-        let notify = notify.clone();
+        let activity = activity.clone();
         async move {
-            notify.notify_one();
-            let response = dispatch(router, peer, request.map(Body::new)).await;
-            notify.notify_one();
-            Ok::<_, std::convert::Infallible>(response)
+            activity.restart();
+            let request = request.map(|body| Body::new(activity.track(body)));
+            let response = dispatch(router, peer, request).await;
+            activity.restart();
+            Ok::<_, std::convert::Infallible>(response.map(|body| activity.track(body)))
         }
     });
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
-    loop {
-        tokio::select! {
-            _ = &mut connection => return,
-            _ = activity.notified() => continue,
-            _ = sleep(IDLE) => return,
-            _ = stopping.changed() => break,
-        }
+    tokio::select! {
+        _ = idle.run(&mut connection) => return,
+        _ = stopping.changed() => (),
     }
     connection.as_mut().graceful_shutdown();
     let _ = timeout(REQUEST, connection).await;
@@ -205,7 +203,10 @@ async fn serve_tcp(
 async fn dispatch(router: Router, peer: SocketAddr, mut request: Request) -> Response {
     request.extensions_mut().insert(peer.ip());
     request.extensions_mut().insert(peer);
-    match timeout(REQUEST, router.oneshot(request)).await {
+    // Each multiplexed request must make progress independently.
+    let progress = Progress::new(REQUEST);
+    let request = request.map(|body| Body::new(progress.track(body)));
+    match progress.run(router.oneshot(request)).await {
         Ok(Ok(response)) => response,
         Err(_) => (StatusCode::REQUEST_TIMEOUT, [("cache-control", "no-store")]).into_response(),
     }

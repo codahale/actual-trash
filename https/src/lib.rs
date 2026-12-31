@@ -12,6 +12,10 @@ use rustls_pki_types::ServerName;
 use std::str::FromStr;
 
 #[cfg(feature = "transport")]
+mod progress;
+#[cfg(feature = "transport")]
+pub use progress::Progress;
+#[cfg(feature = "transport")]
 mod token;
 #[cfg(feature = "transport")]
 mod transport;

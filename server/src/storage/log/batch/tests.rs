@@ -40,21 +40,22 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
     }
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
-    let first = Batch::select(&db, &genesis, 2, pins)?;
+    let first = Batch::select(&db, &genesis, 2, pins, MAX_BATCH_BYTES)?;
     let tx = store.owned.write()?;
     let base = first.install(&db, &tx, &genesis)?;
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
-    let full = Batch::select(&db, &base, 5, pins)?;
+    let full = Batch::select(&db, &base, 5, pins, MAX_BATCH_BYTES)?;
     assert_eq!(
         full.body,
         Body::from_replay(genesis.body.log_id(), &frontier, &reference)?
     );
     assert!(full.data.starts_with(&raw[2..].concat()));
     let limit = full.data.len();
-    let exact = Batch::build(&db, &base, 5, false, |_| limit)?;
+    let cap = limit + MAX_BATCH_BYTES - pins.validation_budget(&full.body);
+    let exact = Batch::select(&db, &base, 5, pins, cap)?;
     assert_eq!(exact.data, full.data);
-    let shorter = Batch::build(&db, &base, 5, false, |_| limit - 1)?;
+    let shorter = Batch::select(&db, &base, 5, pins, cap - 1)?;
     assert_eq!(shorter.body.tree_size(), 4);
     assert!(Batch::build(&db, &base, 5, true, |_| limit - 1).is_err());
     // The reserve must survive an increase in target header length too.
@@ -68,7 +69,7 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
     let installed = recovered.install(&db, &tx, &base)?;
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
-    let last = Batch::select(&db, &installed, 5, pins)?;
+    let last = Batch::select(&db, &installed, 5, pins, cap - 1)?;
     assert_eq!(last.body, full.body);
     assert!(last.data.starts_with(&raw[4]));
     Ok(())
@@ -91,10 +92,10 @@ fn refuse_corrupt_reservations_and_changed_bytes() -> Result<()> {
     events::append(&tx, &mut frontier, &raw)?;
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
-    assert!(Batch::select(&db, &base, 0, pins).is_err());
-    assert!(Batch::select(&db, &base, 2, pins).is_err());
+    assert!(Batch::select(&db, &base, 0, pins, MAX_BATCH_BYTES).is_err());
+    assert!(Batch::select(&db, &base, 2, pins, MAX_BATCH_BYTES).is_err());
     assert!(Batch::build(&db, &base, u64::MAX, true, |_| 65536).is_err());
-    let mut batch = Batch::select(&db, &base, 1, pins)?;
+    let mut batch = Batch::select(&db, &base, 1, pins, MAX_BATCH_BYTES)?;
     let mut wrong = batch.body.encode();
     wrong[72] ^= 1;
     assert!(Batch::recover(&db, &base, &Body::parse(&wrong)?, pins).is_err());

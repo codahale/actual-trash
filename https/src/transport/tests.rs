@@ -4,7 +4,10 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncReadExt, ReadBuf, duplex};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf, duplex},
+    time::{Instant, sleep},
+};
 
 // Deliver the response as soon as Hyper writes the request. The peer resets
 // the connection on shutdown or if the client needs any more response bytes.
@@ -70,9 +73,13 @@ async fn exchange(response: &'static [u8], limit: usize) -> Result<Bytes> {
     let request = Request::post("/submit/event")
         .header("connection", "close")
         .body(Bytes::from_static(b"event"))?;
-    let mut conn = Connection::http1(peer).await?;
-    let response = conn.send(&endpoint(), request).await?;
-    let body = bounded(response, limit).await?.into_body();
+    let url = endpoint();
+    let session = url.session(None);
+    *session.idle.lock().unwrap() = Some(Connection::http1(peer).await?);
+    let body = session
+        .request(request, |r| bounded(r, limit))
+        .await??
+        .into_body();
     let trace = trace.lock().unwrap();
     assert!(trace.shutdown);
     assert_eq!(
@@ -148,4 +155,67 @@ async fn cancelling_a_request_closes_the_connection() {
         .await
         .expect("connection still open after cancellation")
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn steady_upload_and_download_can_each_outlast_the_stall_timeout() {
+    const CHUNK: usize = 128 * 1024;
+    const LEN: usize = 40 * CHUNK;
+    let (stream, peer) = duplex(16 * 1024);
+    let url = endpoint();
+    let session = url.session(None);
+    *session.idle.lock().unwrap() = Some(Connection::http1(stream).await.unwrap());
+    let data = Bytes::from(vec![7; LEN]);
+    let request = Request::post("/cosign").body(data.clone()).unwrap();
+    let origin = async {
+        let mut peer = BufReader::new(peer);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(peer.read_line(&mut headers).await.unwrap(), 0);
+        }
+        assert!(headers.contains(&format!("content-length: {LEN}\r\n")));
+        let mut buf = vec![0; CHUNK];
+        for expected in data.chunks(CHUNK) {
+            sleep(Duration::from_secs(1)).await;
+            peer.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, expected);
+        }
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n");
+        peer.write_all(reply.as_bytes()).await.unwrap();
+        for chunk in data.chunks(CHUNK) {
+            sleep(Duration::from_secs(1)).await;
+            peer.write_all(chunk).await.unwrap();
+        }
+    };
+    let (reply, ()) = tokio::join!(session.request(request, |r| bounded(r, LEN)), origin);
+    assert_eq!(reply.unwrap().unwrap().into_body(), data);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_upload_and_download_discard_the_connection() {
+    for upload in [true, false] {
+        let (stream, mut peer) = duplex(1024);
+        let url = endpoint();
+        let session = url.session(None);
+        *session.idle.lock().unwrap() = Some(Connection::http1(stream).await.unwrap());
+        let request = if upload {
+            Request::post("/cosign")
+                .body(Bytes::from(vec![7; 256 * 1024]))
+                .unwrap()
+        } else {
+            Request::default()
+        };
+        let origin = async {
+            if !upload {
+                assert_eq!(peer.read_u8().await.unwrap(), b'G');
+                peer.write_all(&FIXED[..FIXED.len() - 1]).await.unwrap();
+            }
+        };
+        let start = Instant::now();
+        let (reply, ()) = tokio::join!(session.request(request, |r| bounded(r, 3)), origin);
+        let error = reply.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>(), "{error}");
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        assert!(session.idle.lock().unwrap().is_none());
+    }
 }

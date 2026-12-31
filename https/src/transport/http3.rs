@@ -1,4 +1,4 @@
-use super::{Connection, Incoming, Result, TlsConnector};
+use super::{Connection, Incoming, Result, TlsConnector, Upload};
 use http::{HeaderMap, Method, Request, Response, StatusCode, header::CONTENT_LENGTH, request};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Buf, Bytes, Frame};
@@ -62,7 +62,7 @@ impl Sender {
     pub(super) async fn send(
         &mut self,
         parts: request::Parts,
-        bytes: Bytes,
+        mut body: Upload,
     ) -> Result<Response<Incoming>> {
         let head = parts.method == Method::HEAD;
         let stream = self
@@ -74,8 +74,10 @@ impl Sender {
         // or stop reading before the error response reaches us.
         let (response, stop_upload) = {
             let upload = async {
-                if !bytes.is_empty() {
-                    send.send_data(bytes).await?;
+                while let Some(Ok(frame)) = body.frame().await {
+                    if let Ok(chunk) = frame.into_data() {
+                        send.send_data(chunk).await?;
+                    }
                 }
                 send.finish().await
             };

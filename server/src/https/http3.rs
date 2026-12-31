@@ -1,4 +1,4 @@
-use super::{CONNECTIONS, HANDSHAKE, IDLE, REQUEST, Result, STREAMS, dispatch};
+use super::{CONNECTIONS, HANDSHAKE, IDLE, Progress, REQUEST, Result, STREAMS, dispatch};
 use actual_trash_https::http3_request_body;
 use axum::{
     Router,
@@ -59,11 +59,12 @@ pub(super) async fn serve(
             _ = stopping.changed() => break,
             Some(_) = requests.join_next(), if !requests.is_empty() => (),
             // QUIC keepalives alone do not reserve an application slot.
-            next = timeout(IDLE, connection.accept()), if requests.len() < STREAMS as usize => {
-                let Ok(Ok(Some(resolver))) = next else { return };
+            _ = tokio::time::sleep(IDLE), if requests.is_empty() => return,
+            next = connection.accept(), if requests.len() < STREAMS as usize => {
+                let Ok(Some(resolver)) = next else { return };
                 let router = router.clone();
                 requests.spawn(async move {
-                    let _ = timeout(REQUEST, respond(resolver, peer, router)).await;
+                    let _ = respond(resolver, peer, router).await;
                 });
             }
         }
@@ -82,22 +83,28 @@ async fn respond(
     peer: SocketAddr,
     router: Router,
 ) -> Result<()> {
-    let (request, stream) = resolver.resolve_request().await?;
+    let (request, stream) = timeout(REQUEST, resolver.resolve_request()).await??;
     let (mut send, recv) = stream.split();
     let (parts, ()) = request.into_parts();
     let response = match http3_request_body(recv, &parts.headers) {
         Ok(body) => dispatch(router, peer, Request::from_parts(parts, Body::new(body))).await,
         Err(_) => (StatusCode::BAD_REQUEST, [("cache-control", "no-store")]).into_response(),
     };
-    let (parts, mut body) = response.into_parts();
-    send.send_response(Response::from_parts(parts, ())).await?;
-    while let Some(frame) = body.frame().await {
-        if let Ok(data) = frame?.into_data()
-            && !data.is_empty()
-        {
-            send.send_data(data).await?;
-        }
-    }
-    send.finish().await?;
-    Ok(())
+    let (parts, body) = response.into_parts();
+    let progress = Progress::new(REQUEST);
+    let mut body = progress.track(body);
+    progress
+        .run(async {
+            send.send_response(Response::from_parts(parts, ())).await?;
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame?.into_data()
+                    && !data.is_empty()
+                {
+                    send.send_data(data).await?;
+                }
+            }
+            send.finish().await?;
+            Ok(())
+        })
+        .await?
 }

@@ -1,17 +1,19 @@
-use crate::{Endpoint, Result};
-use http_body_util::{BodyExt, Full, Limited};
+use crate::{Endpoint, Progress, Result};
+use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
+use hyper::body::Bytes;
 use hyper::client::conn::{http1, http2};
 use hyper::http::{
     HeaderMap,
     header::{CONTENT_ENCODING, CONTENT_TYPE},
 };
-use hyper::{Request, Response, body::Bytes};
+use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
 use std::{
+    convert::Infallible,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -27,8 +29,7 @@ mod http3;
 pub use http3::http3_request_body;
 
 /// A streaming response with the same read limits on all HTTP versions.
-pub type Incoming =
-    http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+pub type Incoming = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 pub const BINARY: &str = "application/octet-stream";
 
@@ -164,36 +165,43 @@ pub struct Session<'a> {
 }
 
 impl Session<'_> {
-    /// The deadline includes the response reader. Cancellation or timeout
-    /// drops the checked-out connection. Never replay a dispatched request.
+    /// Bound connection setup separately from the transfer. Upload and
+    /// response body progress extend the deadline through the response reader.
+    /// Cancellation or timeout drops the connection without replay.
     pub async fn request<T, F: Future<Output = T>>(
         &self,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
-        timeout(Duration::from_secs(10), async {
-            let mut previous = self.idle.lock().unwrap().take();
-            if let Some(conn) = &mut previous
-                && !conn.ready().await
+        let mut conn = timeout(Duration::from_secs(10), async {
+            let previous = self.idle.lock().unwrap().take();
+            if let Some(mut conn) = previous
+                && conn.ready().await
             {
-                previous = None;
+                return Ok(conn);
             }
-            let mut conn = match previous {
-                Some(conn) => conn,
-                None => self.endpoint.connect(self.tls).await?,
-            };
-            let response = conn.send(self.endpoint, request).await?;
-            let result = read(response).await;
-            *self.idle.lock().unwrap() = Some(conn);
-            Ok(result)
+            self.endpoint.connect(self.tls).await
         })
-        .await?
+        .await??;
+        let progress = Progress::new(Duration::from_secs(30));
+        progress
+            .run(async {
+                let request = request.map(|bytes| progress.track(Full::new(bytes)).boxed_unsync());
+                let response = conn.send(self.endpoint, request).await?;
+                progress.restart();
+                let result = read(response.map(|body| progress.track(body).boxed_unsync())).await;
+                *self.idle.lock().unwrap() = Some(conn);
+                Ok(result)
+            })
+            .await?
     }
 }
 
+type Upload = UnsyncBoxBody<Bytes, Infallible>;
+
 enum Sender {
-    Http1(http1::SendRequest<Full<Bytes>>),
-    Http2(http2::SendRequest<Full<Bytes>>),
+    Http1(http1::SendRequest<Upload>),
+    Http2(http2::SendRequest<Upload>),
     Http3(http3::Sender),
 }
 
@@ -242,9 +250,9 @@ impl Connection {
     async fn send(
         &mut self,
         endpoint: &Endpoint,
-        request: Request<Bytes>,
+        request: Request<Upload>,
     ) -> Result<Response<Incoming>> {
-        let (mut parts, bytes) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         let path = format!("{}{}", endpoint.prefix, parts.uri.path());
         if matches!(self.sender, Sender::Http1(_)) {
             parts.uri = path.parse()?;
@@ -261,15 +269,15 @@ impl Connection {
         let response = match &mut self.sender {
             Sender::Http1(sender) => {
                 sender
-                    .send_request(Request::from_parts(parts, Full::new(bytes)))
+                    .send_request(Request::from_parts(parts, body))
                     .await?
             }
             Sender::Http2(sender) => {
                 sender
-                    .send_request(Request::from_parts(parts, Full::new(bytes)))
+                    .send_request(Request::from_parts(parts, body))
                     .await?
             }
-            Sender::Http3(sender) => return sender.send(parts, bytes).await,
+            Sender::Http3(sender) => return sender.send(parts, body).await,
         };
         Ok(response.map(|body| body.map_err(Into::into).boxed_unsync()))
     }
