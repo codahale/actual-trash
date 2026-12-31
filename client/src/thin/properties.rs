@@ -182,6 +182,40 @@ fn unexpected_output(_: &crate::Report) -> Result<Untouched, Error> {
 }
 
 #[test]
+fn revoked_self_delivery_is_rejected_with_the_receiver_key_still_present() {
+    let me = HISTORY.owner;
+    let mut client = Fixture::new(me, Some(2));
+    let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
+    let mut frame = Vec::new();
+    let sent = messages
+        .encrypt(signer(), &[me], BODY.as_slice(), &mut frame)
+        .unwrap();
+    assert_eq!(sent.report.signer, me);
+    let received = messages.authenticate(None, frame.as_slice()).unwrap();
+    assert_eq!(received.report.receiver, Some((me, KeyUse::Current)));
+
+    client.store.import_revoke(&HISTORY.entries[8]).unwrap();
+    assert!(client.owners()[&me].receiver_keys().next().is_some());
+    for mode in [Mode::Interactive, Mode::Automated] {
+        let messages = Messages::new(&client, mode, || Some(10), 5);
+        for error in [
+            messages
+                .decrypt(None, frame.as_slice(), unexpected_output)
+                .unwrap_err(),
+            messages.authenticate(None, frame.as_slice()).unwrap_err(),
+            messages
+                .decrypt_reader(None, Cursor::new(&frame))
+                .unwrap_err(),
+        ] {
+            match mode {
+                Mode::Interactive => assert_matches!(error, Error::Revoked(id) if id == me),
+                Mode::Automated => assert_matches!(error, Error::Rejected),
+            }
+        }
+    }
+}
+
+#[test]
 fn revoked_index_is_checked_before_reading_file_bytes() {
     let client = offline::state(2, true, true);
     let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
