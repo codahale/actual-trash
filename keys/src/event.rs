@@ -25,15 +25,15 @@ fn publish_message(
     id: Identity,
     seq: u64,
     prev_hash: &[u8; 64],
-    ek: Option<&EncapsulationKey1024>,
+    ek_hash: Option<[u8; 64]>,
 ) -> [u8; 201] {
     let mut message = [0; 201];
     message[..64].copy_from_slice(id.as_bytes());
     message[64..72].copy_from_slice(&seq.to_be_bytes());
     message[72..136].copy_from_slice(prev_hash);
-    if let Some(ek) = ek {
+    if let Some(hash) = ek_hash {
         message[136] = 1;
-        message[137..].copy_from_slice(&pkh_kem(ek));
+        message[137..].copy_from_slice(&hash);
     }
     message
 }
@@ -72,7 +72,7 @@ impl<'a> SigningRequest<'a> {
         Ok(Self {
             vk,
             context: PUBLISH_CONTEXT,
-            message: publish_message(Identity::from(vk), seq, &prev_hash, ek).to_vec(),
+            message: publish_message(Identity::from(vk), seq, &prev_hash, ek.map(pkh_kem)).to_vec(),
             bytes,
         })
     }
@@ -143,34 +143,48 @@ impl<'a> Event<'a> {
     pub const SIZES: [usize; 3] = [REVOKE_SIZE, PUBLISH_SIZE, WITH_KEY_SIZE];
     pub const MAX_SIZE: usize = WITH_KEY_SIZE;
 
-    /// Check the tag, flag and exact length before looking up identity state (§7.3).
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let publish = match (bytes.first(), bytes.len()) {
-            (Some(&REVOKE), REVOKE_SIZE) => None,
-            (Some(&PUBLISH), PUBLISH_SIZE | WITH_KEY_SIZE) => {
-                let ek = match (bytes[FLAG], bytes.len()) {
-                    (0, PUBLISH_SIZE) => None,
-                    (1, WITH_KEY_SIZE) => Some(
-                        bytes[FLAG + 1..WITH_KEY_SIZE - SIG_SIZE]
-                            .try_into()
-                            .unwrap(),
-                    ),
-                    _ => return Err(Error::Malformed),
-                };
-                Some(Publish {
-                    seq: u64::from_be_bytes(bytes[VK_END..VK_END + 8].try_into().unwrap()),
-                    prev_hash: bytes[VK_END + 8..FLAG].try_into().unwrap(),
-                    ek,
-                })
-            }
+    /// Split the first complete raw event from a stream (§4.1). Retain the
+    /// input on `None` and retry with more bytes. At EOF, `None` is truncation
+    /// if an event was expected. The remainder can start with proof bytes.
+    pub fn decode(input: &'a [u8]) -> Result<Option<(Self, &'a [u8])>, Error> {
+        let len = match input.first() {
+            None => return Ok(None),
+            Some(&REVOKE) => REVOKE_SIZE,
+            Some(&PUBLISH) => match input.get(FLAG) {
+                None => return Ok(None),
+                Some(0) => PUBLISH_SIZE,
+                Some(1) => WITH_KEY_SIZE,
+                _ => return Err(Error::Malformed),
+            },
             _ => return Err(Error::Malformed),
         };
+        let Some((bytes, rest)) = input.split_at_checked(len) else {
+            return Ok(None);
+        };
+        let publish = (bytes[0] == PUBLISH).then(|| Publish {
+            seq: u64::from_be_bytes(bytes[VK_END..VK_END + 8].try_into().unwrap()),
+            prev_hash: bytes[VK_END + 8..FLAG].try_into().unwrap(),
+            ek: (len == WITH_KEY_SIZE).then(|| bytes[FLAG + 1..len - SIG_SIZE].try_into().unwrap()),
+        });
         let id = Identity::from_bytes(pkh_mldsa_bytes(bytes[1..VK_END].try_into().unwrap()));
-        Ok(Self { bytes, id, publish })
+        Ok(Some((Self { bytes, id, publish }, rest)))
     }
 
-    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+    /// Require one complete event and no trailing bytes.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        match Self::decode(bytes)? {
+            Some((event, [])) => Ok(event),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Proposed sequence and predecessor, absent for a revocation.
+    pub fn publication(&self) -> Option<(u64, &'a [u8; 64])> {
+        self.publish.map(|p| (p.seq, p.prev_hash))
     }
 
     /// Index into the identity map.
@@ -183,8 +197,8 @@ impl<'a> Event<'a> {
         self.publish.is_none()
     }
 
-    /// Cheap conflict check before standalone verification (§7.3 step 2).
-    /// Own Publish auditing still requires verification on conflict (§8.2).
+    /// Check whether the event could be effective in a reduced key state.
+    /// This cannot determine admission or inclusion in an audit history.
     pub fn precheck(&self, previous: Option<&State>) -> Result<(), Error> {
         if let Some(p) = self.publish {
             let (seq, hash) = next_publish(previous, p.ek)?;
@@ -202,7 +216,7 @@ impl<'a> Event<'a> {
     pub fn verify(self) -> Result<VerifiedEvent<'a>, Error> {
         let vk = VerifyingKey87::from_bytes(self.bytes[1..VK_END].try_into().unwrap());
         let signature = self.bytes.last_chunk::<SIG_SIZE>().unwrap();
-        let ek = if let Some(p) = self.publish {
+        let (ek, ek_hash) = if let Some(p) = self.publish {
             if p.seq == 0 && *p.prev_hash != [0; 64] {
                 return Err(Error::Malformed);
             }
@@ -210,16 +224,21 @@ impl<'a> Event<'a> {
                 p.ek.map(EncapsulationKey1024::from_bytes)
                     .transpose()
                     .map_err(|_| Error::InvalidKey)?;
-            let message = publish_message(self.id, p.seq, p.prev_hash, ek.as_ref());
+            let ek_hash = ek.as_ref().map(pkh_kem);
+            let message = publish_message(self.id, p.seq, p.prev_hash, ek_hash);
             vk.verify(&message, PUBLISH_CONTEXT, signature)
                 .map_err(|_| Error::InvalidSignature)?;
-            ek.map(Box::new)
+            (ek.map(Box::new), ek_hash)
         } else {
             vk.verify(self.id.as_bytes(), REVOKE_CONTEXT, signature)
                 .map_err(|_| Error::InvalidSignature)?;
-            None
+            (None, None)
         };
-        Ok(VerifiedEvent { event: self, ek })
+        Ok(VerifiedEvent {
+            event: self,
+            ek,
+            ek_hash,
+        })
     }
 }
 
@@ -227,17 +246,22 @@ impl<'a> Event<'a> {
 pub struct VerifiedEvent<'a> {
     event: Event<'a>,
     ek: Option<Box<EncapsulationKey1024>>,
+    pub(crate) ek_hash: Option<[u8; 64]>,
 }
 
-impl VerifiedEvent<'_> {
+impl<'a> VerifiedEvent<'a> {
+    pub fn event(&self) -> Event<'a> {
+        self.event
+    }
+
     /// The public encryption key in a verified Publish, if present. This
     /// does not imply that the event was admitted or is still current.
     pub fn encapsulation_key(&self) -> Option<&EncapsulationKey1024> {
         self.ek.as_deref()
     }
 
-    /// Apply §4.2 to the current entry for this event's identity. The caller
-    /// must commit the new state and append the event atomically (§7.3).
+    /// Extract an effective key change. For indexed replay, including
+    /// ineffective publications, use [crate::directory::Leaf::apply].
     pub fn transition(self, previous: Option<&State>) -> Result<State, Error> {
         self.event.precheck(previous)?;
         Ok(match self.event.publish {

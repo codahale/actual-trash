@@ -1,8 +1,8 @@
-//! Deterministic identity state (KEYS.md §4.2).
+//! Public key material for signing requests and offline key resolution.
 
 use crate::{EncapsulationKey1024, Error};
 
-/// One entry in the reduced identity map. Absence is represented by `None`.
+/// Effective key material. Indexed replay uses [crate::directory::Leaf].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Active {

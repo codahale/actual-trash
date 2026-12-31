@@ -9,7 +9,10 @@ pub mod vector;
 
 use std::sync::LazyLock;
 
-use actual_trash_keys::{Error, Event, Identity, State};
+use actual_trash_keys::{
+    Error, Event, Identity, State,
+    directory::{Effect, Leaf},
+};
 use vector::Vector;
 
 pub const EVENTS: Vector = Vector(include_str!("../../../vectors/key-events.txt"));
@@ -49,7 +52,8 @@ pub(crate) fn allowed(name: &str, last: Option<&str>) -> bool {
 pub fn check_history(ops: &[u8]) {
     let mut state = None;
     let mut last = None;
-    for &op in ops {
+    let mut leaf = Leaf::empty(Identity::from_bytes(KEYS.bytes("id")));
+    for (j, &op) in ops.iter().enumerate() {
         let index = usize::from(op) % NAMES.len();
         let name = NAMES[index];
         let event = Event::parse(&HISTORY[index]).unwrap();
@@ -59,7 +63,28 @@ pub fn check_history(ops: &[u8]) {
             allowed,
             "{last:?} -> {name}"
         );
-        let result = event.verify().unwrap().transition(state.as_ref());
+        let verified = event.verify().unwrap();
+        let previous = leaf;
+        let effect = leaf.apply(j as u64, &verified).unwrap();
+        if allowed {
+            assert_eq!(effect, Effect::Effective);
+            assert_eq!(leaf.value.index(), Some(j as u64));
+            assert_eq!(
+                leaf.value.count().unwrap(),
+                previous.value.count().unwrap() + 1
+            );
+        } else if name == "revoke" {
+            assert_eq!(effect, Effect::RepeatedRevoke);
+            assert_eq!(leaf, previous);
+        } else {
+            assert_eq!(effect, Effect::HistoryOnly);
+            assert_eq!(leaf.value, previous.value);
+        }
+        if effect != Effect::RepeatedRevoke {
+            assert_eq!(leaf.modified, j as u64 + 1);
+            assert_ne!(leaf.head, previous.head);
+        }
+        let result = verified.transition(state.as_ref());
         if !allowed {
             assert_eq!(result, Err(Error::Conflict), "{last:?} -> {name}");
             continue;

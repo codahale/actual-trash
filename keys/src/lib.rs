@@ -1,13 +1,12 @@
 //! Actual Trash key events, transparency log, witnesses, and offline client (KEYS.md §§3–8).
 //!
 //! This experimental crate performs no I/O. The caller supplies storage, fresh
-//! key material, and a hedged ML-DSA signer. To ingest an event, parse its
-//! framing, look up its identity, and optionally reject obvious conflicts
-//! before verifying its signature. Only a verified event can produce a new
-//! state. Recheck against the current state when committing the update.
+//! key material, and a hedged ML-DSA signer. Verify events independently
+//! of prior state. Replay every occurrence in log order, including valid
+//! publications that change only the owner's audit history.
 //!
 //! ```
-//! use actual_trash_keys::{Event, SigningRequest, State};
+//! use actual_trash_keys::{Event, SigningRequest, directory::{Leaf, Value}};
 //! use verified_garbage::mldsa87::SigningKey87;
 //!
 //! // Public test seed. Register a signing-only identity.
@@ -16,14 +15,16 @@
 //! let signature = key.sign(request.message(), request.context()).unwrap();
 //! let bytes = request.finish(&signature)?;
 //! let event = Event::parse(&bytes)?;
-//! let state = event.verify()?.transition(None)?;
-//! std::assert_matches!(state, State::Active { seq: 0, ek: None, .. });
-//! # Ok::<(), actual_trash_keys::Error>(())
+//! let mut leaf = Leaf::empty(event.identity());
+//! leaf.apply(0, &event.verify()?)?;
+//! std::assert_matches!(leaf.value, Value::Active { seq: 0, ek_hash: None, .. });
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 #![forbid(unsafe_code)]
 
 pub mod checkpoint;
 pub mod client;
+pub mod directory;
 mod event;
 pub mod log;
 mod state;

@@ -185,6 +185,10 @@ proptest! {
         prop_assert_eq!(saved.root(), old_root);
         prop_assert_eq!(resumed.root(), new_root);
         prop_assert_eq!(resumed.roots().len(), new.count_ones() as usize);
+        let roots = actual_trash_keys::tlog::cover(old as u64, new as u64).unwrap()
+            .map(|(start, height)| root(&entries[start as usize..start as usize + (1 << height)]))
+            .collect::<Vec<_>>();
+        prop_assert_eq!(saved.extend(&old_root, new as u64, &new_root, &roots).unwrap(), resumed);
         let proof = log.proof(old as u64, new as u64);
         verify_consistency(old as u64, new as u64, &old_root, &new_root, &proof).unwrap();
     }

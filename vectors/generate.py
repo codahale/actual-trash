@@ -260,6 +260,42 @@ def key_events(material, private):
     return fields
 
 
+def reduction_vectors(material, events):
+    # Specify the effective event at each step directly, independently of
+    # the implementation's sequence, predecessor and key-change checks.
+    identity = material["id"]
+    start = h(LABEL + b"hash:audit:start" + identity)
+    fields = {"start": start}
+    histories = {
+        "competing": [
+            "rotate", "initial", "unchanged_key", "wrong_previous", "skipped",
+            "rotate", "retire", "reuse", "revoke", "revoke", "retire_after_rotate",
+        ],
+        "signing": ["register", "unchanged_none", "enable", "revoke"],
+        "direct": ["revoke", "initial", "revoke"],
+    }
+    for case, names in histories.items():
+        head, position, value = start, 0, u8(0)
+        fields[case] = " ".join(names)
+        for j, name in enumerate(names):
+            leaf = events[name + "_leaf"]
+            if name != "revoke" or value[0] != 3:
+                head = h(LABEL + b"hash:audit:step" + head + u64(j) + leaf)
+                position = j + 1
+            if case == "competing" and j in (1, 5, 7):
+                seq, key = {1: (0, 0), 5: (1, 1), 7: (2, 0)}[j]
+                value = u8(2) + u64(j) + u64(seq) + leaf + pkh_kem(material[f"ek_{key}"])
+            elif case == "signing" and j == 0:
+                value = u8(1) + u64(j) + u64(0) + leaf
+            elif case == "signing" and j == 2:
+                value = u8(2) + u64(j) + u64(1) + leaf + pkh_kem(material["ek_0"])
+            elif name == "revoke" and value[0] != 3:
+                count = {"competing": 4, "signing": 3, "direct": 1}[case]
+                value = u8(3) + u64(j) + u64(count) + leaf
+            fields[f"{case}_{j}"] = u64(position) + value + head
+    return fields
+
+
 def tree_leaf(domain, salt, i, chunk):
     return h(LABEL + domain + b":leaf" + salt + u64(i) + u64(len(chunk)) + chunk)
 
@@ -651,6 +687,18 @@ def tlog_vectors():
     fields["uniform_root_3"] = root(None, 3)
     fields["uniform_root_max"] = root(None, maximum)
     fields["uniform_proof"] = proof(3, maximum, None)
+
+    # Independently cover an interval by pruning a complete binary tree.
+    def cover(lo, hi, start, width):
+        if lo <= start and start + width <= hi:
+            yield root(None if hi == maximum else start, width)
+        elif start < hi and lo < start + width:
+            yield from cover(lo, hi, start, width // 2)
+            yield from cover(lo, hi, start + width // 2, width // 2)
+
+    for lo, hi in [(0, 13), (13, 24), (255, 257), (256, 512),
+                   (10000, 10230), (65535, 65537), (1, maximum)]:
+        fields[f"extension_{lo}_{hi}"] = b"".join(cover(lo, hi, 0, 2**64))
     return fields
 
 
@@ -1085,6 +1133,7 @@ def generate(output):
     save("layout.txt", layout_vectors())
     events = key_events(material, private_s)
     save("key-events.txt", events)
+    save("reduction.txt", reduction_vectors(material, events))
     tlog = tlog_vectors()
     save("tlog.txt", tlog)
     checkpoints = checkpoint_vectors(tlog)

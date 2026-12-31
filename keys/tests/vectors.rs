@@ -3,6 +3,8 @@
 mod checkpoint;
 #[path = "vectors/client.rs"]
 mod client;
+#[path = "vectors/directory.rs"]
+mod directory;
 #[path = "vectors/server.rs"]
 mod server;
 pub mod support;

@@ -1,9 +1,7 @@
 //! Append-only transparency log (KEYS.md §5).
 //!
-//! The log and a returning client use the same [Frontier]. The log stores
-//! completed nodes in hash tiles. A client can resume from its last verified
-//! frontier with only event tiles. A [ProofPlan] lists the hash tiles needed
-//! for a separate consistency check between two checkpoints.
+//! Clients, validating witnesses and directory servers extend a [Frontier]
+//! using the same ordered cover of aligned, complete subtrees.
 
 mod proof;
 mod tiles;
@@ -35,12 +33,41 @@ impl std::fmt::Display for Error {
             Self::TreeFull => "transparency log size exceeds u64",
             Self::InvalidTile => "invalid or missing transparency log tile",
             Self::PrefixMismatch => "event tile prefix disagrees with the frontier",
-            Self::InvalidProof => "invalid consistency proof",
+            Self::InvalidProof => "invalid transparency log proof",
         })
     }
 }
 
 impl std::error::Error for Error {}
+
+pub const REPLAY_WIDTH: u64 = 256;
+pub const MAX_EXTENSION_ROOTS: usize = 126;
+
+/// Exclusive end of the events in an interval response (§7.2). The
+/// remaining interval is represented by subtree roots.
+pub fn event_end(start: u64, end: u64) -> Result<u64, Error> {
+    if start >= end {
+        return Err(Error::InvalidProof);
+    }
+    Ok(if end - start <= REPLAY_WIDTH {
+        end
+    } else {
+        start + (REPLAY_WIDTH - start % REPLAY_WIDTH)
+    })
+}
+
+/// Canonical (start, height) pairs covering [start, end), in wire order.
+pub fn cover(mut start: u64, end: u64) -> Result<impl Iterator<Item = (u64, u32)>, Error> {
+    if start > end {
+        return Err(Error::InvalidProof);
+    }
+    Ok(std::iter::from_fn(move || {
+        let height = start.trailing_zeros().min((end - start).checked_ilog2()?);
+        let at = start;
+        start += 1 << height;
+        Some((at, height))
+    }))
+}
 
 /// The unique genesis log root.
 pub fn empty_root() -> Hash {
@@ -105,7 +132,35 @@ impl Frontier {
 
     /// Append a [leaf_hash]. Size overflow leaves the frontier unchanged.
     pub fn append(&mut self, leaf: Hash) -> Result<(), Error> {
-        self.append_with(leaf, |_, _| {})
+        self.append_subtree(0, leaf)
+    }
+
+    /// Append one complete aligned subtree. A leaf has height zero.
+    pub fn append_subtree(&mut self, height: u32, root: Hash) -> Result<(), Error> {
+        self.merge(height, root, |_, _, _| {})
+    }
+
+    /// Verify a compact extension on a copy. For replication, old_root
+    /// names the frontier after appending the candidate batch.
+    pub fn extend(
+        &self,
+        old_root: &Hash,
+        end: u64,
+        root: &Hash,
+        proof: &[Hash],
+    ) -> Result<Self, Error> {
+        if self.root() != *old_root {
+            return Err(Error::InvalidFrontier);
+        }
+        let mut next = self.clone();
+        let mut roots = proof.iter();
+        for (_, height) in cover(self.size, end)? {
+            next.append_subtree(height, *roots.next().ok_or(Error::InvalidProof)?)?;
+        }
+        if roots.next().is_some() || next.root() != *root {
+            return Err(Error::InvalidProof);
+        }
+        Ok(next)
     }
 
     /// Append a leaf and report each newly completed hash tile entry, starting
@@ -113,20 +168,34 @@ impl Frontier {
     /// writes alongside the event and the updated frontier.
     pub fn append_with(
         &mut self,
-        mut hash: Hash,
+        hash: Hash,
         mut emit: impl FnMut(HashTile, Hash),
     ) -> Result<(), Error> {
-        let size = self.size.checked_add(1).ok_or(Error::TreeFull)?;
-        let merges = size.trailing_zeros();
-        for height in 0..=merges {
-            if height != 0 {
-                hash = node(&self.roots[self.roots.len() - height as usize], &hash);
-            }
+        self.merge(0, hash, |size, height, hash| {
             if height % 8 == 0 {
                 let index = ((size >> height) - 1) / TILE_WIDTH as u64;
                 let tile = HashTile::for_size(size, u64::from(height / 8), index).unwrap();
                 emit(tile, hash);
             }
+        })
+    }
+
+    fn merge(
+        &mut self,
+        base: u32,
+        mut hash: Hash,
+        mut emit: impl FnMut(u64, u32, Hash),
+    ) -> Result<(), Error> {
+        let width = 1u64.checked_shl(base).ok_or(Error::InvalidProof)?;
+        if !self.size.is_multiple_of(width) {
+            return Err(Error::InvalidProof);
+        }
+        let size = self.size.checked_add(width).ok_or(Error::TreeFull)?;
+        let merges = size.trailing_zeros() - base;
+        emit(size, base, hash);
+        for i in 1..=merges {
+            hash = node(&self.roots[self.roots.len() - i as usize], &hash);
+            emit(size, base + i, hash);
         }
         // Commit only after all callbacks return. Avoid doubling a restored
         // frontier's allocation past the maximum of 64 hashes.

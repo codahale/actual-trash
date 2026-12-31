@@ -63,10 +63,17 @@ The sidewalk revocation vector uses `mldsa_seed` from `keys.txt` to sign
 the same 7,220 bytes as 9,627 characters of unpadded URL-safe Base64.
 
 `unchanged_key`, `unchanged_none`, `skipped`, and `wrong_previous` are valid
-standalone events that fail the state transition check.
+standalone events that extend history without changing the effective binding
+when applied to the intended predecessor.
 `nonzero_previous` and `invalid_key` have valid signatures over a nonzero
 initial predecessor and an out-of-range ML-KEM coefficient respectively.
 `wrong_context` signs the Revoke transcript under the Publish context.
+
+`reduction.txt` lists event names for each history. The numbered fields
+give the prior-leaf encoding after each zero-based occurrence. In
+`competing`, the same signed rotation is ineffective at index 0 and
+effective at index 5. `signing` starts with a signing-only identity and
+`direct` revokes an unpublished identity.
 
 ## Transparency log
 
@@ -81,6 +88,10 @@ width `W`, and hash level `L`. Only event tiles include length prefixes.
 bottom-up order. The `uniform_*` fields use zero-length entries throughout
 so a 65-hash proof from 3 to 2^64 − 1 can be calculated by caching equal
 subtrees.
+
+`extension_M_N` concatenates complete aligned subtree roots covering
+`[M,N)` in order. The interval ending at 2^64 − 1 uses identical empty
+entries. The others use the indexed entries above.
 
 ## Checkpoints and witnesses
 
