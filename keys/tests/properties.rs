@@ -4,14 +4,9 @@
 mod checkpoint;
 #[path = "properties/client.rs"]
 mod client;
-#[path = "properties/deployment.rs"]
-mod deployment;
-pub use support::log;
 #[path = "../../test-support/proptest.rs"]
 mod proptest_config;
-#[path = "properties/server.rs"]
-mod server;
-mod support;
+pub mod support;
 #[path = "properties/tlog.rs"]
 mod tlog;
 

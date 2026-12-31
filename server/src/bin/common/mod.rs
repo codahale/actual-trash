@@ -96,7 +96,7 @@ impl Listen {
         );
         tokio::select! {
             result = listener.serve(router, stop) => result?,
-            _ = worker => return Err("publication worker stopped".into()),
+            _ = worker => return Err("background worker stopped".into()),
         }
         Ok(())
     }

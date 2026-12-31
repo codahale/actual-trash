@@ -62,7 +62,7 @@ fn http_boundaries_and_reference_replies() {
         (23, &[]),
         (39, &[]),
         (135, &[]),
-        (0, b"0/0.p/01"),
+        (0, b"0/01"),
         (0, b"%30/0"),
     ] {
         http::check_request(mode, bytes);
@@ -75,6 +75,7 @@ fn http_boundaries_and_reference_replies() {
 #[test]
 fn reopen_at_every_boundary() {
     check_log_storage(&[0, 1, 12, 5, 13, 14, 8, 7, 12, 77, 78, 15].map(|op| op | 128));
+    check_witness_recovery(&[171, 3, 199]);
     check_witness_recovery(&[0, 33, 1, 10, 66, 2, 2, 3, 1].map(|op| op | 128));
 }
 
@@ -95,6 +96,16 @@ proptest! {
     #[test]
     fn audit_storage(case in any::<[u8; 6]>()) {
         audit::check_snapshot(case);
+    }
+
+    #[test]
+    fn competing_admissions(ops in prop::collection::vec(any::<u8>(), 1..=16)) {
+        admission::check_admission(&ops);
+    }
+
+    #[test]
+    fn checkpoint_publication(ops in prop::collection::vec(any::<u8>(), 1..=16)) {
+        admission::check_publication(&ops);
     }
 
     #[test]
@@ -161,9 +172,9 @@ proptest! {
     }
 
     #[test]
-    fn raw_tile_syntax(level in 0..=9u8, index in any::<u64>(), width in 0..=257u16,
+    fn raw_interval_syntax(mode in 0..=1u8, start in any::<u64>(), end in any::<u64>(),
                        prefix in prop_oneof![Just(""), Just("0"), Just("+"), Just("%30")]) {
-        http::check_request(0, format!("{level}/{prefix}{index}.p/{width}").as_bytes());
+        http::check_request(mode, format!("{prefix}{start}/{end}").as_bytes());
     }
 
     #[test]

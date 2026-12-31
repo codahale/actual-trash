@@ -25,8 +25,8 @@ use tokio::time::{sleep, timeout};
 use verified_garbage::mldsa87::SigningKey87;
 
 const DIRECTORY: &str = env!("CARGO_BIN_EXE_actual-trash-directory");
-const VALIDATOR: &str = env!("CARGO_BIN_EXE_actual-trash-validator");
-const LOG: &str = env!("CARGO_BIN_EXE_actual-trash-producer");
+const WITNESS: &str = env!("CARGO_BIN_EXE_actual-trash-witness");
+const LOG: &str = env!("CARGO_BIN_EXE_actual-trash-log");
 const TLS: vector::Vector = vector::Vector(include_str!("../../vectors/https.txt"));
 
 fn key(seed: u8) -> SigningKey87 {
@@ -247,8 +247,8 @@ async fn replicate_and_restart_offline() {
     fs::write(root.join("log.seed"), [1; 32]).unwrap();
     fs::write(root.join("witness.seed"), [2; 32]).unwrap();
     fs::create_dir(root.join("records")).unwrap();
-    let validator = || {
-        let mut cmd = Command::new(VALIDATOR);
+    let witness_command = || {
+        let mut cmd = Command::new(WITNESS);
         cmd.current_dir(root).args([
             "--signing-seed",
             "witness.seed",
@@ -263,9 +263,9 @@ async fn replicate_and_restart_offline() {
         ]);
         cmd
     };
-    success(validator().arg("init"));
-    let witness = Service::start(&mut validator(), &[]);
-    let producer = || {
+    success(witness_command().arg("init"));
+    let witness = Service::start(&mut witness_command(), &[]);
+    let log_command = || {
         let mut cmd = Command::new(LOG);
         cmd.current_dir(root).args([
             "--signing-seed",
@@ -281,8 +281,11 @@ async fn replicate_and_restart_offline() {
         ]);
         cmd
     };
-    success(producer().arg("init"));
-    let log = Service::start(&mut producer(), &["--ca", "ca", "--interval-seconds", "1"]);
+    success(log_command().arg("init"));
+    let log = Service::start(
+        &mut log_command(),
+        &["--ca", "ca", "--interval-seconds", "1"],
+    );
     let url = log.url.clone();
     let start = || {
         Service::start(

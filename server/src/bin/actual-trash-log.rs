@@ -1,18 +1,15 @@
 #![forbid(unsafe_code)]
 mod common;
 
-use actual_trash_keys::{
-    checkpoint::{WitnessPolicy, WitnessedCheckpoint},
-    log::admission::Limits,
-};
+use actual_trash_keys::Identity;
 use actual_trash_server::{
-    LogService, audit_log,
     https::{SubmissionToken, connector},
     provision::{self, Result},
-    publication::Publisher,
+    storage::log::{Config, Limits, Log, Publisher, router},
 };
 use clap::{Parser, Subcommand};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     num::NonZeroU32,
@@ -21,25 +18,28 @@ use std::{
     time::Duration,
 };
 
-/// Operate an Actual Trash transparency log.
+/// Admit events and publish validated Actual Trash checkpoints.
 #[derive(Parser)]
 struct Args {
-    /// Path to the append-only log journal.
-    #[arg(long, value_name = "JOURNAL")]
+    /// Log database.
+    #[arg(long)]
     db: PathBuf,
-    /// Raw 32-byte ML-DSA-87 seed. Required for init and serve only.
+    /// Rollback record outside the database's backup and restore domain.
+    #[arg(long)]
+    independent: PathBuf,
+    /// Raw 32-byte log signing seed for init and serve.
     #[arg(long)]
     signing_seed: Option<PathBuf>,
     /// Pinned raw log verification key. Required for audit.
     #[arg(long)]
     signing_vk: Option<PathBuf>,
-    /// Repeat for each pinned witness. Supply just the key file for audit.
-    #[arg(long, value_name = "KEY_FILE[=BASE_URL]")]
+    /// Repeat for every pinned witness. Serve requires URLs. Audit takes keys only.
+    #[arg(long, required = true, value_name = "KEY_FILE[=BASE_URL]")]
     witness: Vec<String>,
-    /// Required cosignatures. Set to zero to explicitly disable witnessing.
+    /// Number of distinct cosignatures required to publish.
     #[arg(long)]
     threshold: usize,
-    /// Maximum witnesses with compromised keys, lost state or unreliable clocks.
+    /// Maximum number of faulty witnesses.
     #[arg(long, default_value_t = 0)]
     faults: usize,
     #[command(subcommand)]
@@ -48,22 +48,22 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create an empty journal, refusing to overwrite an existing file.
+    /// Reserve genesis under a previously unused log key.
     Init,
-    /// Replay a read-only snapshot with public pins and no network access.
+    /// Replay the stopped log offline and check its independent record.
     Audit {
-        /// Independently retained binary /checkpoint response.
+        /// Also check an independently retained binary /checkpoint response.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
     },
-    /// Serve an existing journal and resume outstanding publication.
+    /// Resume publication and serve the published prefix.
     Serve {
         #[command(flatten)]
         listen: common::Listen,
         /// PEM trust anchors for direct witness connections.
         #[arg(long)]
         ca: Option<PathBuf>,
-        /// File containing the bearer token for ordinary submissions.
+        /// File containing a bearer token required for publications.
         #[arg(long)]
         submission_token: Option<PathBuf>,
         /// Seconds between growth checks. Idle checkpoints renew every minute.
@@ -72,13 +72,16 @@ enum Command {
         /// Fixed admission window in seconds, aligned to Unix time.
         #[arg(long, default_value_t = Limits::default().window_seconds)]
         window_seconds: NonZeroU32,
-        /// Cap successful publications and unregistered revocations per window.
+        /// Cap new publications per window.
         #[arg(long)]
         max_publications: Option<NonZeroU32>,
-        /// Cap ordinary admissions for one identity per window.
+        /// Cap new revocations separately per window.
+        #[arg(long)]
+        max_revocations: Option<NonZeroU32>,
+        /// Cap admissions per identity per window, separately for revocations.
         #[arg(long)]
         max_per_identity: Option<NonZeroU32>,
-        /// Cap attempts per socket peer per window, separately for active revocations.
+        /// Cap attempts per socket peer per window, separately for revocations.
         #[arg(long)]
         max_per_ip: Option<NonZeroU32>,
     },
@@ -87,68 +90,65 @@ enum Command {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let service = || -> Result<LogService> {
+    let mut peers = BTreeMap::new();
+    let mut witnesses = Vec::new();
+    for witness in &args.witness {
+        let key = if matches!(args.command, Command::Serve { .. })
+            || matches!(args.command, Command::Init) && witness.contains('=')
+        {
+            let (key, url) = common::binding(witness)?;
+            peers.insert(Identity::from(&key), url.parse()?);
+            key
+        } else {
+            provision::verifying_key(File::open(witness)?)?
+        };
+        witnesses.push(key);
+    }
+    let config = |log| Config {
+        db: args.db,
+        independent: args.independent,
+        log,
+        witnesses,
+        threshold: args.threshold,
+        faults: args.faults,
+    };
+    let signer = || {
         let seed = args
             .signing_seed
             .as_deref()
             .ok_or("init and serve require --signing-seed")?;
-        let peers = args
-            .witness
-            .iter()
-            .map(|binding| {
-                let (key, url) = common::binding(binding)?;
-                Ok((key, url.parse()?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(LogService::new(
-            args.db.clone(),
-            common::signer(seed, args.signing_vk.as_deref())?,
-            peers,
-            args.threshold,
-            args.faults,
-        )?)
+        common::signer(seed, args.signing_vk.as_deref())
     };
     match args.command {
-        Command::Init => Ok(service()?.initialize()?),
+        Command::Init => config(signer()?.verifying_key().clone()).initialize()?,
         Command::Audit { checkpoint } => {
             if args.signing_seed.is_some() {
                 return Err("audit does not accept --signing-seed".into());
             }
             let pin = args.signing_vk.ok_or("audit requires --signing-vk")?;
-            let log = provision::verifying_key(File::open(pin)?)?;
-            let witnesses = args
-                .witness
-                .iter()
-                .map(|path| provision::verifying_key(File::open(path)?))
-                .collect::<Result<Vec<_>>>()?;
-            let policy = WitnessPolicy::new(&witnesses, args.threshold, args.faults)?;
-            let retained = checkpoint
-                .map(|path| {
-                    let mut bytes = Vec::new();
-                    File::open(path)?
-                        .take(WitnessedCheckpoint::MAX_SIZE as u64 + 1)
-                        .read_to_end(&mut bytes)?;
-                    Ok::<_, io::Error>(bytes)
-                })
-                .transpose()?;
-            let report =
-                audit_log(args.db, &log, policy, retained.as_deref()).map_err(|e| e.to_string())?;
+            let config = config(provision::verifying_key(File::open(pin)?)?);
+            let retained = if let Some(path) = checkpoint {
+                let max = config.pins()?.max_certificate_len();
+                let mut bytes = Vec::new();
+                File::open(path)?
+                    .take(max as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > max {
+                    return Err("oversized checkpoint".into());
+                }
+                Some(bytes)
+            } else {
+                None
+            };
+            let report = config.audit(retained.as_deref())?;
             let size = |n: Option<u64>| n.map_or_else(|| "none".into(), |n| n.to_string());
-            let mut out = io::stdout().lock();
-            write!(out, "size={} root=", report.size)?;
-            for byte in report.root {
-                write!(out, "{byte:02x}")?;
-            }
             writeln!(
-                out,
-                " active={} revoked={} published={} pending={} retained={}",
-                report.active,
-                report.revoked,
+                io::stdout().lock(),
+                "admitted={} published={} pending={}",
+                report.admitted,
                 size(report.published),
-                size(report.pending),
-                size(report.retained)
+                size(report.pending)
             )?;
-            Ok(())
         }
         Command::Serve {
             listen,
@@ -157,27 +157,31 @@ async fn main() -> Result<()> {
             interval_seconds,
             window_seconds,
             max_publications,
+            max_revocations,
             max_per_identity,
             max_per_ip,
         } => {
             let limits = Limits {
                 window_seconds,
                 publications: max_publications,
+                revocations: max_revocations,
                 per_identity: max_per_identity,
+                per_ip: max_per_ip,
             };
-            let mut log = service()?.with_admission(limits, max_per_ip);
-            if let Some(path) = submission_token {
-                log = log.with_submission_token(SubmissionToken::read(File::open(path)?)?);
-            }
-            let log = Arc::new(log);
-            let tls = ca.map(|file| connector(&fs::read(file)?)).transpose()?;
-            let publisher = Publisher::new(log.clone(), tls)?;
+            let token = submission_token
+                .map(|path| SubmissionToken::read(File::open(path)?))
+                .transpose()?;
+            let tls = ca.map(|path| connector(&fs::read(path)?)).transpose()?;
+            let key = signer()?;
+            let log = Arc::new(Log::open(config(key.verifying_key().clone()))?);
+            let publisher = Publisher::new(log.clone(), key, peers, tls)?;
             listen
                 .run(
-                    log.router()?,
+                    router(log, token, limits),
                     publisher.run(Duration::from_secs(interval_seconds)),
                 )
-                .await
+                .await?;
         }
     }
+    Ok(())
 }

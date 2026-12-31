@@ -248,33 +248,74 @@ fn failed_pin_touch_and_short_signature_are_terminal() {
     }
 }
 
-#[test]
-fn pure_signing_preserves_message_and_context() {
-    let key = SigningKey87::from_seed(&[3; 32]).unwrap();
-    let vk = key.verifying_key();
-    for n in [32, 64, 104, 201, 330] {
-        let message = vec![0xab; n];
-        let context = b"test signing context";
-        let signature = key.try_sign(&message, context).unwrap();
+struct ScriptedSigner(SigningKey87);
+
+impl Signer for ScriptedSigner {
+    fn verifying_key(&self) -> &VerifyingKey87 {
+        self.0.verifying_key()
+    }
+
+    fn try_sign(&self, message: &[u8], context: &[u8]) -> DeviceResult<Signature> {
+        let signature = self.0.try_sign(message, context)?;
         let mut card = Card::new(42);
-        card.reply(0xf7, metadata(vk));
+        card.reply(0xf7, metadata(self.verifying_key()));
         card.reply(0x20, vec![]);
         let mut request = vec![0x82, 0];
         request.extend(tlv(0x87, context));
-        request.extend(tlv(0x81, &message));
+        request.extend(tlv(0x81, message));
         card.reply(0x87, tlv(0x7c, &tlv(0x82, signature.as_slice())))
             .request = Some(tlv(0x7c, &request));
-        let actual = sign_on_card(
+        sign_on_card(
             &mut card.session(),
             Slot::Signature,
-            vk,
-            &message,
+            self.verifying_key(),
+            message,
             context,
             pin,
         )
-        .unwrap();
-        vk.verify(&message, context, &actual).unwrap();
     }
+}
+
+#[test]
+fn pure_signing_preserves_message_and_context() {
+    let signer = ScriptedSigner(SigningKey87::from_seed(&[3; 32]).unwrap());
+    for n in [32, 64, 104, 201, 330] {
+        let message = vec![0xab; n];
+        let context = b"test signing context";
+        let actual = signer.try_sign(&message, context).unwrap();
+        signer
+            .verifying_key()
+            .verify(&message, context, &actual)
+            .unwrap();
+    }
+}
+
+#[test]
+fn attaching_an_existing_card_requires_recovery_before_publication() {
+    use actual_trash_client::thin::{ClientStore, Deployment, Error, Publication};
+    let log = SigningKey87::from_seed(&[1; 32]).unwrap();
+    let witness = SigningKey87::from_seed(&[2; 32]).unwrap();
+    let pins = Deployment {
+        log: (log.verifying_key(), "https://log.test"),
+        witnesses: vec![witness.verifying_key()],
+        threshold: 1,
+        faults: 0,
+        directories: vec!["https://directory.test"],
+    };
+    let signer = ScriptedSigner(SigningKey87::from_seed(&[3; 32]).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, pins.clone()).unwrap();
+    let id = store.attach_yubikey(&signer, 42, 0x9c).unwrap();
+    drop(store);
+    let mut store = ClientStore::open(&path, pins).unwrap();
+    assert!(store.owners()[&id].recovery);
+    assert!(matches!(
+        store.prepare_publish(&signer, Publication::Rotate),
+        Err(Error::Restricted)
+    ));
+    assert!(store.retry_hashes(id).unwrap().is_empty());
+    assert_eq!(store.revoke_certificate(&signer).unwrap().identity(), id);
 }
 
 proptest! {

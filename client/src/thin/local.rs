@@ -2,10 +2,9 @@
 //! Never hold a profile lock while prompting for a hardware signature.
 
 use super::{
-    ClientStore, Coverage, Error, Hash, Identity, Key, Owner, Profile, Publication, Receiver,
-    Result, SavedSigner, StoredSigner, Value,
+    ClientStore, Coverage, Error, Hash, Identity, Key, Owner, Profile, Receiver, Result,
+    SavedSigner, Value,
 };
-use crate::store::{SecureEnclaveKey, valid_piv_slot};
 use actual_trash_identity::{PinnedSigner, SignError, Signer, SigningKey87};
 use actual_trash_keys::{
     DecapsulationKey1024 as Secret, Event, Revocation, SigningRequest, State, VerifyingKey87,
@@ -13,6 +12,81 @@ use actual_trash_keys::{
 };
 use verified_garbage::hashes::sha512::Sha512;
 use zeroize::Zeroizing;
+
+#[cfg(all(target_os = "macos", feature = "secure-enclave"))]
+mod enclave;
+
+/// A device-bound key from trusted local storage. The store provisions keys
+/// with user presence required. Restoring a profile trusts its provenance.
+/// CryptoKit's ML-DSA API exposes no access policy on a reopened key.
+///
+/// Callers cannot construct a key from an arbitrary CryptoKit representation.
+///
+/// ```compile_fail,E0451
+/// use actual_trash_messages::VerifyingKey87;
+/// use actual_trash_client::thin::SecureEnclaveKey;
+/// fn import(vk: Box<VerifyingKey87>, data: Vec<u8>) -> SecureEnclaveKey {
+///     SecureEnclaveKey { vk, data: data.into() }
+/// }
+/// ```
+pub struct SecureEnclaveKey {
+    vk: Box<VerifyingKey87>,
+    data: Zeroizing<Vec<u8>>,
+}
+
+impl SecureEnclaveKey {
+    pub(super) const MAX_SIZE: usize = 65_536;
+
+    fn from_trusted(vk: Box<VerifyingKey87>, data: Zeroizing<Vec<u8>>) -> Option<Self> {
+        (1..=Self::MAX_SIZE)
+            .contains(&data.len())
+            .then_some(Self { vk, data })
+    }
+
+    pub fn verifying_key(&self) -> &VerifyingKey87 {
+        &self.vk
+    }
+
+    /// The private, device-bound representation. Never log these bytes.
+    pub fn data_representation(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Whether the store accepts this PIV key slot for a YubiKey signer.
+pub fn valid_piv_slot(slot: u8) -> bool {
+    matches!(slot, 0x82..=0x95 | 0x9a | 0x9c..=0x9e)
+}
+
+/// Local signing material. Loading a reference never contacts hardware.
+pub enum StoredSigner {
+    Software(Box<SigningKey87>),
+    YubiKey {
+        vk: Box<VerifyingKey87>,
+        serial: u32,
+        slot: u8,
+    },
+    SecureEnclave(SecureEnclaveKey),
+}
+
+impl StoredSigner {
+    /// Resolve a software key without consulting a device.
+    pub fn software(&self) -> Result<&SigningKey87> {
+        match self {
+            Self::Software(key) => Ok(key),
+            _ => Err(Error::MissingSigningKey),
+        }
+    }
+}
+
+/// The next Publish either installs a fresh encryption key or has no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    /// First encryption key, re-enablement or rotation.
+    Rotate,
+    /// Initial signing-only registration or retirement of encryption.
+    SigningOnly,
+}
 
 fn fresh<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     let mut seed = Zeroizing::new([0; N]);
@@ -277,6 +351,16 @@ impl ClientStore<'_> {
         if serial == 0 || !valid_piv_slot(slot) {
             return Err(Error::InvalidHardwareKey);
         }
+        let signer = PinnedSigner::new(signer);
+        let id = self.prove_device(&signer)?;
+        self.bind_signer(
+            id,
+            SavedSigner::Token(Box::new(signer.verifying_key().clone()), serial, slot),
+            generated,
+        )
+    }
+
+    fn prove_device(&self, signer: &dyn Signer) -> Result<Identity> {
         let vk = signer.verifying_key();
         let id = Identity::from(vk);
         self.check_operator(id)?;
@@ -286,11 +370,7 @@ impl ClientStore<'_> {
         let sig = signer.try_sign(&*challenge, CONTEXT).map_err(sign_error)?;
         vk.verify(&*challenge, CONTEXT, &sig)
             .map_err(|_| Error::Signing("device signature failed verification"))?;
-        self.bind_signer(
-            id,
-            SavedSigner::Token(Box::new(vk.clone()), serial, slot),
-            generated,
-        )
+        Ok(id)
     }
 
     fn bind_signer(

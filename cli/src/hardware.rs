@@ -5,7 +5,7 @@ use crate::{
 };
 use actual_trash_client::{
     Mode,
-    store::{ClientStore, Error as StoreError, StoredSigner},
+    thin::{ClientStore, Error as StoreError, StoredSigner},
 };
 use actual_trash_identity::{Identity, SignError, Signer, SigningKey87, VerifyingKey87};
 
@@ -73,7 +73,7 @@ enum Resolved<'a> {
     Software(&'a SigningKey87),
     #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
     SecureEnclave {
-        key: &'a actual_trash_client::store::SecureEnclaveKey,
+        key: &'a actual_trash_client::thin::SecureEnclaveKey,
         reason: String,
     },
     #[cfg(feature = "yubikey")]
@@ -135,7 +135,7 @@ pub(crate) fn generate(
     match provider {
         #[cfg(all(target_os = "macos", feature = "secure-enclave"))]
         Provider::SecureEnclave => {
-            announce(actual_trash_client::store::SecureEnclaveKey::ENROLLMENT_REASON);
+            announce(actual_trash_client::thin::SecureEnclaveKey::ENROLLMENT_REASON);
             Ok(store.generate_secure_enclave()?)
         }
         #[cfg(not(all(target_os = "macos", feature = "secure-enclave")))]
@@ -174,8 +174,24 @@ fn enroll_token(_store: &mut ClientStore<'_>, _token: Token, _generate: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actual_trash_client::store::{Deployment, Publication};
-    use std::cell::Cell;
+    use actual_trash_client::{
+        Messages,
+        thin::{Deployment, Publication},
+    };
+    use actual_trash_keys::leaf_hash;
+    use std::{cell::Cell, sync::LazyLock};
+
+    fn deployment(log: &SigningKey87) -> Deployment<'_> {
+        static WITNESS: LazyLock<SigningKey87> =
+            LazyLock::new(|| SigningKey87::from_seed(&[99; 32]).unwrap());
+        Deployment {
+            log: (log.verifying_key(), "https://log.test"),
+            witnesses: vec![WITNESS.verifying_key()],
+            threshold: 1,
+            faults: 0,
+            directories: vec!["https://directory.test"],
+        }
+    }
 
     struct Device<'a> {
         key: &'a SigningKey87,
@@ -270,12 +286,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client.store");
         let log = SigningKey87::from_seed(&[7; 32]).unwrap();
-        let pins = Deployment {
-            log: (log.verifying_key(), "https://log.test"),
-            witnesses: vec![],
-            threshold: 0,
-            faults: 0,
-        };
+        let pins = deployment(&log);
         let key = SigningKey87::from_seed(&[8; 32]).unwrap();
         let signer = Device {
             key: &key,
@@ -302,8 +313,7 @@ mod tests {
             assert!(resolved.is_err());
         }
         let body = b"test message".as_slice();
-        let local = store.local().unwrap();
-        let view = local.messages(Mode::Interactive, 0, 0);
+        let view = Messages::new(&store, Mode::Interactive, || Some(0), 0);
         let flat = view.sign(&signer, body).unwrap().value;
         let mut indexed = Vec::new();
         assert_eq!(
@@ -338,8 +348,9 @@ mod tests {
         assert_eq!(store.revoke_certificate(&signer).unwrap().identity(), id);
         for choice in [Publication::Rotate, Publication::SigningOnly] {
             let raw = store.prepare_publish(&signer, choice).unwrap();
-            assert_eq!(store.pending_publish(id).unwrap(), Some(raw));
+            assert_eq!(store.retry(id, leaf_hash(&raw)).unwrap(), raw);
         }
+        assert_eq!(store.retry_hashes(id).unwrap().len(), 2);
     }
 
     #[test]
@@ -347,12 +358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client");
         let log = SigningKey87::from_seed(&[1; 32]).unwrap();
-        let pins = Deployment {
-            log: (log.verifying_key(), "https://log.test"),
-            witnesses: vec![],
-            threshold: 0,
-            faults: 0,
-        };
+        let pins = deployment(&log);
         let mut store = ClientStore::create(&path, pins.clone()).unwrap();
         let key = SigningKey87::from_seed(&[2; 32]).unwrap();
         let mut device = Device {
@@ -364,9 +370,11 @@ mod tests {
         assert_eq!(device.calls.get(), 0);
         device.key = &key;
         assert!(store.attach_yubikey(&device, 123, 0x9c).is_err());
-        assert!(store.client().unwrap().snapshot().own.is_empty());
+        assert!(store.owners().is_empty());
         device.reply.set(Reply::Sign);
-        let id = store.attach_yubikey(&device, 123, 0x9c).unwrap();
+        let id = store
+            .register_generated_yubikey(&device, 123, 0x9c)
+            .unwrap();
         assert_eq!(
             description(&store, id).unwrap(),
             "yubikey serial=123 slot=9c"
@@ -385,8 +393,8 @@ mod tests {
         );
         drop(store);
         let store = ClientStore::open(path, pins).unwrap();
-        assert_eq!(store.pending_publish(id).unwrap(), Some(raw));
-        assert_eq!(store.local().unwrap().receiver_keys().count(), 1);
+        assert_eq!(store.retry(id, leaf_hash(&raw)).unwrap(), raw);
+        assert_eq!(store.owners()[&id].receiver_keys().count(), 1);
         assert_eq!(device.calls.get(), 6);
     }
 
@@ -394,12 +402,7 @@ mod tests {
     fn refusal_preserves_outputs_and_pending_publication() {
         let dir = tempfile::tempdir().unwrap();
         let log = SigningKey87::from_seed(&[1; 32]).unwrap();
-        let pins = Deployment {
-            log: (log.verifying_key(), "https://log.test"),
-            witnesses: vec![],
-            threshold: 0,
-            faults: 0,
-        };
+        let pins = deployment(&log);
         let path = dir.path().join("client.store");
         let mut store = ClientStore::create(&path, pins.clone()).unwrap();
         let key = SigningKey87::from_seed(&[2; 32]).unwrap();
@@ -413,23 +416,22 @@ mod tests {
             .register_generated_yubikey(&device, 123, 0x9c)
             .unwrap_err();
         std::assert_matches!(error, StoreError::Signing(reason) if reason == canceled);
-        assert!(store.client().unwrap().snapshot().own.is_empty());
+        assert!(store.owners().is_empty());
         device.reply.set(Reply::Sign);
         let id = store
             .register_generated_yubikey(&device, 123, 0x9c)
             .unwrap();
-        let pending = store.prepare_publish(&device, Publication::Rotate).unwrap();
-        let auth = store.client().unwrap().export_authorizations(id).unwrap();
         let output = dir.path().join("signature");
-        for reason in [
+        let failures = [
             canceled,
             "Secure Enclave authentication interrupted",
             "Secure Enclave authentication failed",
             "Secure Enclave signing did not complete",
-        ] {
+        ];
+        // Before the first audit, only a signing-only identity can sign files.
+        for reason in failures {
             device.reply.set(Reply::Refuse(reason));
-            let local = store.local().unwrap();
-            let messages = local.messages(Mode::Interactive, 0, 0);
+            let messages = Messages::new(&store, Mode::Interactive, || Some(0), 0);
             let Error(code, message) = crate::files::output(&output, false, |out| {
                 Ok(messages
                     .sign_indexed(&device, b"input".as_slice(), out)?
@@ -439,6 +441,12 @@ mod tests {
             assert_eq!(code, 1);
             assert_eq!(message, reason);
             assert!(!output.exists());
+        }
+        device.reply.set(Reply::Sign);
+        let pending = store.prepare_publish(&device, Publication::Rotate).unwrap();
+        let auth = store.export_authorizations(id).unwrap();
+        for reason in failures {
+            device.reply.set(Reply::Refuse(reason));
             let Error(code, message) = store
                 .prepare_publish(&device, Publication::SigningOnly)
                 .unwrap_err()
@@ -446,14 +454,11 @@ mod tests {
             assert_eq!(code, 1);
             assert_eq!(message, reason);
         }
-        assert_eq!(device.calls.get(), 11); // Enrollment twice, Publish, then two refusals each.
+        assert_eq!(device.calls.get(), 11); // Enrollment twice, Publish, two refusals per error.
         drop(store);
         let store = ClientStore::open(path, pins).unwrap();
-        assert_eq!(store.pending_publish(id).unwrap(), Some(pending));
-        assert_eq!(
-            store.client().unwrap().export_authorizations(id).unwrap(),
-            auth
-        );
-        assert_eq!(store.local().unwrap().receiver_keys().count(), 1);
+        assert_eq!(store.retry(id, leaf_hash(&pending)).unwrap(), pending);
+        assert_eq!(store.export_authorizations(id).unwrap(), auth);
+        assert_eq!(store.owners()[&id].receiver_keys().count(), 1);
     }
 }

@@ -1,4 +1,5 @@
 """Exercise the documented manual QA commands on a disposable cluster."""
+import json
 import queue
 import subprocess
 import sys
@@ -53,21 +54,27 @@ def exercise(root):
         manifest = (root / "qa.json").read_bytes()
         assert b"already running" in invoke(root, "run.py", "--check", expect=1).stderr
         assert at("status").count(b"\tready\n") == 2
-        assert b"retained=2" in at("audit")
+        log, witnesses, directory = json.loads(manifest)
+        assert len(set([log, directory, *witnesses])) == 5
+        assert b"admitted=2 published=2 pending=none" in at("audit")
         old = at("alice", "encrypt", "--from", "@me", "--to", "Bob", data=b"delayed\0")
         at("bob", "rotate", "@me")
         assert b"pending=true" in at("bob", "status")
-        assert at("sync").count(b"size=3 freshness=verified") == 2
+        synced = at("sync")
+        assert synced.count(b"size=3\n") == 2 and synced.count(b"freshness=verified") >= 4
         assert b"pending=false" in at("bob", "status")
-    assert b"retained=3" in at("audit")
+    assert b"admitted=3 published=3 pending=none" in at("audit")
+    assert int.from_bytes((root / "retained").read_bytes()[64:72], "big") == 3
     assert b"verified Alice" in at("demo")
     assert at("bob", "decrypt", data=old) == b"delayed\0"
     with running(root):
         assert (root / "qa.json").read_bytes() == manifest
         at("alice", "revoke", "submit", "--without-token", root / "alice.revoke")
-        assert at("sync").count(b"size=4 freshness=verified") == 2
+        synced = at("sync")
+        assert synced.count(b"size=4\n") == 2 and synced.count(b"freshness=verified") >= 4
         assert b"revoked" in at("bob", "contact", "list")
-    assert b"revoked=1 published=4 pending=none retained=4" in at("audit")
+    assert b"admitted=4 published=4 pending=none" in at("audit")
+    assert int.from_bytes((root / "retained").read_bytes()[64:72], "big") == 4
     invoke(root, "run.py", "--check")
     (root / "retained").write_bytes(b"damaged")
     invoke(root, "run.py", "--check", expect=1)
@@ -82,8 +89,8 @@ if __name__ == "__main__":
         plain = Path(directory) / "plaintext"
         for _ in range(2):
             result = invoke(plain, "run.py", "--check", "--plaintext")
-            assert result.stdout.count(b"size=2 freshness=verified") == 2
-            assert b"Log http://" in result.stdout
+            assert result.stdout.count(b"size=2\n") == 2 and result.stdout.count(b"freshness=verified") >= 4
+            assert b"Log http://" in result.stdout and b"Directory http://" in result.stdout
         assert not any((plain / name).exists() for name in ("ca", "chain", "key"))
         assert b"verified Alice" in invoke(plain, "at.py", "demo").stdout
     print("QA provisioning, offline use, restart, rotation, revocation and checkpoint checks passed")

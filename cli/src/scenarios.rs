@@ -10,7 +10,25 @@ pub fn arguments(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     let argv = std::iter::once("actual-trash").chain(text.split('\0'));
     if let Ok(args) = Cli::try_parse_from(argv) {
+        if let Command::Decrypt { senders, .. } | Command::Authenticate { senders, .. } =
+            &args.command
+        {
+            assert!(!senders.no_senders || senders.sender.is_empty());
+        }
         match args.command {
+            Command::Sync {
+                contacts,
+                owner,
+                contact,
+                ..
+            } => {
+                assert!(
+                    usize::from(contacts)
+                        + usize::from(owner.is_some())
+                        + usize::from(contact.is_some())
+                        <= 1
+                );
+            }
             Command::Encrypt {
                 to, include_self, ..
             } => assert!(include_self || !to.is_empty()),
@@ -100,12 +118,13 @@ pub fn config(data: &[u8]) {
     let raw = String::from_utf8_lossy(data);
     if let Ok(profile) = Config::parse(&raw) {
         assert_ne!(profile.store, Path::new(""));
+        assert!(!profile.directories.is_empty());
         assert_ne!(profile.ca.as_deref(), Some(Path::new("")));
     }
     // Inject a quoted path into an otherwise valid document to exercise
     // escapes, duplicate keys, table boundaries and unknown settings.
     let text = format!(
-        "store = \"{raw}\"\nca='roots'\nstale_after_seconds=42\nthreshold=0\n[log]\nurl='https://log.test'\nkey='log.vk'\n"
+        "store = \"{raw}\"\nca='roots'\nstale_after_seconds=42\nthreshold=1\nwitnesses=['w.vk']\ndirectories=['https://directory.test']\n[log]\nurl='https://log.test'\nkey='log.vk'\n"
     );
     if let Ok(profile) = Config::parse(&text) {
         assert_eq!(profile.stale_after_seconds, 42);

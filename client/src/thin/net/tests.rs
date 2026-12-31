@@ -1,4 +1,5 @@
 use super::*;
+use crate::thin::proptest_config as config;
 use futures_util::stream::{self, StreamExt};
 use http_body_util::{Full, StreamBody};
 use hyper::{
@@ -9,8 +10,9 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use proptest::prelude::*;
+use scenarios::{CLIENT, check_damage, check_freshening, check_submission, check_sync};
 use std::{
-    convert::Infallible,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -164,7 +166,7 @@ impl Origin {
                             );
                             let (sender, receiver) = oneshot::channel();
                             tx.send((req, sender)).unwrap();
-                            Ok::<_, Infallible>(receiver.await.unwrap())
+                            receiver.await
                         }
                     });
                     let _ = http2::Builder::new(TokioExecutor::new())
@@ -322,4 +324,273 @@ async fn complete_evidence_is_available_before_a_trailing_error() {
         .await;
     assert!(verified);
     assert!(matches!(result, Err(Error::InvalidResponse)));
+}
+
+proptest! {
+    #![proptest_config(config::proptest_config(32, file!()))]
+
+    #[test]
+    fn sync_transcripts(input: [u8; 9]) {
+        check_sync(input);
+    }
+
+    #[test]
+    fn submission_replies(input in prop::collection::vec(any::<u8>(), 0..512)) {
+        check_submission(&input);
+    }
+
+    #[test]
+    fn freshness_model(input: [u8; 6]) {
+        check_freshening(input);
+    }
+
+    #[test]
+    fn damaged_responses_preserve_protections(
+        mode in 0u8..32, position in any::<usize>(), bit in 0u8..8, chunk in 1usize..=1024
+    ) {
+        check_damage(mode, position, bit, chunk);
+    }
+}
+
+#[test]
+fn sync_failure_boundaries() {
+    for stage in 0..3 {
+        for fault in 0..13 {
+            check_sync([2, stage, fault, 7, 5, 2, 0, 32, 1]);
+        }
+    }
+    for status in 0..10 {
+        for control in [0, 1, 2, 4, 8, 16, 32] {
+            check_submission(&[control, status]);
+        }
+    }
+    for start in 0..7 {
+        for end in 0..7 {
+            check_freshening([1, 90, 10, start, end, 5]);
+        }
+    }
+    let len = actual_trash_keys::Event::SIZES[0];
+    for mode in 0..8 {
+        for position in [len - 1, len, len + 80] {
+            check_damage(24 | mode, position, 3, 33);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_keeps_authorization_and_stale_retries_never_send() -> Result<()> {
+    use crate::thin::{ClientStore, Publication};
+
+    let mut origin = Origin::new().await;
+    let log = format!("{}/log", origin.url);
+    let config = deployment(&log, "http://directory.test");
+    let network = Network::new(&config, &[])?.with_submission_token(token());
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("profile");
+    let mut store = ClientStore::create(&path, config.clone())?;
+    let id = store.generate_identity()?;
+    let key = store.signer(id)?;
+    let raw = store.prepare_publish(key.software()?, Publication::Rotate)?;
+    let hash = actual_trash_keys::leaf_hash(&raw);
+    assert!(matches!(
+        store.submit_revocation(&network, id).await,
+        Err(Error::InvalidEvent)
+    ));
+    assert!(matches!(
+        store.submit_publish(&network, id, [0; 64]).await,
+        Err(Error::NoPendingPublication)
+    ));
+    let wrong = Network::new(&deployment(&log, "http://other.test"), &[])?;
+    assert!(matches!(
+        store.submit_publish(&wrong, id, hash).await,
+        Err(Error::Configuration)
+    ));
+    assert!(origin.requests.is_empty());
+
+    // Cancel after dispatch, before any acknowledgement from the log.
+    let (request, reply) = tokio::select! {
+        result = store.submit_publish(&network, id, hash) => panic!("{result:?}"),
+        received = timeout(Duration::from_secs(5), origin.requests.recv()) => received.unwrap().unwrap(),
+    };
+    assert_eq!(request.uri().path(), "/log/submit/event");
+    assert_eq!(request.method(), Method::POST);
+    assert!(token().accepts(request.headers()));
+    assert_eq!(request.body().as_ref(), raw);
+    drop(reply);
+    let mut reopened = ClientStore::open(&path, config.clone())?;
+    assert_eq!(reopened.retry(id, hash)?, raw);
+    let state = reopened.publication(id, hash)?;
+    assert!(state.flags.authorized && !state.flags.included && !state.confirmed);
+
+    let certificate = reopened.revoke(key.software()?)?;
+    assert!(matches!(
+        store.submit_publish(&network, id, hash).await,
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        reopened.submit_publish(&network, id, hash).await,
+        Err(Error::Revoked)
+    ));
+    assert!(origin.requests.is_empty());
+    for status in [503, 200] {
+        let (result, ()) = tokio::join!(reopened.submit_revocation(&network, id), async {
+            let (request, reply) = timeout(Duration::from_secs(5), origin.requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.uri().path(), "/log/submit/event");
+            assert_eq!(request.method(), Method::POST);
+            assert!(token().accepts(request.headers()));
+            assert_eq!(request.body().as_ref(), certificate);
+            let mut response = binary_response("");
+            *response.status_mut() = StatusCode::from_u16(status).unwrap();
+            reply.send(response).unwrap();
+        });
+        assert_eq!(result.is_ok(), status == 200);
+        assert_eq!(
+            ClientStore::open(&path, config.clone())?.revocation(id),
+            Some(certificate.as_slice())
+        );
+        assert!(origin.requests.is_empty());
+    }
+    Ok(())
+}
+
+// The independent vectors have a single bucket with one 64-byte opening.
+async fn directory_transcript(
+    origin: &mut Origin,
+    store: &mut crate::thin::ClientStore<'_>,
+    network: &Network,
+    start: usize,
+    n: usize,
+    bad_tail: bool,
+) -> Result<crate::thin::Report> {
+    use actual_trash_keys::{Identity, directory::Leaf};
+    let id = Identity::from_bytes(CLIENT.bytes("owner"));
+    let certificate = CLIENT.bytes_vec(&format!("checkpoint_{n}"));
+    let root = store
+        .deployment
+        .pins()?
+        .verify(&certificate)?
+        .body()
+        .directory_root();
+    let proof = format!("/proof/{}/-", Identity::from(root.digest));
+    let group = CLIENT.bytes_vec(&format!("group_{n}"));
+    let bucket = format!("/bucket/-/{}/1", Identity::from(root.digest));
+    let mut record = CLIENT.bytes_vec(&format!("bucket_{n}"));
+    let head = Identity::from_bytes(
+        record[record.len() - 128..record.len() - 64]
+            .try_into()
+            .unwrap(),
+    );
+    let previous = store.owners()[&id]
+        .audit
+        .entry
+        .as_ref()
+        .map_or_else(|| Leaf::empty(id).head, |e| e.leaf.head);
+    let audit = format!("/audit/{id}/{}/{head}", Identity::from(previous));
+    let suffix = if start == 0 && n > 1 {
+        format!("0_{n}")
+    } else {
+        n.to_string()
+    };
+    let extend = store.profile.pin.highest != Some(n as u64);
+    let serve = async {
+        origin
+            .respond("/checkpoint", binary_response(certificate))
+            .await;
+        if extend {
+            origin
+                .respond(
+                    &format!("/extension/{start}/{n}"),
+                    binary_response(CLIENT.bytes_vec(&format!("extension_{suffix}"))),
+                )
+                .await;
+        }
+        origin.respond(&proof, binary_response(group)).await;
+        if bad_tail {
+            record.push(42);
+        }
+        origin.respond(&bucket, binary_response(record)).await;
+        if !bad_tail {
+            origin
+                .respond(
+                    &audit,
+                    binary_response(CLIENT.bytes_vec(&format!("audit_{suffix}"))),
+                )
+                .await;
+        }
+    };
+    let refresh = store.refresh(network, 0, crate::thin::Selection::All, || Some(400));
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(refresh, serve)
+    })
+    .await
+    .unwrap();
+    assert!(origin.requests.is_empty());
+    result
+}
+
+#[tokio::test]
+async fn incremental_and_cold_refresh_agree_after_a_damaged_response() -> Result<()> {
+    use crate::thin::{ClientStore, Selection, Status};
+    use actual_trash_keys::Identity;
+
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let config = scenarios::deployment(&url);
+    let network = Network::new(&config, &[])?.with_submission_token(token());
+    let dir = tempfile::tempdir()?;
+    let id = Identity::from_bytes(CLIENT.bytes("owner"));
+    let create = |name: &str| -> Result<_> {
+        let mut client = ClientStore::create(dir.path().join(name), config.clone())?;
+        client.pin_contact("me", id)?;
+        client.register_own(id)?;
+        Ok(client)
+    };
+    let mut client = create("incremental")?;
+    for n in 1..=3 {
+        let report =
+            directory_transcript(&mut origin, &mut client, &network, n - 1, n, false).await?;
+        assert_eq!(report.contacts[&id], Status::Verified);
+        assert_eq!(report.audits[0].unknown.len(), 1);
+        assert_eq!(client.owners()[&id].unresolved.len(), n);
+    }
+    let prior = client.contact(id).cloned();
+    let audit = client.owners()[&id].audit.clone();
+    assert!(matches!(
+        directory_transcript(&mut origin, &mut client, &network, 3, 4, true).await,
+        Err(Error::InvalidResponse)
+    ));
+    let mut client = ClientStore::open(dir.path().join("incremental"), config.clone())?;
+    assert_eq!(
+        client.checkpoint().unwrap(),
+        CLIENT.bytes_vec("checkpoint_4")
+    );
+    assert_eq!(client.contact(id), prior.as_ref());
+    assert_eq!(client.owners()[&id].audit, audit);
+    assert_eq!(client.owners()[&id].pending, 4);
+    assert!(client.revocation(id).is_some());
+    // A rollback must fail before sampling the clock or reading an extension.
+    let rejected = origin
+        .exchange(
+            "/checkpoint",
+            binary_response(CLIENT.bytes_vec("checkpoint_3")),
+            client.refresh(&network, 0, Selection::All, || panic!("accepted rollback")),
+        )
+        .await;
+    assert!(matches!(rejected, Err(Error::InvalidProof)));
+    directory_transcript(&mut origin, &mut client, &network, 3, 4, false).await?;
+    let mut cold = create("cold")?;
+    let report = directory_transcript(&mut origin, &mut cold, &network, 0, 4, false).await?;
+    assert_eq!(report.audits[0].unknown.len(), 3);
+    assert_eq!(client.owners()[&id].pending, 0);
+    assert_eq!(client.contact(id).unwrap().size, Some(4));
+    assert_eq!(client.revocation(id), cold.revocation(id));
+    assert_eq!(client.contact(id), cold.contact(id));
+    let (incremental, cold) = (&client.owners()[&id], &cold.owners()[&id]);
+    assert_eq!(incremental.audit, cold.audit);
+    assert_eq!(incremental.publications, cold.publications);
+    assert_eq!(incremental.unresolved, cold.unresolved);
+    Ok(())
 }

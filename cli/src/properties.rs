@@ -59,21 +59,46 @@ proptest! {
     }
 
     #[test]
+    fn sender_selection(first in any::<[u8; 64]>(), second in any::<[u8; 64]>()) {
+        let ids = [first, second].map(Identity::from_bytes);
+        let [a,b] = ids.map(|id| id.to_string());
+        for op in ["decrypt", "authenticate"] {
+            let parse = |flags: &[&str]| Cli::try_parse_from(["actual-trash", op].into_iter().chain(flags.iter().copied()));
+            prop_assert!(parse(&["--sender", &a, "--no-senders"]).is_err());
+            for (flags, empty, expected) in [
+                (vec![], false, &ids[..0]),
+                (vec!["--no-senders"], true, &ids[..0]),
+                (vec!["--sender", &a, "--sender", &b], false, &ids[..]),
+            ] {
+                let (Command::Decrypt { senders, .. } | Command::Authenticate { senders, .. }) =
+                    parse(&flags).unwrap().command else { unreachable!() };
+                prop_assert_eq!(senders.no_senders, empty);
+                prop_assert_eq!(senders.sender, expected);
+            }
+        }
+    }
+
+    #[test]
     fn profile_boundaries(bytes in prop::collection::vec(any::<u8>(), 0..=512)) {
         scenarios::config(&bytes);
     }
 
     #[test]
-    fn profile_values(seconds in 0..=i64::MAX, budget in 0..=i64::MAX, port in 1..=u16::MAX) {
+    fn profile_values(seconds in 0..=i64::MAX, directory in 1..=u16::MAX, port in 1..=u16::MAX) {
         let profile = format!("store='client.store'\nca='ca'\nstale_after_seconds={seconds}\n\
-            budget_bytes={budget}\nthreshold=0\n[log]\nurl='https://localhost:{port}'\nkey='key'\n");
+            directories=['https://localhost:{directory}']\nwitnesses=['w.vk']\nthreshold=1\n[log]\nurl='https://localhost:{port}'\nkey='key'\n");
         let config = Config::parse(&profile).unwrap();
-        prop_assert_eq!(config.budget_bytes, Some(budget as u64));
+        prop_assert_eq!(config.directories, vec![format!("https://localhost:{directory}")]);
         prop_assert_eq!(config.stale_after_seconds, seconds as u64);
         let no_ca = profile.replace("ca='ca'\n", "");
         prop_assert!(Config::parse(&no_ca).is_err());
         prop_assert!(Config::parse(&no_ca.replace("https:", "http:")).is_ok());
         prop_assert!(Config::parse(&profile.replace("https:", "ftp:")).is_err());
+        prop_assert!(Config::parse(&profile.replace("threshold=1", "threshold=0")).is_err());
+        prop_assert!(Config::parse(&profile.replace("witnesses=['w.vk']", "witnesses=[]")).is_err());
+        let empty = profile.replace(&format!("'https://localhost:{directory}'"), "");
+        prop_assert!(Config::parse(&empty).is_err());
+        prop_assert!(Config::parse(&no_ca.replacen("https:", "http:",1)).is_err());
         let duplicate = format!("threshold=1\n{profile}");
         prop_assert!(Config::parse(&duplicate).is_err());
     }

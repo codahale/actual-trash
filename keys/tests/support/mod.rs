@@ -1,10 +1,7 @@
 //! Reference histories shared with the transition fuzzer.
 
 pub mod certificates;
-pub mod checkpoints;
-pub mod client;
-pub mod log;
-pub mod server;
+pub mod extensions;
 #[path = "../../../test-support/vector.rs"]
 pub mod vector;
 
@@ -15,9 +12,11 @@ use actual_trash_keys::{
     directory::{Effect, Leaf},
 };
 use vector::Vector;
+use verified_garbage::hashes::sha512::Sha512;
 
 pub const EVENTS: Vector = Vector(include_str!("../../../vectors/key-events.txt"));
 pub const KEYS: Vector = Vector(include_str!("../../../vectors/keys.txt"));
+pub const CLIENT: Vector = Vector(include_str!("../../../vectors/client.txt"));
 
 // An independent finite model of the fixture histories. A predecessor names
 // the last accepted event, not the last event attempted.
@@ -38,6 +37,8 @@ pub(crate) const NAMES: [&str; 12] = [
 pub const REVOKE: usize = NAMES.len() - 1;
 pub static HISTORY: LazyLock<[Vec<u8>; NAMES.len()]> =
     LazyLock::new(|| NAMES.map(|name| EVENTS.bytes_vec(name)));
+static HASHES: LazyLock<[[u8; 64]; NAMES.len()]> =
+    LazyLock::new(|| NAMES.map(|name| EVENTS.bytes(&format!("{name}_leaf"))));
 
 pub(crate) fn allowed(name: &str, last: Option<&str>) -> bool {
     match name {
@@ -83,7 +84,12 @@ pub fn check_history(ops: &[u8]) {
         }
         if effect != Effect::RepeatedRevoke {
             assert_eq!(leaf.modified, j as u64 + 1);
-            assert_ne!(leaf.head, previous.head);
+            let mut step = Sha512::default();
+            step.update(b"actual-trash-v1 hash:audit:step");
+            step.update(&previous.head);
+            step.update(&(j as u64).to_be_bytes());
+            step.update(&HASHES[index]);
+            assert_eq!(leaf.head, step.finalize());
         }
         let result = verified.transition(state.as_ref());
         if !allowed {
@@ -109,7 +115,7 @@ pub fn check_history(ops: &[u8]) {
                     ek.as_ref().map(|k| *k.as_bytes()),
                     key.map(|k| KEYS.bytes(k))
                 );
-                assert_eq!(*leaf_hash, EVENTS.bytes(&format!("{name}_leaf")));
+                assert_eq!(*leaf_hash, HASHES[index]);
             }
         }
         assert_eq!(event.identity(), Identity::from_bytes(KEYS.bytes("id")));

@@ -1,408 +1,340 @@
-//! Strict read-only audit of complete and damaged journals.
+//! Offline verification of admissions, published snapshots and reservations.
 #![forbid(unsafe_code)]
 
+#[path = "support/audit.rs"]
+mod audit;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
 
 use actual_trash_keys::{
-    SigningRequest,
-    checkpoint::{WitnessPolicy, WitnessedCheckpoint},
+    Identity,
+    certificate::{Body, Error as Verification, Signature},
+    tlog::Hash,
 };
-use actual_trash_server::{Error, LogStore, Report, audit_log};
-use key_events::{
-    checkpoints::{DATA, VECTORS},
-    client::{HISTORY, witness},
-    server::policy,
-    vector::{Vector, mldsa_sign_with_rnd},
+use actual_trash_server::{
+    Error,
+    storage::log::{Config, Log, Report},
 };
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
-use verified_garbage::hashes::sha512::Sha512;
-use verified_garbage::mldsa87::SigningKey87;
+use audit::{admit, advance, certificate, config, reply};
+use key_events::{KEYS, certificates, vector::Vector};
+use redb::{Database, ReadableTable, TableDefinition};
+use std::{fs, path::Path, process::Command};
 
-const LOG: Vector = Vector(include_str!("../../vectors/log-server.txt"));
-const AUDIT: Vector = Vector(include_str!("../../vectors/audit.txt"));
-const ORDER: [usize; 5] = [0, 1, 5, 8, 7];
+const REDUCTION: Vector = Vector(include_str!("../../vectors/reduction.txt"));
 
-fn create(path: &Path, n: usize) -> LogStore<'static> {
-    let mut store = LogStore::create(path, &DATA.log, policy()).unwrap();
-    for &i in &ORDER[..n] {
-        store.submit(&HISTORY.entries[i]).unwrap();
-    }
-    store
-}
-
-fn audit(path: &Path, retained: Option<&[u8]>) -> Result<Report, Error> {
-    audit_log(path, &DATA.log, policy(), retained)
-}
-
-fn fails(path: &Path, retained: Option<&[u8]>, location: &str) {
-    let error = audit(path, retained).unwrap_err().to_string();
-    assert!(error.contains(location), "expected {location:?} in {error}");
-}
-
-fn run(root: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_actual-trash-log"))
+fn cli(root: &Path, n: usize) {
+    let result = Command::new(env!("CARGO_BIN_EXE_actual-trash-log"))
         .current_dir(root)
         .args([
             "--db",
             "log.db",
+            "--independent",
+            "record",
             "--signing-vk",
             "log.vk",
             "--threshold",
-            "2",
+            "3",
+            "--faults",
+            "1",
             "--witness",
-            "w1.vk",
+            "w3",
             "--witness",
-            "w0.vk",
+            "w1",
             "--witness",
-            "w2.vk",
+            "w0",
+            "--witness",
+            "w2",
+            "audit",
+            "--checkpoint",
+            "retained",
         ])
-        .args(extra)
         .output()
-        .unwrap()
-}
-
-fn check_report(root: &Path, args: &[&str], field: &str) {
-    let result = run(root, args);
+        .unwrap();
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(result.stderr.is_empty());
-    assert_eq!(result.stdout, AUDIT.bytes_vec(field));
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        format!("admitted={n} published={n} pending=none\n")
+    );
 }
 
 #[test]
-fn public_only_cli_sees_committed_journal_and_matches_every_reference_prefix() {
+fn public_only_cli_and_independent_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let path = root.join("log.db");
-    fs::write(root.join("log.vk"), DATA.log.as_bytes()).unwrap();
-    for (i, key) in DATA.keys.iter().enumerate() {
-        fs::write(root.join(format!("w{i}.vk")), key.as_bytes()).unwrap();
+    let c = config(root);
+    fs::write(root.join("log.vk"), c.log.as_bytes()).unwrap();
+    for (i, key) in c.witnesses.iter().enumerate() {
+        fs::write(root.join(format!("w{i}")), key.as_bytes()).unwrap();
     }
-    let mut store = create(&path, 0);
-    check_report(root, &["audit"], "report_0");
-    let cp2 = LOG.bytes_vec("checkpoint_2");
-    let cp5 = LOG.bytes_vec("checkpoint_5");
-    for (n, event) in (1..).zip(ORDER) {
-        store.submit(&HISTORY.entries[event]).unwrap();
-        if n == 2 || n == 5 {
-            let cp = if n == 2 { &cp2 } else { &cp5 };
-            store
-                .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
+    c.initialize().unwrap();
+    let history = certificates::history();
+    let id = Identity::from_bytes(KEYS.bytes("id"));
+    fs::write(root.join("retained"), certificates::DATA.bytes_vec("all_0")).unwrap();
+    // The sixth fixture event repeats the first byte for byte. Admission
+    // assigns it the original index even though replay would apply it now.
+    for n in 0..=5 {
+        let log = Log::open(c.clone()).unwrap();
+        if n > 0 {
+            assert_eq!(admit(&log, &history[n - 1]), (n - 1) as u64);
+        }
+        advance(&log, n, 3);
+        let snapshot = log.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.body(), &certificates::expected(n));
+        assert_eq!(&snapshot.frontier().root(), snapshot.body().log_root());
+        if n > 0 {
+            let mut leaf = Vec::new();
+            snapshot.leaf(id).unwrap().encode_prior(&mut leaf);
+            assert_eq!(leaf, REDUCTION.bytes_vec(&format!("competing_{}", n - 1)));
+            assert_eq!(
+                snapshot.interval(0, n as u64).unwrap(),
+                history[..n].concat()
+            );
+        }
+        if n == 5 {
+            assert_eq!(admit(&log, &history[5]), 0);
+            assert!(log.prepare(&audit::LOG, false).unwrap().is_none());
+        }
+        assert!(c.audit(None).is_err());
+        drop((snapshot, log));
+        cli(root, n);
+        // Different witness subset, different signature and expired times.
+        fs::write(
+            root.join("retained"),
+            certificate(&certificates::expected(n)),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn archive_requires_an_exact_replayed_prefix_and_the_latest_independent_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(dir.path());
+    assert!(c.audit(None).is_err());
+    assert!(!c.db.exists() && !c.independent.exists());
+    c.initialize().unwrap();
+    let genesis = certificates::DATA.bytes_vec("quorum_0");
+    assert!(c.audit(Some(&genesis)).is_err());
+    let old = fs::read(&c.db).unwrap();
+    let log = Log::open(c.clone()).unwrap();
+    advance(&log, 0, 3);
+    for event in &certificates::history()[..5] {
+        admit(&log, event);
+    }
+    advance(&log, 5, 3);
+    drop(log);
+    let expected = Report {
+        admitted: 5,
+        published: Some(5),
+        pending: None,
+    };
+    assert_eq!(c.audit(Some(&genesis)).unwrap(), expected);
+    for n in 1..=5 {
+        let body = certificates::expected(n);
+        assert_eq!(c.audit(Some(&certificate(&body))).unwrap(), expected);
+        // A valid quorum over a different admitted sequence must fail even
+        // at a size that was never a publication boundary.
+        let mut encoded = body.encode();
+        encoded[72] ^= 1;
+        let fork = certificate(&Body::parse(&encoded).unwrap());
+        assert!(c.audit(Some(&fork)).is_err());
+    }
+    let future = certificates::DATA.bytes_vec("all_12");
+    assert!(c.audit(Some(&future)).is_err());
+    let mut wrong = c.clone();
+    wrong.threshold = 4;
+    assert!(matches!(wrong.audit(None), Err(Error::Configuration)));
+    wrong.threshold = 0;
+    assert!(wrong.audit(None).is_err());
+    let record = fs::read(&c.independent).unwrap();
+    fs::write(&c.db, old).unwrap();
+    assert!(matches!(c.audit(None), Err(Error::Rollback)));
+    assert!(matches!(Log::open(c.clone()), Err(Error::Rollback)));
+    assert_eq!(fs::read(c.independent).unwrap(), record);
+}
+
+fn pending(c: &Config) {
+    c.initialize().unwrap();
+    let log = Log::open(c.clone()).unwrap();
+    let raw = certificates::history();
+    advance(&log, 0, 3);
+    admit(&log, &raw[0]);
+    admit(&log, &raw[1]);
+    advance(&log, 2, 1);
+    admit(&log, &raw[2]);
+}
+
+// Mutate logical values through redb so the engine's page checksums remain
+// valid. A failed offline audit must leave both the record and evidence intact.
+fn edit(c: &Config, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    const STATE: TableDefinition<u8, &[u8]> = TableDefinition::new("log_state");
+    let db = Database::open(&c.db).unwrap();
+    let tx = db.begin_write().unwrap();
+    let mut table = tx.open_table(STATE).unwrap();
+    let mut record = table.get(0).unwrap().unwrap().value().to_vec();
+    f(&mut record);
+    if table.get(0).unwrap().unwrap().value() == record {
+        return record;
+    }
+    table.insert(0, record.as_slice()).unwrap();
+    drop(table);
+    tx.commit().unwrap();
+    record
+}
+
+#[test]
+fn audit_checks_the_pending_signature_replies_and_reserved_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(dir.path());
+    pending(&c);
+    assert_eq!(
+        c.audit(None).unwrap(),
+        Report {
+            admitted: 3,
+            published: Some(0),
+            pending: Some(2)
+        }
+    );
+    let independent = fs::read(&c.independent).unwrap();
+    let original = edit(&c, |_| {});
+    let body = 8 + 2 * size_of::<Hash>();
+    let signature = body + certificates::expected(2).encoded_len();
+    let response = signature + size_of::<Signature>() + Identity::SIZE;
+    for (at, error) in [
+        (signature, Verification::InvalidLogSignature),
+        (response + 8, Verification::InvalidWitnessSignature),
+    ] {
+        let bad = edit(&c, |bytes| {
+            bytes.clone_from(&original);
+            bytes[at] ^= 1;
+        });
+        assert!(matches!(c.audit(None), Err(Error::Verification(e)) if e == error));
+        assert!(Log::open(c.clone()).is_err());
+        assert_eq!(edit(&c, |_| {}), bad);
+    }
+    // A syntactically valid, unsigned reservation at this size must be
+    // reconstructed from the exact admitted bytes before it can be signed.
+    edit(&c, |bytes| {
+        *bytes = original[..signature].to_vec();
+        bytes[body + 72] ^= 1;
+    });
+    assert!(matches!(c.audit(None), Err(Error::Corrupt)));
+    edit(&c, |bytes| *bytes = original[..body].to_vec());
+    assert!(matches!(c.audit(None), Err(Error::Rollback)));
+    edit(&c, |bytes| {
+        bytes.clone_from(&original);
+        bytes[8] ^= 1;
+    });
+    assert!(matches!(c.audit(None), Err(Error::Audit(_))));
+    assert_eq!(fs::read(c.independent).unwrap(), independent);
+}
+
+#[test]
+fn audit_checks_the_unpublished_suffix_and_deduplication_index() {
+    const EVENTS: TableDefinition<u64, (&Hash, &[u8])> = TableDefinition::new("events");
+    const HASHES: TableDefinition<(&Hash, u64), ()> = TableDefinition::new("event_hashes");
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(dir.path());
+    pending(&c);
+    let original = fs::read(&c.db).unwrap();
+    for change in 0..4 {
+        fs::write(&c.db, &original).unwrap();
+        let db = Database::open(&c.db).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut table = tx.open_table(EVENTS).unwrap();
+            let (hash, bytes) = table
+                .get(if change == 0 { 0 } else { 2 })
+                .unwrap()
+                .map(|row| {
+                    let (h, bytes) = row.value();
+                    (*h, bytes.to_vec())
+                })
                 .unwrap();
-            store.accept(witness(2), &cp[4829..9464]).unwrap();
-            if n == 2 {
-                assert!(
-                    store
-                        .accept(witness(0), cp.last_chunk::<4635>().unwrap())
-                        .unwrap()
-                );
-                fs::write(root.join("retained"), store.get("/checkpoint").unwrap()).unwrap();
+            match change {
+                0 => {
+                    table.insert(2, (&hash, bytes.as_slice())).unwrap();
+                }
+                1 => {
+                    table.insert(2, (&hash, &bytes[..bytes.len() - 1])).unwrap();
+                }
+                2 => {
+                    table.remove(2).unwrap();
+                }
+                _ => {
+                    let mut hashes = tx.open_table(HASHES).unwrap();
+                    hashes.remove((&hash, 2)).unwrap().unwrap();
+                    hashes.insert((&[0; 64], 2), ()).unwrap();
+                }
             }
         }
-        assert_eq!(
-            store.frontier().unwrap().roots().as_flattened(),
-            AUDIT.bytes_vec(&format!("frontier_{n}"))
-        );
-        check_report(root, &["audit"], &format!("report_{n}"));
+        tx.commit().unwrap();
+        drop(db);
+        let Err(Error::Audit(message)) = c.audit(None) else {
+            panic!("missed suffix damage {change}");
+        };
+        if change == 3 {
+            assert!(message.contains("deduplication"));
+        }
+        assert!(Log::open(c.clone()).is_err());
     }
+}
+
+#[test]
+fn renewal_persists_while_an_advance_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = config(dir.path());
+    pending(&c);
+    let log = Log::open(c.clone()).unwrap();
+    let snapshot = log.snapshot().unwrap().unwrap();
+    let body = snapshot.body();
+    let before = certificates::pins().verify(snapshot.certificate()).unwrap();
+    let (id, fresh) = reply(body, 0, 600);
+    let (_, older) = reply(body, 0, 500);
     assert!(
-        store
-            .accept(witness(0), cp5.last_chunk::<4635>().unwrap())
+        !log.collect(body, Identity::from(&c.witnesses[1]), &fresh)
             .unwrap()
     );
-    let args = ["audit", "--checkpoint", "retained"];
-    check_report(root, &args, "complete");
-    fs::write(
-        root.join("retained"),
-        vec![0; WitnessedCheckpoint::MAX_SIZE + 1],
-    )
-    .unwrap();
-    for (args, diagnostic) in [
-        (
-            &["--signing-seed", "unused", "audit"][..],
-            "does not accept",
-        ),
-        (&args[..], "retained checkpoint"),
+    for bytes in [&fresh, &fresh, &older] {
+        assert!(log.collect(body, id, bytes).unwrap());
+    }
+    let (late, bytes) = reply(body, 3, 601);
+    assert!(log.collect(body, late, &bytes).unwrap());
+    let latest = log.snapshot().unwrap().unwrap();
+    let after = certificates::pins().verify(latest.certificate()).unwrap();
+    assert_eq!(before.signature(), after.signature());
+    assert_eq!(before.replies()[&id].timestamp(), 1);
+    assert_eq!(after.replies()[&id].timestamp(), 600);
+    assert_eq!(after.replies()[&late].timestamp(), 601);
+    let retained = after.as_bytes().to_vec();
+    drop((snapshot, latest, log));
+    assert_eq!(c.audit(Some(&retained)).unwrap().pending, Some(2));
+    let log = Log::open(c.clone()).unwrap();
+    assert_eq!(log.snapshot().unwrap().unwrap().certificate(), retained);
+    advance(&log, 2, 3);
+    drop(log);
+    assert_eq!(c.audit(Some(&retained)).unwrap().published, Some(2));
+}
+
+#[test]
+fn replay_and_snapshot_reference_cases() {
+    for i in 0..5 {
+        audit::check_snapshot([i, 2, 0, 0, 0, 0]);
+        audit::check_snapshot([i, 2, 1, 0, 0, 0]);
+    }
+    for fault in 4..12 {
+        audit::check_snapshot([3, 1, 4, fault, 2, 1]);
+    }
+    for ops in [
+        &[4, 1, 7, 10, 9][..],
+        &[14, 15, 14, 0x19],
+        &[1, 12, 11, 13],
+        &[],
     ] {
-        let out = run(root, args);
-        assert!(!out.status.success());
-        assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic));
+        audit::check_replay(ops);
     }
-}
-
-#[test]
-fn older_backup_and_publication_rollback_require_independent_evidence() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let cp2 = LOG.bytes_vec("checkpoint_2");
-    let cp5 = LOG.bytes_vec("checkpoint_5");
-    let mut store = create(&path, 2);
-    fails(&path, Some(&cp2), "missing published");
-    publish(&mut store, &cp2);
-    assert_eq!(audit(&path, None).unwrap().size, 2);
-    fails(&path, Some(&cp5), "rollback");
-    for &i in &ORDER[2..] {
-        store.submit(&HISTORY.entries[i]).unwrap();
-    }
-    assert_eq!(audit(&path, Some(&cp2)).unwrap().size, 5);
-    fails(&path, Some(&cp5), "rollback");
-    publish(&mut store, &cp5);
-    // A different witness subset signed the same body at size two.
-    assert_eq!(
-        audit(&path, Some(&HISTORY.checkpoints[2]))
-            .unwrap()
-            .retained,
-        Some(2)
-    );
-    fails(
-        &path,
-        Some(&HISTORY.fork),
-        "retained checkpoint root mismatch at size 5",
-    );
-    fails(
-        &path,
-        Some(&HISTORY.checkpoints[3]),
-        "retained checkpoint root mismatch at size 3",
-    );
-    let mut damaged = cp2.clone();
-    *damaged.last_mut().unwrap() ^= 1;
-    fails(&path, Some(&damaged), "retained checkpoint");
-    fails(
-        &path,
-        Some(&[&cp2[..4763], &[0, 0]].concat()),
-        "retained checkpoint",
-    );
-}
-
-fn publish(store: &mut LogStore<'_>, cp: &[u8]) {
-    assert!(
-        !store
-            .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
-            .unwrap()
-    );
-    assert!(!store.accept(witness(2), &cp[4829..9464]).unwrap());
-    assert!(
-        store
-            .accept(witness(0), cp.last_chunk::<4635>().unwrap())
-            .unwrap()
-    );
-}
-
-// Recompute the last checksum so invalid signed content and invalid transitions
-// reach semantic replay, including in the final record.
-fn damage(path: &Path, start: usize, change: impl FnOnce(&mut [u8])) -> Vec<u8> {
-    let mut data = fs::read(path).unwrap();
-    let end = data.len() - 64;
-    change(&mut data[start..end]);
-    let hash = Sha512::digest(&data[start - 64..end]);
-    data[end..].copy_from_slice(&hash);
-    fs::write(path, &data).unwrap();
-    data
-}
-
-#[test]
-fn checks_log_and_witness_signatures_and_pending_prefix_before_the_head() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let mut store = create(&path, 2);
-    let len = || fs::metadata(&path).unwrap().len() as usize;
-    let cp = LOG.bytes_vec("checkpoint_2");
-    let checkpoint = len();
-    store
-        .begin(|_, _| Some(cp[136..4763].try_into().unwrap()))
-        .unwrap();
-    let signed = fs::read(&path).unwrap();
-    let witness_start = len();
-    store.accept(witness(2), &cp[4829..9464]).unwrap();
-    let partial = fs::read(&path).unwrap();
-    store.submit(&HISTORY.entries[5]).unwrap();
-    store.submit(&HISTORY.entries[8]).unwrap();
-    drop(store);
-    assert_eq!(audit(&path, None).unwrap().pending, Some(2));
-    for (start, bytes) in [(checkpoint, &signed), (witness_start, &partial)] {
-        fs::write(&path, bytes).unwrap();
-        let broken = damage(&path, start, |data| *data.last_mut().unwrap() ^= 1);
-        fails(&path, None, "signature");
-        assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
-        assert_eq!(fs::read(&path).unwrap(), broken);
-    }
-    fs::write(&path, &signed).unwrap();
-    damage(&path, checkpoint, |data| {
-        data[11..].copy_from_slice(&HISTORY.checkpoints[3][..4763])
-    });
-    fails(&path, None, "record 3");
-}
-
-#[test]
-fn never_creates_migrates_or_repairs_and_requires_the_configured_pins() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    assert!(audit(&path, None).is_err());
-    assert!(!path.exists());
-    drop(create(&path, 3));
-    let bytes = fs::read(&path).unwrap();
-    let other = WitnessPolicy::new(&DATA.keys, 3, 0).unwrap();
-    std::assert_matches!(
-        audit_log(&path, &DATA.log, other, None),
-        Err(Error::Configuration)
-    );
-    assert_eq!(bytes, fs::read(&path).unwrap());
-    let mut broken = bytes.clone();
-    *broken.last_mut().unwrap() ^= 1;
-    for n in [0, 4, 132, bytes.len() - 1, bytes.len()] {
-        fs::write(&path, &broken[..n]).unwrap();
-        assert!(audit(&path, None).is_err());
-        assert_eq!(fs::read(&path).unwrap(), &broken[..n]);
-    }
-}
-
-#[test]
-fn rejects_invalid_counts_framing_sequence_and_signed_event_transitions() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let mut store = create(&path, 1);
-    let start = fs::metadata(&path).unwrap().len() as usize;
-    store.submit(&HISTORY.entries[1]).unwrap();
-    drop(store);
-    let valid = fs::read(&path).unwrap();
-    for pos in [2, 10, 11, 12, 20, valid.len() - 65 - start] {
-        fs::write(&path, &valid).unwrap();
-        let broken = damage(&path, start, |data| data[pos] ^= 128);
-        assert!(audit(&path, None).is_err());
-        assert!(LogStore::open(&path, &DATA.log, policy()).is_err());
-        assert_eq!(fs::read(&path).unwrap(), broken);
-    }
-    fs::write(&path, &valid).unwrap();
-    damage(&path, start, |data| {
-        data[24..].copy_from_slice(&HISTORY.entries[0])
-    });
-    fails(&path, None, "conflict");
-}
-
-#[test]
-fn complete_tile_and_first_slot_of_next_tile() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let mut store = create(&path, 0);
-    for n in 0..257u32 {
-        let mut seed = [0; 32];
-        seed[..4].copy_from_slice(&n.to_be_bytes());
-        let key = SigningKey87::from_seed(&seed).unwrap();
-        let req = SigningRequest::revoke(key.verifying_key());
-        let sig = mldsa_sign_with_rnd(&key, req.context(), req.message(), &[0; 32]);
-        store.submit(&req.finish(&sig).unwrap()).unwrap();
-    }
-    let report = audit(&path, None).unwrap();
-    assert_eq!((report.size, report.active, report.revoked), (257, 0, 257));
-    assert_eq!(store.frontier().unwrap().root(), report.root);
-    assert_eq!(store.get("/tile/1/0.p/1").unwrap().len(), 64);
-}
-
-#[test]
-fn unpublished_suffix_and_explicit_zero_threshold() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let policy = WitnessPolicy::new([], 0, 0).unwrap();
-    let mut store = LogStore::create(&path, &DATA.log, policy.clone()).unwrap();
-    let genesis = &HISTORY.checkpoints[0];
-    assert!(
-        store
-            .begin(|_, _| Some(genesis[136..4763].try_into().unwrap()))
-            .unwrap()
-    );
-    let cp = store.get("/checkpoint").unwrap();
-    store.submit(&HISTORY.entries[0]).unwrap();
-    let report = audit_log(&path, &DATA.log, policy, Some(&cp)).unwrap();
-    assert_eq!(
-        (report.size, report.published, report.retained),
-        (1, Some(0), Some(0))
-    );
-}
-
-#[test]
-fn live_audit_observes_a_consistent_prefix() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let mut writer = create(&path, 2);
-    let old = writer.frontier().unwrap();
-    std::thread::scope(|s| {
-        let reader = s.spawn(|| audit(&path, None).unwrap());
-        writer.submit(&HISTORY.entries[5]).unwrap();
-        let new = writer.frontier().unwrap();
-        let report = reader.join().unwrap();
-        assert!(
-            [old, new]
-                .into_iter()
-                .any(|f| report.size == f.size() && report.root == f.root())
-        );
-    });
-}
-
-#[test]
-fn replaceable_renewals_cannot_block_growth_or_rewrite_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let mut store = create(&path, 2);
-    let original = LOG.bytes_vec("checkpoint_2");
-    publish(&mut store, &original);
-    let history = fs::read(&path).unwrap();
-    let witness_key = SigningKey87::from_seed(&VECTORS.bytes("w0_seed")).unwrap();
-    let renew = |t: u64| {
-        let time = t.to_be_bytes();
-        let msg = [time.as_slice(), &original[..136]].concat();
-        let sig = witness_key
-            .sign(&msg, b"actual-trash-v1 sig:log:witness")
-            .unwrap();
-        [time.as_slice(), &sig].concat()
-    };
-    let newer = renew(160);
-    assert!(store.renew(witness(0), &newer).unwrap());
-    assert!(!store.renew(witness(0), &newer).unwrap());
-    assert!(
-        !store
-            .renew(witness(0), &original[original.len() - 4635..])
-            .unwrap()
-    );
-    assert!(store.renew(witness(2), &newer).is_err());
-    let refreshed = store.get("/checkpoint").unwrap();
-    assert!(refreshed.ends_with(&newer));
-    assert_eq!(&refreshed[..4763], &original[..4763]);
-    assert_eq!(fs::read(&path).unwrap(), history);
-    assert_eq!(audit(&path, Some(&refreshed)).unwrap().retained, Some(2));
-
-    drop(store);
-    let mut store = LogStore::open(&path, &DATA.log, policy()).unwrap();
-    assert_eq!(store.get("/checkpoint").unwrap(), original);
-    for &i in &ORDER[2..] {
-        store.submit(&HISTORY.entries[i]).unwrap();
-    }
-    let next = LOG.bytes_vec("checkpoint_5");
-    let mut concurrent = store.clone();
-    store
-        .begin(|_, _| {
-            assert!(concurrent.renew(witness(0), &newer).unwrap());
-            Some(next[136..4763].try_into().unwrap())
-        })
-        .unwrap();
-    assert_eq!(store.get("/checkpoint").unwrap(), refreshed);
-    let late = renew(220);
-    assert!(store.renew(witness(0), &late).is_err());
-    assert!(!store.accept(witness(2), &next[4829..9464]).unwrap());
-    assert!(
-        store
-            .accept(witness(0), next.last_chunk::<4635>().unwrap())
-            .unwrap()
-    );
-    assert!(store.renew(witness(0), &late).is_err());
-    assert_eq!(store.get("/checkpoint").unwrap(), next);
-    assert_eq!(audit(&path, Some(&refreshed)).unwrap().published, Some(5));
 }

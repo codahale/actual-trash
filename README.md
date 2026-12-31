@@ -146,7 +146,8 @@ own schedule. It serves client requests from the state it has reconstructed.
 Its requests to the log are the same whether it serves thousands of lookups
 or none. You can run a directory locally or share one with other users.
 A **thin client** reads only from its configured directories and submits
-signed events directly to the log.
+signed events directly to the log. The [CLI guide](cli/README.md) shows
+how to set up a client, publish a key and exchange files offline.
 
 ### What the log records
 
@@ -166,18 +167,21 @@ If two valid rotations name the same current publication as their predecessor,
 the first in log order takes effect. The directory commits to both the
 current state and the history of each identity, including publications
 that had no effect. The log's acknowledgement confirms only admission.
+After a timeout, the client can retry the exact signed bytes. Signing
+again can create a different event, and either event could still win.
 
 This distinction matters if someone briefly gains access to your signing
 device. They could rotate to a key they control and restore your original
 key before your next refresh. Your client checks every intervening
 publication against the exact event hashes it saved before releasing the
-signed bytes. Once it detects an unaudited change, it blocks encryption,
-detached signing and further `Publish` events under that identity until the
-[owner audit](KEYS.md#822-owner-auditing-and-publication-confirmation)
-accounts for every publication. Back up the authorization records.
-Replaying the log can recover what was signed, but only your records show
-what you authorized. Suspected signing key compromise requires immediate
-revocation.
+signed bytes. Once the client detects an unaudited change, it blocks
+encryption, detached signing and further publications and retries under
+that identity. An [owner audit](KEYS.md#822-owner-auditing-and-publication-confirmation)
+checks every occurrence. An unknown publication keeps those restrictions
+in place even if it never took effect. Back up the authorization records.
+Replaying the history can recover what was signed, but only your records
+show what you authorized. If a publication remains unexplained, treat the
+signing key as compromised and revoke the identity immediately.
 
 ### What a witness attests to
 
@@ -237,12 +241,14 @@ A directory can replay a recent checkpoint within that window. Clock error
 can extend the delay. The bound starts when a quorum certifies an update,
 so it offers no deadline for a censored submission.
 
-Even a stale checkpoint can deliver a revocation. A verified revocation
-for a tracked contact or local identity takes effect immediately, even if
-the refresh later fails. Offline, users decide how old an observation they
-will accept. Replaying the same signatures cannot reset that clock. Each
-message or file operation uses one snapshot of local state taken at the
-start, including across reads and seeks.
+Each contact and each owner audit has its own freshness record. Saving
+a new checkpoint alone refreshes none of them. Even a stale checkpoint
+can deliver a revocation. A verified revocation for a tracked contact or
+local identity takes effect immediately, even if the refresh later fails.
+Offline, users decide how old an observation they will accept. Replaying
+the same signatures cannot reset that clock. Each message or file operation
+uses one snapshot of local state taken at the start, including across reads
+and seeks.
 
 ## Threat model and limits
 
@@ -289,11 +295,11 @@ state protected against rollback.
   gives the supporting arguments.
 - The Rust [Messages](messages/src/lib.rs) and [Keys](keys/src/lib.rs)
   crates share an [identity layer](identity/src/lib.rs). The
-  [client](client/src/lib.rs), [server](server/src/lib.rs) and
-  [Python and OpenSSL reference vectors](vectors/README.md) currently
-  cover full-log client replication and witnesses that check append-only
-  growth. Thin clients, directory servers and validating witnesses are
-  specified in Keys and remain to be implemented.
+  [client](client/src/lib.rs) combines offline message operations with
+  directory lookups and owner audits. The [server guide](server/README.md)
+  covers the log, validating witnesses and independent directory servers.
+  [Python and OpenSSL reference vectors](vectors/README.md) exercise
+  the wire formats and state transitions.
 
 ## License
 

@@ -9,7 +9,7 @@ pub use crate::checkpoint::{
 };
 use crate::{
     Event, Identity, VerifyingKey87,
-    checkpoint::{LOG_CONTEXT, Observations, SIG_SIZE, WITNESS_CONTEXT, WitnessPolicy},
+    checkpoint::{LOG_CONTEXT, Observations, SIG_SIZE, WITNESS_CONTEXT},
     directory::{self, Directory, MAX_PREFIX_BITS, Population, Summary},
     tlog::{Frontier, Hash, MAX_EXTENSION_ROOTS, empty_root, leaf_hash},
 };
@@ -248,7 +248,9 @@ fn check_reply(
 /// Fixed deployment policy. All roles construct these pins out of band.
 pub struct Pins<'a> {
     log: &'a VerifyingKey87,
-    policy: WitnessPolicy<'a>,
+    witnesses: BTreeMap<Identity, &'a VerifyingKey87>,
+    k: usize,
+    f: usize,
 }
 
 impl<'a> Pins<'a> {
@@ -258,28 +260,42 @@ impl<'a> Pins<'a> {
         k: usize,
         f: usize,
     ) -> Result<Self, Error> {
-        if k == 0 {
+        let mut trusted = BTreeMap::new();
+        for key in witnesses {
+            if trusted.len() == MAX_WITNESSES {
+                return Err(Error::TooManyWitnesses);
+            }
+            if trusted.insert(Identity::from(key), key).is_some() {
+                return Err(Error::DuplicateWitness);
+            }
+        }
+        let n = trusted.len();
+        // A quorum is mandatory. Two quorums must share more than f keys.
+        if k == 0 || k > n || f >= k || 2 * k <= n + f {
             return Err(Error::InvalidPolicy);
         }
-        let policy = WitnessPolicy::new(witnesses.into_iter().take(MAX_WITNESSES + 1), k, f)?;
-        if policy.trusted().len() > MAX_WITNESSES {
-            return Err(Error::TooManyWitnesses);
+        if trusted.contains_key(&Identity::from(log)) {
+            return Err(Error::RoleConflict);
         }
-        policy.check_log(log)?;
-        Ok(Self { log, policy })
+        Ok(Self {
+            log,
+            witnesses: trusted,
+            k,
+            f,
+        })
     }
 
     pub fn log(&self) -> &'a VerifyingKey87 {
         self.log
     }
     pub fn witnesses(&self) -> &BTreeMap<Identity, &'a VerifyingKey87> {
-        self.policy.trusted()
+        &self.witnesses
     }
     pub fn threshold(&self) -> usize {
-        self.policy.threshold()
+        self.k
     }
     pub fn faults(&self) -> usize {
-        self.policy.faults()
+        self.f
     }
     pub fn bitmap_len(&self) -> usize {
         self.witnesses().len().div_ceil(8)

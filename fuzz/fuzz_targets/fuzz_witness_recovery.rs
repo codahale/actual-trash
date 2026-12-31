@@ -5,7 +5,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(
     init: {
-        check_witness_recovery(&[161, 1]);
+        // Persist a certified base despite a failed advance, then repair a torn reply.
+        check_witness_recovery(&[171, 3, 199]);
     },
     |bytes: &[u8]| {
         check_witness_recovery(&bytes[..bytes.len().min(10)]);

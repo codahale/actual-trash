@@ -322,7 +322,7 @@ impl<'a> Input<'a> {
             3 => {
                 let key = Box::new(VerifyingKey87::from_bytes(self.take()?));
                 let data = self.bytes()?;
-                require((1..=65_536).contains(&data.len()))?;
+                require((1..=super::SecureEnclaveKey::MAX_SIZE).contains(&data.len()))?;
                 SavedSigner::Enclave(key, Zeroizing::new(data.to_vec()))
             }
             _ => return Err(Error::Corrupt),

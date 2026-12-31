@@ -5,7 +5,7 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(
     init: {
-        check_lifecycle(&[2, 0, 14, 2, 2, 7, 13]);
+        check_lifecycle(&[0, 1, 5, 8]);
     },
     |data: &[u8]| {
         check_lifecycle(&data[..data.len().min(12)]);

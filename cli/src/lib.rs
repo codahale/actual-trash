@@ -13,7 +13,7 @@ mod properties;
 #[doc(hidden)]
 pub mod scenarios;
 
-use actual_trash_client::{Error as MessageError, store::Error as StoreError};
+use actual_trash_client::{Error as MessageError, thin::Error as StoreError};
 use clap::Parser;
 use std::{
     io,
@@ -51,8 +51,14 @@ impl From<StoreError> for Error {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::Configuration | StoreError::InvalidNickname => Self::usage(e.to_string()),
-            StoreError::Sync(_) => Self::online(e.to_string()),
-            StoreError::Protocol(_)
+            StoreError::Transport(_) | StoreError::Http(_) => Self::online(e.to_string()),
+            StoreError::InvalidEvent
+            | StoreError::InvalidProof
+            | StoreError::InvalidResponse
+            | StoreError::InvalidBackup
+            | StoreError::Restricted
+            | StoreError::Revoked
+            | StoreError::UnknownOwner
             | StoreError::NoPendingPublication
             | StoreError::ContactConflict
             | StoreError::MissingReceiver

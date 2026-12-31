@@ -7,9 +7,10 @@ use std::{fs, path::Path, process::Command};
 use vector::Vector;
 
 const KEYS: Vector = Vector(include_str!("../../vectors/provisioning.txt"));
-const CHECKPOINTS: Vector = Vector(include_str!("../../vectors/checkpoints.txt"));
+const CERTIFICATES: Vector = Vector(include_str!("../../vectors/certificates.txt"));
 const KEYGEN: &str = env!("CARGO_BIN_EXE_actual-trash-keygen");
 const LOG: &str = env!("CARGO_BIN_EXE_actual-trash-log");
+const DIRECTORY: &str = env!("CARGO_BIN_EXE_actual-trash-directory");
 const WITNESS: &str = env!("CARGO_BIN_EXE_actual-trash-witness");
 
 fn run(root: &Path, binary: &str, args: &[&str], ok: bool) -> String {
@@ -106,7 +107,7 @@ fn provisioning_refuses_mismatched_pins_and_role_reuse_before_writing() {
     let root = dir.path();
     fs::write(root.join("seed"), KEYS.bytes_vec("seed")).unwrap();
     fs::write(root.join("own"), KEYS.bytes_vec("vk")).unwrap();
-    fs::write(root.join("other"), CHECKPOINTS.bytes_vec("w0_vk")).unwrap();
+    fs::write(root.join("other"), CERTIFICATES.bytes_vec("w0_vk")).unwrap();
     fs::create_dir(root.join("records")).unwrap();
 
     for (pin, peer) in [("other", "other"), ("own", "own")] {
@@ -114,6 +115,8 @@ fn provisioning_refuses_mismatched_pins_and_role_reuse_before_writing() {
         let log = [
             "--db",
             "log.db",
+            "--independent",
+            "log.record",
             "--threshold",
             "1",
             "--witness",
@@ -125,6 +128,10 @@ fn provisioning_refuses_mismatched_pins_and_role_reuse_before_writing() {
             "records",
             "--log",
             &format!("{peer}=w.db"),
+            "--threshold",
+            "1",
+            "--witness",
+            "own",
             "init",
         ];
         for (binary, args) in [(LOG, log.as_slice()), (WITNESS, witness.as_slice())] {
@@ -138,44 +145,67 @@ fn provisioning_refuses_mismatched_pins_and_role_reuse_before_writing() {
         }
     }
 
-    let base = [
+    let log = [
         "--db",
         "log.db",
+        "--independent",
+        "log.record",
         "--signing-seed",
         "seed",
         "--signing-vk",
         "own",
-        "--threshold",
-        "1",
         "--witness",
-        "other=https://one.test",
+        "other",
     ];
-    for invalid in [["--witness", "other=https://two.test"], ["--faults", "1"]] {
-        run(root, LOG, &[&base[..], &invalid, &["init"]].concat(), false);
+    let witness = [
+        "--signing-seed",
+        "seed",
+        "--signing-vk",
+        "own",
+        "--checkpoint-dir",
+        "records",
+        "--log",
+        "other=w.db",
+        "--witness",
+        "own",
+    ];
+    let directory = [
+        "--db",
+        "directory.db",
+        "--log-key",
+        "own",
+        "--witness",
+        "other",
+    ];
+    let roles = [
+        (LOG, log.as_slice(), "other"),
+        (WITNESS, witness.as_slice(), "own"),
+        (DIRECTORY, directory.as_slice(), "other"),
+    ];
+    for (binary, args, duplicate) in roles {
+        for invalid in [
+            &["--threshold", "0"][..],
+            &["--threshold", "1", "--faults", "1"],
+            &["--threshold", "2", "--witness", duplicate],
+        ] {
+            run(root, binary, &[args, invalid, &["init"]].concat(), false);
+        }
     }
-    assert!(!root.join("log.db").exists());
-    assert!(!root.join("w.db").exists());
+    for name in ["log.db", "log.record", "w.db", "directory.db"] {
+        assert!(!root.join(name).exists());
+    }
     assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 0);
-    run(root, LOG, &[&base[..], &["init"]].concat(), true);
-    run(
-        root,
-        WITNESS,
-        &[
-            "--signing-seed",
-            "seed",
-            "--signing-vk",
-            "own",
-            "--checkpoint-dir",
-            "records",
-            "--log",
-            "other=w.db",
-            "init",
-        ],
-        true,
-    );
+    for (binary, args, _) in roles {
+        run(
+            root,
+            binary,
+            &[args, &["--threshold", "1", "init"]].concat(),
+            true,
+        );
+    }
     assert_eq!(
         fs::metadata(root.join("w.db")).unwrap().len(),
-        2 * 16 * 1024
+        2 * actual_trash_server::validating::MAX_RECORD_BYTES as u64
     );
     let records: Vec<_> = fs::read_dir(root.join("records"))
         .unwrap()

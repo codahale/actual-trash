@@ -1,34 +1,37 @@
 #![forbid(unsafe_code)]
 
-#[path = "../../keys/tests/support/mod.rs"]
-pub mod key_events;
-
-use actual_trash_client::store::{ClientStore, Deployment};
-use actual_trash_keys::{Event, Identity, decode_revoke};
-use actual_trash_messages::{CHUNK_SIZE, DecapsulationKey1024};
-use key_events::{
-    EVENTS, KEYS,
-    checkpoints::{DATA, VECTORS},
-    client::stream,
-    log::Log,
-    vector::Vector,
-};
+use actual_trash_client::thin::{ClientStore, Deployment, Network, Publication, Selection, Status};
+use actual_trash_keys::{Event, Identity, VerifyingKey87, decode_revoke, leaf_hash};
+use actual_trash_messages::{CHUNK_SIZE, DecapsulationKey1024, SigningKey87};
+#[path = "../../test-support/client_dir.rs"]
+pub mod client_dir;
+#[path = "../../test-support/vector.rs"]
+pub mod vector;
 use std::{
     fs,
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    sync::LazyLock,
+    time::Duration,
 };
 use tempfile::{TempDir, tempdir};
+use vector::Vector;
 
+const EVENTS: Vector = Vector(include_str!("../../vectors/key-events.txt"));
+const KEYS: Vector = Vector(include_str!("../../vectors/keys.txt"));
+const VECTORS: Vector = Vector(include_str!("../../vectors/certificates.txt"));
+const AUTHORIZATIONS: Vector = Vector(include_str!("../../vectors/authorizations.txt"));
 const TLS: Vector = Vector(include_str!("../../vectors/https.txt"));
 const CLI: Vector = Vector(include_str!("../../vectors/cli.txt"));
-const LOCAL: Vector = Vector(include_str!("../../vectors/client-local.txt"));
 const EMPTY: Vector = Vector(include_str!("../../vectors/sign-0.txt"));
 const CONFIG: &str = "store='client.store'
 ca='roots.pem'
 stale_after_seconds=3600
-threshold=0
+threshold=3
+faults=1
+witnesses=['w0.vk','w1.vk','w2.vk','w3.vk']
+directories=['https://127.0.0.1:2']
 [log]
 key='log.vk'
 url='https://127.0.0.1:1'
@@ -41,6 +44,13 @@ fn fixture() -> TempDir {
     fs::write(path.join("profile.toml"), CONFIG).unwrap();
     fs::write(path.join("roots.pem"), TLS.bytes_vec("ca")).unwrap();
     fs::write(path.join("log.vk"), VECTORS.bytes_vec("log_vk")).unwrap();
+    for n in 0..4 {
+        fs::write(
+            path.join(format!("w{n}.vk")),
+            VECTORS.bytes_vec(&format!("w{n}_vk")),
+        )
+        .unwrap();
+    }
     dir
 }
 
@@ -106,10 +116,15 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
     for invalid in [
         CONFIG.replace("https://", "ftp://"),
         CONFIG.replace("ca='roots.pem'\n", ""),
-        CONFIG.replace("threshold=0", "threshold=1"),
-        CONFIG.replace("threshold=0", "threshold=0\nunknown=1"),
+        CONFIG.replace("threshold=3", "threshold=0"),
+        CONFIG.replace("threshold=3", "threshold=2"),
+        CONFIG.replace("threshold=3", "threshold=3\nunknown=1"),
+        CONFIG.replace("w0.vk", "w1.vk"),
+        CONFIG.replace("['https://127.0.0.1:2']", "[]"),
+        CONFIG.replace("https://127.0.0.1:2", "https://127.0.0.1:2/"),
+        CONFIG.replace("directories=['https://127.0.0.1:2']\n", ""),
         CONFIG.replace("stale_after_seconds=3600", "stale_after_seconds=-1"),
-        CONFIG.replace("threshold=0", "threshold=0\nthreshold=1"),
+        CONFIG.replace("threshold=3", "threshold=3\nthreshold=1"),
     ] {
         fs::write(&profile, invalid).unwrap();
         cli(root, &["init"], &[], 2);
@@ -122,8 +137,20 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
     cli(root, &["status"], &[], 2);
     fs::write(&profile, CONFIG.replace(":1'", ":2'")).unwrap();
     cli(root, &["status"], &[], 2);
+    fs::write(&profile, CONFIG.replace(":2'", ":3'")).unwrap();
+    cli(root, &["status"], &[], 2);
+    fs::write(&profile, CONFIG.replace("threshold=3", "threshold=4")).unwrap();
+    cli(root, &["status"], &[], 2);
+    fs::write(&profile, CONFIG.replace("faults=1", "faults=0")).unwrap();
+    cli(root, &["status"], &[], 2);
+    fs::write(
+        &profile,
+        CONFIG.replace("'w0.vk','w1.vk'", "'w1.vk','w0.vk'"),
+    )
+    .unwrap();
+    cli(root, &["status"], &[], 0);
     fs::write(&profile, CONFIG).unwrap();
-    fs::write(root.join("profile/log.vk"), VECTORS.bytes_vec("w0_vk")).unwrap();
+    fs::write(root.join("profile/log.vk"), [44; 2592]).unwrap();
     cli(root, &["identity", "generate"], &[], 2);
 }
 
@@ -131,10 +158,7 @@ fn bad_profiles_and_local_pin_changes_fail_closed() {
 fn deployment_keys_cannot_double_as_user_identities() {
     let dir = fixture();
     let root = dir.path();
-    let profile = root.join("profile/profile.toml");
-    let config = CONFIG.replace("threshold=0", "threshold=1\nwitnesses=['witness.vk']");
-    fs::write(&profile, config).unwrap();
-    let witness = root.join("profile/witness.vk");
+    let witness = root.join("profile/w0.vk");
     fs::write(&witness, VECTORS.bytes_vec("log_vk")).unwrap();
     cli(root, &["init"], &[], 2);
     assert!(!root.join("profile/client.store").exists());
@@ -147,11 +171,11 @@ fn deployment_keys_cannot_double_as_user_identities() {
         assert!(
             String::from_utf8(result.stderr)
                 .unwrap()
-                .contains("pinned log or witness key")
+                .contains("operator keys")
         );
     }
     assert!(cli(root, &["identity", "list"], &[], 0).stdout.is_empty());
-    fs::write(&witness, VECTORS.bytes_vec("w1_vk")).unwrap();
+    fs::write(&witness, [55; 2592]).unwrap();
     cli(root, &["status"], &[], 2);
 }
 
@@ -171,7 +195,20 @@ fn seed_and_certificate_pipes_are_exact() {
     let key = KEYS.bytes_vec("mldsa_seed");
     let imported = cli(root, &["identity", "import"], &key, 0);
     assert_eq!(imported.stdout, format!("{id}\n").as_bytes());
+    let status = cli(root, &["status"], &[], 0);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("recovery=true")
+    );
+    assert!(
+        cli(root, &["sign", "--from", &id], b"body", 3)
+            .stdout
+            .is_empty()
+    );
+    cli(root, &["publish", &id], &[], 3);
     let cert = cli(root, &["revoke", "export", &id], &[], 0).stdout;
+    assert!(open(root).revocation(id.parse().unwrap()).is_none());
     let decoded = decode_revoke(std::str::from_utf8(&cert).unwrap()).unwrap();
     assert_eq!(decoded.identity().to_string(), id);
     assert_eq!(
@@ -202,32 +239,61 @@ fn seed_and_certificate_pipes_are_exact() {
 }
 
 fn deployment() -> Deployment<'static> {
+    static LOG: LazyLock<VerifyingKey87> =
+        LazyLock::new(|| VerifyingKey87::from_bytes(&VECTORS.bytes("log_vk")));
+    static WITNESSES: LazyLock<[VerifyingKey87; 4]> = LazyLock::new(|| {
+        std::array::from_fn(|i| VerifyingKey87::from_bytes(&VECTORS.bytes(&format!("w{i}_vk"))))
+    });
     Deployment {
-        log: (&DATA.log, "https://127.0.0.1:1"),
-        witnesses: Vec::new(),
-        threshold: 0,
-        faults: 0,
+        log: (&LOG, "https://127.0.0.1:1"),
+        witnesses: WITNESSES.iter().collect(),
+        threshold: 3,
+        faults: 1,
+        directories: vec!["https://127.0.0.1:2"],
     }
 }
 
-// Restore the published local key without a network, then take even
-// the PEM trust roots away for all Messages commands.
+fn open(root: &Path) -> ClientStore<'static> {
+    ClientStore::open(root.join("profile/client.store"), deployment()).unwrap()
+}
+
+// Complete recovery against a disposable directory using the independent
+// signed fixture at its original clock time. Shut the directory down and
+// remove the trust roots before running any Messages commands.
 fn published(root: &Path) {
-    let path = root.join("profile/client.store");
-    let mut store = ClientStore::create(path, deployment()).unwrap();
-    store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
-    let key = DecapsulationKey1024::from_seed(&KEYS.bytes("kem_seed_0")).unwrap();
-    let raw = EVENTS.bytes_vec("initial");
-    store.authorize_with_key(&raw, &key).unwrap();
-    let mut log = Log::default();
-    log.append(&raw);
-    store
-        .ingest(
-            &LOCAL.bytes_vec("checkpoint_1"),
-            || Some(10),
-            |round| stream(round, &log, 777),
-        )
-        .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let directory = client_dir::Directory::new().await;
+            let url = directory.url.as_str();
+            let config = CONFIG.replace("https://127.0.0.1:2", url);
+            fs::write(root.join("profile/profile.toml"), config).unwrap();
+            let deployment = Deployment {
+                directories: vec![url],
+                ..deployment()
+            };
+            let network = Network::new(&deployment, &TLS.bytes_vec("ca")).unwrap();
+            let mut store =
+                ClientStore::create(root.join("profile/client.store"), deployment).unwrap();
+            let id = store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
+            store
+                .import_authorizations(id, &AUTHORIZATIONS.bytes_vec("initial"))
+                .unwrap();
+            assert!(store.owners()[&id].recovery);
+            let report = tokio::time::timeout(
+                Duration::from_secs(10),
+                store.refresh(&network, 0, Selection::Owner(id), || Some(100)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(report.audits[0].status, Status::Verified);
+            assert!(!store.owners()[&id].restricted());
+            let key = DecapsulationKey1024::from_seed(&KEYS.bytes("kem_seed_0")).unwrap();
+            store.import_receiver(id, &key).unwrap();
+        });
     fs::remove_file(root.join("profile/roots.pem")).unwrap();
 }
 
@@ -289,13 +355,27 @@ fn discard_by_full_public_key_hash_is_offline_and_prevents_self_delivery() {
     let id = owner();
     let hash = KEYS.field("pkh_kem_0");
     let keys = || cli(root, &["receiver-keys", &id], &[], 0).stdout;
-    assert_eq!(keys(), format!("Active {hash}\n").as_bytes());
+    cli(root, &["contact", "add", "me", &id], &[], 0);
+    let list = || cli(root, &["contact", "list"], &[], 0).stdout;
+    assert_eq!(list(), format!("me\t{id}\tready\n").as_bytes());
+    assert_eq!(keys(), format!("Current {hash}\n").as_bytes());
     let encrypt = ["encrypt", "--from", &id, "--self"];
     let frame = cli(root, &encrypt, b"message", 0).stdout;
     cli(root, &["discard-key", &id, &hash[..16]], &[], 2);
     cli(root, &["discard-key", &id, KEYS.field("pkh_kem_1")], &[], 3);
     cli(root, &["discard-key", &id, hash], &[], 0);
     assert!(keys().is_empty());
+    assert_eq!(list(), format!("me\t{id}\tmissing-receiver\n").as_bytes());
+    assert!(
+        cli(
+            root,
+            &["encrypt", "--from", &id, "--to", "me"],
+            b"message",
+            3
+        )
+        .stdout
+        .is_empty()
+    );
     cli(root, &["discard-key", &id, hash], &[], 3);
     assert!(cli(root, &encrypt, b"message", 3).stdout.is_empty());
     assert!(cli(root, &["decrypt"], &frame, 3).stdout.is_empty());
@@ -307,6 +387,11 @@ fn offline_encryption_range_and_authentication() {
     let root = dir.path();
     published(root);
     let id = owner();
+    let hash = EVENTS.field("initial_leaf");
+    assert_eq!(
+        cli(root, &["publication", &id, hash], &[], 0).stdout,
+        b"authorized=true included=true effective=true current=true confirmed=true\n"
+    );
     cli(root, &["contact", "add", "me", &id], &[], 0);
     let frame = cli(
         root,
@@ -318,11 +403,9 @@ fn offline_encryption_range_and_authentication() {
     assert_eq!(cli(root, &["authenticate"], &frame, 0).stdout, b"7\n");
     let result = cli(root, &["decrypt"], &frame, 0);
     assert_eq!(result.stdout, b"message");
-    assert!(
-        String::from_utf8(result.stderr)
-            .unwrap()
-            .contains("key=Active")
-    );
+    let report = String::from_utf8(result.stderr).unwrap();
+    assert!(report.contains("key=Current"));
+    assert!(report.contains("warning: stale witness observation"));
     fs::write(root.join("message"), &frame).unwrap();
     assert_eq!(
         cli(root, &["decrypt", "--range", "1:3", "message"], &[], 0).stdout,
@@ -344,6 +427,50 @@ fn offline_encryption_range_and_authentication() {
     assert!(cli(root, &["decrypt"], bad, 3).stdout.is_empty());
     cli(root, &["decrypt", "-o", "plaintext"], &frame, 0);
     assert_eq!(fs::read(root.join("plaintext")).unwrap(), b"message");
+}
+
+#[test]
+fn exact_sender_sets_include_untracked_fingerprints_and_can_be_empty() {
+    let dir = fixture();
+    let root = dir.path();
+    published(root);
+    let id = owner();
+    let sender = SigningKey87::from_seed(&[44; 32]).unwrap();
+    let sender_id = Identity::from(sender.verifying_key()).to_string();
+    let key = DecapsulationKey1024::from_seed(&KEYS.bytes("kem_seed_0")).unwrap();
+    let mut frame = Vec::new();
+    actual_trash_messages::encrypt(
+        &sender,
+        &[(id.parse().unwrap(), key.encapsulation_key())],
+        b"body".as_slice(),
+        &mut frame,
+    )
+    .unwrap();
+    for (command, expected) in [("decrypt", b"body".as_slice()), ("authenticate", b"4\n")] {
+        for denied in [
+            &[command][..],
+            &[command, "--sender", &id],
+            &[command, "--no-senders"],
+            &["--automated", command, "--sender", &sender_id],
+        ] {
+            let output = cli(root, denied, &frame, 3);
+            assert!(output.stdout.is_empty());
+            if denied[0] == "--automated" {
+                assert_eq!(output.stderr, b"actual-trash: operation rejected\n");
+            }
+        }
+        cli(root, &[command, "--sender", &id, "--no-senders"], &[], 2);
+        let ok = cli(
+            root,
+            &[command, "--sender", &id, "--sender", &sender_id],
+            &frame,
+            0,
+        );
+        assert_eq!(ok.stdout, expected);
+        let report = String::from_utf8(ok.stderr).unwrap();
+        assert!(report.contains(&sender_id));
+        assert!(report.contains("Unchecked"));
+    }
 }
 
 #[test]
@@ -370,92 +497,169 @@ fn a_late_decryption_error_withholds_the_entire_requested_range() {
     assert!(rejected.stdout.is_empty());
 }
 
-#[test]
-fn failed_submission_keeps_exact_retry_and_rejects_unintended_replacement() {
-    let dir = fixture();
-    let root = dir.path();
-    cli(root, &["init"], &[], 0);
-    let id: Identity = std::str::from_utf8(&cli(root, &["identity", "generate"], &[], 0).stdout)
+fn generated(root: &Path) -> Identity {
+    let generated = cli(root, &["identity", "generate"], &[], 0);
+    String::from_utf8(generated.stdout)
         .unwrap()
         .trim_end()
         .parse()
-        .unwrap();
-    let pending = || {
-        ClientStore::open(root.join("profile/client.store"), deployment())
-            .unwrap()
-            .pending_publish(id)
-            .unwrap()
-            .unwrap()
-    };
-    cli(root, &["publish", &id.to_string()], &[], 4);
-    let signed = pending();
-    cli(root, &["publish", &id.to_string()], &[], 3);
-    cli(root, &["retry", &id.to_string()], &[], 4);
-    assert_eq!(pending(), signed);
-    cli(
-        root,
-        &["publish", &id.to_string(), "--replace-pending"],
-        &[],
-        4,
-    );
-    assert_ne!(pending(), signed);
+        .unwrap()
 }
 
 #[test]
-fn check_every_coexisting_policy_without_opening_private_state() {
+fn failed_submissions_keep_independent_exact_retries() {
     let dir = fixture();
     let root = dir.path();
-    let folder = root.join("profile");
-    let make = |name: &str, ids: &[u8], k: usize, f: usize| {
-        let mut files = Vec::new();
-        for i in ids {
-            let key = format!("w{i}.vk");
-            fs::write(folder.join(&key), [*i; 2592]).unwrap();
-            files.push(key);
-        }
-        let profile = CONFIG.replace(
-            "threshold=0",
-            &format!("threshold={k}\nfaults={f}\nwitnesses={files:?}"),
+    cli(root, &["init"], &[], 0);
+    let id = generated(root);
+    let text = id.to_string();
+    assert!(!open(root).owners()[&id].recovery);
+    let file = b"signature before first sync";
+    let signed = cli(root, &["sign", "--from", &text], file, 0);
+    assert!(!signed.stdout.is_empty());
+    assert!(
+        String::from_utf8(signed.stderr)
+            .unwrap()
+            .contains("warning")
+    );
+    assert!(
+        cli(root, &["encrypt", "--from", &text, "--self"], file, 3)
+            .stdout
+            .is_empty()
+    );
+    let first = cli(root, &["publish", &text], &[], 4);
+    let [hash]: [_; 1] = open(root).retry_hashes(id).unwrap().try_into().unwrap();
+    let signed = open(root).retry(id, hash).unwrap();
+    assert_eq!(leaf_hash(&signed), hash);
+    let first_hash = Identity::from(hash).to_string();
+    assert!(
+        String::from_utf8(first.stderr)
+            .unwrap()
+            .contains(&first_hash)
+    );
+    cli(root, &["publish", &text], &[], 4);
+    let hashes = open(root).retry_hashes(id).unwrap();
+    assert_eq!(hashes.len(), 2);
+    assert!(hashes.contains(&hash));
+    assert_eq!(open(root).owners()[&id].receiver_keys().count(), 2);
+    let status = String::from_utf8(cli(root, &["status"], &[], 0).stdout).unwrap();
+    for event_hash in hashes {
+        let wire = open(root).retry(id, event_hash).unwrap();
+        assert_eq!(leaf_hash(&wire), event_hash);
+        let event = Event::parse(&wire).unwrap();
+        assert_eq!(event.identity(), id);
+        assert_eq!(event.publication().unwrap().0, 0);
+        assert!(event.verify().unwrap().encapsulation_key().is_some());
+        let value = Identity::from(event_hash).to_string();
+        assert!(status.contains(&value));
+        cli(root, &["retry", &text, &value], &[], 4);
+        assert_eq!(open(root).retry(id, event_hash).unwrap(), wire);
+        assert_eq!(
+            cli(root, &["publication", &text, &value], &[], 0).stdout,
+            b"authorized=true included=false effective=false current=false confirmed=false\n"
         );
-        fs::write(folder.join(name), profile).unwrap();
-    };
-    make("profile.toml", &[1, 2, 3, 4], 4, 3);
-    make("a", &[2, 1], 2, 1);
-    make("b", &[3, 4], 2, 1);
-    let compare = |paths: &[&str], code| {
-        let args = [&["check-policy", "--shared-faults", "0"][..], paths].concat();
-        String::from_utf8(cli(root, &args, &[], code).stdout).unwrap()
-    };
-    // Both candidates intersect the initial policy but not each other.
-    let report = compare(&["profile/a", "profile/b"], 3);
-    assert_eq!(report.lines().count(), 3);
-    for (line, pair) in report.lines().zip(["0,1", "0,2", "1,2"]) {
-        assert!(line.starts_with(&format!("pair={pair} ")));
-        assert!(line.ends_with(if pair == "1,2" {
-            "compatible=false"
-        } else {
-            "compatible=true"
-        }));
     }
-    make("profile.toml", &[1, 2, 3, 4], 3, 1);
-    make("new", &[1, 2, 3, 5], 3, 1);
-    assert!(compare(&["profile/new"], 0).contains("quorums=1 "));
+    assert_eq!(open(root).retry(id, hash).unwrap(), signed);
+    cli(root, &["retry", &text, &first_hash[..12]], &[], 2);
+    cli(root, &["retry", &text, &owner()], &[], 3);
+    cli(root, &["identity", "recover", &text], &[], 0);
+    assert!(open(root).owners()[&id].recovery);
+    cli(root, &["retry", &text, &first_hash], &[], 3);
+    cli(root, &["publish", &text], &[], 3);
+}
+
+#[test]
+fn submission_activates_before_connecting_and_cannot_replace_evidence() {
+    let dir = fixture();
+    let root = dir.path();
+    cli(root, &["init"], &[], 0);
+    let id = generated(root);
+    let text = id.to_string();
+    let export = ["revoke", "export", &text];
+    let certificate = cli(root, &export, &[], 0).stdout;
+    let other = cli(root, &export, &[], 0).stdout;
+    assert_ne!(certificate, other);
+    assert!(open(root).revocation(id).is_none());
+    cli(root, &["revoke", "submit"], &certificate, 4);
+    let verified = decode_revoke(std::str::from_utf8(&certificate).unwrap()).unwrap();
+    assert_eq!(open(root).revocation(id), Some(verified.as_bytes()));
+    cli(root, &["revoke", "submit"], &other, 3);
+    assert_eq!(cli(root, &export, &[], 0).stdout, certificate);
+    assert!(
+        cli(root, &["sign", "--from", &text], b"data", 3)
+            .stdout
+            .is_empty()
+    );
+    cli(root, &["publish", &text], &[], 3);
+}
+
+#[test]
+fn pin_backup_and_restore_do_not_refresh_contacts() {
+    let dir = fixture();
+    let root = dir.path();
+    cli(root, &["init"], &[], 0);
+    cli(root, &["contact", "add", "friend", &owner()], &[], 0);
+    let cert = VECTORS.bytes_vec("quorum_12");
+    fs::write(root.join("saved"), &cert).unwrap();
+    cli(root, &["restore-pin", "saved"], &[], 0);
+    let status = String::from_utf8(cli(root, &["status"], &[], 0).stdout).unwrap();
+    assert!(status.starts_with("size=12\n"));
+    let contact = open(root)
+        .contact(owner().parse().unwrap())
+        .unwrap()
+        .clone();
+    assert_eq!(contact.size, None);
+    assert_eq!(contact.freshness.observed, None);
+    cli(root, &["export-pin", "--output", "restored"], &[], 0);
+    assert_eq!(fs::read(root.join("restored")).unwrap(), cert);
+    fs::write(root.join("wrong"), VECTORS.bytes_vec("quorum_0")).unwrap();
+    cli(root, &["restore-pin", "wrong"], &[], 3);
+    assert_eq!(open(root).checkpoint(), Some(cert.as_slice()));
+    cli(root, &["sync", "--directory", "1"], &[], 2);
+    cli(root, &["sync", "--owner", &owner(), "--contacts"], &[], 2);
+    cli(root, &["sync", "--contact", &owner()], &[], 4);
+    assert_eq!(open(root).checkpoint(), Some(cert.as_slice()));
+}
+
+#[test]
+fn pin_reset_requires_actual_loss_and_explicit_consent() {
+    let dir = fixture();
+    let root = dir.path();
+    cli(root, &["init"], &[], 0);
+    let cert = VECTORS.bytes_vec("quorum_12");
+    cli(root, &["restore-pin", "-"], &cert, 0);
+    cli(root, &["reset-pin", "--accept-loss"], &[], 2);
+    assert_eq!(open(root).checkpoint(), Some(cert.as_slice()));
+
+    // A restored certificate has no cached frontier. Damage only the
+    // certificate, keeping the durable highest observed size intact.
+    let profile = root.join("profile/client.store/profile");
+    let mut bytes = fs::read(&profile).unwrap();
+    assert!(bytes.ends_with(&cert));
+    bytes.pop();
+    fs::write(&profile, &bytes).unwrap();
+    assert!(open(root).checkpoint().is_none());
+    let denied = cli(root, &["reset-pin"], &[], 2);
+    assert!(
+        String::from_utf8(denied.stderr)
+            .unwrap()
+            .contains(ClientStore::PIN_RESET_WARNING)
+    );
+    assert_eq!(fs::read(&profile).unwrap(), bytes);
+    let reset = cli(root, &["reset-pin", "--accept-loss"], &[], 0);
+    assert!(
+        String::from_utf8(reset.stderr)
+            .unwrap()
+            .contains(ClientStore::PIN_RESET_WARNING)
+    );
     cli(
         root,
-        &["check-policy", "--shared-faults", "1", "profile/new"],
-        &[],
+        &["restore-pin", "-"],
+        &VECTORS.bytes_vec("quorum_0"),
         3,
     );
-    make("profile.toml", &[1, 2], 2, 0);
-    make("new", &[1, 2, 3], 3, 0);
-    assert!(compare(&["profile/new"], 0).contains("quorums=2 "));
-    make("unwitnessed", &[], 0, 0);
-    compare(&["profile/unwitnessed"], 3);
-    make("duplicate", &[1, 1], 2, 0);
-    compare(&["profile/duplicate"], 2);
-    fs::write(folder.join("other"), CONFIG.replace("log.vk", "w1.vk")).unwrap();
-    compare(&["profile/other"], 2);
-    assert!(!folder.join("client.store").exists());
+    cli(root, &["restore-pin", "-"], &cert, 0);
+    assert_eq!(open(root).checkpoint(), Some(cert.as_slice()));
 }
 
 #[test]
@@ -470,8 +674,7 @@ fn trusted_authorization_files_are_bound_to_owner_and_never_overwritten() {
         &KEYS.bytes_vec("mldsa_seed"),
         0,
     );
-    let fixtures = Vector(include_str!("../../vectors/authorizations.txt"));
-    let bytes = fixtures.bytes_vec("both");
+    let bytes = AUTHORIZATIONS.bytes_vec("both");
     fs::write(root.join("history"), &bytes).unwrap();
     let import = ["identity", "import-authorizations", &id, "history"];
     assert_eq!(cli(root, &import, &[], 0).stdout, b"added=2\n");
@@ -490,29 +693,40 @@ fn trusted_authorization_files_are_bound_to_owner_and_never_overwritten() {
     assert_eq!(fs::read(root.join("saved")).unwrap(), bytes);
 }
 
-#[path = "../../test-support/client_store.rs"]
-mod client_store;
-
-// Only tests inject raw records into a disposable store. The store's
-// public API must never enroll an arbitrary CryptoKit representation.
-fn enclave_fixture(
-    path: &Path,
-    vk: &actual_trash_messages::VerifyingKey87,
-    data: &[u8],
-) -> Identity {
-    let id = Identity::from(vk);
-    let mut f = client_store::Fixture::read(path);
-    f.fields.push((5, [&id.as_bytes()[..], &[2]].concat()));
-    f.fields
-        .push((9, [&id.as_bytes()[..], &[2], vk.as_bytes(), data].concat()));
-    f.save(path);
-    id
+// Simulate just the signer reference in a new, unpinned profile.
+// Production enrollment never accepts an arbitrary CryptoKit representation.
+fn enclave_fixture(path: &Path, vk: &VerifyingKey87) {
+    use verified_garbage::hashes::sha512::Sha512;
+    let path = path.join("profile");
+    let mut profile = fs::read(&path).unwrap();
+    assert_eq!(&profile[..5], b"ATTC\x01");
+    let length = 5 + 64 + 16;
+    let payload_len = u64::from_be_bytes(profile[length..length + 8].try_into().unwrap());
+    let expected = profile.split_off(profile.len() - 64);
+    assert_eq!(expected, Sha512::digest(&profile));
+    let token = [&[2][..], vk.as_bytes(), &1234u32.to_be_bytes(), &[0x9c]].concat();
+    let at = profile
+        .windows(token.len())
+        .position(|w| w == token)
+        .unwrap();
+    let data = b"private test reference";
+    let enclave = [
+        &[3][..],
+        vk.as_bytes(),
+        &(data.len() as u64).to_be_bytes(),
+        data,
+    ]
+    .concat();
+    let updated = payload_len + (enclave.len() - token.len()) as u64;
+    profile[length..length + 8].copy_from_slice(&updated.to_be_bytes());
+    profile.splice(at..at + token.len(), enclave);
+    profile.extend(Sha512::digest(&profile));
+    fs::write(path, profile).unwrap();
 }
 
 #[test]
 fn hardware_identities_without_an_interactive_device() {
-    use actual_trash_client::store::Publication;
-    use actual_trash_messages::{SigningKey87, sign};
+    use actual_trash_messages::sign;
 
     for (token, description, enabled) in [
         (
@@ -531,14 +745,14 @@ fn hardware_identities_without_an_interactive_device() {
         let path = root.join("profile/client.store");
         let mut store = ClientStore::create(&path, deployment()).unwrap();
         let signing = SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
-        let id = if token {
-            store.attach_yubikey(&signing, 1234, 0x9c).unwrap()
-        } else {
+        let id = store
+            .register_generated_yubikey(&signing, 1234, 0x9c)
+            .unwrap();
+        if !token {
             drop(store);
-            let id = enclave_fixture(&path, signing.verifying_key(), b"private test reference");
-            store = ClientStore::open(&path, deployment()).unwrap();
-            id
-        };
+            enclave_fixture(&path, signing.verifying_key());
+            store = open(root);
+        }
         let pending = store
             .prepare_publish(&signing, Publication::Rotate)
             .unwrap();
@@ -549,12 +763,12 @@ fn hardware_identities_without_an_interactive_device() {
 
         let text = id.to_string();
         let list = cli(root, &["identity", "list"], &[], 0);
-        assert_eq!(
-            String::from_utf8(list.stdout).unwrap(),
-            format!(
-                "{text} state=unregistered pending=true retention=2 alerts=0 signer={description}\n"
-            )
-        );
+        let hash = Identity::from(leaf_hash(&pending)).to_string();
+        let list = String::from_utf8(list.stdout).unwrap();
+        assert!(list.starts_with(&format!("{text} state=unregistered pending=true retention=2 alerts=0 audit-incomplete=false recovery=false ")));
+        assert!(list.contains(&format!(
+            " signer={description}\nretry {text} hash={hash}\n"
+        )));
         cli(root, &["status"], &[], 0);
         let file = b"hello".as_slice();
         fs::write(root.join("sig"), sign(&signing, file).unwrap().as_slice()).unwrap();
@@ -581,7 +795,7 @@ fn hardware_identities_without_an_interactive_device() {
                 "output",
             ],
             &["--automated", "revoke", "export", &text, "-o", "output"],
-            &["--automated", "publish", &text, "--replace-pending"],
+            &["--automated", "publish", &text],
         ] {
             let output = cli(root, args, &[], 3);
             assert_eq!(output.stderr, b"actual-trash: operation rejected\n");
@@ -599,9 +813,9 @@ fn hardware_identities_without_an_interactive_device() {
         }
 
         // The fixture's loopback server is offline. Only submission should fail.
-        cli(root, &["--automated", "retry", &text], &[], 4);
-        let store = ClientStore::open(path, deployment()).unwrap();
-        assert_eq!(store.pending_publish(id).unwrap(), Some(pending));
-        assert_eq!(store.local().unwrap().receiver_keys().count(), 1);
+        cli(root, &["--automated", "retry", &text, &hash], &[], 4);
+        let store = open(root);
+        assert_eq!(store.retry(id, leaf_hash(&pending)).unwrap(), pending);
+        assert_eq!(store.owners()[&id].receiver_keys().count(), 1);
     }
 }

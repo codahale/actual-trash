@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, provision and supervise a persistent loopback log with three witnesses."""
+"""Build, provision and supervise a persistent loopback log, three witnesses and a directory."""
 import argparse
 import fcntl
 import json
@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from cluster import DEFAULT, audit, build, client, services, sync, write_profile
+from cluster import DEFAULT, audit, build, client, published, services, sync, write_profile
 
 
 def certificates(root):
@@ -52,16 +52,21 @@ def provision(root, bins):
         (root / (role + ".id")).write_text(identity + "\n", encoding="ascii")
 
 
-def enroll(root, bins, url):
+def enroll(root, bins, url, directory):
+    published(root, directory, 0)
     for user, contact in (("alice", "bob"), ("bob", "alice")):
-        write_profile(root, user, url)
+        write_profile(root, user, url, directory)
         own = (root / (user + ".id")).read_text().strip()
         peer = (root / (contact + ".id")).read_text().strip()
         client(root, bins, user, "init")
         if client(root, bins, user, "identity", "import", root / (user + ".seed")).decode().strip() != own:
             raise RuntimeError(f"{user} identity mismatch")
         client(root, bins, user, "contact", "add", contact.title(), peer)
+        # Imported signing keys require a verified audit before first use.
+        client(root, bins, user, "sync", "--owner", own)
         client(root, bins, user, "revoke", "export", own, "-o", root / (user + ".revoke"))
+    for user in ("alice", "bob"):
+        own = (root / (user + ".id")).read_text().strip()
         client(root, bins, user, "publish", own)
         client(root, bins, user, "identity", "export-authorizations", own, "-o", root / (user + ".auth"))
 
@@ -89,9 +94,9 @@ def main():
         previous = None
         if manifest.exists():
             previous = json.loads(manifest.read_text())
-            if not (isinstance(previous, list) and len(previous) == 2
+            if not (isinstance(previous, list) and len(previous) == 3
                     and isinstance(previous[1], list) and len(previous[1]) == 3
-                    and all(isinstance(url, str) for url in [previous[0], *previous[1]])):
+                    and all(isinstance(url, str) for url in [previous[0], *previous[1], previous[2]])):
                 raise ValueError("invalid QA manifest")
             audit(root, bins)
         elif any(root.iterdir()):
@@ -101,18 +106,19 @@ def main():
                 certificates(root)
             provision(root, bins)
         children = []
-        url, witnesses = services(stack, root, bins, previous, children=children, plaintext=args.plaintext)
+        url, witnesses, directory = services(stack, root, bins, previous, children=children,
+                                               plaintext=args.plaintext)
         if previous is None:
-            enroll(root, bins, url)
-        sync(root, bins, url, initial=previous is None)
+            enroll(root, bins, url, directory)
+        sync(root, bins, directory, initial=previous is None)
         if previous is None:
             for user in ("alice", "bob"):
                 if (b"state=active pending=false" not in client(root, bins, user, "status")
                         or b"\tready\n" not in client(root, bins, user, "contact", "list")):
                     raise RuntimeError(f"{user} did not confirm both identities")
             with manifest.open("x", encoding="ascii") as out:
-                json.dump([url, witnesses], out)
-        print(f"QA ready in {root}\nLog {url}\nWitnesses {' '.join(witnesses)}", flush=True)
+                json.dump([url, witnesses, directory], out)
+        print(f"QA ready in {root}\nLog {url}\nDirectory {directory}\nWitnesses {' '.join(witnesses)}", flush=True)
         if args.check:
             return
         print("Use qa/at.py in another terminal. Press Ctrl-C to stop.", flush=True)

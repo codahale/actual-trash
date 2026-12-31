@@ -209,3 +209,70 @@ async fn reset_requires_highest_surviving_owner_and_detects_changed_pending_posi
     assert_eq!(restored.owners()[&older].audit.size, Some(80));
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_observation_restarts_the_bucket_clock() -> Result<()> {
+    use crate::thin::{Selection, Status};
+    use actual_trash_keys::directory::{Directory, Prefix};
+    use std::cell::Cell;
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let cfg = deployment(&url);
+    let network = Network::new(&cfg, &[])?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, cfg.clone())?;
+    let id = Identity::from([9; 64]);
+    store.pin_contact("contact", id)?;
+    let tree = Directory::default();
+    let group = tree.group_proof(Prefix::new(id, 0)?)?;
+    let route = format!("/proof/{}/-", Identity::from(tree.root().digest));
+    let steps = Cell::new(0);
+    let sample = || {
+        let step = steps.get();
+        steps.set(step + 1);
+        if step == 0 {
+            let mut other = ClientStore::open(&path, cfg.clone()).unwrap();
+            other
+                .update(|p| {
+                    let contact = p.contacts.get_mut(&id).unwrap();
+                    contact.size = Some(0);
+                    contact.entry = Some(Entry::empty(id));
+                    contact.freshness = Freshness {
+                        observed: Some(860),
+                        local: Some(950),
+                        status: Some(Status::Verified),
+                    };
+                    Ok(())
+                })
+                .unwrap();
+        }
+        Some([900, 980, 990][step])
+    };
+    let serve = async {
+        origin
+            .respond("/checkpoint", binary_response(signed(0, [860; 4])))
+            .await;
+        origin.respond(&route, binary_response(group.clone())).await;
+        origin
+            .respond("/checkpoint", binary_response(signed(0, [970; 4])))
+            .await;
+        origin.respond(&route, binary_response(group)).await;
+        Ok::<(), Error>(())
+    };
+    let (result, served) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            store.refresh(&network, 0, Selection::Contacts, sample),
+            serve
+        )
+    })
+    .await
+    .unwrap();
+    served?;
+    assert_eq!(result?.contacts[&id], Status::Verified);
+    assert_eq!(steps.get(), 3);
+    let record = store.contact(id).unwrap();
+    assert_eq!(record.freshness.local, Some(990));
+    assert_eq!(record.freshness.observed, Some(970));
+    Ok(())
+}

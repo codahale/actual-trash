@@ -1,332 +1,325 @@
-//! Shared offline key histories for recovery tests, properties and fuzzing.
-use crate::store::files::{Block, Fixture};
-use crate::{
-    key_events::{HISTORY, KEYS, client::stream, log::Log, vector::Vector},
-    store::pins,
+//! Offline owner histories for property tests and fuzzing.
+use crate::store::{self, Fixture, contact, owner, pins, reopen};
+use actual_trash_client::{
+    KeyUse,
+    thin::{ClientStore, Error, Flags, Publication, StoredSigner},
 };
-use actual_trash_client::store::{ClientStore, Deployment, Error, Result, StoredSigner};
-use actual_trash_messages::{DecapsulationKey1024 as Receiver, Identity};
-use std::{assert_matches, path::Path, sync::LazyLock};
+use actual_trash_keys::{
+    EncapsulationKey1024 as Key, Event, Identity, VerifyingKey87, leaf_hash, tlog::Hash,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 use tempfile::tempdir;
+use verified_garbage::hashes::sha512::Sha512;
 
-pub const LOCAL: Vector = Vector(include_str!("../../../vectors/client-local.txt"));
-
-pub static KEYS_LOCAL: LazyLock<[Receiver; 2]> = LazyLock::new(|| {
-    [0, 1].map(|i| Receiver::from_seed(&KEYS.bytes(&format!("kem_seed_{i}"))).unwrap())
-});
-
-pub fn owner() -> Identity {
-    Identity::from_bytes(LOCAL.bytes("owner"))
+pub fn public(raw: &[u8]) -> Option<Box<Key>> {
+    Event::parse(raw)
+        .unwrap()
+        .verify()
+        .unwrap()
+        .encapsulation_key()
+        .cloned()
+        .map(Box::new)
 }
 
-pub fn contact() -> Identity {
-    Identity::from_bytes(LOCAL.bytes("contact"))
-}
-
-pub fn config() -> Deployment<'static> {
-    Deployment {
-        threshold: 0,
-        ..pins()
-    }
-}
-
-pub fn create(path: &Path) -> ClientStore<'static> {
-    let mut store = ClientStore::create(path, config()).unwrap();
-    assert_eq!(
-        store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap(),
-        owner()
-    );
-    store
-}
-
-pub fn reopen(path: &Path) -> ClientStore<'static> {
-    ClientStore::open(path, config()).unwrap()
-}
-
-pub fn event(index: usize) -> &'static [u8] {
-    &HISTORY[[1, 4, 5][index]]
-}
-
-pub fn prepare(store: &mut ClientStore<'_>, index: usize) -> Result<()> {
-    if index == 2 {
-        store.authorize_publish(event(index))
-    } else {
-        store.authorize_with_key(event(index), &KEYS_LOCAL[index])
-    }
-}
-
-pub fn confirm(store: &mut ClientStore<'_>, index: usize) -> Result<()> {
-    let mut log = Log::default();
-    for i in 0..=index {
-        log.append(event(i));
-    }
-    let cp = LOCAL.bytes_vec(&format!("checkpoint_{}", index + 1));
-    let report = store.ingest(&cp, || Some(10), |round| stream(round, &log, 669))?;
-    assert!(report.confirmed.contains(&owner()));
-    assert!(report.own_alerts.is_empty());
-    Ok(())
-}
-
-pub fn roles(store: &ClientStore<'_>) -> [u8; 2] {
-    let own = &store.client().unwrap().snapshot().own[&owner()];
-    let mut roles = [0; 2];
-    for (id, ek) in store.local().unwrap().receiver_keys() {
-        assert_eq!(id, owner());
-        let i = KEYS_LOCAL
-            .iter()
-            .position(|k| k.encapsulation_key() == ek)
-            .unwrap();
-        assert_eq!(roles[i], 0);
-        roles[i] = if own.active.as_deref() == Some(ek) {
-            2
-        } else if own.pending.as_ref().and_then(|p| p.ek.as_deref()) == Some(ek) {
-            1
-        } else {
-            3
-        };
-    }
-    roles
-}
-
-/// Compare the exact live and retired key sets, pending wire bytes and
-/// contact pins with an independent three-event model after every step.
+/// Compare independently retained proposals with the exact retry, receiver
+/// and permanent authorization sets. Deletion and recovery do not undo a
+/// previously released signature. Competing proposals can coexist.
 pub fn check_lifecycle(ops: &[u8]) {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    let mut next = 0;
-    let mut active = None;
-    let mut pending = None;
-    let mut retired = Vec::new();
-    let mut limit = 2;
-    let mut pinned = false;
-    for (step, op) in ops.iter().copied().enumerate() {
-        let action = op % 16;
-        match action {
-            0..=3 | 13 if next < 3 => {
-                prepare(&mut store, next).unwrap();
-                pending = Some(event(next));
-                retired.retain(|&i| i != next);
-                if action == 2 || action == 3 {
-                    confirm(&mut store, next).unwrap();
-                    if let Some(i) = active {
-                        retired.push(i);
+    let path = dir.path().join("local");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
+    let id = store.generate_identity().unwrap();
+    let signer = store.signer(id).unwrap();
+    let key = signer.software().unwrap();
+    let mut authorized = BTreeSet::new();
+    let mut retries = BTreeMap::new();
+    let mut receivers = BTreeMap::new();
+    let mut retention = 2;
+    let mut recovery = false;
+    let mut revoked = false;
+    for (step, &op) in ops.iter().enumerate() {
+        match (op & 127) % 12 {
+            0..=4 => {
+                let rotate = (op & 127) % 12 <= 2;
+                let choice = if rotate {
+                    Publication::Rotate
+                } else {
+                    Publication::SigningOnly
+                };
+                let result = store.prepare_publish(key, choice);
+                if revoked {
+                    assert!(matches!(result, Err(Error::Revoked)));
+                } else if recovery {
+                    assert!(matches!(result, Err(Error::Restricted)));
+                } else {
+                    let raw = result.unwrap();
+                    let event = Event::parse(&raw).unwrap();
+                    assert_eq!(event.identity(), id);
+                    assert_eq!(event.publication(), Some((0, &[0; 64])));
+                    let hash = leaf_hash(&raw);
+                    let ek = public(&raw);
+                    assert_eq!(ek.is_some(), rotate);
+                    if let Some(ek) = ek {
+                        receivers.insert(hash, ek);
                     }
-                    active = (next < 2).then_some(next);
-                    next += 1;
-                    pending = None;
-                } else if action == 13 {
-                    let _block = Block::new(&path);
-                    assert_matches!(confirm(&mut store, next), Err(Error::Io(_)));
+                    authorized.insert(hash);
+                    retries.insert(hash, raw);
                 }
             }
-            4..=6 => {
-                limit = action - 4;
-                store.set_retention(owner(), limit).unwrap();
+            5 | 6 => {
+                let index = usize::from(op >> 4) % receivers.len().max(1);
+                if let Some((&hash, ek)) = receivers.iter().nth(index) {
+                    store.discard_receiver(id, ek).unwrap();
+                    assert!(matches!(
+                        store.discard_receiver(id, ek),
+                        Err(Error::MissingReceiver)
+                    ));
+                    retries.remove(&hash);
+                    receivers.remove(&hash);
+                }
             }
             7 => {
-                assert_eq!(store.prune_retired(owner()).unwrap(), retired.len());
-                retired.clear();
+                retention = op >> 4;
+                assert_eq!(store.set_retention(id, retention).unwrap(), 0);
+                assert_eq!(store.prune_retired(id).unwrap(), 0);
             }
             8 => {
-                store.pin_contact("peer", contact()).unwrap();
-                pinned = true;
+                store.begin_recovery(id).unwrap();
+                recovery = true;
             }
             9 => {
-                assert_eq!(store.remove_contact("peer", contact()).is_ok(), pinned);
-                pinned = false;
-            }
-            10 if pinned => assert_matches!(
-                store.pin_contact("peer", owner()),
-                Err(Error::ContactConflict)
-            ),
-            11 if next < 2 => {
-                assert_matches!(
-                    store.authorize_with_key(event(next), &KEYS_LOCAL[1 - next]),
-                    Err(Error::KeyMismatch)
-                );
-            }
-            12 => assert_eq!(
-                store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap(),
-                owner()
-            ),
-            14 if next < 2 => {
-                // Signing-only alternative to an initial or rotated key.
-                let raw = HISTORY[[0, 3][next]].as_slice();
-                store.authorize_publish(raw).unwrap();
-                if pending == Some(event(next)) {
-                    retired.push(next);
-                }
-                pending = Some(raw);
-            }
-            15 => {
-                let i = usize::from((op >> 4) & 1);
-                let result = store.discard_receiver(owner(), KEYS_LOCAL[i].encapsulation_key());
-                if active == Some(i) {
-                    active = None;
-                } else if pending == Some(event(i)) {
-                    pending = None;
-                } else if retired.contains(&i) {
-                    retired.retain(|&n| n != i);
-                } else {
-                    assert_matches!(result, Err(Error::MissingReceiver));
+                let cert = store.revoke_certificate(key).unwrap();
+                if op & 64 != 0 {
+                    store.activate_revoke(id, cert.as_bytes()).unwrap();
+                    revoked = true;
                 }
             }
-            _ => {}
-        }
-        if retired.len() > limit as usize {
-            retired.drain(..retired.len() - limit as usize);
+            10 => assert_eq!(store.import_identity(key.seed()).unwrap(), id),
+            _ => {
+                let backup = store.export_authorizations(id).unwrap();
+                assert_eq!(store.import_authorizations(id, &backup).unwrap(), 0);
+            }
         }
         if op & 128 != 0 || step + 1 == ops.len() {
-            drop(store);
             store = reopen(&path);
         }
-        let mut expected = [0; 2];
-        for &i in &retired {
-            expected[i] = 3;
+        let own = &store.owners()[&id];
+        assert_eq!(own.recovery, recovery);
+        assert_eq!(store.revocation(id).is_some(), revoked);
+        assert_eq!(store.retention(id).unwrap(), retention);
+        assert!(own.publications.keys().eq(authorized.iter()));
+        assert!(own.publications.values().all(|flags| *flags
+            == Flags {
+                authorized: true,
+                ..Flags::default()
+            }));
+        assert!(store.retry_hashes(id).unwrap().iter().eq(retries.keys()));
+        assert_eq!(own.receiver_keys().count(), receivers.len());
+        for (key, role) in own.receiver_keys() {
+            assert_eq!(role, KeyUse::Pending);
+            assert!(receivers.values().any(|k| k.as_ref() == key));
         }
-        if let Some(i) = active {
-            expected[i] = 2;
+        if let Some((hash, bytes)) = retries.first_key_value() {
+            match store.retry(id, *hash) {
+                Err(Error::Revoked) => assert!(revoked),
+                Err(Error::Restricted) => assert!(recovery && !revoked),
+                Ok(raw) => {
+                    assert!(!recovery && !revoked);
+                    assert_eq!(&raw, bytes);
+                }
+                other => panic!("unexpected retry {other:?}"),
+            }
         }
-        if next < 2 && pending == Some(event(next)) {
-            expected[next] = 1;
-        }
-        assert_eq!(store.retention(owner()).unwrap(), limit);
-        assert_eq!(store.pending_publish(owner()).unwrap().as_deref(), pending);
-        assert_eq!(
-            store.client().unwrap().snapshot().frontier.size(),
-            next as u64
-        );
-        assert_eq!(roles(&store), expected);
-        let local = store.local().unwrap();
-        assert_eq!(local.contacts().get("peer").copied(), pinned.then(contact));
-        assert_eq!(
-            Identity::from(
-                local
-                    .signer(owner())
-                    .unwrap()
-                    .software()
-                    .unwrap()
-                    .verifying_key()
-            ),
-            owner()
-        );
     }
 }
 
-static TEMPLATE: LazyLock<Fixture> = LazyLock::new(|| {
+pub fn backup(hashes: impl IntoIterator<Item = Hash>) -> Vec<u8> {
+    let mut out = b"ATKA\x01".to_vec();
+    out.extend(Identity::from(pins().log.0).as_bytes());
+    out.extend(owner().as_bytes());
+    for hash in hashes {
+        out.extend(hash);
+    }
+    out.extend(Sha512::digest(&out));
+    out
+}
+
+pub fn check_authorizations(mode: u8, data: &[u8]) {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
+    let path = dir.path().join("restore");
+    let mut store = store::create(&path);
+    let hashes: BTreeSet<_> = data.iter().map(|&b| [b; 64]).collect();
+    let mut bytes = backup(hashes.iter().copied());
+    let action = mode & 7;
+    match action {
+        1 => {
+            bytes.pop();
+        }
+        2 => bytes.push(mode),
+        3..=5 => {
+            let at = [0, 5, 69][usize::from(action - 3)];
+            bytes[at] ^= 1;
+            let len = bytes.len() - 64;
+            let digest = Sha512::digest(&bytes[..len]);
+            bytes[len..].copy_from_slice(&digest);
+        }
+        6 => {
+            let index = bytes.len() - 1 - usize::from(mode >> 3);
+            bytes[index] ^= 1;
+        }
+        7 => reopen(&path).pin_contact("peer", contact()).unwrap(),
+        _ => {}
+    }
+    let result = store.import_authorizations(owner(), &bytes);
+    let mut restored = reopen(&path);
+    if action != 0 {
+        if action == 7 {
+            assert!(matches!(result, Err(Error::Stale)));
+            assert_eq!(restored.contacts()["peer"], contact());
+        } else {
+            assert!(matches!(result, Err(Error::InvalidBackup)));
+        }
+        assert!(restored.owners()[&owner()].publications.is_empty());
+    } else {
+        assert_eq!(result.unwrap(), hashes.len());
+        assert!(
+            restored.owners()[&owner()]
+                .publications
+                .keys()
+                .eq(hashes.iter())
+        );
+        assert_eq!(restored.export_authorizations(owner()).unwrap(), bytes);
+        assert_eq!(restored.import_authorizations(owner(), &bytes).unwrap(), 0);
+    }
+    assert!(restored.owners()[&owner()].recovery);
+}
+
+static TEMPLATE: LazyLock<(Fixture, Identity, Box<VerifyingKey87>)> = LazyLock::new(|| {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("local");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
+    let id = store.generate_identity().unwrap();
     store.pin_contact("peer", contact()).unwrap();
-    prepare(&mut store, 0).unwrap();
-    confirm(&mut store, 0).unwrap();
-    prepare(&mut store, 1).unwrap();
-    drop(store);
-    Fixture::read(&path)
+    let signer = store.signer(id).unwrap();
+    let key = signer.software().unwrap();
+    store.prepare_publish(key, Publication::Rotate).unwrap();
+    (
+        Fixture::read(&path),
+        id,
+        Box::new(key.verifying_key().clone()),
+    )
 });
 
-/// Edit private records independently of the production codec.
+/// Probe private key and device record validation with a correct envelope.
 pub fn check_records(input: &[u8]) {
     let (&op, data) = input.split_first().unwrap_or((&0, &[]));
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut f = TEMPLATE.clone();
+    let (template, id, vk) = &*TEMPLATE;
+    let mut f = template.clone();
+    let payload = &mut f.payload;
+    let mode = op % 20;
     let pos = usize::from(data.first().copied().unwrap_or(0)) % 32;
     let mask = data.last().copied().unwrap_or(1).max(1);
-    let mode = op % 20;
-    const SEED: usize = 64 + 1568 + 8;
-    let replace = |bytes: &mut Vec<u8>, prefix: usize, value: &[u8]| {
-        bytes.truncate(prefix);
-        bytes.extend_from_slice(value);
-    };
+    // One pending key, one software signer. The receiver is the last field.
+    let seed = payload.len() - 65;
+    let key = seed - Key::SIZE;
+    let signer = key - 8 - 1 - 33;
+    let retry = signer - Event::MAX_SIZE;
+    assert_eq!(payload[signer], 1);
+    assert_eq!(
+        &payload[retry + 1..retry + 1 + VerifyingKey87::SIZE],
+        vk.as_bytes()
+    );
+    let mut name = "peer".to_owned();
     match mode {
-        0 => f.field(9)[65 + pos] ^= mask,
-        1 => f.field(10)[SEED + pos] ^= mask,
-        2 => replace(f.field(10), SEED, data),
-        3 => replace(f.field(9), 65, &data[..data.len().min(31)]),
-        4 => f.field(10)[SEED - 1] = 1,
-        5 => f.field(10)[..64].fill(0),
-        6 => f.field(5).push(0),
-        7 => {
-            replace(f.field(11), 64, data);
-            f.field(11).push(0);
+        0 => payload[signer + 1 + pos] ^= mask,
+        1 => payload[seed + pos] ^= mask,
+        2 => payload.truncate(seed + pos),
+        3 => payload[key + pos] ^= mask,
+        4 => *payload.last_mut().unwrap() = 2,
+        5 => payload[signer] = 0xff,
+        6 => payload[key - 8..key].fill(255),
+        7 => payload[18 + pos % 4] = 0,
+        8 => payload[10..18].fill(255),
+        9 => payload[retry + 1 + pos] ^= mask,
+        10 => {
+            name = format!("name-{data:x?}");
+            payload.splice(
+                10..22,
+                (name.len() as u64)
+                    .to_be_bytes()
+                    .into_iter()
+                    .chain(name.bytes()),
+            );
         }
-        8 => f.field(11).truncate(data.len().min(63)),
-        9 => {
-            let r = f.field(10);
-            r.splice(64..64 + 1568, data.iter().copied());
-        }
-        10 => replace(f.field(11), 64, format!("name-{data:x?}").as_bytes()),
         11 => (),
-        12 => {
-            let record = f.field(9).clone();
-            f.fields.push((9, record));
-        }
+        12 => payload[retry - 64 + pos] ^= mask,
         _ => {
-            let r = f.field(9);
-            r.truncate(64);
             let enclave = matches!(mode, 13 | 14 | 18);
-            r.push(if enclave { 2 } else { 1 });
-            let vk = KEYS.bytes::<2592>("vk");
-            r.extend_from_slice(if mode == 13 { &[0; 2592] } else { &vk });
+            let mut replacement = vec![if enclave { 3 } else { 2 }];
+            replacement.extend(vk.as_bytes());
             if enclave {
                 if mode == 13 {
-                    r.push(1);
+                    replacement[pos + 1] ^= 1;
                 }
-                if mode == 18 {
-                    r.extend_from_slice(data);
-                }
+                let body = match mode {
+                    13 => &[1][..],
+                    14 => &[],
+                    _ => data,
+                };
+                replacement.extend((body.len() as u64).to_be_bytes());
+                replacement.extend(body);
             } else {
                 if mode != 15 {
-                    r.extend_from_slice(&u32::from(mode != 17).to_be_bytes());
+                    replacement.extend(u32::from(mode != 17).to_be_bytes());
                 }
-                r.push(match mode {
+                replacement.push(match mode {
                     16 => 0,
                     19 => mask,
                     _ => 0x9c,
                 });
             }
+            payload.splice(signer..signer + 33, replacement);
         }
     }
-    f.save(&path);
-    let result = ClientStore::open(&path, config());
+    let dir = tempdir().unwrap();
+    f.save(dir.path());
+    let result = ClientStore::open(dir.path(), pins());
     let valid = match mode {
         10 | 11 => true,
         18 => (1..=65536).contains(&data.len()),
         19 => matches!(mask, 0x82..=0x95 | 0x9a | 0x9c..=0x9e),
         _ => false,
     };
-    if !valid {
+    if valid {
+        let store = result.unwrap();
+        assert_eq!(store.contacts()[&name], contact());
+        assert_eq!(store.owners()[id].receiver_keys().count(), 1);
+        match store.signer(*id).unwrap() {
+            StoredSigner::Software(k) => {
+                assert!(matches!(mode, 10 | 11));
+                assert_eq!(k.verifying_key(), vk.as_ref());
+            }
+            StoredSigner::YubiKey {
+                vk: key,
+                serial,
+                slot,
+            } => {
+                assert_eq!((mode, serial, slot), (19, 1, mask));
+                assert_eq!(key, *vk);
+            }
+            StoredSigner::SecureEnclave(k) => {
+                assert_eq!((mode, k.data_representation()), (18, data));
+                assert_eq!(k.verifying_key(), vk.as_ref());
+            }
+        }
+    } else {
         assert!(
             matches!(result, Err(Error::Corrupt)),
-            "record mode {mode} {:?}",
+            "mode {mode} {:?}",
             result.err()
         );
-    } else {
-        let store = result.unwrap();
-        assert_eq!(roles(&store), [2, 1]);
-        if mode >= 18 {
-            let local = store.local().unwrap();
-            assert!(local.signer(owner()).unwrap().software().is_err());
-            let vk = match local.signer(owner()).unwrap() {
-                StoredSigner::YubiKey { vk, serial, slot } => {
-                    assert_eq!((mode, *serial, *slot), (19, 1, mask));
-                    vk.as_ref()
-                }
-                StoredSigner::SecureEnclave(key) => {
-                    assert_eq!((mode, key.data_representation()), (18, data));
-                    key.verifying_key()
-                }
-                StoredSigner::Software(_) => panic!(),
-            };
-            assert_eq!(Identity::from(vk), owner());
-        }
-        let name = if mode == 10 {
-            format!("name-{data:x?}")
-        } else {
-            "peer".into()
-        };
-        assert_eq!(store.local().unwrap().contacts()[&name], contact());
     }
 }

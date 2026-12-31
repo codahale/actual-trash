@@ -9,8 +9,8 @@ qa/run.py
 ```
 
 For a certificate-free loopback cluster, run `qa/run.py --plaintext` in a
-fresh QA directory. This mode skips OpenSSL and uses HTTP for the log and
-all three witnesses. Use the same flag on restart. Only use disposable
+fresh QA directory. This mode skips OpenSSL and uses HTTP for all five
+services. Use the same flag on restart. Only use disposable
 credentials on a trusted network. An observer can read the submission
 token and an intermediary can interfere with submissions and renewals.
 
@@ -23,8 +23,9 @@ qa/at.py demo
 qa/at.py audit
 ```
 
-A new setup reports a verified log of size 2, two active identities and
-two ready contacts. The demo sends binary data from Alice to Bob, checks
+A new setup reports a checkpoint of size 2, two active identities and
+two ready contacts. Look for `freshness=verified` on each owner and contact.
+The demo sends binary data from Alice to Bob, checks
 authentication and decryption, then verifies an indexed detached signature.
 All three commands work with the services stopped.
 
@@ -34,20 +35,30 @@ Normal tests and CI never run that procedure.
 
 ## What runs
 
-The launcher builds the debug binaries and provisions an HTTPS log and
-three witnesses on ephemeral loopback ports. Each role gets a fresh
-ML-DSA-87 key. The services share a local TLS certificate. The generated
-CA is trusted only by the test profiles and services. The log requires
-a bearer token for ordinary submissions. The clients pin the log and
-all three witnesses with a two-of-three threshold and zero assumed faults.
+The launcher builds the debug binaries and starts a log, three validating
+witnesses and a directory on ephemeral HTTPS loopback ports. The log and
+each witness get distinct ML-DSA-87 keys. All services share a local TLS
+certificate. Only the test profiles and services trust the generated CA.
+The clients pin the log and all three witnesses with a two-of-three
+threshold and zero assumed faults.
+
+Clients submit to the log, which requires a bearer token for publications.
+The directory polls the log, verifies the certificate and replays the
+events. It has no protocol signing key. Clients fetch checkpoints, proofs
+and owner histories from the directory.
 
 The launcher registers Alice and Bob, pins their contacts, saves initial
 authorization backups and revocation certificates, waits for publication,
-and syncs both clients. It checks the published root against offline replay
-and saves a verified checkpoint in `target/qa/retained`.
+and syncs both clients. It checks the directory certificate against offline
+replay and saves it in `target/qa/retained`.
+
+The log holds its database open exclusively. The QA wrapper runs `audit`
+on a disposable copy, checks the independent log record before and after,
+and retries if a commit raced the copy. Use this only for the small QA
+cluster. Restarting the launcher audits the stopped database directly.
 
 **Use disposable data.** The private directory contains plaintext keys,
-tokens, the log journal, witness files, client stores and backups. Anyone
+tokens, databases, rollback records, client stores and backups. Anyone
 holding a revocation certificate can revoke that identity. Storing all
 records on one host lets you exercise restart and recovery but provides no
 independent protection against a rollback of the whole directory. Never
@@ -68,10 +79,12 @@ qa/at.py bob decrypt target/qa/delayed
 qa/at.py bob identity export-authorizations @me -o target/qa/bob-rotated.auth
 ```
 
-Bob's rotation stays pending until sync confirms it. The shared `sync`
-command waits for the published head, syncs both clients and updates the
-retained checkpoint after verification. The delayed message uses a retired
-key. Output files must be new. Update authorization backups after each
+Bob's rotation stays pending until his owner audit confirms it. The shared
+`sync` command waits for the directory to reach the admitted log size,
+syncs both clients and updates the retained checkpoint after verification.
+Use the hash printed by `rotate` with `qa/at.py bob publication @me HASH`
+to check that exact event. The delayed message uses a retired key.
+Output files must be new. Update authorization backups after each
 publication attempt if you plan to test recovery.
 
 ## Try a permanent revocation
@@ -88,8 +101,8 @@ qa/at.py audit
 
 ## Stop, resume or start fresh
 
-Press Ctrl-C in the first terminal to stop all four services. Run
-`qa/run.py` again to audit the log journal and reopen the services on
+Press Ctrl-C in the first terminal to stop all five services. Run
+`qa/run.py` again to audit the log and reopen the services on
 their original ports. Startup fails if a port is occupied or the checkpoint
 fails verification. Use a new directory for an independent setup.
 The default `target/qa` is disposable and removed by `cargo clean`.

@@ -91,7 +91,7 @@ impl Store<'_> {
             remaining,
         };
         match self.apply(input, now, Mode::Resolve) {
-            Err(Error::Witness(Verification::InvalidEvent | Verification::InvalidBody))
+            Err(Error::Verification(Verification::InvalidEvent | Verification::InvalidBody))
                 if self.failure()?.is_some() =>
             {
                 Ok(())
@@ -228,7 +228,7 @@ impl Store<'_> {
             events::append(&tx, &mut indexed, bytes)?;
         }
         let next = match reduce(&db, &tx, &state, indexed, parsed) {
-            Err(Error::Witness(Verification::InvalidEvent)) => {
+            Err(Error::Verification(Verification::InvalidEvent)) => {
                 tx.abort()?;
                 self.halt(mode, BAD_EVENT)?;
                 return Err(Verification::InvalidEvent.into());
@@ -277,7 +277,7 @@ impl Store<'_> {
             Ok(())
         })();
         match result {
-            Err(Error::Corrupt | Error::Witness(_)) => self.reset_private(),
+            Err(Error::Corrupt | Error::Verification(_)) => self.reset_private(),
             other => other,
         }
     }

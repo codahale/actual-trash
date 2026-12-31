@@ -1,313 +1,149 @@
-#![cfg(feature = "store")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "sync")]
+#[path = "../../test-support/client_dir.rs"]
+pub mod client_dir;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
+#[cfg(feature = "sync")]
+pub use key_events::vector;
 #[path = "support/local.rs"]
 pub mod local;
 #[path = "support/store.rs"]
 pub mod store;
 
 use actual_trash_client::{
-    KeyUse, Mode, Signers,
-    store::{ClientStore, Error, Publication, StoredSigner},
+    KeyUse, Messages, Mode, Sender,
+    thin::{ClientStore, Error, Publication, StoredSigner},
 };
-use actual_trash_keys::{Event, Identity, client, decode_revoke, leaf_hash};
-use actual_trash_messages::DecapsulationKey1024;
-use key_events::KEYS;
-use local::{
-    KEYS_LOCAL, LOCAL, config, confirm, contact, create, event, owner, prepare, reopen, roles,
-};
-use std::{assert_matches, path::Path, process::Command};
-use store::files::{self, Block, Fixture};
+use actual_trash_identity::{SignError, Signer, SigningKey87, VerifyingKey87};
+use actual_trash_keys::{Event, Identity, decode_revoke, leaf_hash};
+use key_events::{KEYS, certificates};
+use std::{assert_matches, cell::Cell, path::Path, process::Command};
+use store::{BACKUPS, contact, create, event, owner, pins, reopen};
 use tempfile::tempdir;
 
-fn check_frame(store: &ClientStore<'_>, ciphertext: &[u8], usage: Option<KeyUse>) {
-    let local = store.local().unwrap();
-    let view = local.messages(Mode::Interactive, 12, 10);
-    let mut plain = Vec::new();
-    let result = view.decrypt(ciphertext, &mut plain);
+fn frame(key: &SigningKey87, raw: &[u8]) -> Vec<u8> {
+    let event = Event::parse(raw).unwrap().verify().unwrap();
+    let mut out = Vec::new();
+    actual_trash_messages::encrypt(
+        key,
+        &[(event.event().identity(), event.encapsulation_key().unwrap())],
+        b"body".as_slice(),
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+fn check_frame(store: &ClientStore<'_>, id: Identity, bytes: &[u8], usage: Option<KeyUse>) {
+    let messages = Messages::new(store, Mode::Interactive, || Some(110), 30);
+    let mut body = Vec::new();
+    let result = messages.decrypt(None, bytes, &mut body);
     if let Some(usage) = usage {
-        assert_eq!(result.unwrap().report.receiver, Some((owner(), usage)));
-        assert_eq!(plain, b"delayed");
+        let report = result.unwrap().report;
+        assert_eq!(report.receiver, Some((id, usage)));
+        assert_eq!(report, messages.authenticate(None, bytes).unwrap().report);
+        assert_eq!(body, b"body");
     } else {
         assert!(result.is_err());
-        assert!(plain.is_empty());
+        assert!(body.is_empty());
     }
 }
 
 #[test]
-fn discarded_pending_key_cannot_be_retried_or_promoted() {
+fn pending_keys_decrypt_independently_and_only_the_discarded_retry_stops() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
-    let mut store = create(&path);
-    prepare(&mut store, 0).unwrap();
-    confirm(&mut store, 0).unwrap();
-    prepare(&mut store, 1).unwrap();
-    let ek = KEYS_LOCAL[1].encapsulation_key();
-    let block = Block::new(&path);
-    assert_matches!(store.discard_receiver(owner(), ek), Err(Error::Io(_)));
-    drop(block);
-    assert_eq!(roles(&store), [2, 1]);
-    assert!(store.pending_publish(owner()).unwrap().is_some());
-    store.discard_receiver(owner(), ek).unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
+    let id = store.generate_identity().unwrap();
+    let signer = store.signer(id).unwrap();
+    let key = signer.software().unwrap();
+    let one = store.prepare_publish(key, Publication::Rotate).unwrap();
+    let two = store.prepare_publish(key, Publication::Rotate).unwrap();
+    let third = store
+        .prepare_publish(key, Publication::SigningOnly)
+        .unwrap();
+    let first = frame(key, &one);
+    let second = frame(key, &two);
+    let backup = store.export_authorizations(id).unwrap();
     drop(store);
     let mut store = reopen(&path);
-    assert_eq!(roles(&store), [2, 0]);
-    assert!(store.pending_publish(owner()).unwrap().is_none());
-    // The log might already have accepted the discarded publication.
-    let mut log = key_events::log::Log::default();
-    log.append(event(0));
-    log.append(event(1));
-    let report = store
-        .ingest(
-            &LOCAL.bytes_vec("checkpoint_2"),
-            || Some(11),
-            |round| key_events::client::stream(round, &log, 669),
-        )
-        .unwrap();
-    assert!(report.confirmed.is_empty());
-    assert!(report.own_alerts.contains(&owner()));
-    let own = &store.client().unwrap().snapshot().own[&owner()];
-    assert!(own.authorized.contains(&leaf_hash(event(1))));
-    assert!(own.unreviewed.is_empty());
-    assert_eq!(roles(&store), [2, 0]);
-    prepare(&mut store, 2).unwrap();
-    confirm(&mut store, 2).unwrap();
-    assert_eq!(roles(&store), [3, 0]);
+    for raw in [&one, &two, &third] {
+        let hash = leaf_hash(raw);
+        let progress = store.publication(id, hash).unwrap();
+        assert!(progress.flags.authorized);
+        assert!(!progress.flags.included && !progress.flags.effective);
+        assert!(!progress.current && !progress.confirmed);
+        assert_eq!(store.retry(id, hash).unwrap(), *raw);
+    }
+    check_frame(&store, id, &first, Some(KeyUse::Pending));
+    check_frame(&store, id, &second, Some(KeyUse::Pending));
+    assert_eq!(store.set_retention(id, 0).unwrap(), 0);
     store
-        .discard_receiver(owner(), KEYS_LOCAL[0].encapsulation_key())
+        .discard_receiver(id, &local::public(&one).unwrap())
         .unwrap();
-    assert_eq!(roles(&reopen(&path)), [0, 0]);
-}
-
-#[test]
-fn discard_active_preserves_pending_rotation() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
-    let mut store = create(&path);
-    prepare(&mut store, 0).unwrap();
-    confirm(&mut store, 0).unwrap();
-    prepare(&mut store, 1).unwrap();
-    store
-        .discard_receiver(owner(), KEYS_LOCAL[0].encapsulation_key())
-        .unwrap();
-    drop(store);
-    let mut store = reopen(&path);
-    assert_eq!(roles(&store), [0, 1]);
-    assert_eq!(
-        store.pending_publish(owner()).unwrap().as_deref(),
-        Some(event(1))
-    );
-    confirm(&mut store, 1).unwrap();
-    assert_eq!(roles(&store), [0, 2]);
-}
-
-#[test]
-fn reference_restarts_keep_only_selected_receivers() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
-    let mut store = create(&path);
-    let name = String::from_utf8(LOCAL.bytes_vec("nickname")).unwrap();
-    store.pin_contact(&name, contact()).unwrap();
-    let mut frames = [Vec::new(), Vec::new()];
-    for i in 0..3 {
-        let n = i + 1;
-        prepare(&mut store, i).unwrap();
-        drop(store);
-        store = reopen(&path);
-        assert_eq!(roles(&store), LOCAL.bytes(&format!("before_{n}")));
-        assert_eq!(
-            store.pending_publish(owner()).unwrap().as_deref(),
-            Some(event(i))
-        );
-        if let Some(frame) = frames.get_mut(i) {
-            let local = store.local().unwrap();
-            // A remote sender may have seen this key before local confirmation.
-            actual_trash_messages::encrypt(
-                local.signer(owner()).unwrap().software().unwrap(),
-                &[(owner(), KEYS_LOCAL[i].encapsulation_key())],
-                b"delayed".as_slice(),
-                &mut *frame,
-            )
-            .unwrap();
-            check_frame(&store, frame, Some(KeyUse::Pending));
-        }
-        confirm(&mut store, i).unwrap();
-        drop(store);
-        store = reopen(&path);
-        assert_eq!(roles(&store), LOCAL.bytes(&format!("after_{n}")));
-        assert!(store.pending_publish(owner()).unwrap().is_none());
-        for (j, frame) in frames.iter().enumerate().take(n) {
-            check_frame(
-                &store,
-                frame,
-                Some(if j == i {
-                    KeyUse::Active
-                } else {
-                    KeyUse::Retired
-                }),
-            );
-        }
-    }
-    // Both retained keys still decrypt, but neither can be imported as current.
-    for key in &*KEYS_LOCAL {
-        assert_matches!(store.import_receiver(owner(), key), Err(Error::KeyMismatch));
-    }
-    let hashes = LOCAL.bytes_vec("authorized");
-    let own = &store.client().unwrap().snapshot().own[&owner()];
-    assert_eq!(own.authorized.len(), 3);
-    for hash in hashes.as_chunks::<64>().0 {
-        assert!(own.authorized.contains(hash));
-    }
-    assert_eq!(store.set_retention(owner(), 1).unwrap(), 1);
-    drop(store);
-    let mut store = reopen(&path);
-    assert_eq!(roles(&store), LOCAL.bytes("pruned"));
-    check_frame(&store, &frames[0], None);
-    check_frame(&store, &frames[1], Some(KeyUse::Retired));
-    assert_eq!(store.prune_retired(owner()).unwrap(), 1);
-    drop(store);
     let store = reopen(&path);
-    assert_eq!(store.retention(owner()).unwrap(), 1);
-    check_frame(&store, &frames[1], None);
-    let local = store.local().unwrap();
-    assert_eq!(local.contacts()[&name], contact());
-    let messages = local.messages(Mode::Interactive, 12, 10);
-    let sig = messages
-        .sign(
-            local.signer(owner()).unwrap().software().unwrap(),
-            b"file".as_slice(),
-        )
-        .unwrap();
-    assert_eq!(
-        messages
-            .verify(Signers::Known, b"file".as_slice(), sig.value.as_slice())
-            .unwrap()
-            .report
-            .signer,
-        owner()
+    check_frame(&store, id, &first, None);
+    check_frame(&store, id, &second, Some(KeyUse::Pending));
+    assert_matches!(
+        store.retry(id, leaf_hash(&one)),
+        Err(Error::NoPendingPublication)
     );
+    assert_eq!(store.retry(id, leaf_hash(&two)).unwrap(), two);
+    assert_eq!(store.retry(id, leaf_hash(&third)).unwrap(), third);
+    assert_eq!(store.export_authorizations(id).unwrap(), backup);
 }
 
 #[test]
-#[cfg(unix)]
-fn store_and_snapshots_are_private_when_created() {
-    use std::os::unix::fs::PermissionsExt;
+fn generating_an_offline_certificate_does_not_activate_it() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
-    let _store = create(&path);
-    for file in ["", "profile.0", "profile.1", "view.0", "view.1"] {
-        let metadata = path.join(file).metadata().unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o077, 0);
-    }
-}
-
-#[test]
-fn generate_signing_only_identity_and_export_offline_revocation() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
-    let mut store = ClientStore::create(&path, config()).unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
     let a = store.generate_identity().unwrap();
     let b = store.generate_identity().unwrap();
     assert_ne!(a, b);
     let first = store.signer(a).unwrap();
-    let second = store.signer(b).unwrap();
-    let cert = store.revoke_certificate(first.software().unwrap()).unwrap();
-    let encoded = cert.encode();
+    let key = first.software().unwrap();
+    let cert = store.revoke_certificate(key).unwrap();
+    assert_eq!(decode_revoke(&cert.encode()).unwrap(), cert);
     assert_eq!(cert.identity(), a);
-    assert_eq!(decode_revoke(&encoded).unwrap(), cert);
     let raw = store
-        .prepare_publish(first.software().unwrap(), Publication::SigningOnly)
+        .prepare_publish(key, Publication::SigningOnly)
         .unwrap();
-    let encrypted = store
-        .prepare_publish(second.software().unwrap(), Publication::Rotate)
-        .unwrap();
-    drop(store);
+    let hash = leaf_hash(&raw);
+    assert!(local::public(&raw).is_none());
     let mut store = reopen(&path);
-    assert!(!store.client().unwrap().is_revoked(a));
-    assert_eq!(store.pending_publish(a).unwrap(), Some(raw.clone()));
-    assert_eq!(store.pending_publish(b).unwrap(), Some(encrypted.clone()));
-    let verified = |bytes: &[u8]| {
-        let event = Event::parse(bytes).unwrap();
-        let id = event.identity();
-        let ek = event.verify().unwrap().encapsulation_key().cloned();
-        (id, ek)
-    };
-    assert_eq!(verified(&raw), (a, None));
-    let (id, ek) = verified(&encrypted);
-    assert_eq!(id, b);
-    assert_eq!(
-        store.local().unwrap().receiver_keys().next(),
-        Some((b, &ek.unwrap()))
+    assert_matches!(
+        store.activate_revoke(b, cert.as_bytes()),
+        Err(Error::KeyMismatch)
     );
-    assert_eq!(store.import_certificate(&cert).unwrap(), a);
-    drop(store);
+    assert_eq!(store.resolve_sender(a), Sender::Unchecked);
+    assert_eq!(store.retry(a, hash).unwrap(), raw);
+    store.activate_revoke(a, cert.as_bytes()).unwrap();
     let mut store = reopen(&path);
-    assert!(matches!(
-        store.prepare_publish(first.software().unwrap(), Publication::Rotate),
-        Err(Error::Protocol(client::Error::Revoked))
-    ));
-    assert_eq!(store.pending_publish(a).unwrap(), Some(raw));
-    let local = store.local().unwrap();
-    let messages = local.messages(Mode::Interactive, 0, 0);
-    assert!(
-        messages
-            .sign(
-                local.signer(a).unwrap().software().unwrap(),
-                std::io::empty()
-            )
-            .is_err()
+    assert_matches!(
+        store.prepare_publish(key, Publication::Rotate),
+        Err(Error::Revoked)
     );
+    assert_matches!(store.retry(a, hash), Err(Error::Revoked));
+    assert!(store.publication(a, hash).unwrap().flags.authorized);
+    assert_eq!(store.revoke(key).unwrap(), cert.as_bytes());
+    let view = Messages::new(&store, Mode::Interactive, || None, 0);
+    assert!(view.sign(key, std::io::empty()).is_err());
     assert!(
-        messages
-            .sign(
-                local.signer(b).unwrap().software().unwrap(),
-                std::io::empty()
-            )
-            .is_ok()
+        view.sign(
+            store.signer(b).unwrap().software().unwrap(),
+            std::io::empty()
+        )
+        .is_ok()
     );
 }
 
 #[test]
-fn offline_open_uses_one_generation_and_releases_the_read_lock() {
+fn nicknames_are_exact_and_bound_to_one_shared_record() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
-    let mut writer = create(&path);
-    writer.pin_contact("alice", contact()).unwrap();
-    prepare(&mut writer, 0).unwrap();
-    ClientStore::with_local(&path, config(), |local| {
-        writer.remove_contact("alice", contact()).unwrap();
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(path.join("profile.0"))
-            .unwrap();
-        file.try_lock().unwrap();
-        file.unlock().unwrap();
-        assert_eq!(local.contacts()["alice"], contact());
-        assert_eq!(
-            Identity::from(
-                local
-                    .signer(owner())
-                    .unwrap()
-                    .software()
-                    .unwrap()
-                    .verifying_key()
-            ),
-            owner()
-        );
-        assert_eq!(local.receiver_keys().count(), 1);
-        assert!(local.client().snapshot().own[&owner()].pending.is_some());
-    })
-    .unwrap();
-    assert!(writer.local().unwrap().contacts().is_empty());
-}
-
-#[test]
-fn nicknames_are_local_exact_and_generation_checked() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("local");
+    let path = dir.path().join("client");
     let mut store = create(&path);
     for name in ["", "\n", "a\0b", "x ", " y", "a\tb"] {
         assert_matches!(
@@ -315,6 +151,8 @@ fn nicknames_are_local_exact_and_generation_checked() {
             Err(Error::InvalidNickname)
         );
     }
+    let name = String::from_utf8(store::LOCAL.bytes_vec("nickname")).unwrap();
+    store.pin_contact(&name, contact()).unwrap();
     store.pin_contact("alice", contact()).unwrap();
     store.pin_contact("alice", contact()).unwrap();
     store.pin_contact("Alice", owner()).unwrap();
@@ -327,145 +165,69 @@ fn nicknames_are_local_exact_and_generation_checked() {
         Err(Error::ContactConflict)
     );
     let mut other = reopen(&path);
-    assert_eq!(other.local().unwrap().contacts().len(), 2);
+    assert_eq!(other.contacts().len(), 3);
     store.remove_contact("alice", contact()).unwrap();
-    assert!(matches!(other.local(), Err(Error::Stale)));
-    assert!(matches!(
-        other.prepare_publish(
-            store.signer(owner()).unwrap().software().unwrap(),
-            Publication::Rotate
-        ),
-        Err(Error::Stale)
-    ));
     assert_matches!(other.pin_contact("alice", owner()), Err(Error::Stale));
-    let local = store.local().unwrap();
-    assert!(!local.contacts().contains_key("alice"));
-    assert_eq!(local.contacts()["Alice"], owner());
+    let store = reopen(&path);
+    assert!(!store.contacts().contains_key("alice"));
+    assert_eq!(store.contacts()["Alice"], owner());
+    assert_eq!(store.contacts()[&name], contact());
+    assert!(store.contact(contact()).unwrap().size.is_none());
 }
 
 #[test]
-fn attach_external_keys_without_replacing_public_state() {
+fn restore_original_hashes_in_canonical_order_without_clearing_recovery() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    let mut old = store::create(&path);
-    old.authorize_publish(event(0)).unwrap();
-    store::advance(&mut old, 5, 20);
-    old.authorize_publish(event(1)).unwrap();
-    old.import_revoke(&key_events::client::HISTORY.entries[7])
-        .unwrap();
-    let public = old.client().unwrap().snapshot().clone();
-    drop(old);
-    let open = || ClientStore::open(&path, store::pins()).unwrap();
-    let mut store = open();
-    assert_eq!(store.client().unwrap().snapshot(), &public);
-    assert_eq!(roles(&store), [0, 0]);
+    let mut store = create(&path);
+    assert_eq!(
+        store.export_authorizations(owner()).unwrap(),
+        BACKUPS.bytes_vec("empty")
+    );
+    for name in ["unordered", "duplicate"] {
+        assert_matches!(
+            store.import_authorizations(owner(), &BACKUPS.bytes_vec(name)),
+            Err(Error::InvalidBackup)
+        );
+    }
+    assert_matches!(
+        store.import_authorizations(contact(), &BACKUPS.bytes_vec("initial")),
+        Err(Error::InvalidBackup)
+    );
+    for (name, added) in [("initial", 1), ("both", 1), ("initial", 0)] {
+        assert_eq!(
+            store
+                .import_authorizations(owner(), &BACKUPS.bytes_vec(name))
+                .unwrap(),
+            added
+        );
+    }
+    let mut store = reopen(&path);
     assert!(matches!(
         store.signer(owner()),
         Err(Error::MissingSigningKey)
     ));
-    store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
-    for key in &*KEYS_LOCAL {
-        store.import_receiver(owner(), key).unwrap();
-    }
-    drop(store);
-    let mut store = open();
-    assert_eq!(store.client().unwrap().snapshot(), &public);
-    assert_eq!(roles(&store), [2, 1]);
     assert_eq!(
-        store.pending_publish(owner()).unwrap().as_deref(),
-        Some(event(1))
-    );
-    assert!(
-        store::advance(&mut store, 6, 30)
-            .confirmed
-            .contains(&owner())
-    );
-    assert_eq!(roles(&open()), [3, 2]);
-}
-
-#[test]
-fn publication_and_pruning_are_atomic() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    let key = store.signer(owner()).unwrap();
-    let block = Block::new(&path);
-    assert!(matches!(
-        store.prepare_publish(key.software().unwrap(), Publication::Rotate),
-        Err(Error::Io(_))
-    ));
-    drop(block);
-    assert!(
-        reopen(&path).client().unwrap().snapshot().own[&owner()]
-            .authorized
-            .is_empty()
-    );
-    assert_eq!(roles(&store), [0, 0]);
-    prepare(&mut store, 0).unwrap();
-    let mut alternate: [u8; 64] = KEYS.bytes("kem_seed_0");
-    alternate[63] ^= 1;
-    let other = DecapsulationKey1024::from_seed(&alternate).unwrap();
-    assert_eq!(other.encapsulation_key(), KEYS_LOCAL[0].encapsulation_key());
-    assert_matches!(
-        store.import_receiver(owner(), &other),
-        Err(Error::KeyMismatch)
-    );
-    confirm(&mut store, 0).unwrap();
-    store.set_retention(owner(), 0).unwrap();
-    prepare(&mut store, 1).unwrap();
-    let block = Block::new(&path);
-    assert_matches!(confirm(&mut store, 1), Err(Error::Io(_)));
-    drop(block);
-    assert_eq!(roles(&store), [2, 1]);
-    assert_eq!(roles(&reopen(&path)), [2, 1]);
-    confirm(&mut store, 1).unwrap();
-    assert_eq!(roles(&reopen(&path)), [0, 2]);
-}
-
-#[test]
-fn recover_private_keys_after_exit() {
-    const STORE: &str = "ACTUAL_TRASH_TEST_PRIVATE_STORE";
-    if let Some(path) = std::env::var_os(STORE) {
-        let path = Path::new(&path);
-        let mut store = reopen(path);
-        store.pin_contact("peer", contact()).unwrap();
-        prepare(&mut store, 0).unwrap();
-        confirm(&mut store, 0).unwrap();
-        prepare(&mut store, 1).unwrap();
-        files::interrupt(path);
-        std::process::exit(75);
-    }
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    drop(create(&path));
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "recover_private_keys_after_exit"])
-        .env(STORE, &path)
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(75));
-    let mut store = reopen(&path);
-    assert_eq!(roles(&store), [2, 1]);
-    let local = store.local().unwrap();
-    assert_eq!(local.contacts()["peer"], contact());
-    assert_eq!(
-        Identity::from(
-            local
-                .signer(owner())
-                .unwrap()
-                .software()
-                .unwrap()
-                .verifying_key()
-        ),
+        store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap(),
         owner()
     );
-    assert!(
-        store.client().unwrap().snapshot().own[&owner()]
-            .authorized
-            .contains(&leaf_hash(event(1)))
+    let own = &store.owners()[&owner()];
+    assert!(own.restricted() && own.recovery);
+    assert!(own.unresolved.is_empty() && own.audit.size.is_none());
+    assert_eq!(
+        store.export_authorizations(owner()).unwrap(),
+        BACKUPS.bytes_vec("both")
     );
-    confirm(&mut store, 1).unwrap();
-    assert_eq!(roles(&store), [3, 2]);
+    let key = store.signer(owner()).unwrap();
+    assert_matches!(
+        store.prepare_publish(key.software().unwrap(), Publication::Rotate),
+        Err(Error::Restricted)
+    );
+    assert_eq!(store.import_revoke(event(3)).unwrap(), owner());
+    assert_eq!(
+        reopen(&path).export_authorizations(owner()).unwrap(),
+        BACKUPS.bytes_vec("both")
+    );
 }
 
 #[test]
@@ -473,58 +235,29 @@ fn local_record_controls() {
     for mode in 0..20 {
         local::check_records(&[mode, 255, 0]);
     }
-}
-
-#[test]
-fn recovery_requires_tracking_from_the_first_event() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = ClientStore::create(&path, store::pins()).unwrap();
-    store::advance(&mut store, 5, 20);
-    let before = store.client().unwrap().snapshot().clone();
-    let key = actual_trash_messages::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
-    for result in [
-        store.import_identity(&KEYS.bytes("mldsa_seed")),
-        store.attach_yubikey(&key, 42, 0x9c),
-        store.register_own(owner(), None).map(|_| owner()),
-        // Absence from the reduced map cannot rule out a signed invalid transition.
-        store.import_identity(&[97; 32]),
-    ] {
-        assert_matches!(result, Err(Error::Protocol(client::Error::AlreadyIngested)));
+    local::check_records(&[19, 0x9c]);
+    local::check_records(&[18]);
+    for length in [65_536, 65_537] {
+        let mut input = vec![18];
+        input.resize(length + 1, 42);
+        local::check_records(&input);
     }
-    drop(store);
-    let mut store = ClientStore::open(&path, store::pins()).unwrap();
-    assert_eq!(store.client().unwrap().snapshot(), &before);
-    assert!(matches!(
-        store.signer(owner()),
-        Err(Error::MissingSigningKey)
-    ));
-    let id = store.generate_identity().unwrap();
-    assert!(store.signer(id).unwrap().software().is_ok());
-    assert_matches!(
-        store.register_generated_yubikey(&key, 42, 0x9c),
-        Err(Error::SigningKeyConflict)
-    );
-    let fresh = actual_trash_messages::SigningKey87::from_seed(&[98; 32]).unwrap();
-    let id = store.register_generated_yubikey(&fresh, 42, 0x9c).unwrap();
-    assert_eq!(store.attach_yubikey(&fresh, 42, 0x9c).unwrap(), id);
+    for mode in 0..8 {
+        local::check_authorizations(mode, &[1, 99, 1]);
+    }
 }
 
 #[test]
 fn hardware_bindings_are_exclusive_and_preserve_history() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    let mut store = store::create(&path);
-    store.authorize_publish(event(0)).unwrap();
-    store::advance(&mut store, 5, 20);
-    store.authorize_publish(event(1)).unwrap();
-    let snapshot = store.client().unwrap().snapshot().clone();
-    let key = actual_trash_messages::SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
-    for name in ["log_seed", "w0_seed"] {
-        let operator = actual_trash_messages::SigningKey87::from_seed(
-            &key_events::checkpoints::VECTORS.bytes(name),
-        )
+    let mut store = create(&path);
+    store
+        .import_authorizations(owner(), &BACKUPS.bytes_vec("initial"))
         .unwrap();
+    let key = SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap();
+    for name in ["log_seed", "w0_seed"] {
+        let operator = SigningKey87::from_seed(&certificates::DATA.bytes(name)).unwrap();
         assert_matches!(
             store.attach_yubikey(&operator, u32::MAX, 0x9c),
             Err(Error::OperatorKey)
@@ -547,74 +280,34 @@ fn hardware_bindings_are_exclusive_and_preserve_history() {
         store.import_identity(&KEYS.bytes("mldsa_seed")),
         Err(Error::SigningKeyConflict)
     );
-    drop(store);
-    let store = ClientStore::open(&path, store::pins()).unwrap();
-    assert_eq!(store.client().unwrap().snapshot(), &snapshot);
+    let store = reopen(&path);
     assert_eq!(
-        store.pending_publish(owner()).unwrap().as_deref(),
-        Some(event(1))
+        store.export_authorizations(owner()).unwrap(),
+        BACKUPS.bytes_vec("initial")
     );
-    let local = store.local().unwrap();
-    let StoredSigner::YubiKey { vk, serial, slot } = local.signer(owner()).unwrap() else {
+    assert!(store.owners()[&owner()].restricted());
+    let signer = store.signer(owner()).unwrap();
+    assert!(matches!(signer.software(), Err(Error::MissingSigningKey)));
+    let StoredSigner::YubiKey { vk, serial, slot } = signer else {
         panic!()
     };
     assert_eq!(vk.as_ref(), key.verifying_key());
-    assert_eq!((*serial, *slot), (u32::MAX, 0x9c));
-    assert!(matches!(
-        local.signer(owner()).unwrap().software(),
-        Err(Error::MissingSigningKey)
-    ));
-
-    let other = dir.path().join("other");
-    let mut software = create(&other);
+    assert_eq!((serial, slot), (u32::MAX, 0x9c));
+    let mut software = ClientStore::create(dir.path().join("other"), pins()).unwrap();
+    software.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
     assert_matches!(
-        software.attach_yubikey(&key, u32::MAX, 0x9c),
+        software.attach_yubikey(&key, 42, 0x9c),
         Err(Error::SigningKeyConflict)
     );
-    // Simulate a trusted restored profile. Opaque handles cannot be
-    // supplied through the public provisioning API.
-    drop(software);
-    let mut fixture = Fixture::read(&other);
-    for data in [vec![], vec![1u8; 65537], vec![1, 2, 3]] {
-        *fixture.field(9) = [
-            &owner().as_bytes()[..],
-            &[2],
-            key.verifying_key().as_bytes(),
-            &data,
-        ]
-        .concat();
-        fixture.save(&other);
-        if data.len() != 3 {
-            assert!(matches!(
-                ClientStore::open(&other, config()),
-                Err(Error::Corrupt)
-            ));
-        }
-    }
-    let mut store = reopen(&other);
-    assert_matches!(
-        store.attach_yubikey(&key, 42, 0x9c),
-        Err(Error::SigningKeyConflict)
-    );
-    let local = store.local().unwrap();
-    let StoredSigner::SecureEnclave(enclave) = local.signer(owner()).unwrap() else {
-        panic!()
-    };
-    assert_eq!(enclave.verifying_key(), key.verifying_key());
-    assert_eq!(enclave.data_representation(), [1, 2, 3]);
 }
 
 #[test]
 fn signer_cannot_switch_keys_after_owner_checks() {
-    use actual_trash_identity::{SignError, Signer, SigningKey87, VerifyingKey87};
-    use std::cell::Cell;
-
     struct Device {
         first: SigningKey87,
         other: SigningKey87,
         queried: Cell<bool>,
     }
-
     impl Signer for Device {
         fn verifying_key(&self) -> &VerifyingKey87 {
             if self.queried.replace(true) {
@@ -623,7 +316,6 @@ fn signer_cannot_switch_keys_after_owner_checks() {
                 self.first.verifying_key()
             }
         }
-
         fn try_sign(
             &self,
             message: &[u8],
@@ -632,32 +324,17 @@ fn signer_cannot_switch_keys_after_owner_checks() {
             self.other.try_sign(message, context)
         }
     }
-
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
     let device = Device {
         first: SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap(),
         other: SigningKey87::from_seed(&[99; 32]).unwrap(),
         queried: Cell::new(false),
     };
-    let dir = tempdir().unwrap();
-    let mut store = create(&dir.path().join("client"));
-    let other = store.import_identity(device.other.seed()).unwrap();
-    prepare(&mut store, 0).unwrap();
-    confirm(&mut store, 0).unwrap();
-    let local = store.local().unwrap();
-    let view = local.messages(Mode::Interactive, 12, 10);
-    let file = b"file".as_slice();
-    assert!(view.sign(&device, file).is_err());
-    device.queried.set(false);
-    let mut output = Vec::new();
-    assert!(view.sign_indexed(&device, file, &mut output).is_err());
-    assert!(output.is_empty());
-    device.queried.set(false);
-    assert!(
-        view.encrypt(&device, &[owner()], file, &mut output)
-            .is_err()
-    );
-    assert!(!output.is_empty()); // Reached EOF signing after the policy check.
-    device.queried.set(false);
+    for key in [&device.first, &device.other] {
+        store.register_generated_yubikey(key, 42, 0x9c).unwrap();
+    }
     assert!(store.revoke_certificate(&device).is_err());
     device.queried.set(false);
     assert!(
@@ -665,21 +342,21 @@ fn signer_cannot_switch_keys_after_owner_checks() {
             .prepare_publish(&device, Publication::SigningOnly)
             .is_err()
     );
-    for id in [owner(), other] {
-        assert!(store.pending_publish(id).unwrap().is_none());
-    }
+    assert!(
+        reopen(&path)
+            .owners()
+            .values()
+            .all(|o| o.publications.is_empty())
+    );
 }
 
 #[test]
-fn concurrent_change_during_signing_aborts_publication() {
-    use actual_trash_identity::{SignError, Signer, SigningKey87, VerifyingKey87};
-
+fn concurrent_change_during_signing_aborts_enrollment_and_publication() {
     struct Device<'a>(&'a Path, SigningKey87);
     impl Signer for Device<'_> {
         fn verifying_key(&self) -> &VerifyingKey87 {
             self.1.verifying_key()
         }
-
         fn try_sign(
             &self,
             message: &[u8],
@@ -689,30 +366,138 @@ fn concurrent_change_during_signing_aborts_publication() {
             self.1.try_sign(message, context)
         }
     }
-
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    let mut store = ClientStore::create(&path, config()).unwrap();
+    let mut store = ClientStore::create(&path, pins()).unwrap();
     let device = Device(
         &path,
         SigningKey87::from_seed(&KEYS.bytes("mldsa_seed")).unwrap(),
     );
-    // Enrollment also signs and must leave no binding if a concurrent
-    // update wins before its commit.
-    assert_matches!(store.attach_yubikey(&device, 42, 0x9c), Err(Error::Stale));
+    assert_matches!(
+        store.register_generated_yubikey(&device, 42, 0x9c),
+        Err(Error::Stale)
+    );
     let mut store = reopen(&path);
-    assert!(store.client().unwrap().snapshot().own.is_empty());
-    store.attach_yubikey(&device.1, 42, 0x9c).unwrap();
-    assert!(matches!(
+    assert!(store.owners().is_empty());
+    store
+        .register_generated_yubikey(&device.1, 42, 0x9c)
+        .unwrap();
+    assert_matches!(
         store.prepare_publish(&device, Publication::Rotate),
         Err(Error::Stale)
-    ));
-    let store = reopen(&path);
-    assert!(store.pending_publish(owner()).unwrap().is_none());
-    assert_eq!(store.local().unwrap().receiver_keys().count(), 0);
-    assert!(
-        store.client().unwrap().snapshot().own[&owner()]
-            .authorized
-            .is_empty()
     );
+    let store = reopen(&path);
+    assert!(store.retry_hashes(owner()).unwrap().is_empty());
+    assert!(store.owners()[&owner()].publications.is_empty());
+    assert_eq!(store.owners()[&owner()].receiver_keys().count(), 0);
+}
+
+#[test]
+fn recover_private_keys_after_exit() {
+    const CHILD: &str = "ACTUAL_TRASH_LOCAL_TEST_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut store = ClientStore::create(path, pins()).unwrap();
+        let id = store.generate_identity().unwrap();
+        let stored = store.signer(id).unwrap();
+        store
+            .prepare_publish(stored.software().unwrap(), Publication::Rotate)
+            .unwrap();
+        std::process::exit(73);
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "recover_private_keys_after_exit"])
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let store = reopen(&path);
+    let (&id, own) = store.owners().first_key_value().unwrap();
+    let (&hash, flags) = own.publications.first_key_value().unwrap();
+    assert!(flags.authorized && !flags.included);
+    let stored = store.signer(id).unwrap();
+    let bytes = frame(stored.software().unwrap(), &store.retry(id, hash).unwrap());
+    check_frame(&store, id, &bytes, Some(KeyUse::Pending));
+}
+
+#[cfg(feature = "sync")]
+#[tokio::test]
+async fn audited_receiver_rotation_retirement_pruning_and_revocation() {
+    use actual_trash_client::thin::{Network, Selection, Status};
+    use actual_trash_keys::DecapsulationKey1024;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let directory = client_dir::Directory::new().await;
+    let deployment = store::deployment(&directory.url);
+    let network = Network::new(&deployment, &[]).unwrap();
+    let mut store = ClientStore::create(&path, deployment.clone()).unwrap();
+    let id = store.import_identity(&KEYS.bytes("mldsa_seed")).unwrap();
+    let signer = store.signer(id).unwrap();
+    let key = signer.software().unwrap();
+    let hashes = [0, 1, 2].map(|i| leaf_hash(event(i)));
+    assert_eq!(hashes.as_flattened(), store::LOCAL.bytes_vec("authorized"));
+    let mut sorted = hashes;
+    sorted.sort_unstable();
+    let original = local::backup(sorted);
+    assert_eq!(store.import_authorizations(id, &original).unwrap(), 3);
+    let frames = [0, 1].map(|i| frame(key, event(i)));
+    let secrets = [0, 1]
+        .map(|i| DecapsulationKey1024::from_seed(&KEYS.bytes(&format!("kem_seed_{i}"))).unwrap());
+    for i in 0..3 {
+        directory.set_size(i + 1);
+        let report = store
+            .refresh(&network, 0, Selection::Owner(id), || Some(100))
+            .await
+            .unwrap();
+        assert_eq!(report.audits[0].status, Status::Verified);
+        assert!(report.audits[0].unknown.is_empty());
+        assert_eq!(report.audits[0].missing_receiver, i < 2);
+        assert_eq!(store.resolve_sender(id), Sender::Valid);
+        for (j, &hash) in hashes.iter().enumerate() {
+            let c = store.publication(id, hash).unwrap();
+            assert!(c.flags.authorized);
+            assert_eq!(c.flags.included, j <= i);
+            assert_eq!(c.flags.effective, j <= i);
+            assert_eq!(c.current, j == i);
+            assert_eq!(c.confirmed, j == i);
+        }
+        if i < 2 {
+            assert_matches!(
+                store.import_receiver(id, &secrets[1 - i]),
+                Err(Error::KeyMismatch)
+            );
+            store.import_receiver(id, &secrets[i]).unwrap();
+        }
+        store = ClientStore::open(&path, deployment.clone()).unwrap();
+        for (j, frame) in frames.iter().enumerate().take(i + 1) {
+            check_frame(
+                &store,
+                id,
+                frame,
+                Some(if i == j {
+                    KeyUse::Current
+                } else {
+                    KeyUse::Retired
+                }),
+            );
+        }
+    }
+    assert_eq!(store.set_retention(id, 1).unwrap(), 1);
+    let mut store = ClientStore::open(&path, deployment.clone()).unwrap();
+    check_frame(&store, id, &frames[0], None);
+    check_frame(&store, id, &frames[1], Some(KeyUse::Retired));
+    assert_eq!(store.prune_retired(id).unwrap(), 1);
+    assert_eq!(store.export_authorizations(id).unwrap(), original);
+    directory.set_size(4);
+    store
+        .refresh(&network, 0, Selection::Owner(id), || Some(110))
+        .await
+        .unwrap();
+    let store = ClientStore::open(&path, deployment).unwrap();
+    assert_eq!(store.revocation(id), Some(event(3)));
+    assert_eq!(store.logged_revocation(id), Some(leaf_hash(event(3))));
+    assert_eq!(store.resolve_sender(id), Sender::Revoked);
+    assert!(store.publication(id, hashes[2]).unwrap().flags.effective);
+    assert!(!store.publication(id, hashes[2]).unwrap().confirmed);
 }

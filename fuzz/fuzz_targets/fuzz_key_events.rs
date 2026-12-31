@@ -9,12 +9,24 @@ use actual_trash_keys::{Event, Identity, State, decode_revoke, encode_revoke, le
 use libfuzzer_sys::fuzz_target;
 
 fn check_binary(bytes: &[u8]) {
-    let framed = matches!(
-        (bytes.first(), bytes.len(), bytes.get(2665)),
-        (Some(2), 7220, _) | (Some(1), 7293, Some(0)) | (Some(1), 8861, Some(1))
+    let len = match (bytes.first(), bytes.get(2665)) {
+        (Some(2), _) => Some(7220),
+        (Some(1), Some(0)) => Some(7293),
+        (Some(1), Some(1)) => Some(8861),
+        (None, _) | (Some(1), None) => None,
+        _ => {
+            assert!(Event::decode(bytes).is_err());
+            assert!(Event::parse(bytes).is_err());
+            return;
+        }
+    };
+    let stream = Event::decode(bytes).unwrap();
+    assert_eq!(
+        stream.map(|(event, tail)| (event.as_bytes(), tail)),
+        len.and_then(|n| bytes.split_at_checked(n))
     );
     let parsed = Event::parse(bytes);
-    assert_eq!(parsed.is_ok(), framed);
+    assert_eq!(parsed.is_ok(), len == Some(bytes.len()));
     let Ok(event) = parsed else { return };
     assert_eq!(event.is_revoke(), bytes[0] == 2);
     let Ok(verified) = event.verify() else { return };

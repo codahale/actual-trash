@@ -38,9 +38,11 @@ denial at the corresponding step. Unexpected probe failures exit 2.
 
 ## CLI smoke test
 
-Use the [loopback prerequisites](README.md) to create a disposable profile.
-`--check` stops the services after setup. Build the hardware CLI afterwards
-because the launcher builds the default CLI.
+Use the [loopback prerequisites](README.md) to create a disposable thin
+client profile with a log, witnesses and directory URLs. Keep the same
+profile throughout the test. The helper checks the local deployment pins
+before reopening the key. `--check` stops the services after setup. Build
+the hardware CLI afterwards because the launcher builds the default CLI.
 
 ```sh
 profile=$(mktemp -d target/enclave-qa.XXXXXX)
@@ -72,7 +74,9 @@ echo "$?"
 test ! -e "$profile/sig"
 ```
 
-Approve the same operation. Verification must print `5` without prompting.
+Approve the same operation. The newly generated identity has no completed
+owner audit. Expect an unchecked status warning when signing offline.
+Verification must print `5` without prompting.
 
 ```sh
 qa_client sign --from "$id" "$profile/message" -o "$profile/sig"

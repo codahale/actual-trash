@@ -220,5 +220,7 @@ pub(super) async fn stream<T>(
         .map_err(Error::Transport)?
 }
 
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod scenarios;
 #[cfg(test)]
 pub(super) mod tests;

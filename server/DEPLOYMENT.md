@@ -1,41 +1,47 @@
-# Provision a log, three witnesses and two clients
+# Run a log, three witnesses, a directory and two clients
 
-To automate the whole setup with generated loopback TLS credentials,
-run [`qa/run.py`](../qa/README.md) from the workspace root.
+This loopback exercise uses the shipped binaries and your own TLS
+certificates. For generated test credentials, run
+[`qa/run.py`](../qa/README.md) instead.
 
-This exercise runs the shipped binaries on loopback. Each service gets a
-fresh ML-DSA-87 signing seed. The two-of-three policy assumes zero compromised
-witnesses. A single host is useful for testing. For an operational deployment,
-use independently administered witnesses and protect their checkpoint records
-separately from primary state backups. Monitor client and witness clocks.
-This policy assumes all three witness clocks stay within the deployment's
-error bound when signing. See [KEYS.md §10](../KEYS.md#10-operational-guidance-non-normative).
+The three witnesses validate advances. The log needs two signatures to
+publish. This policy allows one unavailable witness and assumes zero
+faulty witnesses, including clock faults. The directory independently
+replays the log. Alice and Bob submit to the log and read from the
+directory. They can exchange a file with all five services stopped.
+
+**Use disposable keys and data.** One machine provides no independent
+protection against restoring all records to the same earlier point.
+For a deployment on separate hosts, generate each seed on its own host,
+use independently operated witnesses and keep the log and witness rollback
+records outside the corresponding primary restore domains. See the
+[service guide](README.md#trust-and-provisioning).
 
 ## Prerequisites
 
-From the workspace root, build both packages and add the executables to PATH.
+From the workspace root, build the executables and put them on PATH.
 
 ```sh
 cargo build --release --locked -p actual-trash-server -p actual-trash-cli --bins
 export PATH="$PWD/target/release:$PATH"
 ```
 
-Set `TLS` to an absolute path containing externally provisioned PEM files.
-Provide `roots.pem` and one certificate chain and private key per service,
-named `log-chain.pem`, `log-key.pem`, `w0-chain.pem`, `w0-key.pem`, and so on for
-`w1` and `w2`. Each leaf certificate must cover the IP address `127.0.0.1`.
-Put the leaf first in each chain. Use the appropriate DNS names and
-certificates when deploying on separate hosts. The TLS keys are separate
-from the protocol signing seeds.
+Set the shell variable `TLS` to the absolute path of a directory containing
+`roots.pem` and one PEM certificate chain and private key per listener.
+Use the names `log`, `w0`, `w1`, `w2` and `directory` with suffixes
+`-chain.pem` and `-key.pem`. Each leaf certificate must cover the IP
+address `127.0.0.1` and come first in its chain. Keep TCP and UDP ports
+9443–9447 free. The checkpoint check uses curl.
 
-Run the remaining blocks in a single `sh` or Bash session in an empty
-private directory. The examples use ports 9443–9446. The seeds, client
-stores and backups can contain **plaintext private keys**.
+Run the remaining blocks in order in a single POSIX shell in an empty
+private directory. The seeds, stores and backups can contain **plaintext
+private keys**.
 
-## Create the protocol keys once
+## Provision the signers once
 
 ```sh
 umask 077
+cp "$TLS/roots.pem" roots.pem
 for name in log w0 w1 w2
 do
     actual-trash-keygen generate "$name.seed"
@@ -45,63 +51,64 @@ done
 ```
 
 Each group prints the same fingerprint three times. The four groups must
-have distinct fingerprints. Each seed is 32 raw bytes and each verification
-key is 2,592 raw bytes. Both creation commands refuse existing destinations.
-If export fails, keep the seed and retry `public` with a new output path.
-
-For separate hosts, generate each seed on its own host. Distribute the
-`.vk` files and compare the printed fingerprints with the operators through
-a trusted channel. Keep the seeds on their respective hosts. The log needs
-all three witness keys, each witness needs the log key, and the clients
-need all four public keys. The examples also pin each service's own public
-key with `--signing-vk` to catch a swapped seed before creating any state.
-This check covers the local signer. A witnessed sync checks signatures
-against the configured peer pins.
+be distinct. The directory needs only the four public keys for protocol
+verification. On separate hosts, authenticate the fingerprints out of
+band and distribute the complete witness set and log public key to every
+role, including each witness.
 
 ## Initialize durable state once
 
-The log uses one [journal](README.md#journal-and-backups) at `log.db`
-and an empty writer lock at `log.db.lock`. Run only one log process.
-Each [witness](README.md#witness-storage) uses a primary state file and an
-independent record in a separate checkpoint directory. Keep that directory
-outside the primary backup's restore domain. Each file has an empty
-ownership lock. Provision both locations on durable local storage.
-These two small launch scripts keep the pins the same for initialization
-and restart.
+Use these small launch scripts to keep the pins and paths consistent.
+Each witness owns a separate primary file and an independent record
+named for the log fingerprint. The log and directory own separate redb
+databases. The log's independent record is the file `records/log`.
 
 ```sh
+mkdir records
 cat > witness.sh <<'EOF'
 name=$1
 shift
 exec actual-trash-witness --signing-seed "$name.seed" --signing-vk "$name.vk" \
-    --checkpoint-dir "$name-records" --log "log.vk=$name.db" "$@"
+    --log "log.vk=$name.state" --checkpoint-dir "records/$name" \
+    --witness w0.vk --witness w1.vk --witness w2.vk --threshold 2 --faults 0 "$@"
 EOF
 
 cat > log.sh <<'EOF'
-exec actual-trash-log --signing-seed log.seed --signing-vk log.vk --db log.db \
-    --threshold 2 --faults 0 --witness w0.vk=https://127.0.0.1:9444 \
-    --witness w1.vk=https://127.0.0.1:9445 --witness w2.vk=https://127.0.0.1:9446 "$@"
+exec actual-trash-log --db log.redb --independent records/log \
+    --signing-seed log.seed --signing-vk log.vk --threshold 2 --faults 0 \
+    --witness w0.vk=https://127.0.0.1:9444 \
+    --witness w1.vk=https://127.0.0.1:9445 \
+    --witness w2.vk=https://127.0.0.1:9446 "$@"
+EOF
+
+cat > directory.sh <<'EOF'
+exec actual-trash-directory --db directory.redb --log-key log.vk \
+    --witness w0.vk --witness w1.vk --witness w2.vk --threshold 2 --faults 0 "$@"
 EOF
 
 for name in w0 w1 w2
 do
-    mkdir "$name-records"
+    mkdir "records/$name"
     sh witness.sh "$name" init
 done
 sh log.sh init
+sh directory.sh init
 ```
 
-## Start the services
+The log reserves genesis. Each witness starts at its own locally
+constructed genesis. The directory starts empty. Do not rerun these
+commands on restart.
 
-These commands run each service in a separate background process. Wait for
-all four listening addresses. The log publishes immediately and then every
-two seconds for this exercise.
-The exercise leaves quotas disabled. To test a bounded deployment,
-add the [admission flags](README.md#log-admission-limits) after
-`sh log.sh serve` in `start_services` and keep them across restarts.
+## Start the five services
+
+The example checks for growth and polls the log every two seconds.
+Submission tokens and caps are disabled. To enable them, pass the
+[admission options](README.md#log-admission-limits) after `sh log.sh serve`
+and keep the settings consistent across restarts.
 
 ```sh
 start_services() {
+    witness_pids=
     for i in 0 1 2
     do
         sh witness.sh "w$i" serve --listen "127.0.0.1:$((9444+i))" \
@@ -109,33 +116,48 @@ start_services() {
         witness_pids="$witness_pids $!"
     done
     sh log.sh serve --listen 127.0.0.1:9443 --tls-cert "$TLS/log-chain.pem" \
-        --tls-key "$TLS/log-key.pem" --ca "$TLS/roots.pem" --interval-seconds 2 &
+        --tls-key "$TLS/log-key.pem" --ca roots.pem --interval-seconds 2 &
     log_pid=$!
+    sh directory.sh serve --listen 127.0.0.1:9447 \
+        --tls-cert "$TLS/directory-chain.pem" --tls-key "$TLS/directory-key.pem" \
+        --log-url https://127.0.0.1:9443 --ca roots.pem --interval-seconds 2 &
+    directory_pid=$!
 }
 
 stop_services() {
-    kill "$log_pid" $witness_pids
+    kill "$directory_pid" "$log_pid" $witness_pids
     wait
-    witness_pids=
 }
 
-witness_pids=
 start_services
 ```
 
-## Configure the clients
+Wait for all five listening addresses. A listener can be up before a
+checkpoint is available. Repeat the following check until the directory
+returns HTTP 200. An initial 404 is expected while the log obtains a
+genesis quorum or the directory waits for its first successful poll.
 
 ```sh
-cp "$TLS/roots.pem" roots.pem
+curl --silent --show-error --cacert roots.pem --output /dev/null \
+    --write-out '%{http_code}\n' https://127.0.0.1:9447/checkpoint
+```
+
+## Configure Alice and Bob
+
+Each client uses its own local store, the log on port 9443 for submissions
+and the directory on port 9447 for every read.
+
+```sh
 for user in alice bob
 do
     cat > "$user.toml" <<EOF
 store = "$user.store"
 ca = "roots.pem"
+directories = ["https://127.0.0.1:9447"]
+witnesses = ["w0.vk", "w1.vk", "w2.vk"]
 threshold = 2
 faults = 0
 stale_after_seconds = 86400
-witnesses = ["w0.vk", "w1.vk", "w2.vk"]
 
 [log]
 url = "https://127.0.0.1:9443"
@@ -149,16 +171,33 @@ alice init
 bob init
 alice_id=$(alice identity generate)
 bob_id=$(bob identity generate)
+alice revoke export "$alice_id" -o alice.revoke
+bob revoke export "$bob_id" -o bob.revoke
 alice contact add Bob "$bob_id"
 bob contact add Alice "$alice_id"
-alice publish "$alice_id" --signing-only
-bob publish "$bob_id"
 ```
 
-In a real exchange, verify each contact's ID out of band before pinning
-it. Admission leaves a pending event until a witnessed sync confirms it.
-Repeat this block until both profiles report `size=2 freshness=verified`,
-both identities show `pending=false`, and Alice sees Bob as `ready`.
+In a real exchange, authenticate the IDs before adding contacts. Keep
+revocation certificates private and offline. Anyone holding one can
+permanently revoke that identity.
+
+## Publish and verify
+
+Alice registers a signing-only identity. Bob registers an encryption key.
+Keep the event hash printed for each publication. Back up the authorization
+records even if a submission is interrupted.
+
+```sh
+alice publish "$alice_id" --signing-only
+bob publish "$bob_id"
+alice identity export-authorizations "$alice_id" -o alice.auth
+bob identity export-authorizations "$bob_id" -o bob.auth
+```
+
+An admission acknowledges the exact bytes. The log still needs a witnessed
+checkpoint and the directory must replay it. Repeat only the refresh and
+inspection commands until both profiles report `size=2`, each owner and
+contact has `freshness=verified`, and Bob is ready in Alice's contact list.
 
 ```sh
 alice sync
@@ -168,39 +207,52 @@ bob status
 alice contact list
 ```
 
-## Check recovery and offline delivery
+Use `alice publication "$alice_id" HASH` and
+`bob publication "$bob_id" HASH`, substituting the corresponding hashes.
+Each should show `included=true`, `effective=true`, `current=true` and
+`confirmed=true`. For an uncertain delivery, follow the
+[exact retry procedure](../cli/README.md#publishing-and-retrying).
 
-After both clients have synced, allow a publication interval for the log
-to collect the replies and save its published checkpoint. Keep this file
-independently of log backups in an operational deployment.
+## Stop, audit and exchange a file offline
+
+Retain the directory's exact binary certificate. In an operational
+deployment keep a verified copy independently of the log backups.
 
 ```sh
 curl --fail --silent --show-error --cacert roots.pem \
-    https://127.0.0.1:9443/checkpoint -o retained.checkpoint
-```
-
-Stop the four services and audit the log using only the public keys.
-
-```sh
+    https://127.0.0.1:9447/checkpoint -o retained.checkpoint
 stop_services
-actual-trash-log --db log.db --signing-vk log.vk --threshold 2 --faults 0 \
+sh directory.sh status
+actual-trash-log --db log.redb --independent records/log \
+    --signing-vk log.vk --threshold 2 --faults 0 \
     --witness w0.vk --witness w1.vk --witness w2.vk \
     audit --checkpoint retained.checkpoint
 ```
 
-Expect `size=2`, `active=2`, `revoked=0`, `published=2` and `retained=2`. If the
-[audit](README.md#offline-log-audit) fails, leave the services stopped.
-After a successful audit, try offline delivery and restart with the same
-pins and stores. Run only `serve` on restart. Wait for the four listeners
-before syncing again.
+Expect `serving=2 halted=false` from the directory and
+`admitted=2 published=2 pending=none` from the log. If either check fails,
+leave the services stopped and follow the
+[recovery guide](README.md#restart-and-recovery).
+
+With the services stopped, Alice can encrypt to Bob and Bob can check
+Alice's signature and decrypt.
 
 ```sh
 printf 'hello Bob\n' > note
 alice encrypt --from "$alice_id" --to Bob note -o message
-bob decrypt message -o received
+bob authenticate --sender "$alice_id" message
+bob decrypt --sender "$alice_id" message -o received
 cmp note received
+```
+
+## Restart with the same pins
+
+```sh
 start_services
 ```
+
+Wait for the five listeners, then repeat the directory checkpoint check.
+Run the final refresh and stop the services.
 
 ```sh
 alice sync
@@ -208,7 +260,6 @@ bob sync
 stop_services
 ```
 
-Both clients should report the same verified size. See the
-[client guide](../cli/README.md) for rotation, alert review and revocation.
-Follow the [recovery guidance](README.md#restart-and-recovery) if a witness
-cannot reconcile its primary state with its independent signing record.
+The log size stays at two. Idle renewals update signatures without adding
+events. See the [client guide](../cli/README.md) for rotation, revocation
+and owner recovery.

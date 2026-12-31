@@ -20,8 +20,7 @@ pub mod layout;
 pub mod local;
 #[path = "../../messages/tests/support/messages.rs"]
 pub mod messages;
-#[path = "../../client/tests/support/offline.rs"]
-pub mod offline;
+pub use actual_trash_client::thin::{offline, scenarios as sync};
 #[path = "../../server/tests/support/provision.rs"]
 pub mod provision;
 #[path = "../../messages/tests/support/scheduled.rs"]
@@ -32,11 +31,6 @@ pub mod signatures;
 pub mod storage;
 #[path = "../../client/tests/support/store.rs"]
 pub mod store;
-use actual_trash_client::sync::driver;
-#[path = "../../client/tests/support/sync.rs"]
-pub mod sync;
-pub use key_events::log as tlog;
-
 /// Zero-defaulting byte reader so libFuzzer exercises every input length
 /// starting from 0 bytes instead of rejecting short inputs.
 pub struct Cursor<'a>(&'a [u8]);

@@ -1,4 +1,4 @@
-use actual_trash_keys::{Identity, checkpoint::CheckpointBody, tlog::Hash};
+use actual_trash_keys::{Identity, tlog::Hash};
 use verified_garbage::hashes::sha512::Sha512;
 
 // Preserve a valid checksum while testing rejection of malformed slot contents.
@@ -10,9 +10,9 @@ pub fn rechecksum_first(file: &mut [u8]) {
     *digest = Sha512::digest(data);
 }
 
-// Alter the first independent checkpoint root without changing its primary digest.
+// Alter the independent attestation while keeping its slot checksum valid.
 pub fn conflict_first_record(file: &mut [u8]) {
     const HEADER: usize = 16 + 2 * Identity::SIZE;
-    file[HEADER + CheckpointBody::SIZE - 1] ^= 1;
+    file[HEADER + size_of::<Hash>() - 1] ^= 1;
     rechecksum_first(file);
 }

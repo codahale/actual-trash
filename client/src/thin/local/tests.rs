@@ -246,7 +246,16 @@ fn imports_and_token_enrollment_preserve_owner_restrictions() -> Result<()> {
     let key = SigningKey87::from_seed(&[7; 32]).unwrap();
     let generated = store.register_generated_yubikey(&key, 4, 0x9c)?;
     assert!(!store.owners()[&generated].restricted());
+    let raw = store.prepare_publish(&key, Publication::Rotate)?;
+    let backup = store.export_authorizations(generated)?;
+    assert_eq!(store.attach_yubikey(&key, 4, 0x9c)?, generated);
     let store = ClientStore::open(&path, deployment())?;
+    assert_eq!(store.export_authorizations(generated)?, backup);
+    assert_eq!(store.retry(generated, leaf_hash(&raw))?, raw);
+    assert!(matches!(
+        store.signer(id)?.software(),
+        Err(Error::MissingSigningKey)
+    ));
     assert!(matches!(
         store.signer(id)?,
         StoredSigner::YubiKey {
@@ -255,6 +264,113 @@ fn imports_and_token_enrollment_preserve_owner_restrictions() -> Result<()> {
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+fn trusted_enclave_bindings_are_bounded_and_exclusive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let (mut store, id, key) = create(&path);
+    assert_matches!(
+        store.attach_yubikey(&*key, 42, 0x9c),
+        Err(Error::SigningKeyConflict)
+    );
+    // Simulate a trusted restore. No public API accepts opaque handles.
+    for size in [0, 65_537, 3] {
+        store.update(|profile| {
+            profile.owner_mut(id)?.signer = Some(SavedSigner::Enclave(
+                Box::new(key.verifying_key().clone()),
+                Zeroizing::new(vec![42; size]),
+            ));
+            Ok(())
+        })?;
+        if size != 3 {
+            assert!(matches!(
+                ClientStore::open(&path, deployment()),
+                Err(Error::Corrupt)
+            ));
+        }
+    }
+    let mut store = ClientStore::open(&path, deployment())?;
+    assert_matches!(
+        store.attach_yubikey(&*key, 42, 0x9c),
+        Err(Error::SigningKeyConflict)
+    );
+    let StoredSigner::SecureEnclave(enclave) = store.signer(id)? else {
+        panic!("missing restored key");
+    };
+    assert_eq!(enclave.verifying_key(), key.verifying_key());
+    assert_eq!(enclave.data_representation(), [42; 3]);
+    Ok(())
+}
+
+#[test]
+fn device_cannot_switch_keys_after_owner_checks() -> Result<()> {
+    use super::super::offline::{Fixture, signer};
+    use crate::{Messages, Mode};
+    use std::cell::Cell;
+    struct Device<'a> {
+        first: &'a SigningKey87,
+        other: &'a SigningKey87,
+        queried: Cell<bool>,
+    }
+    impl Signer for Device<'_> {
+        fn verifying_key(&self) -> &VerifyingKey87 {
+            if self.queried.replace(true) {
+                self.other.verifying_key()
+            } else {
+                self.first.verifying_key()
+            }
+        }
+        fn try_sign(
+            &self,
+            message: &[u8],
+            context: &[u8],
+        ) -> std::result::Result<Box<[u8; VerifyingKey87::SIGNATURE_SIZE]>, SignError> {
+            self.other.try_sign(message, context)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let mut store = ClientStore::create(&path, deployment())?;
+    let key = signer();
+    let other = SigningKey87::from_seed(&[8; 32]).unwrap();
+    let device = || Device {
+        first: key,
+        other: &other,
+        queried: Cell::new(false),
+    };
+    assert_matches!(
+        store.attach_yubikey(&device(), 42, 0x9c),
+        Err(Error::Signing(_))
+    );
+    assert!(store.owners().is_empty());
+    let first = store.register_generated_yubikey(key, 42, 0x9c)?;
+    let second = store.register_generated_yubikey(&other, 43, 0x9c)?;
+    assert!(store.revoke_certificate(&device()).is_err());
+    assert!(
+        store
+            .prepare_publish(&device(), Publication::Rotate)
+            .is_err()
+    );
+    let store = ClientStore::open(&path, deployment())?;
+    for id in [first, second] {
+        assert!(store.retry_hashes(id)?.is_empty());
+        assert!(store.owners()[&id].receivers.is_empty());
+    }
+    let audited = Fixture::new(first, Some(1));
+    let view = Messages::new(&audited, Mode::Interactive, || Some(12), 10);
+    let file = b"file".as_slice();
+    assert!(view.sign(&device(), file).is_err());
+    let mut output = Vec::new();
+    assert!(view.sign_indexed(&device(), file, &mut output).is_err());
+    assert!(output.is_empty());
+    assert!(
+        view.encrypt(&device(), &[first], file, &mut output)
+            .is_err()
+    );
+    assert!(!output.is_empty()); // Reached EOF signing after the policy check.
     Ok(())
 }
 
@@ -301,6 +417,26 @@ fn concurrent_revocation_during_signing_prevents_release() -> Result<()> {
     assert_eq!(store.revocation(id), Some(cert.as_bytes()));
     assert!(store.owners()[&id].receivers.is_empty());
     assert!(store.owners()[&id].publications.is_empty());
+    Ok(())
+}
+
+#[test]
+fn enrollment_never_replaces_a_concurrent_update() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let (mut store, id, key) = create(&path);
+    let cert = store.revoke_certificate(&*key)?;
+    let token = SigningKey87::from_seed(&[8; 32]).unwrap();
+    let race = Concurrent {
+        key: &token,
+        path: &path,
+        certificate: cert.as_bytes(),
+    };
+    assert_matches!(store.attach_yubikey(&race, 42, 0x9c), Err(Error::Stale));
+    let store = ClientStore::open(&path, deployment())?;
+    assert_eq!(store.revocation(id), Some(cert.as_bytes()));
+    assert_eq!(store.owners().len(), 1);
+    assert!(store.signer(id)?.software().is_ok());
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! Actual Trash key events, transparency log, witnesses, and offline client (KEYS.md §§3–8).
+//! Actual Trash key events, transparency log, directory proofs and certificates (KEYS.md §§3–6).
 //!
 //! This experimental crate performs no I/O. The caller supplies storage, fresh
 //! key material, and a hedged ML-DSA signer. Verify events independently
@@ -24,13 +24,10 @@
 
 pub mod certificate;
 pub mod checkpoint;
-pub mod client;
 pub mod directory;
 mod event;
-pub mod log;
 mod state;
 pub mod tlog;
-pub mod witness;
 
 pub use actual_trash_identity::{Identity, InvalidIdentity};
 pub use event::{Event, Revocation, SigningRequest, VerifiedEvent, decode_revoke, encode_revoke};

@@ -154,7 +154,7 @@ fn doc() -> io::Result<()> {
     run(workspace(&["doc"])
         .args([
             "--features",
-            "actual-trash-client/sync,actual-trash-client/store",
+            "actual-trash-client/sync",
             "--lib",
             "--no-deps",
         ])

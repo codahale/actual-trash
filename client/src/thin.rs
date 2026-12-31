@@ -4,8 +4,50 @@
 //! secret keys. An older complete backup can lose revocations or authorizations.
 //! Network operations never refresh the offline status of incidental identities.
 
+#[cfg(feature = "sync")]
+mod audit;
+#[cfg(feature = "sync")]
+mod bucket;
+mod codec;
+mod local;
+#[cfg(feature = "sync")]
+mod net;
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod offline;
+mod pin;
+#[cfg(test)]
+mod properties;
+#[cfg(test)]
+#[path = "../../test-support/proptest.rs"]
+mod proptest_config;
+mod protection;
+mod storage;
+#[cfg(any(test, feature = "fuzzing"))]
+#[allow(dead_code)]
+#[path = "../../test-support/vector.rs"]
+mod vector;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use net::scenarios;
+
+#[cfg(feature = "sync")]
+use actual_trash_keys::{VerifiedEvent, directory::Openings};
+pub use local::{Publication, SecureEnclaveKey, StoredSigner, valid_piv_slot};
+#[cfg(feature = "sync")]
+pub use net::Network;
+use protection::Evidence;
+use storage::Storage;
+use verified_garbage::hashes::sha512::Sha512;
+
+#[cfg(feature = "sync")]
+mod refresh;
+#[cfg(feature = "sync")]
+pub use refresh::{Report, Selection};
+
+use crate::{KeyUse, Sender};
 use actual_trash_keys::{
-    EncapsulationKey1024 as Key, Identity, VerifyingKey87,
+    DecapsulationKey1024, EncapsulationKey1024 as Key, Identity, VerifyingKey87,
     certificate::Pins,
     directory::{Leaf, Value},
     tlog::{Frontier, Hash},
@@ -219,27 +261,6 @@ pub struct ClientStore<'a> {
     storage: storage::Storage,
 }
 
-#[cfg(feature = "sync")]
-mod audit;
-#[cfg(feature = "sync")]
-mod bucket;
-mod codec;
-mod local;
-#[cfg(feature = "sync")]
-mod net;
-mod pin;
-mod protection;
-mod storage;
-
-pub use crate::store::{Publication, SecureEnclaveKey, StoredSigner, valid_piv_slot};
-#[cfg(feature = "sync")]
-use actual_trash_keys::{VerifiedEvent, directory::Openings};
-#[cfg(feature = "sync")]
-pub use net::Network;
-use protection::Evidence;
-use storage::Storage;
-use verified_garbage::hashes::sha512::Sha512;
-
 impl Deployment<'_> {
     fn binding(&self) -> Result<Hash> {
         let pins = self.pins()?;
@@ -299,7 +320,7 @@ impl<'a> ClientStore<'a> {
         })
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         self.storage.acquire().map(drop)
     }
 
@@ -357,11 +378,6 @@ impl<'a> ClientStore<'a> {
     }
 }
 
-#[cfg(feature = "sync")]
-mod refresh;
-#[cfg(feature = "sync")]
-pub use refresh::{Report, Selection};
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Confirmation {
     pub flags: Flags,
@@ -399,5 +415,108 @@ impl ClientStore<'_> {
                 Value::Revoked { hash, .. } => Some(hash),
                 _ => None,
             })
+    }
+}
+
+impl Owner {
+    /// Public keys for all retained receiver secrets. Pending also
+    /// includes keys not yet ruled out by a completed audit.
+    pub fn receiver_keys(&self) -> impl Iterator<Item = (&Key, KeyUse)> {
+        let current = self.audit.entry.as_ref().and_then(|e| e.key.as_deref());
+        self.receivers.iter().map(move |r| {
+            let usage = if Some(&*r.key) == current {
+                KeyUse::Current
+            } else if r.retired.is_some() {
+                KeyUse::Retired
+            } else {
+                KeyUse::Pending
+            };
+            (r.key.as_ref(), usage)
+        })
+    }
+
+    fn matches_audit(&self) -> bool {
+        if self.restricted() {
+            return false;
+        }
+        match self.audit.entry.as_ref().map(|e| e.leaf.value) {
+            None => self.receivers.is_empty(),
+            Some(Value::Absent) => true,
+            Some(Value::Active { hash, .. }) => {
+                self.publications.get(&hash).is_some_and(|f| f.authorized)
+            }
+            Some(Value::Revoked { .. }) => false,
+        }
+    }
+}
+
+impl ClientStore<'_> {
+    /// Local identities always resolve via the owner's completed audit.
+    pub fn coverage(&self, id: Identity) -> Option<&Coverage> {
+        self.owners()
+            .get(&id)
+            .map(|o| &o.audit)
+            .or_else(|| self.contact(id))
+    }
+
+    /// Resolve a fingerprint in this view. File operations call this only
+    /// after the applicable sender authentication checks have succeeded.
+    pub fn resolve_sender(&self, id: Identity) -> Sender {
+        if self.revocation(id).is_some() {
+            Sender::Revoked
+        } else if self
+            .coverage(id)
+            .is_some_and(|c| c.freshness.observed.is_some())
+        {
+            Sender::Valid
+        } else {
+            Sender::Unchecked
+        }
+    }
+
+    pub(crate) fn signing_owner(&self, id: Identity, encrypt: bool) -> Result<&Owner> {
+        if self.revocation(id).is_some() {
+            return Err(Error::Revoked);
+        }
+        let owner = self.owners().get(&id).ok_or(Error::UnknownOwner)?;
+        if !owner.matches_audit() || (encrypt && owner.audit.freshness.observed.is_none()) {
+            return Err(Error::Restricted);
+        }
+        Ok(owner)
+    }
+
+    pub(crate) fn target(&self, id: Identity) -> Result<&Key> {
+        fn active(c: &Coverage) -> Option<&Key> {
+            c.entry.as_ref().and_then(|e| e.key.as_deref())
+        }
+        if self.owners().contains_key(&id) {
+            let owner = self.signing_owner(id, true)?;
+            let key = active(&owner.audit).ok_or(Error::MissingReceiver)?;
+            if !owner.receivers.iter().any(|r| r.key.as_ref() == key) {
+                return Err(Error::MissingReceiver);
+            }
+            return Ok(key);
+        }
+        match self.resolve_sender(id) {
+            Sender::Unchecked => Err(Error::Restricted),
+            Sender::Revoked => Err(Error::Revoked),
+            Sender::Valid => self
+                .contact(id)
+                .and_then(active)
+                .ok_or(Error::MissingReceiver),
+        }
+    }
+
+    pub(crate) fn receiver_pairs(&self) -> Result<Vec<(Identity, DecapsulationKey1024)>> {
+        let len = self.owners().values().map(|o| o.receivers.len()).sum();
+        let mut keys = Vec::with_capacity(len);
+        for (&id, owner) in self.owners() {
+            for receiver in &owner.receivers {
+                let secret =
+                    DecapsulationKey1024::from_seed(&receiver.seed).map_err(|_| Error::Corrupt)?;
+                keys.push((id, secret));
+            }
+        }
+        Ok(keys)
     }
 }

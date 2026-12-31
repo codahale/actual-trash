@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 actual-trash-cli = { path = "../cli", features = ["fuzzing"] }
-actual-trash-client = { path = "../client", features = ["fuzzing", "store"] }
+actual-trash-client = { path = "../client", features = ["fuzzing"] }
 actual-trash-keys = { path = "../keys" }
 actual-trash-messages = { workspace = true, features = ["fuzzing"] }
 actual-trash-server = { path = "../server" }
@@ -36,8 +36,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_policy_overlap"
-path = "fuzz_targets/fuzz_policy_overlap.rs"
+name = "fuzz_witness_policy"
+path = "fuzz_targets/fuzz_witness_policy.rs"
 test = false
 doc = false
 bench = false
@@ -78,15 +78,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_log_tiles"
-path = "fuzz_targets/fuzz_log_tiles.rs"
+name = "fuzz_progressive_proofs"
+path = "fuzz_targets/fuzz_progressive_proofs.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_consistency_proofs"
-path = "fuzz_targets/fuzz_consistency_proofs.rs"
+name = "fuzz_compact_extensions"
+path = "fuzz_targets/fuzz_compact_extensions.rs"
 test = false
 doc = false
 bench = false
@@ -99,8 +99,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_cosign"
-path = "fuzz_targets/fuzz_cosign.rs"
+name = "fuzz_witness_batches"
+path = "fuzz_targets/fuzz_witness_batches.rs"
 test = false
 doc = false
 bench = false

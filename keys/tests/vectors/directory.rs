@@ -93,7 +93,7 @@ fn invalid_prior_leaves_and_order() {
     leaf.validate(u64::MAX).unwrap();
 }
 
-use super::client_support::CLIENT;
+use crate::support::CLIENT;
 use actual_trash_keys::directory::{Directory, Population, Prefix, Summary, verify_group};
 
 const MAP: Vector = Vector(include_str!("../../../vectors/directory.txt"));

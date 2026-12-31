@@ -291,11 +291,11 @@ fn rejected_signed_target_preserves_the_base() {
     };
     assert!(matches!(
         store.replay(&certificate(&body, 1), 0, &[&raw], &[], 0),
-        Err(Error::Witness(Verification::InvalidProof))
+        Err(Error::Verification(Verification::InvalidProof))
     ));
     assert!(matches!(
         store.replay(&certificate(&test_body(&raw), 1), 0, &[&raw], &[], 0),
-        Err(Error::Witness(Verification::InvalidEvent))
+        Err(Error::Verification(Verification::InvalidEvent))
     ));
     assert!(store.reader().current().unwrap().is_none());
     assert!(store.pending().unwrap().is_none());
@@ -309,7 +309,7 @@ fn rejected_signed_target_preserves_the_base() {
     let mut store = Store::create(&dir.path().join("wrong-map"), Role::Directory, pins()).unwrap();
     assert!(matches!(
         store.replay(&certificate(&test_body(&other), 1), 0, &[&other], &[], 0),
-        Err(Error::Witness(Verification::InvalidBody))
+        Err(Error::Verification(Verification::InvalidBody))
     ));
     assert!(store.reader().current().unwrap().is_none());
     assert!(store.pending().unwrap().is_none());

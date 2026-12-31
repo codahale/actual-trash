@@ -11,7 +11,8 @@ fuzz_target!(
         LazyLock::force(&HISTORY);
     },
     |data: &[u8]| {
-        // One byte selects one independently signed history step. Bound ML-DSA work.
+        // One byte selects an independently signed occurrence. Check the
+        // resulting audit head even when the public binding is unchanged.
         check_history(&data[..data.len().min(32)]);
     }
 );

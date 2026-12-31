@@ -1,4 +1,4 @@
-use actual_trash_client::store::valid_piv_slot;
+use actual_trash_client::thin::valid_piv_slot;
 use actual_trash_keys::Identity;
 use clap::{Args, Parser, Subcommand};
 use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
@@ -21,21 +21,35 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Initialize a new private store. Seeds are stored in plaintext.
     Init,
-    /// Compare witness policies offline, including all supplied historical profiles.
-    CheckPolicy {
-        /// Maximum shared witnesses with compromised keys, lost state or unreliable clocks.
-        #[arg(long)]
-        shared_faults: usize,
-        #[arg(required = true, value_name = "PROFILE")]
-        profiles: Vec<PathBuf>,
-    },
-    /// Show the local checkpoint, freshness and identity status.
+    /// Show the pinned checkpoint and per-identity coverage and freshness.
     Status,
-    /// Fetch and verify updates from the configured log.
-    Sync {
-        /// Override the profile's event download budget for this run.
+    /// Save the latest pinned certificate to trusted storage.
+    ExportPin {
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Restore the most recent pinned certificate from a trusted backup.
+    RestorePin { input: PathBuf },
+    /// Allow a new pin after loss of the latest checkpoint.
+    ResetPin {
+        /// Accept that continuity with the lost checkpoint cannot be verified.
         #[arg(long)]
-        budget: Option<u64>,
+        accept_loss: bool,
+    },
+    /// Refresh all contacts and owners, or a selected subset.
+    Sync {
+        /// Zero-based index into the configured directory URLs.
+        #[arg(long, default_value_t = 0)]
+        directory: usize,
+        /// Refresh contacts without requesting any owner histories.
+        #[arg(long, conflicts_with_all = ["owner","contact"])]
+        contacts: bool,
+        /// Refresh the bucket containing this tracked contact.
+        #[arg(long, conflicts_with = "owner")]
+        contact: Option<Identity>,
+        /// Audit this local identity and refresh the contacts in its bucket.
+        #[arg(long)]
+        owner: Option<Identity>,
     },
     /// Manage local signing identities.
     #[command(subcommand)]
@@ -45,24 +59,31 @@ pub(crate) enum Command {
     Contact(Contacts),
     /// Register a new identity with the log and optionally enable encryption.
     Publish {
-        #[command(flatten)]
-        target: PublicationTarget,
+        id: Identity,
         #[arg(long)]
         signing_only: bool,
     },
     /// Publish a fresh encryption key for a registered identity.
-    Rotate(PublicationTarget),
+    Rotate { id: Identity },
     /// Publish a transition to signing only.
-    Retire(PublicationTarget),
-    /// Resubmit the exact pending publication.
-    Retry { id: Identity },
+    Retire { id: Identity },
+    /// Resubmit one exact publication by its full event hash.
+    Retry {
+        id: Identity,
+        #[arg(value_parser = key_hash)]
+        hash: [u8; 64],
+    },
+    /// Show the audited milestones for one exact publication.
+    Publication {
+        id: Identity,
+        #[arg(value_parser = key_hash)]
+        hash: [u8; 64],
+    },
     /// Export, import locally or submit a permanent revocation.
     #[command(subcommand)]
     Revoke(Revocations),
     /// Show outstanding local publication alerts and key mismatches.
     Alerts,
-    /// Acknowledge one previously inspected log entry by identity and index.
-    Review { id: Identity, index: u64 },
     /// Show or set a retired key limit. Lowering it prunes immediately.
     Retention { id: Identity, keep: Option<u8> },
     /// List locally held decryption keys by role and full public key hash.
@@ -90,6 +111,8 @@ pub(crate) enum Command {
     },
     /// Decrypt a message offline, optionally reading only an authenticated range.
     Decrypt {
+        #[command(flatten)]
+        senders: Senders,
         #[arg(long, value_name = "OFFSET[:LENGTH]")]
         range: Option<Range>,
         #[command(flatten)]
@@ -97,6 +120,8 @@ pub(crate) enum Command {
     },
     /// Authenticate a message offline and print its payload length.
     Authenticate {
+        #[command(flatten)]
+        senders: Senders,
         #[arg(default_value = "-")]
         input: PathBuf,
     },
@@ -128,11 +153,13 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct PublicationTarget {
-    pub id: Identity,
-    /// Supersede a saved publication. Its decryption key becomes subject to retention.
+pub(crate) struct Senders {
+    /// Limit sender checks to these identities. Repeat to select several.
+    #[arg(long, conflicts_with = "no_senders")]
+    pub sender: Vec<Identity>,
+    /// Select an empty set of sender identities.
     #[arg(long)]
-    pub replace_pending: bool,
+    pub no_senders: bool,
 }
 
 #[derive(Debug, Args)]
@@ -170,8 +197,10 @@ pub(crate) enum Identities {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Merge a trusted local backup before replaying the log from genesis.
+    /// Merge a trusted backup of the original publication authorizations.
     ImportAuthorizations { id: Identity, input: PathBuf },
+    /// Start owner recovery. Follow with sync --owner ID to replay the history.
+    Recover { id: Identity },
 }
 
 #[derive(Debug, Subcommand)]
@@ -229,7 +258,7 @@ pub(crate) enum Contacts {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Revocations {
-    /// Write a canonical certificate for offline safekeeping.
+    /// Export a retained revocation or create an inactive backup certificate.
     Export {
         id: Identity,
         #[arg(short, long, default_value = "-")]
@@ -240,9 +269,9 @@ pub(crate) enum Revocations {
         #[arg(default_value = "-")]
         input: PathBuf,
     },
-    /// Send a certificate to the log, permanently revoking its identity.
+    /// Activate a revocation locally and submit it to the log.
     Submit {
-        /// Use the emergency lane without reading the submission token.
+        /// Submit without reading the publication credential.
         #[arg(long)]
         without_token: bool,
         #[arg(default_value = "-")]

@@ -1,208 +1,334 @@
-//! Four-file client stores driven by the same operations as a memory-only client.
-use crate::key_events::{
-    checkpoints::DATA,
-    client::{HISTORY, new_client, stream},
-};
-use actual_trash_client::store::{ClientStore, Deployment, Error};
-use actual_trash_keys::client::{self, Ingestion, Snapshot};
-#[path = "../../../test-support/client_store.rs"]
-pub mod files;
-use files::Fixture;
-use std::{path::Path, sync::LazyLock};
-use tempfile::tempdir;
+//! Independent snapshot mutations and restart models shared with libFuzzer.
+use crate::key_events::{HISTORY, certificates, vector::Vector};
+use actual_trash_client::thin::{ClientStore, Deployment, Error};
+use actual_trash_keys::{Identity, leaf_hash, tlog::Frontier};
+use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::LazyLock};
+use tempfile::{NamedTempFile, tempdir};
+use verified_garbage::hashes::sha512::Sha512;
+
+pub const LOCAL: Vector = Vector(include_str!("../../../vectors/client-local.txt"));
+pub const BACKUPS: Vector = Vector(include_str!("../../../vectors/authorizations.txt"));
+
+pub fn owner() -> Identity {
+    Identity::from_bytes(LOCAL.bytes("owner"))
+}
+
+pub fn contact() -> Identity {
+    Identity::from_bytes(LOCAL.bytes("contact"))
+}
+
+pub fn event(index: usize) -> &'static [u8] {
+    &HISTORY[[1, 4, 5, 11][index]]
+}
+
+pub fn deployment(directory: &str) -> Deployment<'_> {
+    Deployment {
+        log: (&certificates::LOG, "http://log.test"),
+        witnesses: certificates::KEYS.iter().collect(),
+        threshold: 3,
+        faults: 1,
+        directories: vec![directory],
+    }
+}
 
 pub fn pins() -> Deployment<'static> {
-    Deployment {
-        log: (&DATA.log, "https://log.test"),
-        witnesses: DATA.keys.iter().collect(),
-        threshold: 2,
-        faults: 0,
-    }
+    deployment("http://dir.test")
 }
 
 pub fn create(path: &Path) -> ClientStore<'static> {
     let mut store = ClientStore::create(path, pins()).unwrap();
-    store.register_own(HISTORY.owner, None).unwrap();
+    store.register_own(owner()).unwrap();
     store
 }
 
-pub fn replay(ingest: Ingestion<'_>) -> Result<Ingestion<'_>, client::Error> {
-    stream(ingest, &HISTORY.log, 257)
+pub fn reopen(path: &Path) -> ClientStore<'static> {
+    ClientStore::open(path, pins()).unwrap()
 }
 
-pub fn advance(store: &mut ClientStore<'_>, size: usize, now: u64) -> client::Report {
+pub fn frontier(size: usize) -> Frontier {
+    let mut f = Frontier::default();
+    for i in 0..size {
+        f.append(leaf_hash(event(i))).unwrap();
+    }
+    f
+}
+
+pub static CHECKPOINTS: LazyLock<[Vec<u8>; 4]> =
+    LazyLock::new(|| std::array::from_fn(|i| LOCAL.bytes_vec(&format!("checkpoint_{}", i + 1))));
+
+/// Reframe a trusted test payload, independently reproducing the checksum.
+/// The replaceable certificate and frontier are outside the durable records.
+#[derive(Clone)]
+pub struct Fixture {
+    pub header: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub intent: Vec<u8>,
+    pub certificate: Vec<u8>,
+    pub roots: Vec<u8>,
+}
+
+impl Fixture {
+    pub fn read(path: &Path) -> Self {
+        let bytes = fs::read(path.join("profile")).unwrap();
+        let mut input = bytes.as_slice();
+        let header = input.split_off(..5 + 64 + 16).unwrap().to_vec();
+        assert_eq!(&header[..5], b"ATTC\x01");
+        let len = |data: &mut &[u8]| {
+            u64::from_be_bytes(data.split_off(..8).unwrap().try_into().unwrap()) as usize
+        };
+        let size = len(&mut input);
+        let payload = input.split_off(..size).unwrap().to_vec();
+        let size = len(&mut input);
+        let intent = input.split_off(..size).unwrap().to_vec();
+        let size = len(&mut input);
+        let hashes = input.split_off(..128).unwrap();
+        let certificate = input.split_off(..size).unwrap().to_vec();
+        let roots = input.to_vec();
+        assert_eq!(&hashes[..64], &Sha512::digest(&certificate));
+        let fixture = Self {
+            header,
+            payload,
+            intent,
+            certificate,
+            roots,
+        };
+        assert_eq!(fixture.encode(), bytes);
+        fixture
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.header.clone();
+        for field in [&self.payload, &self.intent] {
+            out.extend((field.len() as u64).to_be_bytes());
+            out.extend_from_slice(field);
+        }
+        out.extend((self.certificate.len() as u64).to_be_bytes());
+        out.extend(Sha512::digest(&self.certificate));
+        out.extend(Sha512::digest(&out));
+        out.extend_from_slice(&self.certificate);
+        out.extend_from_slice(&self.roots);
+        out
+    }
+
+    pub fn save(&self, path: &Path) {
+        for (name, contents) in [("lock", Vec::new()), ("profile", self.encode())] {
+            let mut file = NamedTempFile::new_in(path).unwrap();
+            file.write_all(&contents).unwrap();
+            file.persist(path.join(name)).unwrap();
+        }
+    }
+}
+
+static TEMPLATE: LazyLock<Fixture> = LazyLock::new(|| {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let mut store = create(&path);
+    store.pin_contact("peer", contact()).unwrap();
     store
-        .ingest(&HISTORY.checkpoints[size], || Some(now), replay)
-        .unwrap()
-}
-
-fn protocol(error: Error) -> client::Error {
-    match error {
-        Error::Protocol(e) => e,
-        e => panic!("unexpected storage failure {e:?}"),
-    }
-}
-
-pub fn check_recovery(ops: &[u8]) {
-    let h = &*HISTORY;
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    let mut model = new_client();
-    model.register_own(h.owner, None);
-    let mut pending = None;
-    for (step, &op) in ops.iter().enumerate() {
-        let action = usize::from(op % 16);
-        match action {
-            0..=9 => {
-                let now = || {
-                    [None, Some(0), Some(step as u64 + 1), Some(302)][usize::from((op >> 4) & 3)]
-                };
-                let n = action.max(model.snapshot().frontier.size() as usize);
-                let cp = &h.checkpoints[n];
-                if op & 64 != 0 {
-                    // Fail the last write, after staging promotions and alerts.
-                    let _block = files::Block::new(&path);
-                    std::assert_matches!(store.ingest(cp, now, replay), Err(Error::Io(_)));
-                } else {
-                    let expected = replay(model.begin(cp, now).unwrap())
-                        .unwrap()
-                        .commit(now, |_| true)
-                        .unwrap();
-                    let actual = store.ingest(cp, now, replay).unwrap();
-                    assert_eq!(actual, expected);
-                    if expected.confirmed.contains(&h.owner) {
-                        pending = None;
-                    }
-                }
-            }
-            10..=12 => {
-                let raw = if op & 64 != 0 {
-                    // Signing-only alternatives for the same three predecessors.
-                    &crate::key_events::HISTORY[[0, 3, 5][action - 10]]
-                } else {
-                    &h.entries[[0, 5, 6][action - 10]]
-                };
-                let expected = model.authorize_publish(raw, |_, _| true);
-                assert_eq!(store.authorize_publish(raw).map_err(protocol), expected);
-                if expected.is_ok() {
-                    pending = Some(raw.as_slice());
-                }
-            }
-            13..=14 => {
-                let raw = &h.entries[action - 6];
-                assert_eq!(
-                    store.import_revoke(raw).map_err(protocol),
-                    model.import_revoke(raw)
-                );
-            }
-            _ => {
-                let index = model.snapshot().own[&h.owner]
-                    .unreviewed
-                    .keys()
-                    .next()
-                    .copied()
-                    .unwrap_or_default();
-                assert_eq!(
-                    store.review(h.owner, index).unwrap(),
-                    model.review(h.owner, index)
-                );
-            }
-        }
-        if op & 128 != 0 || step + 1 == ops.len() {
-            drop(store);
-            store = ClientStore::open(&path, pins()).unwrap();
-        }
-        let client = store.client().unwrap();
-        assert_eq!(client.snapshot(), model.snapshot());
-        assert_eq!(client.contact(h.peer), model.contact(h.peer));
-        assert_eq!(
-            client.own_state_matches(h.owner),
-            model.own_state_matches(h.owner)
-        );
-        assert_eq!(store.pending_publish(h.owner).unwrap().as_deref(), pending);
-    }
-}
-
-static TEMPLATE: LazyLock<(Fixture, Snapshot)> = LazyLock::new(|| {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    store.authorize_publish(&HISTORY.entries[0]).unwrap();
-    advance(&mut store, 2, 10);
-    store.authorize_publish(&HISTORY.entries[5]).unwrap();
-    advance(&mut store, 5, 11);
-    let snapshot = store.client().unwrap().snapshot().clone();
-    drop(store);
-    (Fixture::read(&path), snapshot)
+        .import_authorizations(owner(), &BACKUPS.bytes_vec("initial"))
+        .unwrap();
+    store
+        .restore_pin(&CHECKPOINTS[0], Some(frontier(1)))
+        .unwrap();
+    Fixture::read(&path)
 });
 
-/// Recompute both checksums so malformed records reach the protocol checks.
 pub fn check_records(input: &[u8]) {
     let (&op, data) = input.split_first().unwrap_or((&0, &[]));
-    let (template, expected) = &*TEMPLATE;
-    let mut f = template.clone();
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
+    let mode = op % 16;
+    let mut f = TEMPLATE.clone();
+    // Header with a saved size, one nickname, no revocations, one uncovered
+    // contact, no shared certificates, one recovering owner and one hash.
+    const CONTACT: usize = 10 + 8 + 8 + 4 + 64 + 8 + 8;
+    const OWNER: usize = CONTACT + 64 + 4 + 8 + 8;
+    const PENDING: usize = OWNER + 64 + 4 + 8;
+    const FLAGS: usize = PENDING + 8 + 1 + 8 + 64;
+    assert_eq!(f.payload[FLAGS], 1);
     let value = data
         .iter()
         .take(8)
-        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
-    let change = |bytes: &mut [u8]| {
+        .fold(0u64, |acc, &n| acc << 8 | u64::from(n));
+    let damage = |bytes: &mut [u8]| {
         let pos = value as usize % bytes.len();
         for (byte, mask) in bytes[pos..].iter_mut().zip(data.iter().copied().chain([1])) {
             *byte ^= mask.max(1);
         }
     };
-    let mode = op % 16;
-    const SIZE: usize = 5 + 16 + 8;
-    const ROOTS: usize = SIZE + 8;
-    let end = ROOTS + expected.frontier.roots().as_flattened().len();
     match mode {
-        0 => *f.field(1) = data.to_vec(),
-        1 => {
-            let cp = f.field(1);
-            let last = cp.len() - 4635;
-            change(if op & 16 == 0 {
-                &mut cp[..4763]
-            } else {
-                &mut cp[last..]
-            });
+        0 => f.payload.truncate(value as usize % f.payload.len()),
+        1 => damage(&mut f.certificate),
+        2 => damage(&mut f.roots),
+        3 => damage(&mut f.header[5..69]),
+        4 => f.payload[1..9].copy_from_slice(&value.max(2).to_be_bytes()),
+        5 => f.payload[9] = op.max(2),
+        6 => f.payload[10..18].fill(255),
+        7 => damage(&mut f.payload[CONTACT..CONTACT + 64]),
+        8 => f.payload[PENDING..PENDING + 8].copy_from_slice(&value.max(2).to_be_bytes()),
+        9 => f.payload[FLAGS] = 0b101,
+        10 => f.payload[FLAGS] = 0b010,
+        11 => {
+            f.intent.push(3);
+            f.intent.extend(data);
         }
-        2 => change(&mut f.view[ROOTS..end]),
-        3 => change(&mut f.field(6)[64..]),
-        4 => {
-            let start = end + 64;
-            assert_ne!(f.view[start], 0);
-            f.view[start + 1..start + 9].copy_from_slice(&value.max(5).to_be_bytes());
+        12 | 13 => {
+            f.intent.push(1);
+            f.intent.extend(event(3));
+            if mode == 13 {
+                damage(&mut f.intent[1..]);
+            }
         }
-        5 => f.field(8)[64..72].copy_from_slice(&value.max(5).to_be_bytes()),
-        6 => f.field(5)[65..67].fill(255),
-        7 => f.fields.retain(|(t, _)| *t != 7),
-        8 => f.fields.retain(|(t, _)| *t != 3),
-        9 => f.field(8)[..64].fill(0),
-        10 => f.field(2)[0] = 5,
-        11 => f.view[SIZE..ROOTS].copy_from_slice(&value.max(6).to_be_bytes()),
-        12..=14 => {
-            let field = f.field(6);
-            field.truncate(64);
-            field.extend_from_slice(match mode {
-                12 => &HISTORY.entries[1],
-                13 => &HISTORY.entries[0],
-                _ => data,
-            });
-        }
-        _ => (),
+        14 => f.payload.extend(data.iter().copied().chain([0])),
+        _ => {}
     }
-    f.save(&path);
-    let reopened = ClientStore::open(&path, pins());
-    if mode == 15 {
-        assert_eq!(reopened.unwrap().client().unwrap().snapshot(), expected);
-    } else {
-        assert!(
-            matches!(reopened, Err(Error::Corrupt)),
-            "record {mode} {:?}",
-            reopened.err()
-        );
+    let dir = tempdir().unwrap();
+    f.save(dir.path());
+    let result = ClientStore::open(dir.path(), pins());
+    match mode {
+        1 | 4 => {
+            let mut store = result.unwrap();
+            assert!(store.checkpoint().is_none());
+            store.authorize_pin_reset().unwrap();
+            assert!(reopen(dir.path()).owners()[&owner()].recovery);
+        }
+        2 | 12 | 13 | 15 => {
+            let store = result.unwrap();
+            assert_eq!(store.checkpoint().unwrap(), &CHECKPOINTS[0]);
+            assert_eq!(store.revocation(owner()), (mode == 12).then(|| event(3)));
+            assert_eq!(
+                store.export_authorizations(owner()).unwrap(),
+                BACKUPS.bytes_vec("initial")
+            );
+            assert!(Fixture::read(dir.path()).intent.is_empty());
+        }
+        3 => assert!(matches!(result, Err(Error::Configuration))),
+        _ => assert!(
+            matches!(result, Err(Error::Corrupt)),
+            "mode {mode} {:?}",
+            result.err()
+        ),
+    }
+}
+
+/// Replay a model of loss of the pin, failed restoration and out-of-band
+/// revocation. Neither pin recovery path may drop independent owner state.
+pub fn check_recovery(ops: &[u8]) {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    let mut highest = None;
+    let mut lost = false;
+    let mut reset = false;
+    let mut revoked = false;
+    let mut backup = BACKUPS.bytes_vec("empty");
+    for (step, &op) in ops.iter().enumerate() {
+        let index = usize::from(op >> 4) % CHECKPOINTS.len();
+        match op % 8 {
+            0 | 1 => {
+                let roots = (op & 1 == 1).then(|| frontier(index + 1));
+                let result = store.restore_pin(&CHECKPOINTS[index], roots);
+                if highest.is_some_and(|n| n != index) {
+                    assert!(matches!(result, Err(Error::InvalidBackup)));
+                } else {
+                    result.unwrap();
+                    highest = Some(index);
+                    lost = false;
+                    reset = false;
+                }
+            }
+            2 if highest.is_some() && !lost => {
+                let mut bytes = fs::read(path.join("profile")).unwrap();
+                let snapshot = Fixture::read(&path);
+                bytes.truncate(bytes.len() - snapshot.roots.len() - snapshot.certificate.len());
+                fs::write(path.join("profile"), bytes).unwrap();
+                store = reopen(&path);
+                lost = true;
+            }
+            3 => {
+                let result = store.authorize_pin_reset();
+                assert_eq!(result.is_ok(), lost && !reset);
+                reset |= lost;
+            }
+            4 => {
+                let mut damage = CHECKPOINTS[index].clone();
+                *damage.last_mut().unwrap() ^= 1;
+                assert!(store.restore_pin(&damage, None).is_err());
+            }
+            5 => {
+                store.import_revoke(event(3)).unwrap();
+                revoked = true;
+            }
+            6 => {
+                backup = BACKUPS.bytes_vec("initial");
+                store.import_authorizations(owner(), &backup).unwrap();
+            }
+            _ => store.begin_recovery(owner()).unwrap(),
+        }
+        if op & 128 != 0 || step + 1 == ops.len() {
+            store = reopen(&path);
+        }
+        let expected = highest.filter(|_| !lost).map(|n| CHECKPOINTS[n].as_slice());
+        assert_eq!(store.checkpoint(), expected);
+        assert_eq!(store.revocation(owner()), revoked.then(|| event(3)));
+        assert_eq!(store.export_authorizations(owner()).unwrap(), backup);
+        assert!(store.owners()[&owner()].restricted());
+    }
+}
+
+/// Interleave two writers. A stale writer cannot install a different
+/// nickname, overlook a revocation, or undo a local removal.
+pub fn check_state(ops: &[u8]) {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    let mut names = BTreeMap::new();
+    let mut revoked = false;
+    for (step, &op) in ops.iter().enumerate() {
+        let name = ["A", "a", "B", "Zoë"][usize::from((op >> 2) & 3)];
+        let id = if op & 16 == 0 { owner() } else { contact() };
+        let mut previous = (op & 32 != 0).then(|| reopen(&path));
+        let changed = match op % 4 {
+            0 | 1 => {
+                let expected = names.get(name).is_none_or(|&old| old == id);
+                assert_eq!(store.pin_contact(name, id).is_ok(), expected);
+                if expected {
+                    names.insert(name.to_owned(), id);
+                }
+                expected
+            }
+            2 => {
+                let expected = names.get(name) == Some(&id);
+                assert_eq!(store.remove_contact(name, id).is_ok(), expected);
+                if expected {
+                    names.remove(name);
+                }
+                expected
+            }
+            _ => {
+                store.import_revoke(event(3)).unwrap();
+                revoked = true;
+                true
+            }
+        };
+        if let Some(other) = previous.as_mut() {
+            if changed {
+                assert!(matches!(other.pin_contact("stale", id), Err(Error::Stale)));
+            } else {
+                assert_eq!(
+                    other.export_authorizations(owner()).unwrap(),
+                    BACKUPS.bytes_vec("empty")
+                );
+            }
+        }
+        if op & 128 != 0 || step + 1 == ops.len() {
+            store = reopen(&path);
+        }
+        assert_eq!(store.contacts(), &names);
+        for id in [owner(), contact()] {
+            assert_eq!(
+                store.contact(id).is_some(),
+                names.values().any(|&n| n == id)
+            );
+        }
+        assert_eq!(store.revocation(owner()), revoked.then(|| event(3)));
     }
 }

@@ -81,7 +81,7 @@ fn lost_halt_write_preserves_previous_progress_and_evidence() -> Result<()> {
         };
         assert!(matches!(
             store.apply(exact, 4, Mode::Recover),
-            Err(Error::Witness(Verification::InvalidEvent))
+            Err(Error::Verification(Verification::InvalidEvent))
         ));
     }
     Ok(())

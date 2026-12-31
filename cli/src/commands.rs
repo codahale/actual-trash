@@ -1,19 +1,18 @@
 use crate::{
     Error, Result,
-    args::{Attachment, Cli, Command, Contacts, Identities, PublicationTarget, Revocations},
+    args::{Attachment, Cli, Command, Contacts, Identities, Revocations},
     config::Profile,
     files, hardware, messages, now,
 };
 use actual_trash_client::{
-    Mode,
-    store::{ClientStore, Publication},
-    sync::Admission,
+    KeyUse, Mode, Sender,
+    thin::{
+        ClientStore, Coverage, Error as StoreError, Network, Owner, Publication, Selection, Status,
+    },
 };
 use actual_trash_identity::pkh_kem;
 use actual_trash_keys::{
-    Identity, Revocation, State,
-    client::{Contact, Freshness, Reason},
-    decode_revoke,
+    Identity, Revocation, decode_revoke, directory::Value, leaf_hash, tlog::Hash,
 };
 use std::{
     io::{self, Read, Write},
@@ -23,18 +22,6 @@ use std::{
 pub(crate) fn execute(args: Cli) -> Result<()> {
     let profile = Profile::load(&args.config)?;
     let config = &profile.config;
-    let mut stdout = io::stdout().lock();
-    if let Command::CheckPolicy {
-        shared_faults,
-        profiles,
-    } = args.command
-    {
-        let mut all = vec![profile];
-        for path in profiles {
-            all.push(Profile::load(&path)?);
-        }
-        return check_policies(&all, shared_faults, &mut stdout);
-    }
     if matches!(args.command, Command::Init) {
         config.warn_if_plaintext();
         if config.ca.is_some() {
@@ -50,87 +37,110 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
     } else {
         Mode::Interactive
     };
-    let open = || ClientStore::open(&config.store, profile.deployment());
+    let mut store = ClientStore::open(&config.store, profile.deployment())?;
+    let mut stdout = io::stdout().lock();
     match args.command {
         Command::Init => unreachable!(),
         Command::Status => {
-            let store = open()?;
-            let state = store.client()?.snapshot();
-            let last = state
-                .last_verified_sync_time
-                .map_or_else(|| "never".to_string(), |t| t.to_string());
-            writeln!(
-                stdout,
-                "size={} freshness={} last-verified={last} stale={}",
-                state.frontier.size(),
-                messages::freshness(state.freshness),
-                state.is_stale(now(), config.stale_after_seconds)
-            )?;
-            owners(&store, false, &mut stdout)?;
+            let pins = profile.deployment().pins()?;
+            let size = store
+                .checkpoint()
+                .map(|cert| pins.verify(cert).map(|cp| cp.body().tree_size()))
+                .transpose()
+                .map_err(|_| StoreError::PinLost)?;
+            writeln!(stdout, "size={}", number(size))?;
+            owners(&store, false, config.stale_after_seconds, &mut stdout)?;
+            for (name, &id) in store.contacts() {
+                let record = store.contact(id).ok_or(StoreError::Corrupt)?;
+                write!(stdout, "contact {name} {id}")?;
+                coverage(record, config.stale_after_seconds, &mut stdout)?;
+                writeln!(stdout)?;
+            }
             alerts(&store, &mut io::stderr().lock())?;
         }
-        Command::Identity(op) => {
-            let mut store = open()?;
-            match op {
-                Identities::Generate { hardware: provider } => {
-                    let id = match provider {
-                        Some(provider) => hardware::generate(&mut store, mode, provider)?,
-                        None => store.generate_identity()?,
-                    };
-                    writeln!(stdout, "{id}")?;
-                }
-                Identities::Attach {
-                    key: Attachment::YubiKey(token),
-                } => {
-                    let id = hardware::attach(&mut store, mode, token)?;
-                    writeln!(stdout, "{id}")?;
-                }
-                Identities::Import { input } => {
-                    let seed = files::seed(&input)?;
-                    writeln!(stdout, "{}", store.import_identity(&seed)?)?;
-                }
-                Identities::List => owners(&store, true, &mut stdout)?,
-                Identities::ExportAuthorizations { id, output } => {
-                    let bytes = store
-                        .client()?
-                        .export_authorizations(id)
-                        .map_err(|e| Error::reject(e.to_string()))?;
-                    files::output(&output, false, |out| Ok(out.write_all(&bytes)?))?;
-                }
-                Identities::ImportAuthorizations { id, input } => {
-                    let bytes = std::fs::read(input)?;
-                    let added = store.import_authorizations(id, &bytes)?;
-                    writeln!(stdout, "added={added}")?;
-                }
-            }
+        Command::ExportPin { output } => {
+            let bytes = store
+                .checkpoint()
+                .ok_or_else(|| Error::reject("no pinned checkpoint"))?;
+            files::output(&output, false, |out| Ok(out.write_all(bytes)?))?;
         }
-        Command::Contact(op) => match op {
-            Contacts::Add { name, id } => open()?.pin_contact(&name, id)?,
-            Contacts::Remove { name, id } => open()?.remove_contact(&name, id)?,
-            Contacts::List => {
-                return ClientStore::with_local(&config.store, profile.deployment(), |local| {
-                    for (name, id) in local.contacts() {
-                        let status = match local.client().contact(*id) {
-                            Contact::Ready(_) => "ready",
-                            Contact::NoEncryptionKey => "no-encryption-key",
-                            Contact::Unchecked => "unchecked",
-                            Contact::Revoked => "revoked",
-                        };
-                        writeln!(stdout, "{name}\t{id}\t{status}")?;
-                    }
-                    Ok(())
-                })?;
+        Command::RestorePin { input } => {
+            let max = profile.deployment().pins()?.max_certificate_len();
+            let mut bytes = vec![];
+            files::input(&input)?
+                .take(max as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            store.restore_pin(&bytes, None)?;
+        }
+        Command::ResetPin { accept_loss } => {
+            eprintln!("warning: {}", ClientStore::PIN_RESET_WARNING);
+            if !accept_loss {
+                return Err(Error::usage("explicit consent required with --accept-loss"));
+            }
+            store.authorize_pin_reset()?;
+        }
+        Command::Identity(op) => match op {
+            Identities::Generate { hardware: provider } => {
+                let id = match provider {
+                    Some(provider) => hardware::generate(&mut store, mode, provider)?,
+                    None => store.generate_identity()?,
+                };
+                writeln!(stdout, "{id}")?;
+            }
+            Identities::Attach {
+                key: Attachment::YubiKey(token),
+            } => {
+                let id = hardware::attach(&mut store, mode, token)?;
+                writeln!(stdout, "{id}")?;
+                owner_alerts(&store, id, &mut io::stderr().lock())?;
+            }
+            Identities::Import { input } => {
+                let seed = files::seed(&input)?;
+                let id = store.import_identity(&seed)?;
+                writeln!(stdout, "{id}")?;
+                owner_alerts(&store, id, &mut io::stderr().lock())?;
+            }
+            Identities::List => owners(&store, true, config.stale_after_seconds, &mut stdout)?,
+            Identities::ExportAuthorizations { id, output } => {
+                let bytes = store.export_authorizations(id)?;
+                files::output(&output, false, |out| Ok(out.write_all(&bytes)?))?;
+            }
+            Identities::ImportAuthorizations { id, input } => {
+                let mut bytes = Vec::new();
+                files::input(&input)?.read_to_end(&mut bytes)?;
+                let added = store.import_authorizations(id, &bytes)?;
+                writeln!(stdout, "added={added}")?;
+                owner_alerts(&store, id, &mut io::stderr().lock())?;
+            }
+            Identities::Recover { id } => {
+                store.begin_recovery(id)?;
+                owner_alerts(&store, id, &mut io::stderr().lock())?;
             }
         },
-        Command::Alerts => alerts(&open()?, &mut stdout)?,
-        Command::Review { id, index } => {
-            let leaf = open()?
-                .review(id, index)?
-                .ok_or_else(|| Error::reject("no matching alert"))?;
-            writeln!(stdout, "reviewed {id} index={index} leaf={}", hex(&leaf))?;
+        Command::Contact(op) => match op {
+            Contacts::Add { name, id } => store.pin_contact(&name, id)?,
+            Contacts::Remove { name, id } => store.remove_contact(&name, id)?,
+            Contacts::List => {
+                for (name, &id) in store.contacts() {
+                    let status = contact_status(&store, id);
+                    writeln!(stdout, "{name}\t{id}\t{status}")?;
+                }
+            }
+        },
+        Command::Alerts => alerts(&store, &mut stdout)?,
+        Command::Publication { id, hash } => {
+            let result = store.publication(id, hash)?;
+            writeln!(
+                stdout,
+                "authorized={} included={} effective={} current={} confirmed={}",
+                result.flags.authorized,
+                result.flags.included,
+                result.flags.effective,
+                result.current,
+                result.confirmed
+            )?;
         }
         Command::Retention { id, keep } => {
-            let mut store = open()?;
             if let Some(n) = keep {
                 let removed = store.set_retention(id, n)?;
                 writeln!(stdout, "retention={n} pruned={removed}")?;
@@ -139,53 +149,50 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             }
         }
         Command::ReceiverKeys { id } => {
-            let store = open()?;
-            let local = store.local()?;
-            let own = local
-                .client()
-                .snapshot()
-                .own
-                .get(&id)
-                .ok_or_else(|| Error::reject("unknown local identity"))?;
-            for (_, ek) in local.receiver_keys().filter(|(owner, _)| *owner == id) {
-                writeln!(stdout, "{:?} {}", own.key_use(ek), hex(&pkh_kem(ek)))?;
+            let owner = store.owners().get(&id).ok_or(StoreError::UnknownOwner)?;
+            for (ek, usage) in owner.receiver_keys() {
+                writeln!(stdout, "{usage:?} {}", Identity::from_bytes(pkh_kem(ek)))?;
             }
         }
         Command::DiscardKey { id, hash } => {
-            let mut store = open()?;
-            let ek = store
-                .local()?
+            let owner = store.owners().get(&id).ok_or(StoreError::UnknownOwner)?;
+            let ek = owner
                 .receiver_keys()
-                .find(|(owner, ek)| *owner == id && pkh_kem(ek) == hash)
-                .map(|(_, ek)| ek.clone())
-                .ok_or_else(|| Error::reject("no matching local decryption key"))?;
+                .find(|(ek, _)| pkh_kem(ek) == hash)
+                .map(|(ek, _)| ek.clone())
+                .ok_or(StoreError::MissingReceiver)?;
             store.discard_receiver(id, &ek)?;
-            writeln!(stdout, "discarded {id} {}", hex(&hash))?;
+            writeln!(stdout, "discarded {id} {}", Identity::from_bytes(hash))?;
+            owner_alerts(&store, id, &mut io::stderr().lock())?;
         }
-        Command::Prune { id } => writeln!(stdout, "pruned={}", open()?.prune_retired(id)?)?,
+        Command::Prune { id } => writeln!(stdout, "pruned={}", store.prune_retired(id)?)?,
         Command::Revoke(Revocations::Export { id, output }) => {
-            let store = open()?;
             files::output(&output, false, |out| {
-                let key = store.signer(id)?;
-                let signer = hardware::resolve(&key, mode, || {
-                    "create a certificate that can permanently revoke this identity".into()
-                })?;
-                let text = store.revoke_certificate(&signer)?.encode();
+                let text = if let Some(raw) = store.revocation(id) {
+                    Revocation::verify(raw)
+                        .map_err(|_| StoreError::Corrupt)?
+                        .encode()
+                } else {
+                    let key = store.signer(id)?;
+                    let signer = hardware::resolve(&key, mode, || {
+                        "create a certificate that can permanently revoke this identity".into()
+                    })?;
+                    store.revoke_certificate(&signer)?.encode()
+                };
                 out.write_all(text.as_bytes())?;
                 Ok(())
             })?;
         }
         Command::Revoke(Revocations::Import { input }) => {
-            let id = open()?.import_certificate(&certificate(&input)?)?;
+            let id = store.import_certificate(&certificate(&input)?)?;
             writeln!(stdout, "revoked locally {id}")?;
         }
         command @ (Command::Sync { .. }
         | Command::Publish { .. }
-        | Command::Rotate(_)
+        | Command::Rotate { .. }
         | Command::Retry { .. }
-        | Command::Retire(_)
+        | Command::Retire { .. }
         | Command::Revoke(Revocations::Submit { .. })) => {
-            let mut store = open()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -193,90 +200,158 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
         }
         command => {
             drop(stdout);
-            return ClientStore::with_local(&config.store, profile.deployment(), |local| {
-                messages::execute(local, command, mode, config.stale_after_seconds)
-            })?;
+            return messages::execute(&store, command, mode, config.stale_after_seconds);
         }
     }
     Ok(())
 }
 
-fn check_policies(profiles: &[Profile], bound: usize, out: &mut impl Write) -> Result<()> {
-    let log = profiles[0].deployment().log.0;
-    let mut policies = Vec::new();
-    for profile in profiles {
-        let deployment = profile.deployment();
-        if deployment.log.0.as_bytes() != log.as_bytes() {
-            return Err(Error::usage("profiles pin different log keys"));
-        }
-        policies.push(deployment.policy()?);
+fn number(value: Option<u64>) -> String {
+    value.map_or_else(|| "none".into(), |n| n.to_string())
+}
+
+fn contact_status(store: &ClientStore<'_>, id: Identity) -> &'static str {
+    match store.resolve_sender(id) {
+        Sender::Revoked => return "revoked",
+        Sender::Unchecked => return "unchecked",
+        Sender::Valid => (),
     }
-    let mut accepted = true;
-    for (b, right) in policies.iter().enumerate() {
-        for (a, left) in policies[..b].iter().enumerate() {
-            let overlap = left.overlap(right);
-            let ok = overlap.tolerates(bound);
-            writeln!(
-                out,
-                "pair={a},{b} quorums={} shared_faults={bound} compatible={ok}",
-                overlap.quorums
-            )?;
-            accepted &= ok;
-        }
+    let local = store.owners().get(&id);
+    if local.is_some_and(Owner::restricted) {
+        return "restricted";
     }
-    if !accepted {
-        return Err(Error::reject("insufficient witness overlap"));
+    if store
+        .coverage(id)
+        .and_then(|c| c.entry.as_ref())
+        .is_none_or(|e| e.key.is_none())
+    {
+        return "no-encryption-key";
     }
+    if local.is_some_and(|o| !o.receiver_keys().any(|(_, usage)| usage == KeyUse::Current)) {
+        return "missing-receiver";
+    }
+    "ready"
+}
+
+fn coverage(record: &Coverage, threshold: u64, out: &mut impl Write) -> Result<()> {
+    let freshness = record.freshness;
+    let last = freshness
+        .observed
+        .map_or_else(|| "never".into(), |n| n.to_string());
+    write!(
+        out,
+        " size={} freshness={} last-verified={last} stale={}",
+        number(record.size),
+        messages::freshness(freshness.status),
+        freshness.stale(now(), threshold)
+    )?;
     Ok(())
 }
 
-fn owners(store: &ClientStore<'_>, details: bool, out: &mut impl Write) -> Result<()> {
-    let client = store.client()?;
-    for (id, own) in &client.snapshot().own {
-        let state = if client.is_revoked(*id) {
+fn audited(owner: &Owner) -> Value {
+    owner
+        .audit
+        .entry
+        .as_ref()
+        .map_or(Value::Absent, |e| e.leaf.value)
+}
+
+fn owners(
+    store: &ClientStore<'_>,
+    details: bool,
+    threshold: u64,
+    out: &mut impl Write,
+) -> Result<()> {
+    for (&id, owner) in store.owners() {
+        let state = if store.revocation(id).is_some() {
             "revoked"
         } else {
-            match client.snapshot().identities.get(id) {
-                None => "unregistered",
-                Some(State::Active { ek: None, .. }) => "signing-only",
-                Some(State::Active { .. }) => "active",
-                Some(State::Revoked) => "revoked",
+            match audited(owner) {
+                Value::Absent => "unregistered",
+                Value::Active { ek_hash: None, .. } => "signing-only",
+                Value::Active { .. } => "active",
+                Value::Revoked { .. } => "revoked",
             }
         };
+        let retries = store.retry_hashes(id)?;
         write!(
             out,
-            "{id} state={state} pending={} retention={} alerts={}",
-            own.pending.is_some(),
-            store.retention(*id)?,
-            own.unreviewed.len()
+            "{id} state={state} pending={} retention={} alerts={} audit-incomplete={} recovery={}",
+            !retries.is_empty(),
+            store.retention(id)?,
+            owner.unresolved.len(),
+            owner.pending > 0,
+            owner.recovery
         )?;
+        coverage(&owner.audit, threshold, out)?;
         if details {
-            write!(out, " signer={}", hardware::description(store, *id)?)?;
+            write!(out, " signer={}", hardware::description(store, id)?)?;
         }
         writeln!(out)?;
+        for hash in retries {
+            writeln!(out, "retry {id} hash={}", Identity::from_bytes(hash))?;
+        }
     }
     Ok(())
-}
-
-fn hex(hash: &[u8; 64]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(128);
-    for byte in hash {
-        write!(text, "{byte:02x}").unwrap();
-    }
-    text
 }
 
 fn alerts(store: &ClientStore<'_>, out: &mut impl Write) -> Result<()> {
-    let client = store.client()?;
-    for (id, own) in &client.snapshot().own {
-        if client.is_revoked(*id) {
+    for &id in store.owners().keys() {
+        owner_alerts(store, id, out)?;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for &id in store.contacts().values() {
+        if !store.owners().contains_key(&id) && store.revocation(id).is_some() && seen.insert(id) {
             writeln!(out, "alert: {id} revoked")?;
-        } else if !client.own_state_matches(*id) && own.unreviewed.is_empty() {
-            writeln!(out, "alert: {id} local key mismatch")?;
         }
-        for (index, leaf) in &own.unreviewed {
-            writeln!(out, "alert: {id} index={index} leaf={}", hex(leaf))?;
+    }
+    Ok(())
+}
+
+fn owner_alerts(store: &ClientStore<'_>, id: Identity, out: &mut impl Write) -> Result<()> {
+    let owner = store.owners().get(&id).ok_or(StoreError::UnknownOwner)?;
+    let revoked = store.revocation(id).is_some();
+    if revoked {
+        writeln!(out, "alert: {id} revoked")?;
+    } else {
+        if owner.recovery {
+            writeln!(out, "alert: {id} recovery pending")?;
+        }
+        if let Value::Active {
+            hash,
+            ek_hash: Some(ek),
+            ..
+        } = audited(owner)
+            && owner
+                .publications
+                .get(&hash)
+                .is_some_and(|flags| flags.authorized)
+            && !owner.receiver_keys().any(|(key, _)| pkh_kem(key) == ek)
+        {
+            writeln!(
+                out,
+                "alert: {id} missing receiver key, cannot decrypt new messages to this key"
+            )?;
+        }
+    }
+    if owner.pending > 0 {
+        writeln!(
+            out,
+            "alert: {id} audit incomplete at position {}, run sync --owner {id}",
+            owner.pending
+        )?;
+    }
+    for &(index, hash) in &owner.unresolved {
+        writeln!(
+            out,
+            "alert: {id} unresolved publication index={index} hash={}",
+            Identity::from_bytes(hash)
+        )?;
+        if !revoked && !owner.publications.get(&hash).is_some_and(|f| f.authorized) {
+            writeln!(
+                out,
+                "warning: suspected signing key compromise. Revoke immediately if this publication is unknown or its original authorization cannot be recovered."
+            )?;
         }
     }
     Ok(())
@@ -293,6 +368,84 @@ fn certificate(path: &Path) -> Result<Revocation<'static>> {
         .ok_or_else(|| Error::reject("invalid revocation certificate"))
 }
 
+fn network(profile: &Profile, credential: bool) -> Result<Network> {
+    let mut network = Network::new(&profile.deployment(), &profile.roots()?)?;
+    if credential && let Some(token) = profile.submission_token()? {
+        network = network.with_submission_token(token);
+    }
+    Ok(network)
+}
+
+async fn sync(
+    store: &mut ClientStore<'_>,
+    profile: &Profile,
+    directory: usize,
+    selection: Selection,
+    out: &mut impl Write,
+) -> Result<()> {
+    if directory >= profile.config.directories.len() {
+        return Err(Error::usage("directory index out of range"));
+    }
+    match selection {
+        Selection::Owner(id) if !store.owners().contains_key(&id) => {
+            return Err(StoreError::UnknownOwner.into());
+        }
+        Selection::Contact(id) if store.contact(id).is_none() => {
+            return Err(StoreError::ContactConflict.into());
+        }
+        _ => (),
+    }
+    let network = network(profile, false)?;
+    let result = store.refresh(&network, directory, selection, now).await;
+    // An earlier bucket, owner audit or immediate protection can have
+    // committed even when a later request failed.
+    alerts(store, &mut io::stderr().lock())?;
+    let report = result.map_err(|error| Error::online(format!("sync incomplete ({error})")))?;
+    writeln!(out, "size={}", report.size)?;
+    let mut fresh = true;
+    for (id, status) in report.contacts {
+        writeln!(
+            out,
+            "contact {id} freshness={}",
+            messages::freshness(Some(status))
+        )?;
+        fresh &= status == Status::Verified;
+        if let Some(hash) = store.logged_revocation(id) {
+            writeln!(
+                out,
+                "revoked in log {id} hash={}",
+                Identity::from_bytes(hash)
+            )?;
+        }
+    }
+    for audit in report.audits {
+        let id = audit.id;
+        writeln!(
+            out,
+            "owner {id} freshness={}",
+            messages::freshness(Some(audit.status))
+        )?;
+        fresh &= audit.status == Status::Verified;
+        match audited(&store.owners()[&id]) {
+            Value::Active { hash, .. } if store.publication(id, hash)?.confirmed => {
+                writeln!(out, "confirmed {id} hash={}", Identity::from_bytes(hash))?;
+            }
+            Value::Revoked { hash, .. } if store.contact(id).is_none() => {
+                writeln!(
+                    out,
+                    "revoked in log {id} hash={}",
+                    Identity::from_bytes(hash)
+                )?;
+            }
+            _ => (),
+        }
+    }
+    if !fresh {
+        return Err(Error::online("sync incomplete"));
+    }
+    Ok(())
+}
+
 async fn online(
     store: &mut ClientStore<'_>,
     profile: &Profile,
@@ -301,116 +454,118 @@ async fn online(
     out: &mut impl Write,
 ) -> Result<()> {
     profile.config.warn_if_plaintext();
-    let ca = profile.roots()?;
-    let token = match command {
-        Command::Sync { .. }
-        | Command::Revoke(Revocations::Submit {
-            without_token: true,
-            ..
-        }) => None,
-        _ => profile.submission_token()?,
-    };
-    let id = match command {
-        Command::Sync { budget } => {
-            let mut remaining = budget.or(profile.config.budget_bytes).unwrap_or(u64::MAX);
-            let sync = store.freshen(&ca, &mut remaining, now).await?;
-            let state = store.client()?.snapshot();
-            writeln!(
-                out,
-                "size={} freshness={}",
-                state.frontier.size(),
-                messages::freshness(Some(sync.freshness))
-            )?;
-            for id in sync.report.confirmed {
-                writeln!(out, "confirmed {id}")?;
-            }
-            for index in sync.report.invalid_entries {
-                eprintln!("warning: invalid log entry {index}");
-            }
-            alerts(store, &mut io::stderr().lock())?;
-            match sync.freshness {
-                Freshness::Verified => {}
-                Freshness::NotFresh(Reason::NoWitnesses) => {
-                    eprintln!("warning: witnessing is disabled")
-                }
-                Freshness::NotFresh(_) => return Err(Error::online("sync incomplete")),
-            }
-            return Ok(());
+    match command {
+        Command::Sync {
+            directory,
+            contacts,
+            owner,
+            contact,
+        } => {
+            let selection = if let Some(id) = owner {
+                Selection::Owner(id)
+            } else if let Some(id) = contact {
+                Selection::Contact(id)
+            } else if contacts {
+                Selection::Contacts
+            } else {
+                Selection::All
+            };
+            return sync(store, profile, directory, selection, out).await;
         }
-        Command::Revoke(Revocations::Submit { input, .. }) => {
-            let certificate = certificate(&input)?;
-            let mut network = store.network(&ca)?;
-            if let Some(token) = token {
-                network = network.with_submission_token(token);
+        Command::Revoke(Revocations::Submit {
+            input,
+            without_token,
+        }) => {
+            let cert = certificate(&input)?;
+            let id = cert.identity();
+            if store
+                .revocation(id)
+                .is_some_and(|raw| raw != cert.as_bytes())
+            {
+                return Err(Error::reject(
+                    "a different revocation is retained, use revoke export to retry it",
+                ));
             }
-            let result = network
-                .submit_revoke(&certificate)
+            store.import_certificate(&cert)?;
+            eprintln!("revoked locally {id}");
+            let network = network(profile, !without_token)?;
+            store
+                .submit_revocation(&network, id)
                 .await
                 .map_err(|e| Error::online(e.to_string()))?;
-            return receipt(out, certificate.identity(), result);
+            writeln!(
+                out,
+                "admitted {id} hash={} (unconfirmed, run sync)",
+                Identity::from_bytes(leaf_hash(cert.as_bytes()))
+            )?;
+            return Ok(());
         }
-        Command::Publish {
-            target,
-            signing_only,
-        } => {
+        _ => (),
+    }
+    let network = network(profile, true)?;
+    let (id, hash) = match command {
+        Command::Publish { id, signing_only } => {
             let choice = if signing_only {
                 Publication::SigningOnly
             } else {
                 Publication::Rotate
             };
-            prepare(store, mode, target, choice, true)?
+            (id, prepare(store, mode, id, choice, true)?)
         }
-        Command::Rotate(target) => prepare(store, mode, target, Publication::Rotate, false)?,
-        Command::Retire(target) => prepare(store, mode, target, Publication::SigningOnly, false)?,
-        Command::Retry { id } => id,
+        Command::Rotate { id } => (id, prepare(store, mode, id, Publication::Rotate, false)?),
+        Command::Retire { id } => (
+            id,
+            prepare(store, mode, id, Publication::SigningOnly, false)?,
+        ),
+        Command::Retry { id, hash } => (id, hash),
         _ => unreachable!("offline command"),
     };
-    let result = store
-        .submit_pending(&ca, id, token)
+    let text = Identity::from_bytes(hash);
+    store
+        .submit_publish(&network, id, hash)
         .await
-        .inspect_err(|error| {
-            if matches!(error, actual_trash_client::store::Error::Sync(_)) {
-                eprintln!("publication saved locally, sync before retrying");
+        .map_err(|error| {
+            if matches!(
+                error,
+                StoreError::Transport(_) | StoreError::Http(_) | StoreError::InvalidResponse
+            ) {
+                eprintln!("publication saved locally {id} hash={text}, sync before retrying");
+                Error::online(error.to_string())
+            } else {
+                error.into()
             }
         })?;
-    receipt(out, id, result)
+    writeln!(out, "admitted {id} hash={text} (unconfirmed, run sync)")?;
+    Ok(())
 }
 
 fn prepare(
     store: &mut ClientStore<'_>,
     mode: Mode,
-    target: PublicationTarget,
+    id: Identity,
     choice: Publication,
     initial: bool,
-) -> Result<Identity> {
-    let id = target.id;
-    let pending = store.pending_publish(id)?.is_some();
-    if pending && !target.replace_pending {
-        return Err(Error::reject(
-            "publication already pending, sync or retry before using --replace-pending",
-        ));
+) -> Result<Hash> {
+    let owner = store.owners().get(&id).ok_or(StoreError::UnknownOwner)?;
+    let previous = audited(owner);
+    if store.revocation(id).is_some() || matches!(previous, Value::Revoked { .. }) {
+        return Err(StoreError::Revoked.into());
     }
-    let previous = store.client()?.snapshot().identities.get(&id);
-    if previous.is_some() == initial {
+    if owner.restricted() {
+        owner_alerts(store, id, &mut io::stderr().lock())?;
+        return Err(StoreError::Restricted.into());
+    }
+    if matches!(previous, Value::Absent) != initial {
         return Err(Error::reject(if initial {
             "identity already registered"
         } else {
             "sync or publish this identity first"
         }));
     }
+    let competing = !store.retry_hashes(id)?.is_empty();
     let key = store.signer(id)?;
     let signer = hardware::resolve(&key, mode, || {
-        hardware::prompt::publication(previous, choice, pending)
+        hardware::prompt::publication(previous, choice, competing)
     })?;
-    store.prepare_publish(&signer, choice)?;
-    Ok(id)
-}
-
-fn receipt(out: &mut impl Write, id: Identity, result: Admission) -> Result<()> {
-    let state = match result {
-        Admission::Admitted => "admitted",
-        Admission::Queued => "queued",
-    };
-    writeln!(out, "{state} {id} (unconfirmed, run sync)")?;
-    Ok(())
+    Ok(leaf_hash(&store.prepare_publish(&signer, choice)?))
 }

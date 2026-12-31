@@ -9,7 +9,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use actual_trash_client::store::{ClientStore, Deployment, StoredSigner};
+    use actual_trash_client::thin::{ClientStore, Deployment, StoredSigner};
     use actual_trash_messages::{Identity, VerifyingKey87};
     use cryptokit::CryptoKitError;
     use cryptokit::secure_enclave::{
@@ -39,6 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config["log"]["url"].as_str().ok_or("invalid log URL")?,
         ),
         witnesses: keys.iter().collect(),
+        directories: config["directories"]
+            .as_array()
+            .ok_or("missing directories")?
+            .iter()
+            .map(|value| value.as_str().ok_or("invalid directory URL"))
+            .collect::<Result<Vec<_>, _>>()?,
         threshold: config["threshold"]
             .as_integer()
             .ok_or("missing threshold")?

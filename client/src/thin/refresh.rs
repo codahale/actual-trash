@@ -47,13 +47,24 @@ impl ClientStore<'_> {
         clock: impl Fn() -> Option<u64>,
     ) -> Result<Report> {
         let session = network.directory(&self.deployment, directory)?;
-        let body = match pin::pin(self, &session).await {
+        match self.attempt(&session, selection, &clock).await {
             Err(Error::Stale) => {
+                // Re-derive prefixes, cutoffs and observation times even if a
+                // concurrent refresh only renewed the very same checkpoint.
                 *self = Self::open(self.storage.root(), self.deployment.clone())?;
-                pin::pin(self, &session).await?
+                self.attempt(&session, selection, &clock).await
             }
-            result => result?,
-        };
+            result => result,
+        }
+    }
+
+    async fn attempt(
+        &mut self,
+        session: &actual_trash_https::Session<'_>,
+        selection: Selection,
+        clock: &dyn Fn() -> Option<u64>,
+    ) -> Result<Report> {
+        let body = pin::pin(self, session).await?;
         let sample = clock();
         let bytes = self.profile.pin.certificate.clone().ok_or(Error::PinLost)?;
         let certificate = self.deployment.pins()?.verify(&bytes)?;
@@ -101,7 +112,7 @@ impl ClientStore<'_> {
             let q = 1usize << (depth - group_depth);
             let g = usize::from(group_depth);
             let limit = q * (72 + 16) + g.div_ceil(8) + 72 * g;
-            let data = net::get(&session, &url, limit).await?;
+            let data = net::get(session, &url, limit).await?;
             let buckets = verify_group(
                 body.tree_size(),
                 body.directory_root(),
@@ -114,7 +125,7 @@ impl ClientStore<'_> {
                 if !paths.contains(&path) {
                     continue;
                 }
-                let entries = bucket::lookup(self, &session, bucket).await?;
+                let entries = bucket::lookup(self, session, bucket).await?;
                 if self.profile.contacts.keys().any(|&id| path.contains(id)) {
                     self.update(|p| {
                         if p.pin.certificate.as_ref() != Some(&bytes) {
@@ -143,7 +154,7 @@ impl ClientStore<'_> {
                         .cloned()
                         .or_else(|| self.owners()[&id].audit.entry.clone())
                         .unwrap_or_else(|| Entry::empty(id));
-                    let result = audit::audit(self, &session, id, target, &clock, sample).await?;
+                    let result = audit::audit(self, session, id, target, clock, sample).await?;
                     report.audits.push(result);
                 }
             }

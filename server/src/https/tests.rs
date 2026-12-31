@@ -1,4 +1,9 @@
 use super::*;
+use crate::{
+    storage::log::{self, Limits, Log, Publisher},
+    validating,
+};
+use actual_trash_keys::{Identity, SigningRequest, certificate::CosignResponse};
 use axum::{
     Extension,
     body::{Bytes, to_bytes},
@@ -7,12 +12,11 @@ use axum::{
 };
 use rustls::{NamedGroup, ProtocolVersion};
 use tokio::sync::oneshot;
+use verified_garbage::mldsa87::SigningKey87;
 
 fn fixture(name: &str) -> Vec<u8> {
     let data = include_str!("../../../vectors/https.txt")
         .lines()
-        .chain(include_str!("../../../vectors/checkpoints.txt").lines())
-        .chain(include_str!("../../../vectors/key-events.txt").lines())
         .find_map(|s| s.strip_prefix(&format!("{name} = ")))
         .unwrap();
     (0..data.len())
@@ -114,44 +118,45 @@ async fn verified_tls13_and_hostname_checks() {
     }
 }
 
-#[tokio::test]
-async fn slow_renewal_survives_idle_checks_but_yields_to_growth() {
-    use crate::{LogService, WitnessService, provision, publication::Publisher};
-    use actual_trash_keys::Identity;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn services(
+    path: &std::path::Path,
+    publish_genesis: bool,
+) -> (Arc<Log>, SigningKey87, Identity, Router) {
+    let (config, key, witness) = log::fixture(path);
+    let pair = validating::Config {
+        log: config.log.clone(),
+        witnesses: config.witnesses.clone(),
+        threshold: config.threshold,
+        faults: config.faults,
+        primary: path.join("witness"),
+        independent: path.join("witness.guard"),
+    };
+    pair.initialize(witness.verifying_key()).unwrap();
+    config.initialize().unwrap();
+    let log = Arc::new(Log::open(config).unwrap());
+    let id = Identity::from(witness.verifying_key());
+    if publish_genesis {
+        let genesis = log.prepare(&key, false).unwrap().unwrap();
+        assert!(
+            log.collect(&genesis.body, id, &log::reply(&genesis.body, &witness, 1))
+                .unwrap()
+        );
+    }
+    let router = validating::Service::open(witness, vec![pair])
+        .unwrap()
+        .router();
+    (log, key, id, router)
+}
 
-    let _workers = crate::service::TEST_WORKERS.read().await;
+#[tokio::test]
+async fn slow_renewal_survives_idle_checks() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    let signer = |name| provision::signing_key(fixture(name).as_slice(), None).unwrap();
-    let log_key = signer("log_seed");
-    let key = signer("w0_seed");
-    let pin = key.verifying_key().clone();
-    let witness = WitnessService::new(
-        key,
-        vec![(log_key.verifying_key().clone(), path.join("witness"))],
-        path.to_owned(),
-    )
-    .unwrap();
-    witness.initialize().unwrap();
-    let requests = Arc::new(AtomicUsize::new(0));
-    let stalled = Arc::new(Notify::new());
-    let signal = stalled.clone();
-    let router = witness.router().unwrap().layer(axum::middleware::from_fn(
-        move |req: Request, next: axum::middleware::Next| {
-            let attempt = requests.fetch_add(1, Ordering::Relaxed);
-            let signal = signal.clone();
-            async move {
-                match attempt {
-                    0 => sleep(Duration::from_millis(75)).await,
-                    1 => {
-                        signal.notify_one();
-                        std::future::pending::<()>().await;
-                    }
-                    _ => (),
-                }
-                next.run(req).await
-            }
+    let (log, key, id, router) = services(dir.path(), true);
+    let before = log.snapshot().unwrap().unwrap();
+    let router = router.layer(axum::middleware::from_fn(
+        |req: Request, next: axum::middleware::Next| async move {
+            sleep(Duration::from_millis(75)).await;
+            next.run(req).await
         },
     ));
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), None)
@@ -161,70 +166,31 @@ async fn slow_renewal_survives_idle_checks_but_yields_to_growth() {
         .parse()
         .unwrap();
     let server = tokio::spawn(listener.serve(router, std::future::pending()));
-    let log = Arc::new(
-        LogService::new(path.join("log"), log_key, vec![(pin.clone(), url)], 1, 0).unwrap(),
-    );
-    log.initialize().unwrap();
-    let mut store = log.connect().unwrap();
-    store
-        .begin(|_, _| fixture("log_0").try_into().ok())
-        .unwrap();
-    assert!(
-        store
-            .accept(Identity::from(&pin), &fixture("w0_0"))
-            .unwrap()
-    );
-    let before = store.get("/checkpoint").unwrap();
-    let run = || {
-        tokio::spawn(
-            Publisher::new(log.clone(), None)
-                .unwrap()
-                .run(Duration::from_millis(10)),
-        )
-    };
+    let publisher = Publisher::new(log.clone(), key, [(id, url)].into(), None).unwrap();
+    let worker = tokio::spawn(publisher.run(Duration::from_millis(10)));
     timeout(Duration::from_secs(5), async {
-        let idle = run();
-        while store.get("/checkpoint").unwrap() == before {
+        loop {
+            let latest = log.snapshot().unwrap().unwrap();
+            assert_eq!(latest.body(), before.body());
+            if latest.certificate() != before.certificate() {
+                break;
+            }
             sleep(Duration::from_millis(10)).await;
         }
-        idle.abort();
-        let _ = idle.await;
-        let active = run();
-        stalled.notified().await;
-        store.submit(&fixture("initial")).unwrap();
-        while store.publisher().unwrap().published().unwrap().tree_size() == 0 {
-            sleep(Duration::from_millis(10)).await;
-        }
-        active.abort();
     })
     .await
     .unwrap();
+    worker.abort();
     server.abort();
 }
 
 #[tokio::test]
 async fn http3_log_and_witness_routes() {
-    use crate::{LogService, WitnessService, provision};
-    let _workers = crate::service::TEST_WORKERS.read().await;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    let signer = |name| provision::signing_key(fixture(name).as_slice(), None).unwrap();
-    let log =
-        Arc::new(LogService::new(path.join("log"), signer("log_seed"), vec![], 0, 0).unwrap());
-    log.initialize().unwrap();
-    let witness = WitnessService::new(
-        signer("w0_seed"),
-        vec![(
-            provision::verifying_key(fixture("log_vk").as_slice()).unwrap(),
-            path.join("witness"),
-        )],
-        path.to_owned(),
-    )
-    .unwrap();
-    witness.initialize().unwrap();
+    let (log, key, id, router) = services(dir.path(), false);
     let router = Router::new()
-        .nest("/log", log.router().unwrap())
-        .nest("/witness", witness.router().unwrap());
+        .nest("/log", log::router(log.clone(), None, Limits::default()))
+        .nest("/witness", router);
     let (listener, url, _tcp) = listener(Version::HTTP_3).await;
     let server = tokio::spawn(listener.serve(router, std::future::pending()));
     let tls = connector(&fixture("ca")).unwrap();
@@ -246,57 +212,72 @@ async fn http3_log_and_witness_routes() {
     };
     let read = |req: axum::http::request::Builder| send(req.body(Bytes::new()).unwrap());
 
-    let event = fixture("initial");
+    let owner = SigningKey87::from_seed(&[13; 32]).unwrap();
+    let req = SigningRequest::publish(owner.verifying_key(), None, None).unwrap();
+    let signature = owner.sign(req.message(), req.context()).unwrap();
+    let event = req.finish(&signature).unwrap();
     let submitted = post("/log/submit/event", event.clone()).await.unwrap();
     assert_eq!(submitted.status(), 200);
+    assert!(submitted.body().is_empty());
     assert_eq!(submitted.headers()["cache-control"], "no-store");
-    let tile = "/log/tile/entries/0.p/1";
-    let full = read(Request::get(tile)).await.unwrap();
+    let interval = "/log/events/0/1";
+    let checkpoint = "/log/checkpoint";
+    assert_eq!(read(Request::get(checkpoint)).await.unwrap().status(), 404);
+    for size in 0..=1 {
+        assert_eq!(read(Request::get(interval)).await.unwrap().status(), 404);
+        let round = log.prepare(&key, false).unwrap().unwrap();
+        assert_eq!(round.body.tree_size(), size);
+        let cosign = |probe| {
+            let request = log.request(&round, None, probe).unwrap().unwrap();
+            post("/witness/cosign", request.to_vec())
+        };
+        if size == 1 {
+            let stale = cosign(true).await.unwrap();
+            assert_eq!(stale.status(), 409);
+            assert_eq!(stale.body().as_ref(), &0u64.to_be_bytes());
+        }
+        let signed = cosign(false).await.unwrap();
+        assert_eq!(signed.status(), 200);
+        assert_eq!(signed.headers()["cache-control"], "no-store");
+        assert_eq!(signed.body().len(), CosignResponse::SIZE);
+        let retry = cosign(true).await.unwrap();
+        assert_eq!(retry.status(), 200);
+        assert_eq!(retry.body(), signed.body());
+        assert!(log.collect(&round.body, id, signed.body()).unwrap());
+        let latest = read(Request::get(checkpoint)).await.unwrap();
+        assert_eq!(latest.status(), 200);
+        assert_eq!(
+            latest.body().as_ref(),
+            log.snapshot().unwrap().unwrap().certificate()
+        );
+    }
+    let full = read(Request::get(interval)).await.unwrap();
     assert_eq!(full.status(), 200);
-    assert!(full.body().ends_with(&event));
-    let head = read(Request::head(tile)).await.unwrap();
+    assert_eq!(full.body().as_ref(), event);
+    assert!(
+        full.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let head = read(Request::head(interval)).await.unwrap();
     assert_eq!(
         head.headers()["content-length"],
         full.body().len().to_string()
     );
     assert!(head.body().is_empty());
-    let conditional = read(Request::get(tile).header("if-none-match", &full.headers()["etag"]))
+    let range = read(Request::get(interval).header("range", "bytes=7-"))
         .await
         .unwrap();
-    assert_eq!(conditional.status(), 304);
-    assert!(conditional.body().is_empty());
-    let range = read(Request::get(tile).header("range", "bytes=7-"))
-        .await
-        .unwrap();
-    assert_eq!(range.status(), 206);
-    assert_eq!(range.body(), &full.body().slice(7..));
-
-    let cosign = |name| post("/witness/cosign", fixture(name));
-    assert_eq!(cosign("cosign_request").await.unwrap().status(), 200);
-    let stale = cosign("cosign_request").await.unwrap();
-    assert_eq!(stale.status(), 409);
-    assert_eq!(stale.body().as_ref(), fixture("stale_reply"));
-    let retry = cosign("retry_request").await.unwrap();
-    assert_eq!(retry.status(), 200);
-    let checkpoint = format!(
-        "/witness{}",
-        String::from_utf8(fixture("witness_path")).unwrap()
+    assert_eq!(range.status(), 200);
+    assert_eq!(range.body(), full.body());
+    assert_eq!(
+        read(Request::get("/witness/checkpoint"))
+            .await
+            .unwrap()
+            .status(),
+        404
     );
-    let latest = url
-        .exchange(
-            &tls,
-            Request::get(checkpoint)
-                .header("cache-control", "no-store")
-                .body(Bytes::new())
-                .unwrap(),
-            0,
-        )
-        .await
-        .unwrap();
-    assert_eq!(latest.version(), Version::HTTP_3);
-    assert_eq!(latest.headers()["cache-control"], "no-store");
-    assert_eq!(latest.status(), 404);
-    assert_eq!(retry.body().len(), 4635);
     server.abort();
 }
 

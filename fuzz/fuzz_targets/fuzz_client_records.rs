@@ -4,7 +4,7 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(
     init: {
-        // Build the template store before timing corpus replay.
+        // Verify the template certificate and frontier before corpus replay.
         check_records(&[15]);
     },
     |data: &[u8]| {

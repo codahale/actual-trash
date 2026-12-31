@@ -3,38 +3,19 @@
 //! [validating] verifies directory updates and records witness decisions.
 //! [storage] provides separate transactional indexes for logs and directories.
 //!
-//! A [LogStore] holds exclusive ownership of an append-only journal. Clone
-//! the handle for concurrent requests. Opening replays the history and may
-//! discard one interrupted append. [audit_log] strictly checks a read-only
-//! snapshot against trusted public pins. After [Error::JournalCommit], stop
-//! the service and establish storage health before reopening.
-//!
-//! A [WitnessStore] owns two files with alternating slots. Keep the independent
-//! record outside the primary backup's restore domain. Stop on a storage failure
-//! and establish storage health before reopening. Use canonical paths in
-//! trusted local directories. Older backups may roll back state.
-//!
-//! Signing callbacks take the message followed by the domain separation
-//! context. Supply a hedged ML-DSA-87 signer and return None on failure.
-//! Secret keys never enter the stores.
+//! A [storage::log::Log] admits events and publishes certified prefixes.
+//! A [storage::directory::Replica] replays the published history independently.
+//! Keep each log and witness rollback record outside its primary backup's
+//! restore domain. Recover the exact latest state before resuming signing.
 #![forbid(unsafe_code)]
 
-mod admission;
 pub mod https;
-mod log_store;
 pub mod provision;
-pub mod publication;
-mod service;
 mod slots;
 pub mod storage;
 pub mod validating;
-pub use service::{LogService, WitnessService};
-mod witness_store;
 
-pub use log_store::{LogStore, Replay, Report, audit_log};
-pub use witness_store::WitnessStore;
-
-use actual_trash_keys::{checkpoint, log};
+use actual_trash_keys::certificate;
 use std::{
     fmt,
     fs::{File, OpenOptions},
@@ -48,15 +29,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     Io(io::Error),
     Database(redb::Error),
-    /// An append may or may not have reached stable storage.
-    JournalCommit(io::Error),
-    JournalStopped,
     /// An I/O or consistency failure disabled this witness store.
     WitnessStopped,
     Schema,
     Configuration,
-    /// Ordinary admission requires a valid submission credential.
-    Unauthorized,
     /// The admission window is full. Delay in seconds until the next window.
     RateLimited(u64),
     Exhausted,
@@ -69,8 +45,7 @@ pub enum Error {
     /// A competing writer changed the expected records.
     Stale,
     Signing,
-    Log(log::Error),
-    Witness(checkpoint::Error),
+    Verification(certificate::Error),
 }
 
 impl fmt::Display for Error {
@@ -78,12 +53,9 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Io(e) => return e.fmt(f),
             Self::Database(e) => return write!(f, "database error ({e})"),
-            Self::WitnessStopped => "witness stopped after storage failure",
-            Self::JournalCommit(e) => return write!(f, "unconfirmed journal commit ({e})"),
-            Self::JournalStopped => "journal stopped after storage failure",
+            Self::WitnessStopped => "witness signing halted",
             Self::Schema => "unsupported storage format",
             Self::Configuration => "store belongs to a different role, key or witness policy",
-            Self::Unauthorized => "submission credential required",
             Self::RateLimited(delay) => {
                 return write!(f, "admission limited, retry in {delay} seconds");
             }
@@ -94,8 +66,7 @@ impl fmt::Display for Error {
             Self::Rollback => "rollback or inconsistent durable state, signing disabled",
             Self::Stale => "durable state changed",
             Self::Signing => "signer unavailable",
-            Self::Log(e) => return e.fmt(f),
-            Self::Witness(e) => return e.fmt(f),
+            Self::Verification(e) => return e.fmt(f),
         })
     }
 }
@@ -103,10 +74,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(e) | Self::JournalCommit(e) => Some(e),
+            Self::Io(e) => Some(e),
             Self::Database(e) => Some(e),
-            Self::Log(e) => Some(e),
-            Self::Witness(e) => Some(e),
+            Self::Verification(e) => Some(e),
             _ => None,
         }
     }
@@ -146,15 +116,9 @@ impl From<actual_trash_keys::tlog::Error> for Error {
     }
 }
 
-impl From<log::Error> for Error {
-    fn from(e: log::Error) -> Self {
-        Self::Log(e)
-    }
-}
-
-impl From<checkpoint::Error> for Error {
-    fn from(e: checkpoint::Error) -> Self {
-        Self::Witness(e)
+impl From<certificate::Error> for Error {
+    fn from(e: certificate::Error) -> Self {
+        Self::Verification(e)
     }
 }
 
@@ -193,19 +157,4 @@ fn sync_parent(parent: &Path) -> io::Result<()> {
         opts.write(true).custom_flags(0x0200_0000);
     }
     opts.open(parent)?.sync_all()
-}
-
-// Keep the underlying storage error across the core's boolean commit callbacks.
-fn persist<T, E: Into<Error>>(
-    run: impl FnOnce(&mut dyn FnMut(Result<()>) -> bool) -> std::result::Result<T, E>,
-) -> Result<T> {
-    let mut failure = None;
-    let result = run(&mut |write| {
-        failure = write.err();
-        failure.is_none()
-    });
-    match failure {
-        Some(e) => Err(e),
-        None => result.map_err(Into::into),
-    }
 }

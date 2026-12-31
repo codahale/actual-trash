@@ -315,7 +315,7 @@ impl Log {
 }
 
 #[cfg(test)]
-fn fixture(dir: &std::path::Path) -> (Config, SigningKey87, SigningKey87) {
+pub(crate) fn fixture(dir: &std::path::Path) -> (Config, SigningKey87, SigningKey87) {
     let log = SigningKey87::from_seed(&[9; 32]).unwrap();
     let witness = SigningKey87::from_seed(&[5; 32]).unwrap();
     (
@@ -333,7 +333,7 @@ fn fixture(dir: &std::path::Path) -> (Config, SigningKey87, SigningKey87) {
 }
 
 #[cfg(test)]
-fn reply(body: &Body, key: &SigningKey87, time: u64) -> Vec<u8> {
+pub(crate) fn reply(body: &Body, key: &SigningKey87, time: u64) -> Vec<u8> {
     let mut raw = time.to_be_bytes().to_vec();
     raw.extend(
         key.sign(&body.timestamped(time), Body::WITNESS_CONTEXT)

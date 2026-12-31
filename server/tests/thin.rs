@@ -4,6 +4,7 @@
 use actual_trash_client::thin::{
     ClientStore, Deployment, Error, Flags, Network, Publication, Selection, Status, StoredSigner,
 };
+use actual_trash_client::{Messages, Mode};
 use actual_trash_keys::{Identity, directory::Value, leaf_hash};
 use actual_trash_server::{
     https::Listener,
@@ -13,6 +14,7 @@ use actual_trash_server::{
 use axum::{Router, extract::Request, middleware};
 use std::{
     future::pending,
+    io::{Cursor, Read},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -176,6 +178,8 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
 
     let mut client = ClientStore::open(&path, deployment.clone())?;
     assert!(matches!(client.retry(id, hash), Err(Error::Restricted)));
+    let files = Messages::new(&client, Mode::Interactive, clock, 300);
+    assert!(files.sign(&*owner, &b""[..]).is_err());
     assert!(matches!(
         client.prepare_publish(&*owner, Publication::Rotate),
         Err(Error::Restricted)
@@ -221,6 +225,29 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     assert!(!other.current && !other.confirmed);
     assert!(client.retry_hashes(id)?.is_empty());
 
+    // The self nickname must use the audited binding even if the contact
+    // record is usable. A later revocation changes only new operations.
+    let frozen = ClientStore::open(&path, deployment.clone())?;
+    let files = Messages::new(&frozen, Mode::Interactive, clock, 300);
+    let mut ciphertext = Vec::new();
+    let _ = files
+        .encrypt(
+            &*owner,
+            &[frozen.contacts()["self"], id],
+            &b"letters"[..],
+            &mut ciphertext,
+        )
+        .unwrap();
+    let mut opened = files
+        .decrypt_reader(None, Cursor::new(&ciphertext))
+        .unwrap()
+        .value;
+    assert!(
+        files
+            .authenticate(Some(&[]), ciphertext.as_slice())
+            .is_err()
+    );
+
     // Submission by another device must reach this owner through a contact-only refresh.
     let cert = client.revoke_certificate(&*owner)?;
     let mut device = ClientStore::create(root.join("other"), deployment.clone())?;
@@ -237,6 +264,17 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     assert_eq!(client.owners()[&id].pending, 4);
     assert_eq!(client.owners()[&id].audit.size, Some(3));
     assert!(!client.publication(id, second)?.confirmed);
+    let mut plaintext = Vec::new();
+    opened.read_to_end(&mut plaintext)?;
+    assert_eq!(plaintext, b"letters");
+    assert!(matches!(
+        files.authenticate(None, ciphertext.as_slice()),
+        Err(actual_trash_client::Error::Policy(Error::Stale))
+    ));
+    let files = Messages::new(&client, Mode::Interactive, clock, 300);
+    assert!(
+        matches!(files.authenticate(None,ciphertext.as_slice()), Err(actual_trash_client::Error::Revoked(revoked)) if revoked==id)
+    );
     tasks.shutdown().await;
     Ok(())
 }

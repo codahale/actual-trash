@@ -15,7 +15,7 @@ secure-enclave = ["actual-trash-client/secure-enclave"]
 yubikey = ["dep:asn1", "dep:rpassword", "dep:yubikit"]
 
 [dependencies]
-actual-trash-client = { path = "../client", features = ["store", "sync"] }
+actual-trash-client = { path = "../client", features = ["sync"] }
 actual-trash-https = { workspace = true, features = ["transport"] }
 actual-trash-identity.workspace = true
 actual-trash-keys = { path = "../keys" }
@@ -31,5 +31,8 @@ yubikit = { version = "=1.0.0-beta.1", optional = true, default-features = false
 zeroize.workspace = true
 
 [dev-dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util.workspace = true
 proptest.workspace = true
 verified-garbage.workspace = true

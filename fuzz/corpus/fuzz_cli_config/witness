@@ -1,8 +1,10 @@
 store='client.store'
 ca='ca.pem'
-threshold=1
+threshold=3
+faults=1
 stale_after_seconds=3600
-witnesses=['w0']
+witnesses=['w0','w1','w2','w3']
+directories=['https://dir.test','https://dir2.test']
 [log]
 url='https://log.test'
 key='log.vk'

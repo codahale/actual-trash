@@ -61,9 +61,9 @@ def main():
     elif args.command == "demo":
         demo(root, bins)
     elif args.command == "audit":
-        print(audit(root, bins))
+        print(audit(root, bins, live=True))
     else:
-        sync(root, bins, json.loads(manifest.read_text())[0])
+        sync(root, bins, json.loads(manifest.read_text())[2])
 
 
 if __name__ == "__main__":

@@ -244,7 +244,7 @@ def key_events(material, private):
     rotate = publish("rotate", 1, initial, ek1)
     publish("retire_after_rotate", 2, rotate, None)
     publish("reuse", 2, rotate, ek0)
-    # Standalone-valid, but invalid successors of their named predecessors.
+    # These standalone-valid publications leave the preceding value unchanged.
     publish("unchanged_key", 1, initial, ek0)
     publish("unchanged_none", 1, register, None)
     publish("skipped", 2, initial, ek1)
@@ -296,65 +296,69 @@ def reduction_vectors(material, events):
     return fields
 
 
-def directory_vectors(material, client, reduction):
-    # Rebuild every level bottom-up, using integers as path prefixes.
-    # This history stays at depth zero, so only the root is ranked.
-    def parent(depth, left, right):
-        content = h(LABEL + b"hash:dir:node" + u16(depth) + left + right)
-        return max(left[:8], right[:8]) + content
+def directory_parent(depth, left, right):
+    content = h(LABEL + b"hash:dir:node" + u16(depth) + left + right)
+    return max(left[:8], right[:8]) + content
 
-    empty = {512: u64(0) + h(LABEL + b"hash:dir:empty")}
-    for d in reversed(range(512)):
-        empty[d] = parent(d, empty[d+1], empty[d+1])
 
-    def build(leaves):
-        nodes = {}
-        for identity, prior in leaves.items():
-            key = int.from_bytes(identity, "big")
-            digest = h(LABEL + b"hash:dir:leaf" + identity + prior[8:])
-            nodes[512, key] = prior[:8] + digest
-        keys = [key for depth, key in nodes]
-        for d in reversed(range(512)):
-            keys = {key >> 1 for key in keys}
-            for key in keys:
-                left, right = (nodes.get((d+1, key*2+i), empty[d+1]) for i in range(2))
-                nodes[d, key] = parent(d, left, right)
-        content = nodes[0, 0]
-        positions = sorted((p[:8] for p in leaves.values()), reverse=True)
-        ranks = b"".join(positions[1:3]).ljust(16, b"\0")
-        root = content[:8] + h(LABEL + b"hash:dir:ranked" + content[8:] + ranks)
-        return nodes, root, content, ranks
+DIRECTORY_EMPTY = {512: u64(0) + h(LABEL + b"hash:dir:empty")}
+for d in reversed(range(512)):
+    DIRECTORY_EMPTY[d] = directory_parent(d, DIRECTORY_EMPTY[d + 1], DIRECTORY_EMPTY[d + 1])
 
-    def path(nodes, identity, start):
-        # Left siblings precede the target in ascending depth, right
-        # siblings follow it in descending depth.
+
+def build_directory(leaves):
+    # Rebuild all levels from signed leaf material. These small histories
+    # stay at bucket depth zero, so only the root is ranked.
+    nodes = {}
+    for identity, prior in leaves.items():
         key = int.from_bytes(identity, "big")
-        left, right = [], []
-        for d in range(start+1, 513):
-            prefix = key >> (512-d)
-            (left if prefix & 1 else right).append(nodes.get((d, prefix ^ 1)))
-        order = left + right[::-1]
-        bits = "".join("1" if node else "0" for node in order)
-        bitmap = int(bits.ljust((len(bits)+7)//8*8, "0") or "0", 2)
-        return bitmap.to_bytes((len(bits)+7)//8, "big") + b"".join(filter(None, order))
+        digest = h(LABEL + b"hash:dir:leaf" + identity + prior[8:])
+        nodes[512, key] = prior[:8] + digest
+    keys = [key for depth, key in nodes]
+    for d in reversed(range(512)):
+        keys = {key >> 1 for key in keys}
+        for key in keys:
+            left, right = (nodes.get((d+1, key*2+i), DIRECTORY_EMPTY[d+1]) for i in range(2))
+            nodes[d, key] = directory_parent(d, left, right)
+    content = nodes[0, 0]
+    positions = sorted((p[:8] for p in leaves.values()), reverse=True)
+    ranks = b"".join(positions[1:3]).ljust(16, b"\0")
+    root = content[:8] + h(LABEL + b"hash:dir:ranked" + content[8:] + ranks)
+    return nodes, root, content, ranks
 
-    fields = {"genesis": empty[0], "empty_leaf": empty[512]}
+
+def opening(nodes, identity, start):
+    # Left siblings precede the target in ascending depth, right
+    # siblings follow it in descending depth.
+    key = int.from_bytes(identity, "big")
+    left, right = [], []
+    for d in range(start+1, 513):
+        prefix = key >> (512-d)
+        (left if prefix & 1 else right).append(nodes.get((d, prefix ^ 1)))
+    order = left + right[::-1]
+    bits = "".join("1" if node else "0" for node in order)
+    bitmap = int(bits.ljust((len(bits)+7)//8*8, "0") or "0", 2)
+    return bitmap.to_bytes((len(bits)+7)//8, "big") + b"".join(filter(None, order))
+
+
+def directory_vectors(material, client, reduction):
+    fields = {"genesis": DIRECTORY_EMPTY[0], "empty_leaf": DIRECTORY_EMPTY[512]}
     owner, peer = material["id"], client["peer_id"]
     leaves = {}
     for j, _ in enumerate(reduction["competing"].split()):
         leaves[owner] = reduction[f"competing_{j}"]
-        _, fields[f"root_{j}"], _, _ = build(leaves)
+        _, fields[f"root_{j}"], _, _ = build_directory(leaves)
     raw = client["peer_publish"]
     leaf = h(LABEL + b"hash:tlog:leaf" + raw)
     head = h(LABEL + b"hash:audit:start" + peer)
     head = h(LABEL + b"hash:audit:step" + head + u64(j+1) + leaf)
     leaves[peer] = u64(j+2) + u8(2) + u64(j+1) + u64(0) + leaf + pkh_kem(raw[2666:4234]) + head
-    nodes, fields["root_peer"], content, ranks = build(leaves)
+    nodes, fields["root_peer"], content, ranks = build_directory(leaves)
     fields["group"] = content + ranks
-    fields["witness"] = leaves[owner] + path(nodes, owner, 0) + ranks
-    fields["first"] = path(nodes, peer, 0)
+    fields["witness"] = leaves[owner] + opening(nodes, owner, 0) + ranks
+    fields["first"] = opening(nodes, peer, 0)
     divergence = (int.from_bytes(owner, "big") ^ int.from_bytes(peer, "big")).bit_length()
-    fields["second"] = path(nodes, owner, 513 - divergence)
+    fields["second"] = opening(nodes, owner, 513 - divergence)
     return fields
 
 
@@ -692,8 +696,17 @@ def encrypt(name, body, vk_s, private_pem, slots):
     return fields, bytes(body_bytes), message
 
 
+def cover(lo, hi, start=0, width=2**64):
+    # Independently cover an interval by pruning a complete binary tree.
+    if lo <= start and start + width <= hi:
+        yield start, width
+    elif start < hi and lo < start + width:
+        yield from cover(lo, hi, start, width // 2)
+        yield from cover(lo, hi, start + width // 2, width // 2)
+
+
 def tlog_vectors():
-    # Compute roots directly from leaf ranges, without a frontier or tiles.
+    # Compute roots directly from leaf ranges, without a frontier.
     @cache
     def root(start, size):
         if size == 0:
@@ -704,23 +717,6 @@ def tlog_vectors():
         left = 1 << ((size - 1).bit_length() - 1)
         mid = None if start is None else start + left
         return h(LABEL + b"hash:tlog:node" + root(start, left) + root(mid, size - left))
-
-    def proof(old, new, start=0):
-        siblings = []
-        include_old = False
-        while old != new:
-            left = 1 << ((new - 1).bit_length() - 1)
-            mid = None if start is None else start + left
-            if old <= left:
-                siblings.append(root(mid, new - left))
-                new = left
-            else:
-                siblings.append(root(start, left))
-                old, new, start = old - left, new - left, mid
-                include_old = True
-        if include_old:
-            siblings.append(root(start, old))
-        return b"".join(reversed(siblings))
 
     sizes = (1, 2, 3, 255, 256, 257, 513, 65535, 65536, 65537, 65538)
     fields = {"root_0": root(0, 0)}
@@ -733,80 +729,16 @@ def tlog_vectors():
             frontier.append(root(start, length))
             start += length
         fields[f"frontier_{n}"] = b"".join(frontier)
-    for index, width in [(0, 256), (1, 1)]:
-        fields[f"events_{index}_{width}"] = b"".join(
-            u32(8) + u64(index * 256 + i) for i in range(width)
-        )
-    for level, index, width in [(0, 0, 256), (0, 1, 1), (1, 0, 2), (2, 0, 1)]:
-        length = 256**level
-        fields[f"hashes_{level}_{index}_{width}"] = b"".join(
-            root((index * 256 + i) * length, length) for i in range(width)
-        )
-    for old, new in zip(sizes, sizes[1:]):
-        fields[f"proof_{old}_{new}"] = proof(old, new)
     # Identical empty leaves allow memoization by size alone.
     maximum = 2**64 - 1
     fields["uniform_root_3"] = root(None, 3)
     fields["uniform_root_max"] = root(None, maximum)
-    fields["uniform_proof"] = proof(3, maximum, None)
-
-    # Independently cover an interval by pruning a complete binary tree.
-    def cover(lo, hi, start, width):
-        if lo <= start and start + width <= hi:
-            yield root(None if hi == maximum else start, width)
-        elif start < hi and lo < start + width:
-            yield from cover(lo, hi, start, width // 2)
-            yield from cover(lo, hi, start + width // 2, width // 2)
 
     for lo, hi in [(0, 13), (13, 24), (255, 257), (256, 512),
                    (10000, 10230), (65535, 65537), (1, maximum)]:
-        fields[f"extension_{lo}_{hi}"] = b"".join(cover(lo, hi, 0, 2**64))
-    return fields
-
-
-def checkpoint_vectors(tlog):
-    fields = {}
-
-    def key(name):
-        seed = h(b"checkpoint key " + name.encode("ascii"))[:32]
-        vk, private = mldsa_keypair(seed)
-        fields[name + "_seed"] = seed
-        fields[name + "_vk"] = vk
-        return pkh_mldsa(vk), private
-
-    def signature(name, private, role, body):
-        rnd = h(b"checkpoint signature " + name.encode("ascii"))[:32]
-        fields[name + "_rnd"] = rnd
-        return sign(private, LABEL + b"sig:log:" + role, body, rnd)
-
-    log_id, log = key("log")
-    witnesses = [key(f"w{i}") for i in range(3)]
-
-    def cosign(name, i, timestamp, body):
-        time = u64(timestamp)
-        fields[name] = time + signature(name, witnesses[i][1], b"witness", time + body)
-
-    for name in ("0", "1", "2", "3", "fork"):
-        # A second log-signed size-three body for equivocation tests.
-        size = 3 if name == "fork" else int(name)
-        root = h(b"conflicting root") if name == "fork" else tlog[f"root_{size}"]
-        body = log_id + u64(size) + root
-        fields[f"body_{name}"] = body
-        fields[f"log_{name}"] = signature(f"log_{name}", log, b"checkpoint", body)
-        signed = body + fields[f"log_{name}"]
-        if name != "fork":
-            cosign(f"w0_{name}", 0, 100, body)
-        if name == "3":
-            for i in (1, 2):
-                cosign(f"w{i}_3", i, 100 + i, body)
-            cosign("renewal", 0, 160, body)
-            fields["checkpoint"] = signed + u16(3) + b"".join(
-                witnesses[i][0] + fields[f"w{i}_3"] for i in (2, 0, 1)
-            )
-            fields["cosign_0_3"] = u64(0) + u8(0) + signed
-            proof = tlog["proof_2_3"]
-            fields["cosign_2_3"] = u64(2) + u8(len(proof) // 64) + proof + signed
-            fields["last_signed"] = signed + fields["w0_3"]
+        fields[f"extension_{lo}_{hi}"] = b"".join(
+            root(None if hi == maximum else start, width) for start, width in cover(lo, hi)
+        )
     return fields
 
 
@@ -819,17 +751,32 @@ def log_root(nodes):
     return h(LABEL + b"hash:tlog:node" + log_root(nodes[:mid]) + log_root(nodes[mid:]))
 
 
-def certificate_vectors(events, client, reduction, directory):
+def operator_keys():
     def key(name):
         seed = h(b"checkpoint key " + name.encode("ascii"))[:32]
         vk, private = mldsa_keypair(seed)
-        return pkh_mldsa(vk), private, vk
+        return pkh_mldsa(vk), private, vk, seed
 
-    log_id, log, log_vk = key("log")
-    fields = {"log_vk": log_vk}
-    witnesses = sorted(key(f"w{i}") for i in range(4))
-    for i, (_, _, vk) in enumerate(witnesses):
+    return key("log"), sorted(key(f"w{i}") for i in range(4))
+
+
+def certify(operators, body, times):
+    log, witnesses = operators
+    rnd = h(b"certificate" + body)
+    signed = body + sign(log[1], LABEL + b"sig:log:checkpoint", body, rnd[:32])
+    replies = []
+    for (wid, sk, _, _), time in zip(witnesses, times):
+        sig = sign(sk, LABEL + b"sig:log:witness", u64(time) + body, h(rnd + wid)[:32])
+        replies.append(u64(time) + sig)
+    return signed, replies
+
+
+def certificate_vectors(events, client, reduction, directory, operators):
+    (log_id, _, log_vk, log_seed), witnesses = operators
+    fields = {"log_vk": log_vk, "log_seed": log_seed}
+    for i, (_, _, vk, seed) in enumerate(witnesses):
         fields[f"w{i}_vk"] = vk
+        fields[f"w{i}_seed"] = seed
     raw = [events[name] for name in reduction["competing"].split()]
     leaves = [h(LABEL + b"hash:tlog:leaf" + ev) for ev in raw + [client["peer_publish"]]]
     roots = [directory["genesis"]] + [directory[f"root_{i}"] for i in range(len(raw))]
@@ -840,18 +787,13 @@ def certificate_vectors(events, client, reduction, directory):
         fields[f"body_{n}"] = body
         if n not in (0, len(leaves)):
             continue
-        rnd = h(b"certificate" + body)
-        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd[:32])
-        replies = []
-        for (wid, sk, _), time in zip(witnesses, (100, 100, 200, 460)):
-            sig = sign(sk, LABEL + b"sig:log:witness", u64(time) + body, h(rnd + wid)[:32])
-            replies.append(u64(time) + sig)
+        signed, replies = certify(operators, body, (100, 100, 200, 460))
         fields[f"quorum_{n}"] = signed + u8(0xe0) + b"".join(replies[:3])
         fields[f"all_{n}"] = signed + u8(0xf0) + b"".join(replies)
     return fields
 
 
-def client_vectors(events, checkpoints):
+def client_vectors():
     # A second identity with an independent encryption key.
     vk, private = mldsa_keypair(h(b"client peer")[:32])
     identity = pkh_mldsa(vk)
@@ -864,170 +806,50 @@ def client_vectors(events, checkpoints):
     revoke = u8(2) + vk + sign(
         private, LABEL + b"sig:key:revoke", identity, h(b"peer revoke")[:32],
     )
-    fields = dict(peer_id=identity, peer_publish=publish, peer_revoke=revoke)
-    entries = [
-        events["initial"], publish, events["initial"], events["wrong_previous"],
-        b"\xff", events["rotate"], events["reuse"], revoke, events["revoke"],
-    ]
-    leaves = [h(LABEL + b"hash:tlog:leaf" + raw) for raw in entries]
-
-    def key(name):
-        vk, private = mldsa_keypair(checkpoints[name + "_seed"])
-        return pkh_mldsa(vk), private
-
-    log_id, log = key("log")
-    witnesses = [key(f"w{i}") for i in range(3)]
-
-    def checkpoint(name, nodes):
-        body = log_id + u64(len(nodes)) + log_root(nodes)
-        rnd = h(b"client checkpoint " + name.encode("ascii"))
-        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd[:32])
-        fields["checkpoint_" + name] = signed + u16(3) + b"".join(
-            wid + u64(1) + sign(sk, LABEL + b"sig:log:witness", u64(1) + body, h(rnd + wid)[:32])
-            for wid, sk in witnesses
-        )
-
-    for size in range(len(entries) + 1):
-        checkpoint(str(size), leaves[:size])
-    checkpoint("fork", [leaves[1], leaves[0]] + leaves[2:5])
-    # Expected reduction for this history. Only the initial Publish is authorized.
-    fields["active_own_leaves"] = leaves[0] + leaves[5] + leaves[6]
-    fields["active_peer_leaf"] = leaves[1]
-    fields["invalid_indices"] = u64(2) + u64(3) + u64(4)
-    fields["unreviewed"] = b"".join(u64(i) + leaves[i] for i in (3, 5, 6))
-    return fields
-
-
-def log_vectors(events, client, checkpoints):
-    # Submission order and expected results are documented in README.md.
-    # Only accepted events contribute a leaf. Compute each prefix directly.
-    raw = [events["initial"], client["peer_publish"], events["rotate"],
-           events["revoke"], client["peer_revoke"]]
-    leaves = [h(LABEL + b"hash:tlog:leaf" + event) for event in raw]
-
-    fields = dict(
-        statuses=b"".join(map(u16, [400, 200, 409, 409, 400, 200, 200, 200, 200, 409])),
-        roots=b"".join(log_root(leaves[:n]) for n in range(1, 6)),
-        hashes=b"".join(leaves),
-    )
-    vk, log = mldsa_keypair(checkpoints["log_seed"])
-    for n in (2, 5):
-        body = pkh_mldsa(vk) + u64(n) + log_root(leaves[:n])
-        rnd = h(b"log publication" + u64(n))[:32]
-        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd)
-        fields[f"log_{n}_rnd"] = rnd
-        replies = []
-        for i in (2, 0):
-            key, sk = mldsa_keypair(checkpoints[f"w{i}_seed"])
-            sig = u64(100) + sign(sk, LABEL + b"sig:log:witness", u64(100) + body, h(rnd + u8(i))[:32])
-            replies.append(pkh_mldsa(key) + sig)
-        fields[f"checkpoint_{n}"] = signed + u16(2) + b"".join(replies)
-        if n == 5:
-            fields["stale_2"] = u64(2)
-            fields["cosign_2_5"] = u64(2) + u8(2) + log_root(leaves[2:4]) + leaves[4] + signed
-    return fields
-
-
-def audit_vectors(log):
-    # The admitted history in log-server.txt. Freeze the second round after
-    # one reply, then complete it and check the previously retained prefix.
-    leaves = [log["hashes"][i:i+64] for i in range(0, 320, 64)]
-    roots = [h(LABEL + b"hash:tlog:empty")]
-    roots.extend(log["roots"][i:i+64] for i in range(0, 320, 64))
-    counts = [(0, 0), (1, 0), (2, 0), (2, 0), (1, 1), (0, 2)]
-    fields = {}
-
-    def report(n, published="none", pending="none", retained="none"):
-        active, revoked = counts[n]
-        return (f"size={n} root={roots[n].hex()} active={active} revoked={revoked} "
-                f"published={published} pending={pending} retained={retained}\n").encode()
-
-    for n in range(6):
-        # Each set bit selects one perfect subtree in the compact frontier.
-        offset, frontier = 0, b""
-        for width in (4, 2, 1):
-            if n & width:
-                nodes = leaves[offset:offset + width]
-                while len(nodes) > 1:
-                    nodes = [h(LABEL + b"hash:tlog:node" + a + b)
-                             for a, b in zip(nodes[::2], nodes[1::2])]
-                frontier += nodes[0]
-                offset += width
-        if n:
-            fields[f"frontier_{n}"] = frontier
-        fields[f"report_{n}"] = report(n, 2 if n >= 2 else "none", 5 if n == 5 else "none")
-    fields["complete"] = report(5, published=5, retained=2)
-    return fields
+    return dict(peer_id=identity, peer_publish=publish, peer_revoke=revoke)
 
 
 def admission_vectors():
-    # Test identities A and B. These predecessor sets describe the signed
-    # fixture events independently of the Rust transition implementation.
-    events = {
-        0: ("A", [None], "initial"), 1: ("B", [None], "peer"),
-        5: ("A", ["initial"], "rotate"), 6: ("A", ["rotate"], "reuse"),
-        7: ("B", [None, "peer"], "revoked"),
-        8: ("A", [None, "initial", "rotate", "reuse", "signing"], "revoked"),
-        9: ("A", [None], "signing"),
-    }
-
+    # Each operation identifies one distinct signed event. A successful
+    # replay of the same bytes neither advances size nor consumes quota.
     def history(cap, per_id, steps):
         output = u8(cap) + u8(per_id)
-        identities = {}
-        admitted = []
-        epoch = size = 0
+        accepted = set()
+        windows = {}
         for op, now in steps:
-            who, allowed, new = events[op & 15]
-            current = identities.get(who)
-            priority = new == "revoked" and current is not None
+            event = op & 15
+            owner = "B" if event in (1, 7) else "A"
+            revoke = event in (7, 8)
             delay = 0
-            if current not in allowed:
-                status = 409
-            elif op & 16:
+            if op & 16:
                 status = 400
+            elif event in accepted:
+                status = 200
             else:
-                window = max(now // 10, epoch)
-                used = admitted if window == epoch else []
-                if not priority and (len(used) >= cap or used.count(who) >= per_id):
+                end, used = windows.get(revoke, (0, []))
+                if now >= end:
+                    end, used = (now // 10 + 1) * 10, []
+                if len(used) >= cap or used.count(owner) >= per_id:
                     status = 429
-                    delay = (window + 1) * 10 - now
+                    delay = end - now
                 else:
                     status = 200
-                    size += 1
-                    identities[who] = new
-                    if not priority:
-                        epoch = window
-                        admitted = used + [who]
-            output += u8(op) + u8(now) + u16(status) + u8(delay) + u8(size)
+                    accepted.add(event)
+                    windows[revoke] = end, used + [owner]
+            output += u8(op) + u8(now) + u16(status) + u8(delay) + u8(len(accepted))
         return output
 
     return dict(
         global_cap=history(1, 2, [(16, 1), (0, 1), (129, 2), (7, 3), (0, 4),
-                                  (8, 5), (8, 5), (129, 10), (7, 11)]),
-        signing_only=history(1, 1, [(9, 2), (24, 2), (136, 2), (7, 4), (7, 10)]),
+                                  (8, 5), (8, 5), (129, 10), (7, 11), (136, 12)]),
+        signing_only=history(1, 1, [(9, 2), (24, 2), (136, 2), (7, 4), (7, 10),
+                                    (10, 11), (138, 11)]),
         rotation=history(2, 1, [(0, 9), (5, 9), (1, 9), (5, 10), (134, 1),
-                                (6, 19), (6, 20), (8, 20)]),
+                                (6, 19), (6, 20), (8, 20), (11, 30)]),
     )
 
 
-def recovery_vectors(log):
-    # Use the authenticated bytes directly. A crash after the body commit
-    # retains the previous signing record until the signer succeeds.
-    fields = {}
-    for n in (2, 5):
-        checkpoint = log[f"checkpoint_{n}"]
-        signed = checkpoint[:4763]
-        first = checkpoint[4765:4765 + 4699]
-        fields[f"pending_{n}"] = h(signed + u16(0))
-        fields[f"partial_{n}"] = h(signed + u16(1) + first)
-        fields[f"body_{n}"] = signed[:136]
-        fields[f"retry_{n}"] = h(u64(n) + u8(0) + signed)
-        fields[f"signed_w2_{n}"] = h(signed + first[64:])
-        fields[f"signed_w0_{n}"] = h(signed + checkpoint[-4635:])
-    return fields
-
-
-def https_vectors(log, checkpoints):
+def https_vectors():
     # Public, deterministic Ed25519 test credentials for loopback HTTPS.
     def key(label):
         der = bytes.fromhex("302e020100300506032b657004220420") + h(label)[:32]
@@ -1056,52 +878,13 @@ def https_vectors(log, checkpoints):
                      "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
                      "-addext", "extendedKeyUsage=serverAuth", data=csr)
         pem = secret.read_bytes()
-    log_id = pkh_mldsa(checkpoints["log_vk"]).hex()
-    return dict(ca=ca, chain=chain, key=pem,
-                witness_path=("/checkpoint/" + log_id).encode(),
-                cosign_request=u64(0) + u8(0) + log["checkpoint_2"][:4763],
-                stale_reply=log["stale_2"],
-                retry_request=log["cosign_2_5"],
-                cosign_reply=log["checkpoint_5"][-4635:])
+    return dict(ca=ca, chain=chain, key=pem)
 
 
-def sync_vectors(events, client, checkpoints):
-    # Log checkpoint at size 6. See client.txt.
-    entries = [events["initial"], client["peer_publish"], events["initial"],
-               events["wrong_previous"], b"\xff", events["rotate"]]
-    frames = b"".join(u32(len(ev)) + ev for ev in entries)
-    publish_leaf = h(LABEL + b"hash:tlog:leaf" + entries[0])
-    log_id = pkh_mldsa(checkpoints["log_vk"])
-    get = b"GET /checkpoint"
-    requests = [get, b"GET /tile/entries/0.p/6"]
-    offset = sum(4 + len(ev) for ev in entries[:2])
-    fields = dict(requests=b"\n".join(requests),
-                  event_bytes=u64(len(frames)), event_digest=h(frames),
-                  range_2_6=f"bytes={offset}-".encode(),
-                  content_range_2_6=f"bytes {offset}-{len(frames)-1}/{len(frames)}".encode(),
-                  suffix_digest=h(frames[offset:]),
-                  publish_leaf=publish_leaf, revoke_leaf=h(LABEL + b"hash:tlog:leaf" + events["revoke"]))
-
-    # A complete tile of unknown tags, followed by a valid registration.
-    leaves = [h(LABEL + b"hash:tlog:leaf\xff")] * 256 + [publish_leaf]
-    _, log = mldsa_keypair(checkpoints["log_seed"])
-    for size in (255, 256, 257):
-        nodes = leaves[:size]
-        while len(nodes) > 1:
-            nodes = [h(LABEL + b"hash:tlog:node" + a + b)
-                     for a, b in zip(nodes[::2], nodes[1::2])] + (nodes[-1:] if len(nodes) % 2 else [])
-        body = log_id + u64(size) + nodes[0]
-        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, h(f"sync {size}".encode())[:32])
-        fields[f"checkpoint_{size}"] = signed + u16(0)
-    fields["full_then_partial"] = b"\n".join([get, b"GET /tile/entries/0",
-                                            b"GET /tile/entries/1.p/1"])
-    return fields
-
-
-def authorization_vectors(material, events, checkpoints):
+def authorization_vectors(material, events, log_id):
     # Trusted local files, independent of the witness policy. Even malformed
     # ordering and duplicate cases have correct checksums.
-    prefix = b"ATKA\x01" + pkh_mldsa(checkpoints["log_vk"]) + material["id"]
+    prefix = b"ATKA\x01" + log_id + material["id"]
     hashes = [h(LABEL + b"hash:tlog:leaf" + events[name]) for name in ("initial", "rotate")]
 
     def encode(entries):
@@ -1112,51 +895,44 @@ def authorization_vectors(material, events, checkpoints):
                 duplicate=encode(hashes[:1] * 2), unordered=encode(sorted(hashes, reverse=True)))
 
 
-def client_recovery_vectors(events, client):
-    # Restart with an authorized initial key at 2, authorize the rotation,
-    # then import the peer revocation before the log reports it at 8.
-    entries = [events["initial"], client["peer_publish"], events["initial"],
-               events["wrong_previous"], b"\xff", events["rotate"],
-               events["reuse"], client["peer_revoke"], events["revoke"]]
-    leaves = [h(LABEL + b"hash:tlog:leaf" + raw) for raw in entries]
-    fields = dict(authorized=leaves[0] + leaves[5], pending=h(entries[5]),
-                  imported=client["peer_id"])
-    for n in (2, 5, 6, 7, 9):
-        # Partition the prefix into perfect subtrees, largest first.
-        remaining = leaves[:n]
-        roots = []
-        while remaining:
-            width = 1 << (len(remaining).bit_length() - 1)
-            level, remaining = remaining[:width], remaining[width:]
-            while len(level) > 1:
-                level = [h(LABEL + b"hash:tlog:node" + left + right)
-                         for left, right in zip(level[::2], level[1::2])]
-            roots.append(level[0])
-        fields[f"frontier_{n}"] = b"".join(roots)
-        fields[f"checkpoint_{n}"] = h(client[f"checkpoint_{n}"])
-        fields[f"alerts_{n}"] = b"".join(u64(i) + leaves[i] for i in (3, 6) if i < n)
-        fields[f"active_{n}"] = h(entries[0 if n < 6 else 5][-4627-1568:-4627])
-    return fields
-
-
-def local_vectors(material, events, client, checkpoints):
-    # Independent log with witnessing disabled. Both keys are retained
-    # until the caller explicitly reduces the limit after retirement.
-    entries = [events[name] for name in ("initial", "rotate", "retire_after_rotate")]
-    leaves = [h(LABEL + b"hash:tlog:leaf" + ev) for ev in entries]
-    fields = dict(owner=material["id"], nickname="Joël".encode(), contact=client["peer_id"],
-                  authorized=b"".join(leaves), pruned=bytes([0, 3]))
-    log_vk, log = mldsa_keypair(checkpoints["log_seed"])
-    root = leaves[0]
-    for n, (before, after) in enumerate([((1, 0), (2, 0)), ((2, 1), (3, 2)),
-                                        ((3, 2), (3, 3))], 1):
+def local_vectors(material, events, client, operators):
+    # One owner, one effective event per step. Build every read response
+    # directly from the history and complete sparse tree for that prefix.
+    owner = material["id"]
+    log_id = operators[0][0]
+    fields = dict(owner=owner, nickname="Joël".encode(), contact=client["peer_id"])
+    head = h(LABEL + b"hash:audit:start" + owner)
+    leaves = []
+    audit = b""
+    for j, name in enumerate(("initial", "rotate", "retire_after_rotate", "revoke")):
+        n = j + 1
+        raw, leaf = events[name], events[name + "_leaf"]
+        leaves.append(leaf)
+        head = h(LABEL + b"hash:audit:step" + head + u64(j) + leaf)
+        if name == "revoke":
+            value = u8(3) + u64(j) + u64(n) + leaf
+            record = raw + u64(j) + u64(n)
+        else:
+            tag = 2 if j < 2 else 1
+            value = u8(tag) + u64(j) + u64(j) + leaf
+            if tag == 2:
+                value += material[f"pkh_kem_{j}"]
+            record = raw + u64(j)
+        nodes, root, content, ranks = build_directory({owner: u64(n) + value + head})
+        body = log_id + u64(n) + log_root(leaves) + root + u64(1)
+        signed, replies = certify(operators, body, (100,) * 4)
+        fields[f"checkpoint_{n}"] = signed + u8(0xf0) + b"".join(replies)
+        fields[f"group_{n}"] = content + ranks
+        fields[f"bucket_{n}"] = record + head + opening(nodes, owner, 0)
+        fields[f"extension_{n}"] = leaf
+        fields[f"audit_{n}"] = u32(8 + len(raw)) + u64(j) + raw
+        audit += fields[f"audit_{n}"]
         if n > 1:
-            root = h(LABEL + b"hash:tlog:node" + root + leaves[n - 1])
-        body = pkh_mldsa(log_vk) + u64(n) + root
-        signature = sign(log, LABEL + b"sig:log:checkpoint", body, h(b"local" + u64(n))[:32])
-        fields[f"checkpoint_{n}"] = body + signature + u16(0)
-        fields[f"before_{n}"] = bytes(before)
-        fields[f"after_{n}"] = bytes(after)
+            fields[f"extension_0_{n}"] = b"".join(
+                log_root(leaves[start:start+width]) for start, width in cover(0, n)
+            )
+            fields[f"audit_0_{n}"] = audit
+    fields["authorized"] = b"".join(leaves[:3])
     return fields
 
 
@@ -1179,23 +955,26 @@ def cli_vectors(material, client):
 
     step("init", "init", err="warning: store and backups can contain plaintext private keys\n")
     step("exists", "init", err="actual-trash: client store already exists\n", code=1)
-    step("import", "identity import seed", owner + "\n")
-    step("status", "status", "size=0 freshness=unsynced last-verified=never stale=false\n"
-         f"{owner} state=unregistered pending=false retention=2 alerts=0\n")
+    recovery = f"alert: {owner} recovery pending\n"
+    state = (f"{owner} state=unregistered pending=false retention=2 alerts=0 "
+             "audit-incomplete=false recovery=true size=none freshness=unsynced "
+             "last-verified=never stale=false")
+    step("import", "identity import seed", owner + "\n", recovery)
+    step("status", "status", f"size=none\n{state}\n", recovery)
     for label, command in (("enclave", "generate secure-enclave"),
                            ("yubikey", "generate yubikey --serial 1234"),
                            ("attach", "attach yubikey --serial 1234")):
         step(label, f"--automated identity {command}",
              err="actual-trash: operation rejected\n", code=3)
-    step("identities", "identity list",
-         f"{owner} state=unregistered pending=false retention=2 alerts=0 signer=software\n")
+    step("identities", "identity list", state + " signer=software\n")
     step("pin", f"contact add bob {peer}")
     step("list", "contact list", f"bob\t{peer}\tunchecked\n")
     step("conflict", f"contact add bob {owner}",
-         err="actual-trash: contact binding differs from the requested identity\n", code=3)
+         err="actual-trash: unknown contact or conflicting contact binding\n", code=3)
     step("retention", f"retention {owner} 1", "retention=1 pruned=0\n")
     step("signature", "verify --signature flat empty", "0\n", f"signer={owner} status=Unchecked\n"
-         "warning: unchecked sender status, no verified log sync\nwarning: freshness=unsynced\n")
+         "warning: unchecked sender status, no verified log sync\nwarning: freshness=unsynced\n"
+         f"warning: owner recovery pending for {owner}\n")
     step("automated", "--automated verify --signature flat empty",
          err="actual-trash: operation rejected\n", code=3)
     step("import_revoke", "revoke import cert", f"revoked locally {owner}\n")
@@ -1224,32 +1003,24 @@ def generate(output):
     save("key-events.txt", events)
     reduction = reduction_vectors(material, events)
     save("reduction.txt", reduction)
-    tlog = tlog_vectors()
-    save("tlog.txt", tlog)
-    checkpoints = checkpoint_vectors(tlog)
-    save("checkpoints.txt", checkpoints)
+    save("tlog.txt", tlog_vectors())
     save("provisioning.txt", provisioning_vectors())
-    client = client_vectors(events, checkpoints)
+    client = client_vectors()
     save("client.txt", client)
     directory = directory_vectors(material, client, reduction)
     save("directory.txt", directory)
-    save("certificates.txt", certificate_vectors(events, client, reduction, directory))
-    log = log_vectors(events, client, checkpoints)
-    save("log-server.txt", log)
-    save("audit.txt", audit_vectors(log))
+    operators = operator_keys()
+    save("certificates.txt", certificate_vectors(events, client, reduction, directory, operators))
     save("admission.txt", admission_vectors())
-    save("storage-recovery.txt", recovery_vectors(log))
-    save("https.txt", https_vectors(log, checkpoints))
-    save("client-sync.txt", sync_vectors(events, client, checkpoints))
-    save("client-recovery.txt", client_recovery_vectors(events, client))
-    save("authorizations.txt", authorization_vectors(material, events, checkpoints))
-    save("client-local.txt", local_vectors(material, events, client, checkpoints))
+    save("https.txt", https_vectors())
+    save("authorizations.txt", authorization_vectors(material, events, operators[0][0]))
+    save("client-local.txt", local_vectors(material, events, client, operators))
     save("cli.txt", cli_vectors(material, client))
     seed = h(b"client peer kem")
     peer = (client["peer_id"], seed, *kem_keypair(seed))
     _, _, frame = encrypt("offline", contents(17), vk_s, private_s, [None, peer] + [None] * 6)
     # Cold start, then each witnessed prefix 0..9. The owner authorizes only
-    # the initial Publish. Entry 3 needs review even though it conflicts.
+    # the initial Publish. The ineffective occurrence at index 3 is unresolved.
     save("client-messages.txt", dict(
         peer_kem_seed=seed, sender=material["id"], receiver=client["peer_id"],
         plaintext=contents(17), message=frame,

@@ -1,5 +1,4 @@
-//! Operator provisioning and bounded readers for raw key files shared by
-//! the key generator, log and witness executables.
+//! Operator provisioning and bounded readers for raw key files.
 
 use actual_trash_keys::VerifyingKey87;
 use std::io::{ErrorKind, Read};

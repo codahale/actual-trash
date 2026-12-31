@@ -1,16 +1,16 @@
 """Run the complete client recipe against disposable local HTTPS services."""
 
+import re
 import secrets
 import subprocess
 import sys
-import time
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "qa"))
-from cluster import ROOT, build, published, services, write_profile
+from cluster import ROOT, audit, build, published, services, write_profile
 
 if not __debug__:
     raise RuntimeError("The live CLI test requires Python assertions")
@@ -46,11 +46,13 @@ def exercise(stack, root, bins):
     cli = bins["actual-trash"]
     # One admission window covers both processes. Kill them abruptly to
     # exercise crash recovery instead of graceful shutdown.
-    limits = ("--window-seconds", "4294967295", "--max-publications", "5", "--max-per-identity", "3")
+    limits = ("--window-seconds", "4294967295", "--max-publications", "6",
+              "--max-per-identity", "3", "--max-revocations", "2")
     children = []
-    url, witnesses = services(stack, root, bins, children=children, limits=limits, crash=True)
+    endpoints = services(stack, root, bins, children=children, limits=limits, crash=True)
+    url, _, directory = endpoints
     for user in ("alice", "bob", "monitor"):
-        write_profile(root, user, url)
+        write_profile(root, user, url, directory)
 
     def run(user, *args, data=b"", expect=(0,), diagnostic=None):
         result = subprocess.run([cli, "--config", f"{user}.toml", *args],
@@ -63,116 +65,131 @@ def exercise(stack, root, bins):
             raise RuntimeError(f"{user} {args} missing {diagnostic!r} in {result.stderr!r}")
         return result.stdout
 
-    def sync(user, size, confirm=None):
-        # An intermediate checkpoint can confirm a pending event before all
-        # expected leaves are visible. The client reports each confirmation once.
-        confirmed = False
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            result = run(user, "sync", expect=(0, 4))
-            if confirm is not None and f"confirmed {confirm}".encode() in result.splitlines():
-                confirmed = True
-            if result.startswith(f"size={size} freshness=verified\n".encode()):
-                if confirm is not None and not confirmed:
-                    raise RuntimeError(f"{user} reached size {size} without confirming {confirm}")
-                return
-            time.sleep(0.15)
-        raise RuntimeError(f"{user} did not reach verified size {size}")
+    def sync(user, size, *args, confirm=None):
+        checkpoint = published(root, directory, size)
+        lines = run(user, "sync", *args).splitlines()
+        assert lines[0] == f"size={size}".encode(), lines
+        records = [line for line in lines if line.startswith((b"contact ", b"owner "))]
+        assert records and all(line.endswith(b" freshness=verified") for line in records), lines
+        if confirm:
+            owner, event = confirm
+            assert f"confirmed {owner} hash={event}".encode() in lines, lines
+            assert run(user, "publication", owner, event) == (
+                b"authorized=true included=true effective=true current=true confirmed=true\n")
+        return checkpoint
+
+    def event_hash(output):
+        result, = re.findall(rb"\bhash=([0-9a-f]{128})\b", output)
+        return result.decode()
 
     for user in ("alice", "bob", "monitor"):
         run(user, "init")
-    sync("alice", 0)
     alice = run("alice", "identity", "import", "alice.seed").decode().strip()
     bob = run("bob", "identity", "generate").decode().strip()
-    run("monitor", "identity", "import", "alice.seed")
+    assert run("monitor", "identity", "import", "alice.seed").decode().strip() == alice
+    run("alice", "publish", alice, expect=(3,))
+    sync("alice", 0)
+    sync("monitor", 0)
     run("alice", "contact", "add", "Bob", bob)
     run("bob", "contact", "add", "Alice", alice)
     run("alice", "revoke", "export", alice, "-o", "alice.cert")
-    run("alice", "publish", alice, "--signing-only", expect=(4,), diagnostic=b"HTTP status 401")
-    assert b"pending=true" in run("alice", "status")
+    run("alice", "publish", alice, "--signing-only", expect=(4,), diagnostic=b"HTTP 401")
+    status = run("alice", "status")
+    assert b"pending=true" in status
+    first = event_hash(status)
     (root / "client.token").write_bytes((root / "server.token").read_bytes())
-    run("alice", "retry", alice)
-    run("bob", "publish", bob)
-    sync("alice", 2, confirm=alice)
-    (root / "retained").write_bytes(published(root, url, 2))
-    assert b"budget-deferred" in run("bob", "sync", "--budget", "1", expect=(4,))
-    assert b"pending=true" in run("bob", "status")
-    sync("bob", 2, confirm=bob)
-    # A second device with a cold cache loses the race to register Alice.
-    run("monitor", "publish", alice, expect=(4,))
-    sync("monitor", 2)
-    assert b"index=0" in run("monitor", "alerts")
-    assert b"pending=true" in run("monitor", "status")
-    run("monitor", "sign", "--from", alice, data=b"test", expect=(3,))
-    run("monitor", "review", alice, "0")
+    for _ in range(2):
+        assert event_hash(run("alice", "retry", alice, first)) == first
+    initial = event_hash(run("bob", "publish", bob))
+    (root / "retained").write_bytes(sync("alice", 2, confirm=(alice, first)))
+    sync("bob", 2, "--contacts")
+    status = run("bob", "status")
+    assert b"pending=true" in status and b"audit-incomplete=true" in status
+    sync("bob", 2, confirm=(bob, initial))
+    # A second device signs against the same predecessor. Both events are
+    # admitted, but only the first registration takes effect. Both devices
+    # must resolve the other's publication, including the ineffective one.
+    conflict = event_hash(run("monitor", "publish", alice))
+    for user in ("alice", "monitor"):
+        run(user, "identity", "export-authorizations", alice, "-o", user + ".auth")
+    for user, other, index in (("monitor", "alice", 0), ("alice", "monitor", 2)):
+        sync(user, 3)
+        assert f"index={index}".encode() in run(user, "alerts")
+        run(user, "rotate", alice, expect=(3,))
+        assert run(user, "identity", "import-authorizations", alice, other + ".auth") == b"added=1\n"
+        run(user, "sign", "--from", alice, data=b"test", expect=(3,))
+        sync(user, 3, "--owner", alice, confirm=(alice, first))
+        assert not run(user, "alerts")
+    assert run("monitor", "publication", alice, conflict) == (
+        b"authorized=true included=true effective=false current=false confirmed=false\n")
     assert run("monitor", "sign", "--from", alice, data=b"test")
 
     def send(body):
         return run("alice", "encrypt", "--from", alice, "--to", "Bob", data=body)
 
     old = send(b"delayed")
-    run("bob", "rotate", bob)
-    sync("alice", 3)
+    rotated = event_hash(run("bob", "rotate", bob))
+    sync("alice", 4)
     new = send(b"after rotation")
     # Loss of a witness does not block sync against a recent quorum.
     children[0].kill()
     children[0].wait(timeout=10)
-    sync("alice", 3)
-    profile = root / "bob.store" / "profile.0"
-    mode = profile.stat().st_mode
-    profile.chmod(0o400)
+    sync("alice", 4)
+    profile = root / "bob.store" / "profile"
+    offline = profile.with_name("offline")
+    profile.rename(offline)
     try:
         assert not run("bob", "sync", expect=(1,))
     finally:
-        profile.chmod(mode)
+        offline.rename(profile)
     # Stop the remaining servers without a graceful shutdown. Keep their original
-    # keys, addresses, log journal, witness state and independent records.
+    # keys, addresses, databases and independent records.
     stack.close()
-    assert services(stack, root, bins, (url, witnesses), children=[], limits=limits, crash=True) == (url, witnesses)
+    assert services(stack, root, bins, endpoints, children=[], limits=limits, crash=True) == endpoints
     assert b"pending=true" in run("bob", "status")
     assert run("bob", "decrypt", data=new, diagnostic=b"key=Pending") == b"after rotation"
-    sync("bob", 3, confirm=bob)
+    sync("bob", 4, confirm=(bob, rotated))
     assert run("bob", "decrypt", data=old, diagnostic=b"warning: message encrypted to a retired key") == b"delayed"
     assert b"pruned=1" in run("bob", "prune", bob)
     run("bob", "decrypt", data=old, expect=(3,))
     assert run("bob", "authenticate", data=new) == b"14\n"
     run("alice", "sign", "--from", alice, "--indexed", "-o", "signature", data=b"hello")
     assert run("bob", "verify", "--signature", "signature", data=b"hello") == b"5\n"
-    run("bob", "retire", bob)
-    sync("bob", 4, confirm=bob)
-    sync("alice", 4)
+    retired = event_hash(run("bob", "retire", bob))
+    sync("bob", 5, confirm=(bob, retired))
+    sync("alice", 5)
     run("alice", "encrypt", "--from", alice, "--to", "Bob", data=b"test", expect=(3,))
     # Bob's fourth publication is denied. The last global slot remains available to Alice.
-    run("bob", "rotate", bob, expect=(4,), diagnostic=b"HTTP status 429 (Retry-After: ")
-    sync("monitor", 4)
-    run("monitor", "rotate", alice, expect=(3,))
-    run("monitor", "rotate", alice, "--replace-pending")
-    sync("monitor", 5, confirm=alice)
-    sync("alice", 5)
-    assert b"index=4" in run("alice", "alerts")
-    # The five ordinary admissions span both server processes. Explicit
-    # retries remain pending and an unregistered revocation pays the same cap.
+    run("bob", "rotate", bob, expect=(4,), diagnostic=b"HTTP 429")
+    sync("monitor", 5)
+    remote = event_hash(run("monitor", "rotate", alice))
+    sync("monitor", 6, confirm=(alice, remote))
+    sync("alice", 6)
+    assert b"index=5" in run("alice", "alerts")
+    # All six ordinary admissions, across both server processes, count
+    # toward one cap. Direct revocations have a separate lane even for an
+    # identity that never registered.
     third = run("bob", "identity", "generate").decode().strip()
-    run("bob", "publish", third, expect=(4,), diagnostic=b"HTTP status 429 (Retry-After: ")
-    run("bob", "retry", third, expect=(4,), diagnostic=b"Retry-After: ")
-    assert f"{third} state=unregistered pending=true".encode() in run("bob", "status")
+    run("bob", "publish", third, expect=(4,), diagnostic=b"HTTP 429")
+    status = run("bob", "status")
+    assert f"{third} state=unregistered pending=true".encode() in status
+    retry = next(line for line in status.splitlines() if line.startswith(f"retry {third} ".encode()))
+    run("bob", "retry", third, event_hash(retry), expect=(4,), diagnostic=b"HTTP 429")
     cert = run("bob", "revoke", "export", third)
-    run("bob", "revoke", "submit", data=cert, expect=(4,), diagnostic=b"Retry-After: ")
     (root / "client.token").unlink()
-    run("bob", "revoke", "submit", "--without-token", data=cert, expect=(4,), diagnostic=b"HTTP status 401")
+    for _ in range(2):
+        run("bob", "revoke", "submit", "--without-token", data=cert)
     run("alice", "revoke", "submit", "--without-token", "alice.cert")
-    sync("bob", 6)
+    (root / "latest").write_bytes(sync("bob", 8))
     assert b"revoked" in run("bob", "contact", "list")
     run("bob", "decrypt", data=new, expect=(3,))
     run("bob", "verify", "--signature", "signature", data=b"hello", expect=(3,))
-    head = published(root, url, 6)
+    run("bob", "revoke", "submit", "--without-token", data=run("bob", "revoke", "export", bob),
+        expect=(4,), diagnostic=b"HTTP 429")
+    assert f"{bob} state=revoked".encode() in run("bob", "status")
     stack.close()
-    audit = [bins["actual-trash-log"], "--db", "log.db", "--signing-vk", "log.vk",
-             "--threshold", "2", "--witness", "w0.vk", "--witness", "w1.vk",
-             "--witness", "w2.vk", "audit", "--checkpoint", "retained"]
-    report = subprocess.check_output(audit, cwd=root, timeout=15)
-    assert report == (f"size=6 root={head[72:136].hex()} active=1 revoked=1 "
-                      "published=6 pending=none retained=2\n").encode()
+    for checkpoint in ("retained", "latest"):
+        assert audit(root, bins, checkpoint) == "admitted=8 published=8 pending=none"
 
 
 if __name__ == "__main__":

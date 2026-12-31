@@ -1,14 +1,8 @@
 //! Independent OpenSSL signatures, wire encodings, state transitions, and log trees.
 #[path = "vectors/certificate.rs"]
 mod certificate;
-#[path = "vectors/checkpoint.rs"]
-mod checkpoint;
-#[path = "vectors/client.rs"]
-mod client;
 #[path = "vectors/directory.rs"]
 mod directory;
-#[path = "vectors/server.rs"]
-mod server;
 pub mod support;
 #[path = "vectors/tlog.rs"]
 mod tlog;
@@ -18,7 +12,7 @@ use actual_trash_keys::{
     encode_revoke, leaf_hash,
 };
 use support::{
-    EVENTS, KEYS, checkpoints, client as client_support, log,
+    EVENTS, KEYS,
     vector::{Vector, mldsa_sign_with_rnd},
 };
 use verified_garbage::mldsa87::SigningKey87;

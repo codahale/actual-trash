@@ -18,7 +18,7 @@ fn provision(root: &Path) {
 }
 
 fn run(root: &Path, args: &[&str], success: bool) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_actual-trash-producer"))
+    let output = Command::new(env!("CARGO_BIN_EXE_actual-trash-log"))
         .current_dir(root)
         .args(["--db", "db", "--independent", "record"])
         .args(args)
@@ -184,7 +184,7 @@ fn reject_zero_limits_before_serving() {
         "--window-seconds",
         "--interval-seconds",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_actual-trash-producer"))
+        let output = Command::new(env!("CARGO_BIN_EXE_actual-trash-log"))
             .current_dir(dir.path())
             .args([
                 "--db",

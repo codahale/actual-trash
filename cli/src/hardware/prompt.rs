@@ -1,7 +1,7 @@
 //! Local display text only. Never feed these strings into the signature transcript.
 use crate::files::pipe;
-use actual_trash_client::store::Publication;
-use actual_trash_keys::{Identity, State};
+use actual_trash_client::thin::Publication;
+use actual_trash_keys::{Identity, directory::Value};
 use std::{collections::BTreeSet, path::Path};
 
 const LABEL_LIMIT: usize = 24;
@@ -86,20 +86,18 @@ pub(crate) fn encryption(from: Identity, ids: &[Identity], names: &[String]) -> 
     format!("sign an encrypted message for {recipients}")
 }
 
-pub(crate) fn publication(previous: Option<&State>, choice: Publication, pending: bool) -> String {
+pub(crate) fn publication(previous: Value, choice: Publication, competing: bool) -> String {
     let action = match (previous, choice) {
-        (None, Publication::Rotate) => "publish this identity and its encryption key",
-        (None, Publication::SigningOnly) => "publish this identity for signing only",
-        (Some(State::Active { ek: None, .. }), Publication::Rotate) => {
+        (Value::Absent, Publication::Rotate) => "publish this identity and its encryption key",
+        (Value::Absent, Publication::SigningOnly) => "publish this identity for signing only",
+        (Value::Active { ek_hash: None, .. }, Publication::Rotate) => {
             "enable encryption for this identity"
         }
-        (Some(_), Publication::Rotate) => "rotate this identity's encryption key",
-        (Some(_), Publication::SigningOnly) => {
-            "retire the encryption key and switch to signing only"
-        }
+        (_, Publication::Rotate) => "rotate this identity's encryption key",
+        (_, Publication::SigningOnly) => "retire the encryption key and switch to signing only",
     };
-    if pending {
-        format!("replace the pending publication and {action}")
+    if competing {
+        format!("{action} (another authorized publication can take effect first)")
     } else {
         action.into()
     }
@@ -108,7 +106,6 @@ pub(crate) fn publication(previous: Option<&State>, choice: Publication, pending
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actual_trash_messages::DecapsulationKey1024;
 
     const ALICE: Identity = Identity::from_bytes([1; 64]);
     const BOB: Identity = Identity::from_bytes([2; 64]);
@@ -209,40 +206,41 @@ mod tests {
     #[test]
     fn distinguish_initial_publication_and_changes() {
         use Publication::{Rotate, SigningOnly};
-        let receiver = DecapsulationKey1024::from_seed(&[3; 64]).unwrap();
-        let active = State::Active {
+        let active = Value::Active {
+            index: 0,
             seq: 0,
-            ek: Some(Box::new(receiver.encapsulation_key().clone())),
-            leaf_hash: [0; 64],
+            ek_hash: Some([2; 64]),
+            hash: [0; 64],
         };
-        let signing = State::Active {
+        let signing = Value::Active {
+            index: 1,
             seq: 1,
-            ek: None,
-            leaf_hash: [1; 64],
+            ek_hash: None,
+            hash: [1; 64],
         };
         for (previous, choice, description) in [
-            (None, Rotate, "publish this identity and its encryption key"),
-            (None, SigningOnly, "publish this identity for signing only"),
             (
-                Some(&active),
+                Value::Absent,
                 Rotate,
-                "rotate this identity's encryption key",
+                "publish this identity and its encryption key",
             ),
             (
-                Some(&active),
+                Value::Absent,
+                SigningOnly,
+                "publish this identity for signing only",
+            ),
+            (active, Rotate, "rotate this identity's encryption key"),
+            (
+                active,
                 SigningOnly,
                 "retire the encryption key and switch to signing only",
             ),
-            (
-                Some(&signing),
-                Rotate,
-                "enable encryption for this identity",
-            ),
+            (signing, Rotate, "enable encryption for this identity"),
         ] {
             assert_eq!(publication(previous, choice, false), description);
             assert_eq!(
                 publication(previous, choice, true),
-                format!("replace the pending publication and {description}")
+                format!("{description} (another authorized publication can take effect first)")
             );
         }
     }

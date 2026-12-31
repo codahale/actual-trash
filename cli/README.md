@@ -9,46 +9,42 @@ offline APIs. Only `sync`, `publish`, `rotate`, `retire`, `retry` and
 
 ## Client storage
 
-**Experimental plaintext storage.** A client store is a private directory.
-Its profiles and backups can contain signing seeds, decryption seeds and
-contact names. On Unix the directory is created with mode 0700 and files
-with mode 0600. On Windows provision a private parent directory. Use local
-storage that honors flushes. Never link, rename or replace individual files.
+**Experimental plaintext storage.** The client store and its backups can
+contain signing seeds, decryption seeds, contact names and signed events.
+Use disposable keys and data. On Unix the client creates a private
+directory with mode 0700 and files with mode 0600. On Windows provision
+a private parent directory. Use local storage that honors flushes and
+atomic replacement. Never link, rename or replace individual files.
 
-The store has four permanent files. Each commit writes a complete profile
-to the empty one of `profile.0` and `profile.1`, synchronizes it, then
-truncates and synchronizes the old profile. Readers and writers lock
-`profile.0`, even when it is empty. The profile selects one of `view.0`
-and `view.1` by generation, length and digest. A sync that advances the
-log first writes and synchronizes the inactive view. Local changes reuse
-the committed view. The view holds the reduced identity map and Merkle
-frontier, followed by a disposable partial tile cache.
+The store keeps a `profile` and a separate `lock` file. The client checks
+for intervening changes under the lock, writes a new profile to a temporary
+file, flushes it, replaces the old profile and synchronizes the directory.
+The profile holds the latest verified checkpoint and its Merkle frontier,
+tracked contacts, owner audits, authorizations, keys and revocations.
+It also records enough evidence to finish applying an interrupted
+revocation or owner restriction offline.
 
-Back up all four files together with the client idle. A complete newer
-profile may survive an interrupted update. On restart, the client checks
-the selected profile and its view before clearing the other profile.
-A missing file, incompatible format or damaged committed view prevents
-opening the store. After a storage error, stop all users of the store,
-establish storage health, then reopen and inspect pending publications
-before retrying. Never combine files from different backups. Restoring
-an older backup can silently undo revocations or alerts. Truncation and
-key pruning cannot securely erase prior copies or storage blocks.
+Back up the entire directory with the client idle. Protect backups against
+tampering and rollback. A valid older copy can silently lose revocations,
+publication records and keys. After an uncertain write, stop users of the
+store, check storage health and reopen with `status` before retrying.
+Replacing a profile or pruning a key cannot erase prior copies or storage
+blocks.
 
 ## Local profile
 
-Create `actual-trash.toml` in the working directory or pass
-`--config PATH`. Paths inside the profile resolve relative to that file.
-Command arguments resolve relative to the working directory. Use a
-separate store for each profile.
+Create `actual-trash.toml` in the working directory or pass `--config PATH`.
+Paths in this file resolve relative to it. Command arguments resolve
+relative to the working directory. Give each profile a separate store.
 
 ```toml
 store = "client.store"
 ca = "roots.pem"
+directories = ["https://directory.example", "https://mirror.example"]
+witnesses = ["w0.vk", "w1.vk", "w2.vk"]
 threshold = 2
 faults = 0
 stale_after_seconds = 86400
-witnesses = ["w0.vk", "w1.vk", "w2.vk"]
-# budget_bytes = 67108864
 # submission_token = "submit.token"
 
 [log]
@@ -56,118 +52,177 @@ url = "https://log.example/keys"
 key = "log.vk"
 ```
 
-Obtain the raw 2,592-byte ML-DSA-87 verification keys and the PEM TLS trust
-roots through a trusted channel. Use HTTPS base URLs without a trailing
-slash. The store binds the log key and URL, witness keys and threshold
-policy. Only the log needs witness addresses. Changing those pins requires a
-separate policy transition. The CLI reads the public keys on every invocation.
-It loads TLS roots separately at initialization and for network operations.
+Obtain the raw 2,592-byte ML-DSA-87 verification keys and PEM TLS trust
+roots through a trusted channel. Pin the same fixed policy as the log,
+witnesses and directories. The example needs two of three witnesses
+and assumes zero faulty witnesses. A policy with four witnesses,
+`threshold = 3` and `faults = 1` tolerates one faulty witness.
+A quorum is mandatory even at genesis.
+See [Keys §6.1](../KEYS.md#61-checkpoint-wire-format-and-verification).
 
-For HTTPS the client races HTTP/3 over QUIC against HTTP/2 or HTTP/1.1
-over TCP on the configured port. Both handshakes verify the configured
-hostname with the supplied roots. Only the winning connection carries
-the request. UDP can be blocked without preventing TCP access. There is
-no early data or automatic replay after dispatch.
+Use one or more directory URLs. The store binds the log key and URL,
+the directory URLs in order, the witness keys, threshold and fault bound.
+Keep the public key files available even for offline commands. The client
+needs no witness addresses. It submits events to the log and reads only
+from the selected directory. It follows no redirects.
+
+For HTTPS use base URLs without a trailing slash. The client races HTTP/3
+over QUIC against HTTP/2 or HTTP/1.1 over TCP on the configured port. Both
+handshakes verify the hostname with the supplied roots. Only the winning
+connection carries the request. UDP can be blocked without preventing TCP
+access. There is no early data or automatic replay after dispatch.
 
 For a [trusted development cluster](../qa/README.md), use explicit
 `http://` URLs and omit `ca` if every endpoint is plaintext. Clients use
-HTTP/2 with prior knowledge on these URLs. Plaintext exposes bearer
-tokens and traffic to network observers. The client never
-falls back from HTTPS to HTTP.
-
-The example requires two of three witnesses and assumes zero compromised
-witnesses. `faults` defaults to zero. For an explicitly unwitnessed
-deployment, omit the witness list and set `threshold = 0`. A successful
-sync then warns about disabled witnessing and reports `no-witnesses`.
+HTTP/2 with prior knowledge on these URLs. Plaintext exposes credentials
+and lookups to network observers. The client never falls back from HTTPS
+to HTTP.
 
 For an [invitation-only log](../server/README.md#optional-submission-authentication),
-set `submission_token` to the path of the private token file. The CLI
-reads the file only when submitting an event. If the log returns HTTP 401
-for a publication, correct the file, sync and retry the pending publication.
-Use `revoke submit --without-token FILE` to submit an active identity's
-certificate even after losing access to the token.
+set `submission_token` to the path of the private token file. Only the log
+receives the credential. After HTTP 401, check the file, sync and retry
+the exact publication. Use `revoke submit --without-token FILE` to submit
+a revocation without reading the token.
 
-## Comparing witness policies
+## Identities and contacts
 
-Before changing witness keys or thresholds, collect every profile that
-may still be in use, including those of offline clients. Compare the
-current profile with proposed and historical profiles in one invocation.
+Run `init` once to create a new store. `identity generate` creates a software
+signing key and prints its ID. Save a [revocation certificate](#revocation)
+before publishing. For device keys, see [Hardware signing](#hardware-signing).
+`identity import [FILE]` reads exactly 32 raw signing seed bytes and starts
+[owner recovery](#backing-up-publication-authorizations) for a newly imported
+identity. `identity list` shows local identities without contacting a device.
 
-```sh
-actual-trash --config current.toml check-policy --shared-faults 1 proposed.toml old.toml
-```
+Authenticate each ID out of band. It consists of 128 lowercase hexadecimal
+characters. `contact add NAME ID` pins it under a private nickname.
+All names for one ID share a contact record. Use `contact list` to check
+recipient readiness and `contact remove NAME ID` to remove an exact binding.
+Adding a name alone supplies no key or verified observation.
 
-Supply a bound on the number of shared witnesses that could be compromised
-or lose their durable state across the transition. For freshness, include
-witnesses whose clocks could exceed the assumed error bound when signing.
-A shared time source can affect several witnesses at once. The same bound
-applies to every pair in this invocation. All profiles must pin the same log key.
-Profile 0 is the selected configuration. The remaining profiles are
-numbered from 1 in argument order.
+## Synchronization
 
-The command compares every pair of profiles. It reports the minimum number
-of shared keys between two signing quorums. That minimum must exceed the
-bound. An incompatible pair or an unwitnessed policy gives exit code 3.
-Invalid pins or configuration give exit code 2.
-The command only reads profiles and public keys. It leaves stores and
-pins unchanged. It cannot establish that witnesses actually retained
-their signing records. See [KEYS.md §10.2](../KEYS.md#102-checkpoint-publication-clocks-and-witness-operations).
+`sync` uses the first directory in the profile. To switch to the second,
+run `sync --directory 1`. Each invocation starts with a fresh checkpoint
+request to the selected directory. A lagging directory cannot roll back
+the local pin. No read falls back to the log.
 
-## Operation and recovery
+| Command | Requested work |
+|---|---|
+| `sync` | Refresh all contacts and audit every local identity. |
+| `sync --contacts` | Refresh contacts without fetching owner histories. |
+| `sync --contact ID` | Refresh the bucket containing a tracked contact. |
+| `sync --owner ID` | Refresh the bucket and audit this local identity. |
 
-- `init` creates a new store. `status` reports local log size, freshness,
-  last verified quorum observation in Unix seconds, staleness and identity state.
-  `sync --budget N` overrides the optional per-invocation download budget.
-  If updates are deferred, repeat with a sufficient budget.
-- `sync` checks the log's checkpoint and event tiles. Check for
-  `freshness=verified` and the expected confirmations. A quorum must have
-  signed within five minutes of commit. Future signatures do not count.
-  A sync that reports `stale-checkpoint` or `clock-error` exits with code 4.
-  It still commits valid updates, including revocations, and preserves the
-  previous observation time. Offline staleness uses `stale_after_seconds`
-  independently. Check the system clock if it
-  regresses or the observed age looks wrong.
-- `identity generate` creates a software key and prints the new ID.
-  For device keys, see [Hardware signing](#hardware-signing).
-  `identity import [FILE]` takes exactly 32 raw signing seed bytes.
-  Restoring a signing seed alone leaves
-  past decryption keys and audit records unrecovered. `identity list`
-  shows the signing provider, registration, pending publications,
-  retention and alerts without contacting any device.
-- `contact add NAME ID` pins an ID verified out of band. `contact list`
-  shows recipient readiness. `contact remove NAME ID` requires an exact
-  match. A name cannot silently change identities.
-- `publish ID` registers a new identity with a fresh encryption key.
-  `--signing-only` omits that key. `rotate ID` enables or rotates encryption
-  and `retire ID` returns to signing only. Each saves the signed event
-  and any new key before submission. Admission and queueing both require
-  a later `sync` to confirm the exact event.
-- After an interrupted submission, run `sync` and inspect `status`.
-  `retry ID` resends the saved bytes. If a competing event was logged,
-  inspect `alerts` and the latest state before using `--replace-pending`
-  on `publish`, `rotate` or `retire`. Replacement keeps the old authorization
-  and applies the retired key limit to its decryption key.
-- A rate-limited submission exits with code 4 and reports HTTP 429 and
-  the server's `Retry-After` value when provided. Wait for that interval,
-  sync, then use `retry ID` if still pending. Resubmit a revocation with
-  `revoke submit FILE`. The CLI never schedules automatic submission retries.
-- `alerts` lists unexpected publications, key mismatches and revocations.
-  Investigate each event before using `review ID INDEX` to acknowledge
-  its exact log index. Unreviewed events and key mismatches block signing
-  and encryption. Review alone cannot repair a missing key.
-- `retention ID [COUNT]` reads or sets the retired key limit (default 2).
-  Lowering the limit prunes immediately. `prune ID` discards all retired
-  keys without changing the limit. Delayed messages may become unreadable.
-- `receiver-keys ID` lists the role and full public key hash of each local
-  decryption key. For suspected compromise, `discard-key ID HASH` immediately
-  removes that key from future local use and cancels any matching pending
-  retry. Messages to it may become unreadable. An earlier submission can
-  still appear in the log. Sync and rotate or retire the compromised key
-  promptly. Discarding a key does not change the log or revoke the identity.
-- `revoke export ID -o FILE` writes a permanent revocation certificate.
-  Protect it offline. Anyone holding it can submit it. `revoke import FILE`
-  applies it to this store immediately. `revoke submit FILE` sends it to
-  the log independently. Preserve the exact text with no trailing newline.
+Each bucket refresh updates all tracked contacts in that bucket together.
+Requests reveal fingerprint prefixes and bucket versions to the directory.
+A changed owner history requires a separate request that reveals the full
+ID and both history heads. Even a contact refresh can discover an
+unaudited change to a local identity. Run `sync --owner ID` to check it.
+
+The client pins the verified checkpoint before any bucket lookup. A later
+failure can leave that pin, successful bucket commits and completed audits
+in place. Verified revocations and evidence of new owner history take
+effect immediately, including on an interrupted refresh.
+
+Use `status` to inspect local state. The first `size` is the pinned log
+size. Each contact and owner has its own coverage size, `freshness`,
+last verified observation in Unix seconds and `stale` flag.
+
+For `verified`, a quorum must have signed within the five minutes preceding
+that commit. Future signatures do not count. A `stale-checkpoint` or
+`clock-error` result causes `sync` to exit with code 4. Valid updates
+still commit, but the last verified observation stays unchanged.
+Check the system clock and retry. Offline age uses the signed observation
+and `stale_after_seconds`, independently of the five-minute window.
+
+### Recovering the checkpoint
+
+Use `export-pin --output FILE` to save the latest pinned checkpoint in
+trusted storage. If that pin is lost or damaged, use `restore-pin FILE`
+with a trusted copy of the latest checkpoint, then run `sync`. The client
+verifies the certificate and reconstructs a missing frontier from the
+directory. Restoring the pin grants no fresh observations.
+
+If the latest pin is irretrievable, `reset-pin --accept-loss` explicitly
+allows a replacement on the next sync. **Continuity with the lost
+checkpoint cannot be verified.** The client keeps the configured pins,
+contact and owner records, outstanding restrictions and revocations.
+It checks the replacement against surviving checkpoints and known sizes.
+This command cannot repair loss of the whole profile.
+
+## Publishing and retrying
+
+- `publish ID` registers an encryption key. Use `publish ID --signing-only`
+  to register without one.
+- `rotate ID` enables encryption or changes the key. `retire ID` returns
+  the identity to signing only.
+- Each command saves the exact signed event, its authorization hash and
+  any new receiver key before submitting. Back up the authorizations
+  after every attempt, including a failed submission.
+
+An `admitted` response means the log durably accepted those bytes. Save
+the 128 hexadecimal characters after `hash=`. Run `sync --owner ID`,
+then `publication ID HASH` to check that particular signed event.
+
+| Field | Meaning when true |
+|---|---|
+| `authorized` | The client has the original authorization hash. |
+| `included` | A completed owner audit found this exact publication. |
+| `effective` | At least one occurrence changed the binding. |
+| `current` | The last completed audit names it as the active publication, including a retirement. |
+| `confirmed` | It was current at a verified owner audit and no revocation or owner restriction applies. |
+
+Inclusion and effectiveness survive supersession and revocation. A false
+flag does not prove that an event will stay absent. Several authorized
+publications can name the same predecessor. Only one can take effect.
+
+After a timeout or interruption, sync and inspect `status`. Use
+`retry ID HASH` for an eligible saved event. This rechecks the predecessor
+and any required receiver key, then sends the same bytes. Signing again
+can produce a competing publication. If another event won, construct any
+further change from the newly audited state. An HTTP 429 indicates rate
+limiting. Wait before retrying. The CLI never schedules submission retries.
+
+`alerts` reports problems that need attention. An incomplete audit,
+pending recovery or unresolved publication blocks encryption, detached
+signing, new publications and retries under that identity. Owner audits,
+revocation, decryption and verification remain available subject to the
+usual sender checks. See [owner recovery](#backing-up-publication-authorizations)
+for unexpected publications.
+
+### Receiver keys
+
+`receiver-keys ID` lists each decryption key's role and full public key
+hash. Use `retention ID [COUNT]` to read or set the retired key limit
+(default 2). Lowering the limit prunes immediately. `prune ID` removes all
+retired keys without changing the limit. A key stays available while its
+publication can still become current. Pruning may make delayed messages
+unreadable.
+
+On suspected receiver key compromise, `discard-key ID HASH` removes that
+key from local use and cancels matching retries. Use the **public key
+hash** from `receiver-keys` here. The authorization history remains intact.
+Already released bytes can still take effect. If the key is or becomes
+current, rotate or retire it promptly against the audited state.
+Discarding a key does not revoke the identity.
+
+### Revocation
+
+`revoke export ID -o FILE` saves a permanent certificate. It uses a
+certificate already on file when available. Preparing one does not
+activate it. Protect the file offline. Anyone with a copy can submit it.
+Preserve the exact text without a trailing newline.
+
+`revoke import FILE` applies the certificate locally, even for an untracked
+ID. `revoke submit FILE` applies it locally before sending it to the log.
+A failed submission cannot undo local revocation. Retry with the same
+file. If the client already retained a different certificate, export
+and submit that one instead.
+
+Look for `revoked in log` during sync of the contact or owner.
+Even a stale audit can establish this terminal state. If the log first
+recorded another certificate for the same identity, that result cannot
+tell you whether your submission was included.
 
 ## Hardware signing
 
@@ -254,11 +309,10 @@ id=$(actual-trash identity attach yubikey --serial 12345678 --slot 9c)
 ```
 
 Check the ID against your trusted record when recovering an identity.
-Import seeds and attach existing tokens before the first log event is
-ingested. After that point the store can only attach keys for owners
-already tracked during replay. You can still generate new identities.
-If token generation succeeded but enrollment failed in a synced profile,
-attach the key in a fresh profile and replay the log there.
+Attaching a token as a new owner starts recovery, even in a store that
+has already synchronized. Restore the original authorization hashes and
+run `sync --owner ID` before using the identity to sign or publish.
+
 The CLI checks slot metadata for on-device generation, ML-DSA-87 and
 both PIN and touch policies set to `always`. It verifies possession with
 a fresh challenge. It relies on the connected device for the metadata
@@ -269,7 +323,7 @@ and does not validate a manufacturer attestation chain.
 Use `--features secure-enclave,yubikey` to include both providers on macOS.
 Select an identity as usual with `--from ID` for `sign` and `encrypt`, or
 by ID for `publish`, `rotate`, `retire` and `revoke export`. A missing or
-mismatched device fails the operation. There is no software fallback.
+mismatched device prevents new signatures. There is no software fallback.
 `encrypt` with either device stages ciphertext in a temporary file until
 the signature succeeds, including when writing to stdout. Allow enough
 disk space for the entire ciphertext. Canceling leaves stdout empty.
@@ -295,36 +349,84 @@ It contains no private keys.
 actual-trash identity export-authorizations "$id" -o alice.auth
 ```
 
-For software recovery, initialize a **new** profile pinned to the same
-log. Import the signing seed and its matching trusted backup before the
-first sync. For YubiKey recovery, replace the seed import below with
-`identity attach yubikey` using the original serial and slot.
+**Only import backups from your own trusted storage.** The checksum
+detects accidental corruption. Anyone who can replace the file can add
+hashes that suppress alerts for unexpected publications. Imports merge
+the original authorizations for this log and identity. An import alone
+cannot resolve an unknown occurrence.
+
+For software recovery in a new store, configure the same log and witness
+policy. This example assumes you originally imported `alice.seed` and
+kept the seed, authorizations and latest pinned checkpoint. For keys
+created with `identity generate`, back up the store itself. The CLI has
+no seed export command. For YubiKey recovery, replace the seed import
+with `identity attach yubikey` using the original serial and slot.
 
 ```sh
 actual-trash init
 id=$(actual-trash identity import alice.seed)
+actual-trash restore-pin alice.checkpoint
 actual-trash identity import-authorizations "$id" alice.auth
-actual-trash sync
+actual-trash sync --owner "$id"
 actual-trash alerts
 ```
 
-**Only import backups from your own trusted storage.** The checksum
-detects accidental corruption. Anyone who can replace the file can add
-hashes that suppress alerts for unexpected publications. Imports merge
-the exact hashes atomically and stop once the client has ingested any
-events. A stale backup can leave legitimate events needing review.
-Restoring the history cannot recover decryption keys, pending submissions
-or prior review decisions. Investigate mismatches before using a recovered
-identity. See [KEYS.md §10.4](../KEYS.md#104-hardware-key-recovery-and-archival-verification).
+In an existing store, if the completed audit or publication records were
+lost, first run `identity recover ID`. This starts replay at the beginning
+of that owner's history while preserving the global pin, revocations and
+surviving publication records. Merge trusted authorization backups with
+`identity import-authorizations ID FILE` and run `sync --owner ID`.
+
+A stale audit can reconstruct history, including ineffective publications.
+Only a verified owner audit can resolve occurrences whose exact hashes
+have been restored and complete recovery. An owner without authorization
+records can finish recovery only if the history contains no publications.
+There is no manual dismissal. If a publication is unknown despite intact
+records or you cannot recover its original authorization, **treat the
+signing key as compromised and revoke the identity immediately**.
+
+Neither replay nor the authorization backup recovers lost decryption keys
+or the signed bytes for a missing retry. If the current public key has no
+matching private key, the owner cannot decrypt new messages sent to it.
+Rotate or retire it as soon as the owner audit permits. See
+[Keys §10.4](../KEYS.md#104-hardware-key-recovery-and-archival-verification).
 
 ## Message I/O
+
+All message and signature operations run offline. Each takes one local
+snapshot and clock sample at the start. A later sync or revocation
+affects the next operation. The CLI warns when an observation is stale
+or the last refresh committed without a fresh quorum. A key may have
+changed or been revoked since the client last checked it.
+
+- `encrypt --from ID --to NAME` requires a completed owner audit with a
+  verified observation for the sender and a ready key for each recipient.
+  Repeat `--to` for multiple contacts. Use `--self` to include the sender.
+  Every local recipient, even one selected by nickname, needs an eligible
+  owner audit and the private key matching its audited encryption key.
+  A single ineligible recipient prevents encryption.
+- `sign --from ID` can use a newly generated signing identity offline
+  before its first sync, with a warning. Owner restrictions still apply.
+- `authenticate` and `decrypt` consider known contacts and local identities
+  by default. Repeat `--sender ID` to supply an exact set, including an ID
+  you verified separately. `--no-senders` selects an empty set and rejects
+  every message. The receiver tries retained keys, including pending and
+  retired keys. Revoking a recipient leaves those keys usable to decrypt
+  messages from acceptable senders.
+- A revoked sender or signer causes rejection. Local interactive use
+  permits an authenticated sender without verified coverage with an
+  explicit warning. `--automated` rejects unchecked senders and hides
+  message rejection details. Keep stderr local. It can reveal identities,
+  receiver key use, freshness and I/O errors. Timing can still reveal
+  recipient membership.
 
 Input defaults to stdin and binary output to stdout. Use `-` explicitly
 for a pipe. A detached signature and its file cannot both use stdin.
 Binary and sensitive output requires a pipe, redirection or `-o FILE`.
 Named outputs use a temporary file in the destination directory and
-never replace an existing path. Check the exit status before using
-streamed ciphertext or signatures.
+never replace an existing path. Use a trusted temporary directory with
+space for staged plaintext. Check the exit status before using streamed
+ciphertext or signatures.
 
 `authenticate` prints the authenticated payload length. `verify` accepts
 flat and indexed signatures, checks pinned contacts and local identities,
@@ -334,11 +436,6 @@ accept `--range OFFSET[:LENGTH]` in bytes, through EOF when length is
 omitted. Ranges require seekable input files and default to stdout.
 Only the requested range is authenticated by a range read. Decryption
 and verified copies stage output until the entire request succeeds.
-
-Keep stderr local. It carries signer and receiver details, freshness
-warnings and error diagnostics. Interactive use permits unchecked senders
-with a warning. `--automated` withholds unchecked input and returns a
-generic message rejection. It does not conceal timing or local I/O errors.
 
 Exit codes are 0 for success, 1 for local I/O or store errors, 2 for
 usage or configuration errors, 3 for rejected operations, and 4 for
@@ -365,12 +462,11 @@ from the workspace root, then `qa/at.py demo` in another terminal.
 The launcher provisions Alice and Bob and preserves state across restarts.
 
 For a self-contained run, execute `python3 -B cli/tests/live.py` from the
-workspace root. It builds the binaries, starts a temporary HTTPS log and
-three witnesses on loopback, and tests recovery after a restart. It creates
-fresh protocol keys and uses public test credentials for TLS only.
-The [deployment guide](../server/DEPLOYMENT.md) uses your own TLS credentials.
-Keep user signing seeds separate from the pinned log and witness keys.
-The client refuses to import those operator keys as user identities.
+workspace root. It uses disposable loopback services and tests recovery
+after a restart. The [deployment guide](../server/DEPLOYMENT.md) uses
+your own TLS credentials. Keep user signing seeds separate from the
+pinned log and witness keys. The client refuses to import those operator
+keys as user identities.
 
 For a running deployment, prepare `alice.toml` and `bob.toml` with the
 same pins and different store paths. Run in a private directory.
@@ -388,18 +484,25 @@ bob revoke export "$bob_id" -o bob.revoke
 alice contact add Bob "$bob_id"
 bob contact add Alice "$alice_id"
 alice publish "$alice_id" --signing-only
+alice identity export-authorizations "$alice_id" -o alice.auth
 bob publish "$bob_id"
+bob identity export-authorizations "$bob_id" -o bob.auth
 alice sync
 bob sync
 ```
 
-Repeat sync as needed until both publications are confirmed and Bob
-is ready in `alice contact list`. The following commands work offline.
+The log needs a quorum and the directory needs time to replicate.
+Repeat sync as needed until each owner has confirmed its publication,
+Bob is ready in `alice contact list` and Bob has a verified observation
+for Alice. Save the pinned checkpoints. The following commands work
+offline.
 
 ```sh
+alice export-pin -o alice.checkpoint
+bob export-pin -o bob.checkpoint
 printf 'hello Bob\n' > note
 alice encrypt --from "$alice_id" --to Bob note -o message
-bob authenticate message
+bob authenticate --sender "$alice_id" message
 bob decrypt message -o received
 cmp note received
 alice sign --from "$alice_id" --indexed note -o note.sig
@@ -407,9 +510,10 @@ bob verify --signature note.sig --signer "$alice_id" note
 bob verify --signature note.sig --range 6:3 note -o name
 ```
 
-To rotate Bob's key, run `bob rotate "$bob_id"`. Sync both profiles until
-Bob confirms the rotation and Alice sees the new checkpoint. The old
-message will decrypt with a retired key under the default retention
-policy. `bob retire "$bob_id"` followed by sync disables new encryption
-to Bob. To permanently revoke Alice, use `alice revoke import alice.revoke`
-and `alice revoke submit alice.revoke`, then sync both profiles.
+To rotate Bob's key, run `bob rotate "$bob_id"` and save a new authorization
+backup. Sync both profiles until Bob confirms the rotation and Alice
+refreshes Bob's contact at that checkpoint or later. The old message
+will decrypt with a retired key under the default retention policy.
+`bob retire "$bob_id"` followed by publication and refresh disables new
+encryption to Bob. To permanently revoke Alice, use
+`alice revoke submit alice.revoke`, then sync both profiles.

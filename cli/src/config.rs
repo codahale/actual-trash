@@ -1,5 +1,6 @@
 use crate::{Error, Result};
-use actual_trash_client::{store::Deployment, sync::Endpoint};
+use actual_trash_client::thin::Deployment;
+use actual_trash_https::Endpoint;
 use actual_trash_keys::VerifyingKey87;
 use serde::Deserialize;
 use std::{
@@ -21,19 +22,23 @@ pub(crate) struct Config {
     pub ca: Option<PathBuf>,
     submission_token: Option<PathBuf>,
     log: Log,
-    #[serde(default)]
+    pub directories: Vec<String>,
     witnesses: Vec<PathBuf>,
     threshold: usize,
     #[serde(default)]
     faults: usize,
     pub stale_after_seconds: u64,
-    pub budget_bytes: Option<u64>,
 }
 
 impl Config {
     pub fn warn_if_plaintext(&self) {
-        if self.log.url.starts_with("http://") {
-            eprintln!("warning: development HTTP exposes credentials");
+        if self.log.url.starts_with("http://")
+            || self
+                .directories
+                .iter()
+                .any(|url| url.starts_with("http://"))
+        {
+            eprintln!("warning: development HTTP exposes requests and credentials");
         }
     }
 
@@ -41,13 +46,22 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)
             .map_err(|e| Error::usage(format!("invalid profile: {}", e.message())))?;
-        let endpoint = config
-            .log
-            .url
-            .parse::<Endpoint>()
-            .map_err(|_| Error::usage("invalid HTTP or HTTPS base URL"))?;
-        if endpoint.is_https() && config.ca.is_none() {
-            return Err(Error::usage("HTTPS requires a CA file"));
+        if config.directories.is_empty() {
+            return Err(Error::usage("configure at least one directory"));
+        }
+        if config.threshold == 0
+            || config.threshold > config.witnesses.len()
+            || config.witnesses.len() > actual_trash_keys::certificate::MAX_WITNESSES
+        {
+            return Err(Error::usage("invalid witness count or threshold"));
+        }
+        for url in std::iter::once(&config.log.url).chain(&config.directories) {
+            let endpoint = url
+                .parse::<Endpoint>()
+                .map_err(|_| Error::usage("invalid HTTP or HTTPS base URL"))?;
+            if endpoint.is_https() && config.ca.is_none() {
+                return Err(Error::usage("HTTPS requires a CA file"));
+            }
         }
         if config.log.key.is_empty() || config.witnesses.iter().any(|p| p.is_empty()) {
             return Err(Error::usage("empty verifying key path"));
@@ -102,6 +116,7 @@ impl Profile {
     pub fn deployment(&self) -> Deployment<'_> {
         Deployment {
             log: (&self.log, &self.config.log.url),
+            directories: self.config.directories.iter().map(String::as_str).collect(),
             witnesses: self.witnesses.iter().collect(),
             threshold: self.config.threshold,
             faults: self.config.faults,

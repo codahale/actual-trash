@@ -281,7 +281,7 @@ async fn self_signature_ahead_halts_before_roots_and_survives_restart() {
 }
 
 #[test]
-fn validator_provisioning_requires_complete_pins() {
+fn witness_provisioning_requires_complete_pins() {
     use std::{fs, process::Command};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -292,7 +292,7 @@ fn validator_provisioning_requires_complete_pins() {
     fs::write(root.join("log"), LOG.verifying_key().as_bytes()).unwrap();
     fs::create_dir(root.join("records")).unwrap();
     let run = |witness: &str, k: &str, command: &str| {
-        Command::new(env!("CARGO_BIN_EXE_actual-trash-validator"))
+        Command::new(env!("CARGO_BIN_EXE_actual-trash-witness"))
             .current_dir(root)
             .args([
                 "--signing-seed",

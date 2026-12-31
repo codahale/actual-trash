@@ -18,19 +18,17 @@ const DIGEST: usize = size_of::<Hash>();
 
 #[derive(Clone, Copy)]
 pub(super) enum Role {
-    Primary = 1,
+    Witness = 1,
     Record = 2,
-    Validator = 3,
 }
 
 impl Role {
     pub(super) const fn size(self) -> usize {
         match self {
-            Self::Primary => 16384,
             Self::Record => 4096,
             // The witness may need to finish checking its own signature
             // on a second body before it can sign again.
-            Self::Validator => 24576,
+            Self::Witness => 24576,
         }
     }
 }
@@ -193,7 +191,7 @@ mod tests {
     #[test]
     fn every_interrupted_overwrite_preserves_the_current_slot() {
         let dir = tempfile::tempdir().unwrap();
-        for role in [Role::Primary, Role::Record, Role::Validator] {
+        for role in [Role::Witness, Role::Record] {
             let mut slots = Slots::open(
                 &dir.path().join((role as u8).to_string()),
                 role,

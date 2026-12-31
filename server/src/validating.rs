@@ -40,7 +40,7 @@ use tokio::sync::Semaphore;
 use verified_garbage::mldsa87::SigningKey87;
 
 /// Upper bound for an exported operator recovery record.
-pub const MAX_RECORD_BYTES: usize = crate::slots::Role::Validator.size();
+pub const MAX_RECORD_BYTES: usize = crate::slots::Role::Witness.size();
 
 type Reply = Box<[u8; CosignResponse::SIZE]>;
 

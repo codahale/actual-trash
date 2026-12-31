@@ -1,4 +1,4 @@
-use super::{Messages, Outcome, PolicyError, Report, Result, stage};
+use super::{Messages, Outcome, Report, Result, stage};
 use actual_trash_messages::{
     FLAT_SIGNATURE_SIZE, Identity, OpenedSignature, PinnedSigner, Signer, VerifiedReader,
 };
@@ -13,16 +13,15 @@ pub enum Signers {
 }
 
 impl Messages<'_> {
-    fn signing<'a>(&self, key: &'a dyn Signer) -> Result<(PinnedSigner<'a>, Report)> {
+    fn signing<'a>(
+        &self,
+        key: &'a dyn Signer,
+        now: Option<u64>,
+    ) -> Result<(PinnedSigner<'a>, Report)> {
         let key = PinnedSigner::new(key);
         let id = Identity::from(key.verifying_key());
-        if self.client.is_revoked(id) {
-            return Err(PolicyError::Revoked.into());
-        }
-        if !self.client.own_state_matches(id) {
-            return Err(PolicyError::OwnStateMismatch.into());
-        }
-        Ok((key, self.report(id)))
+        self.client.signing_owner(id, false)?;
+        Ok((key, self.report(id, now)))
     }
 
     /// Create a flat signature. A local signing-only identity may sign before sync.
@@ -31,8 +30,8 @@ impl Messages<'_> {
         key: &dyn Signer,
         file: impl Read,
     ) -> Result<Outcome<Box<[u8; FLAT_SIGNATURE_SIZE]>>> {
-        self.run(|| {
-            let (key, report) = self.signing(key)?;
+        self.run(|now| {
+            let (key, report) = self.signing(key, now)?;
             Ok(Outcome {
                 report,
                 value: actual_trash_messages::sign(&key, file)?,
@@ -47,8 +46,8 @@ impl Messages<'_> {
         file: impl Read,
         output: impl Write,
     ) -> Result<Outcome<()>> {
-        self.run(|| {
-            let (key, report) = self.signing(key)?;
+        self.run(|now| {
+            let (key, report) = self.signing(key, now)?;
             actual_trash_messages::sign_indexed(&key, file, tempfile::tempfile()?, output)?;
             Ok(Outcome { report, value: () })
         })
@@ -61,11 +60,15 @@ impl Messages<'_> {
         }
     }
 
-    fn accept_indexed(&self, opened: &OpenedSignature<'_, Identity, impl Read>) -> Result<Report> {
+    fn accept_indexed(
+        &self,
+        opened: &OpenedSignature<'_, Identity, impl Read>,
+        now: Option<u64>,
+    ) -> Result<Report> {
         let id = opened
             .authenticated_signer()
             .ok_or(actual_trash_messages::Error::InvalidSignature)?;
-        self.accept(*id)
+        self.accept(*id, now)
     }
 
     fn whole(
@@ -74,16 +77,17 @@ impl Messages<'_> {
         file: impl Read,
         signature: impl Read,
         staging: impl Write,
+        now: Option<u64>,
     ) -> Result<Outcome<u64>> {
         let opened = OpenedSignature::open(self.signers(&selection), signature)?;
         let report = opened
             .authenticated_signer()
-            .map(|&id| self.accept(id))
+            .map(|&id| self.accept(id, now))
             .transpose()?;
         let verified = opened.verify_reader(file, staging)?;
         let report = match report {
             Some(report) => report,
-            None => self.accept(*verified.signer)?,
+            None => self.accept(*verified.signer, now)?,
         };
         Ok(Outcome {
             report,
@@ -98,7 +102,7 @@ impl Messages<'_> {
         file: impl Read,
         signature: impl Read,
     ) -> Result<Outcome<u64>> {
-        self.run(|| self.whole(selection, file, signature, io::sink()))
+        self.run(|now| self.whole(selection, file, signature, io::sink(), now))
     }
 
     /// Verify either encoding and stage all bytes privately until both signer
@@ -110,9 +114,9 @@ impl Messages<'_> {
         signature: impl Read,
         output: impl Write,
     ) -> Result<Outcome<u64>> {
-        self.run(|| {
+        self.run(|now| {
             stage(output, |staging| {
-                self.whole(selection, file, signature, staging)
+                self.whole(selection, file, signature, staging, now)
             })
         })
     }
@@ -125,9 +129,9 @@ impl Messages<'_> {
         signature: impl Read,
         output: impl Write,
     ) -> Result<Outcome<u64>> {
-        self.run(|| {
+        self.run(|now| {
             let opened = OpenedSignature::open(self.signers(&selection), signature)?;
-            let report = self.accept_indexed(&opened)?;
+            let report = self.accept_indexed(&opened, now)?;
             let verified = opened.verify_stream(file, output)?;
             Ok(Outcome {
                 report,
@@ -147,9 +151,9 @@ impl Messages<'_> {
         length: Option<u64>,
         output: impl Write,
     ) -> Result<Outcome<u64>> {
-        self.run(|| {
+        self.run(|now| {
             let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
-            let report = self.accept_indexed(&opened)?;
+            let report = self.accept_indexed(&opened, now)?;
             let verified = opened.verify_range(file, offset, length, output)?;
             Ok(Outcome {
                 report,
@@ -166,9 +170,9 @@ impl Messages<'_> {
         file: F,
         signature: I,
     ) -> Result<Outcome<(u64, VerifiedReader<F, I>)>> {
-        self.run(|| {
+        self.run(|now| {
             let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
-            let report = self.accept_indexed(&opened)?;
+            let report = self.accept_indexed(&opened, now)?;
             let (verified, reader) = opened.into_reader(file)?;
             Ok(Outcome {
                 report,

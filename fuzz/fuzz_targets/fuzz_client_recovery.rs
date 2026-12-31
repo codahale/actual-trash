@@ -4,8 +4,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(
     init: {
-        // Initialize both event histories before corpus replay.
-        check_recovery(&[0x4a, 0x0a, 0x32]);
+        // Start with a saved pin, then lose and restore it.
+        check_recovery(&[1, 2, 3, 1]);
     },
     |data: &[u8]| {
         check_recovery(&data[..data.len().min(12)]);

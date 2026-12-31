@@ -1,56 +1,87 @@
 use crate::{
     Error, Result,
-    args::{Command, Range},
+    args::{Command, Range, Senders},
     files::{input, output, pipe, seekable},
     hardware::{self, prompt},
 };
-use actual_trash_client::{KeyUse, Mode, Report, Signers, store::Local};
-use actual_trash_keys::client::{Freshness, Sender};
+use actual_trash_client::{
+    KeyUse, Messages, Mode, Report, Sender, Signers,
+    thin::{ClientStore, Status},
+};
+use actual_trash_keys::Identity;
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-pub(crate) fn freshness(value: Option<Freshness>) -> &'static str {
-    use actual_trash_keys::client::Reason::*;
-    match value {
-        None => "unsynced",
-        Some(Freshness::Verified) => "verified",
-        Some(Freshness::NotFresh(reason)) => match reason {
-            StaleCheckpoint => "stale-checkpoint",
-            ClockError => "clock-error",
-            BudgetDeferred => "budget-deferred",
-            NoWitnesses => "no-witnesses",
-        },
+impl Senders {
+    fn selection(&self) -> Option<&[Identity]> {
+        (self.no_senders || !self.sender.is_empty()).then_some(&self.sender)
     }
 }
 
-fn report(info: Report) {
+pub(crate) fn freshness(value: Option<Status>) -> &'static str {
+    match value {
+        None => "unsynced",
+        Some(Status::Verified) => "verified",
+        Some(Status::StaleCheckpoint) => "stale-checkpoint",
+        Some(Status::ClockError) => "clock-error",
+    }
+}
+
+fn report(local: &ClientStore<'_>, info: Report) {
     eprintln!("signer={} status={:?}", info.signer, info.status);
     if info.status == Sender::Unchecked {
         eprintln!("warning: unchecked sender status, no verified log sync");
     }
-    if info.freshness != Some(Freshness::Verified) {
+    if info.freshness != Some(Status::Verified) {
         eprintln!("warning: freshness={}", freshness(info.freshness));
     }
     if info.stale {
         eprintln!("warning: stale witness observation or unreliable local clock");
     }
+    for other in &info.participants {
+        if other.stale || other.status != Some(Status::Verified) {
+            eprintln!(
+                "warning: {} freshness={} stale={}",
+                other.id,
+                freshness(other.status),
+                other.stale
+            );
+        }
+    }
+    for id in std::iter::once(info.signer).chain(info.participants.iter().map(|o| o.id)) {
+        if let Some(owner) = local.owners().get(&id) {
+            if owner.recovery {
+                eprintln!("warning: owner recovery pending for {id}");
+            }
+            if owner.pending > 0 {
+                eprintln!("warning: incomplete owner audit for {id}");
+            }
+            if !owner.unresolved.is_empty() {
+                eprintln!("warning: unresolved publications for {id}, inspect alerts immediately");
+            }
+        }
+    }
     if let Some((receiver, usage)) = info.receiver {
         eprintln!("receiver={receiver} key={usage:?}");
-        if usage == KeyUse::Retired {
-            eprintln!("warning: message encrypted to a retired key");
+        match usage {
+            KeyUse::Current => (),
+            KeyUse::Retired => eprintln!("warning: message encrypted to a retired key"),
+            KeyUse::Pending => {
+                eprintln!("warning: receiver key differs from the last audited binding")
+            }
         }
     }
 }
 
 pub(crate) fn execute(
-    local: &Local<'_>,
+    local: &ClientStore<'_>,
     command: Command,
     mode: Mode,
     threshold: u64,
 ) -> Result<()> {
-    let messages = local.messages(mode, crate::now(), threshold);
+    let messages = Messages::new(local, mode, crate::now, threshold);
     let info = match command {
         Command::Encrypt {
             from,
@@ -72,20 +103,27 @@ pub(crate) fn execute(
                 ids.push(from);
             }
             let stored = local.signer(from)?;
-            let key = hardware::resolve(stored, mode, || prompt::encryption(from, &ids, &to))?;
+            let key = hardware::resolve(&stored, mode, || prompt::encryption(from, &ids, &to))?;
             // The device signs at EOF, after the encrypted body has been written.
-            output(&io.output, hardware::requires_approval(stored), |out| {
+            output(&io.output, hardware::requires_approval(&stored), |out| {
                 Ok(messages.encrypt(&key, &ids, input(&io.input)?, out)?.report)
             })?
         }
-        Command::Decrypt { range: None, io } => output(&io.output, false, |out| {
-            Ok(messages.decrypt(input(&io.input)?, out)?.report)
+        Command::Decrypt {
+            range: None,
+            io,
+            senders,
+        } => output(&io.output, false, |out| {
+            Ok(messages
+                .decrypt(senders.selection(), input(&io.input)?, out)?
+                .report)
         })?,
         Command::Decrypt {
             range: Some(range),
+            senders,
             io,
         } => {
-            let opened = messages.decrypt_reader(seekable(&io.input)?)?;
+            let opened = messages.decrypt_reader(senders.selection(), seekable(&io.input)?)?;
             output(&io.output, true, |out| {
                 copy_range(opened.value, range, out).map_err(|e| {
                     if mode == Mode::Automated {
@@ -97,15 +135,17 @@ pub(crate) fn execute(
             })?;
             opened.report
         }
-        Command::Authenticate { input: path } => {
-            let result = messages.authenticate(input(&path)?)?;
+        Command::Authenticate {
+            input: path,
+            senders,
+        } => {
+            let result = messages.authenticate(senders.selection(), input(&path)?)?;
             writeln!(io::stdout().lock(), "{}", result.value)?;
             result.report
         }
         Command::Sign { from, indexed, io } => {
-            let key = hardware::resolve(local.signer(from)?, mode, || {
-                prompt::signature(&io.input, indexed)
-            })?;
+            let stored = local.signer(from)?;
+            let key = hardware::resolve(&stored, mode, || prompt::signature(&io.input, indexed))?;
             output(&io.output, false, |out| {
                 let source = input(&io.input)?;
                 if indexed {
@@ -150,7 +190,7 @@ pub(crate) fn execute(
         }
         _ => unreachable!("non-message command"),
     };
-    report(info);
+    report(local, info);
     Ok(())
 }
 

@@ -35,10 +35,9 @@ jobs:
       - run: cargo +stable check --locked -p actual-trash-keys --lib
       - run: cargo +stable check --locked -p actual-trash-client --lib
       - run: cargo +stable check --locked -p actual-trash-client --features sync --lib
-      - run: cargo +stable check --locked -p actual-trash-client --features store,sync --lib
       - name: Test client recovery and local key management without HTTPS
-        run: cargo +stable test --locked -p actual-trash-client --features store --test recovery --test local
-      - name: Build the operator key generator, log and witness
+        run: cargo +stable test --locked -p actual-trash-client --test recovery --test local
+      - name: Build the operator key generator, log, witnesses and directory
         run: cargo +stable build --locked -p actual-trash-server --bins
       - name: Build the standalone client CLI
         run: cargo +stable build --locked -p actual-trash-cli --bin actual-trash
@@ -49,14 +48,14 @@ jobs:
           sudo apt-get install -y libpcsclite-dev
           cargo +stable clippy --locked -p actual-trash-cli --features yubikey --all-targets -- -D warnings
           cargo +stable test --locked -p actual-trash-cli --features yubikey
-      - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --features actual-trash-client/sync,actual-trash-client/store --lib --no-deps
+      - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --features actual-trash-client/sync --lib --no-deps
         env:
           RUSTDOCFLAGS: '-D warnings'
       - name: Test workspace including HTTPS sync, process restarts and offline messages
         run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz
         env:
           RAYON_NUM_THREADS: '1'
-      - name: Exercise HTTPS provisioning, authenticated admission, restart, priority revocation and offline audit
+      - name: Exercise HTTPS provisioning, authenticated admission, restart, emergency revocation and offline audit
         if: runner.os == 'Linux'
         run: python3 -B cli/tests/live.py
       - name: Exercise the manual QA launcher and client helpers

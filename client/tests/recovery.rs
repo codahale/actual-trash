@@ -1,629 +1,367 @@
-#![cfg(feature = "store")]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "sync")]
+#[path = "../../test-support/client_dir.rs"]
+pub mod client_dir;
 #[path = "../../keys/tests/support/mod.rs"]
 pub mod key_events;
-#[path = "support/offline.rs"]
-pub mod offline;
+#[cfg(feature = "sync")]
+pub use key_events::vector;
 #[path = "support/store.rs"]
 pub mod store;
 
 use actual_trash_client::{
-    KeyUse, Messages, Mode,
-    store::{ClientStore, Error},
+    Sender,
+    thin::{ClientStore, Error},
 };
-use actual_trash_keys::{
-    State,
-    client::{Freshness, Reason, Sender},
-    leaf_hash,
-};
-use key_events::{checkpoints::DATA, client::HISTORY, vector::Vector};
-use offline::{BODY, FRAME, PEER, signer};
-use std::{assert_matches, path::Path, process::Command, sync::Barrier};
-use store::files::{self, Block, Fixture};
-use store::{advance, create, pins, replay};
+use actual_trash_keys::Identity;
+use std::{assert_matches, fs, process::Command, sync::Barrier};
+use store::{BACKUPS, CHECKPOINTS, Fixture, contact, create, event, frontier, owner, pins, reopen};
 use tempfile::tempdir;
-use verified_garbage::hashes::sha512::Sha512;
-
-const RECOVERY: Vector = Vector(include_str!("../../vectors/client-recovery.txt"));
-
-fn reopen(path: &Path) -> ClientStore<'static> {
-    ClientStore::open(path, pins()).unwrap()
-}
 
 #[test]
-fn only_log_growth_replaces_a_view() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    let views = || ["view.0", "view.1"].map(|name| std::fs::read(path.join(name)).unwrap());
-    let initial = views();
-    advance(&mut store, 2, 10);
-    let first = views();
-    assert_eq!(first[0], initial[0]);
-    assert_ne!(first[1], initial[1]);
-
-    store.pin_contact("peer", HISTORY.peer).unwrap();
-    assert_eq!(views(), first);
-    advance(&mut store, 2, 11);
-    assert_eq!(views(), first);
-    let mut store = reopen(&path);
-    assert_eq!(store.local().unwrap().contacts()["peer"], HISTORY.peer);
-    assert_eq!(
-        store.client().unwrap().snapshot().last_verified_sync_time,
-        Some(1)
-    );
-
-    advance(&mut store, 5, 12);
-    let second = views();
-    assert_ne!(second[0], first[0]);
-    assert_eq!(second[1], first[1]);
-    assert_eq!(
-        reopen(&path).client().unwrap().snapshot(),
-        store.client().unwrap().snapshot()
-    );
-}
-
-#[test]
-fn exhausted_generation_preserves_the_last_profile() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    drop(create(&path)); // register_own committed generation 1 in profile.1
-    let mut fixture = Fixture::read(&path);
-    fixture.header[22..30].copy_from_slice(&u64::MAX.to_be_bytes());
-    fixture.save(&path);
-    let mut store = reopen(&path);
-    assert_matches!(store.pin_contact("peer", HISTORY.peer), Err(Error::Corrupt));
-    assert!(reopen(&path).local().unwrap().contacts().is_empty());
-    assert_eq!(Fixture::read(&path).header, fixture.header);
-}
-
-#[test]
-fn discard_unusable_partial_tiles() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    advance(&mut store, 2, 10);
-    let mut expected = store.client().unwrap().snapshot().clone();
-    let frames = std::mem::take(&mut expected.partial_tile);
-    assert!(!frames.is_empty());
-    drop(store);
-
-    let mut fixture = Fixture::read(&path);
-    assert_eq!(
-        reopen(&path).client().unwrap().snapshot().partial_tile,
-        frames
-    );
-    fixture.cache.clear();
-    fixture.save(&path);
-    let mut wrong = pins();
-    wrong.log.1 = "https://other.test";
-    assert!(matches!(
-        ClientStore::open(&path, wrong),
-        Err(Error::Configuration)
-    ));
-    assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
-    // A wrong leaf with valid framing, an older width, and oversized data.
-    let mut tampered = frames.clone();
-    tampered[4] ^= 1;
-    for bad in [
-        tampered,
-        frames[..4 + HISTORY.entries[0].len()].to_vec(),
-        vec![0; 40_000],
-    ] {
-        fixture.cache = bad;
-        fixture.save(&path);
-        assert_eq!(reopen(&path).client().unwrap().snapshot(), &expected);
-    }
-    let mut store = reopen(&path);
-    advance(&mut store, 5, 11);
-    let next = store.client().unwrap().snapshot().clone();
-    assert!(next.partial_tile.starts_with(&frames));
-    drop(store);
-    assert_eq!(reopen(&path).client().unwrap().snapshot(), &next);
-}
-
-#[cfg(feature = "sync")]
-#[tokio::test]
-async fn retry_rechecks_the_current_owner_before_connecting() {
-    use actual_trash_keys::client::Error as Protocol;
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let mut store = create(&path);
-    let id = HISTORY.owner;
-    let raw = &key_events::HISTORY[0]; // Competing signing-only registration.
-    store.authorize_publish(raw).unwrap();
-    let stale = reopen(&path);
-    advance(&mut store, 2, 10);
-    assert_matches!(stale.submit_pending(&[], id, None).await, Err(Error::Stale));
-    assert_matches!(
-        store.submit_pending(&[], id, None).await,
-        Err(Error::Protocol(Protocol::Event(
-            actual_trash_keys::Error::Conflict
-        )))
-    );
-    store.import_revoke(&HISTORY.entries[8]).unwrap();
-    assert_matches!(
-        store.submit_pending(&[], id, None).await,
-        Err(Error::Protocol(Protocol::Revoked))
-    );
-    assert_eq!(store.pending_publish(id).unwrap().as_ref(), Some(raw));
-}
-
-#[test]
-fn reference_restarts() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let h = &*HISTORY;
-    let mut store = create(&path);
-    store.authorize_publish(&h.entries[0]).unwrap();
-    for n in [2, 5, 6, 7, 9] {
-        let time = n as u64;
-        let report = advance(&mut store, n, time);
-        assert_eq!(report.confirmed.contains(&h.owner), matches!(n, 2 | 6));
-        drop(store);
-        store = reopen(&path);
-        let client = store.client().unwrap();
-        let snapshot = client.snapshot();
-        assert_eq!(snapshot.frontier.size(), n as u64);
-        assert_eq!(
-            snapshot.partial_tile,
-            h.log
-                .event_tile(actual_trash_keys::tlog::EventTile::for_size(n as u64, 0).unwrap())
-        );
-        assert_eq!(
-            snapshot.frontier.roots().as_flattened(),
-            RECOVERY.bytes_vec(&format!("frontier_{n}"))
-        );
-        assert_eq!(
-            Sha512::digest(snapshot.checkpoint.as_ref().unwrap()),
-            RECOVERY.bytes(&format!("checkpoint_{n}"))
-        );
-        assert_eq!(snapshot.last_verified_sync_time, Some(1));
-        assert_eq!(snapshot.freshness, Some(Freshness::Verified));
-        let own = &snapshot.own[&h.owner];
-        assert_eq!(
-            Sha512::digest(own.active.as_ref().unwrap().as_bytes()),
-            RECOVERY.bytes(&format!("active_{n}"))
-        );
-        let alerts: Vec<_> = own
-            .unreviewed
-            .iter()
-            .flat_map(|(index, hash)| index.to_be_bytes().into_iter().chain(*hash))
-            .collect();
-        assert_eq!(alerts, RECOVERY.bytes_vec(&format!("alerts_{n}")));
-        let hashes = RECOVERY.bytes_vec("authorized");
-        let count = if n == 2 { 1 } else { 2 };
-        assert_eq!(own.authorized.len(), count);
-        for hash in hashes.as_chunks::<64>().0.iter().take(count) {
-            assert!(own.authorized.contains(hash));
-        }
-        let pending = store.pending_publish(h.owner).unwrap();
-        assert_eq!(
-            pending.as_deref().map(Sha512::digest),
-            (n == 5).then(|| RECOVERY.bytes("pending"))
-        );
-        if n == 2 {
-            store.authorize_publish(&h.entries[5]).unwrap();
-            store.import_revoke(&h.entries[7]).unwrap();
-            drop(store);
-            store = reopen(&path);
-        } else {
-            assert!(client.is_revoked(h.peer));
-            assert_eq!(
-                snapshot.imported.first().unwrap().as_bytes(),
-                &RECOVERY.bytes("imported")
-            );
-            assert_eq!(snapshot.identities[&h.peer] == State::Revoked, n == 9);
-        }
-    }
-    assert!(store.client().unwrap().is_revoked(h.owner));
-    assert_eq!(
-        store.review(h.owner, 3).unwrap(),
-        Some(leaf_hash(&h.entries[3]))
-    );
-    drop(store);
-    let mut store = reopen(&path);
-    assert_eq!(store.review(h.owner, 3).unwrap(), None);
-    assert_eq!(
-        store.review(h.owner, 6).unwrap(),
-        Some(leaf_hash(&h.entries[6]))
-    );
-    assert!(
-        !store.client().unwrap().snapshot().own[&h.owner]
-            .authorized
-            .contains(&leaf_hash(&h.entries[6]))
-    );
-}
-
-#[test]
-fn offline_messages_after_recovery() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let h = &*HISTORY;
-    let mut store = ClientStore::create(&path, pins()).unwrap();
-    store.register_own(h.peer, None).unwrap();
-    store.authorize_publish(&h.entries[1]).unwrap();
-    advance(&mut store, 2, 20);
-    for revoked in [false, true] {
-        drop(store);
-        store = reopen(&path);
-        let view = Messages::new(
-            store.client().unwrap(),
-            [h.owner],
-            [(h.peer, &*PEER)],
-            Mode::Automated,
-            21,
-            30,
-        );
-        let mut clear = Vec::new();
-        let result = view.decrypt(FRAME.as_slice(), &mut clear);
-        if revoked {
-            assert_matches!(result, Err(actual_trash_client::Error::Rejected));
-            assert!(clear.is_empty());
-        } else {
-            let report = result.unwrap().report;
-            assert_eq!(report.receiver, Some((h.peer, KeyUse::Active)));
-            assert_eq!(report.status, Sender::Valid);
-            assert_eq!(clear, *BODY);
-            store.import_revoke(&h.entries[8]).unwrap();
-        }
-    }
-}
-
-#[test]
-fn returning_to_the_active_key_still_requires_review_after_restart() {
-    use actual_trash_client::Error::Policy;
-    use actual_trash_keys::client::Error::OwnStateMismatch;
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let h = &*HISTORY;
-    let mut store = create(&path);
-    store.authorize_publish(&h.entries[0]).unwrap();
-    advance(&mut store, 2, 10);
-    advance(&mut store, 7, 11);
-    // The unauthorized rotation at 5 has been reversed at 6.
-    for index in [3, 5, 6] {
-        drop(store);
-        store = reopen(&path);
-        let view = Messages::new(
-            store.client().unwrap(),
-            [h.peer],
-            [],
-            Mode::Interactive,
-            12,
-            30,
-        );
-        let mut output = Vec::new();
-        assert!(matches!(
-            view.sign(signer(), BODY.as_slice()),
-            Err(Policy(OwnStateMismatch))
-        ));
-        assert_matches!(
-            view.encrypt(signer(), &[h.peer], BODY.as_slice(), &mut output),
-            Err(Policy(OwnStateMismatch))
-        );
-        assert!(output.is_empty());
-        assert_eq!(
-            store.review(h.owner, index).unwrap(),
-            Some(leaf_hash(&h.entries[index as usize]))
-        );
-    }
-    drop(store);
-    let store = reopen(&path);
-    let view = Messages::new(
-        store.client().unwrap(),
-        [h.peer],
-        [],
-        Mode::Interactive,
-        12,
-        30,
-    );
-    assert_eq!(
-        view.sign(signer(), BODY.as_slice()).unwrap().report.status,
-        Sender::Valid
-    );
-}
-
-#[test]
-fn initialization_schema_and_local_pins() {
+fn initialization_schema_and_deployment_binding() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
     assert!(matches!(
         ClientStore::open(&path, pins()),
         Err(Error::Uninitialized)
     ));
-    assert!(!path.exists());
-    for url in [
-        "ftp://log.test",
-        "https://log.test:0",
-        "https://log.test:65536",
-        "https://bad..host",
-        "https://log.test/a b",
-    ] {
-        {
-            let mut bad = pins();
-            bad.log.1 = url;
-            assert!(
-                matches!(ClientStore::create(&path, bad), Err(Error::Configuration)),
-                "{url}"
-            );
-            assert!(!path.exists());
-        }
-    }
-    drop(create(&path));
+    let mut store = create(&path);
+    store.pin_contact("alice", contact()).unwrap();
     assert!(matches!(
         ClientStore::create(&path, pins()),
         Err(Error::AlreadyExists)
     ));
-    let mut config = pins();
-    config.witnesses.reverse();
-    ClientStore::open(&path, config).unwrap();
-    for change in 0..6 {
-        let mut config = pins();
-        match change {
-            0 => config.log.0 = &DATA.keys[0],
-            1 => config.log.1 = "https://replacement.test",
-            2 => config.witnesses[0] = &DATA.keys[1],
-            3 => config.threshold = 0,
-            4 => config.log.1 = "https://log.test:443",
-            _ => config.witnesses[0] = &DATA.log,
-        }
+    let mut reversed = pins();
+    reversed.witnesses.reverse();
+    assert_eq!(
+        ClientStore::open(&path, reversed).unwrap().contacts()["alice"],
+        contact()
+    );
+    for case in 0..6 {
+        let mut other = pins();
+        match case {
+            0 => other.log.1 = "http://elsewhere.test",
+            1 => other.directories.push("http://elsewhere.test"),
+            2 => other.faults = 0,
+            3 => other.threshold = 0,
+            4 => {
+                other.witnesses.swap_remove(0);
+            }
+            _ => other.log.0 = other.witnesses[1],
+        };
         assert!(matches!(
-            ClientStore::open(&path, config),
+            ClientStore::open(&path, other),
             Err(Error::Configuration)
         ));
     }
-    let mut f = Fixture::read(&path);
-    f.header[4] = 99;
-    f.save(&path);
+    let mut data = Fixture::read(&path);
+    data.header[4] = 0;
+    data.save(&path);
     assert!(matches!(
         ClientStore::open(&path, pins()),
-        Err(Error::Schema)
+        Err(Error::Corrupt)
     ));
 }
 
 #[test]
-fn unwitnessed_reopen_has_no_verified_time() {
+fn permissions_links_and_truncated_state_do_not_become_first_use() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    let mut config = pins();
-    config.threshold = 0;
-    let mut store = ClientStore::create(&path, config.clone()).unwrap();
-    store
-        .ingest(&HISTORY.checkpoints[2], || Some(10), replay)
-        .unwrap();
-    drop(store);
-    let store = ClientStore::open(&path, config).unwrap();
-    let state = store.client().unwrap().snapshot();
-    assert_eq!(
-        state.freshness,
-        Some(Freshness::NotFresh(Reason::NoWitnesses))
-    );
-    assert_eq!(state.last_verified_sync_time, None);
+    drop(create(&path));
+    let file = path.join("profile");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for path in [&path, &file, &path.join("lock")] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            ClientStore::open(&path, pins()),
+            Err(Error::Corrupt)
+        ));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = path.join("copy");
+        fs::hard_link(&file, &alias).unwrap();
+        assert!(matches!(
+            ClientStore::open(&path, pins()),
+            Err(Error::Corrupt)
+        ));
+        fs::remove_file(&file).unwrap();
+        symlink(&alias, &file).unwrap();
+        assert!(matches!(
+            ClientStore::open(&path, pins()),
+            Err(Error::Corrupt)
+        ));
+        fs::remove_file(&file).unwrap();
+        fs::rename(alias, &file).unwrap();
+    }
+    let mut bytes = fs::read(&file).unwrap();
+    for end in [0, 4, 5, 70, 90, bytes.len() - 1] {
+        fs::write(&file, &bytes[..end]).unwrap();
+        assert!(matches!(
+            ClientStore::open(&path, pins()),
+            Err(Error::Corrupt)
+        ));
+    }
+    bytes[93] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    assert!(matches!(
+        ClientStore::open(&path, pins()),
+        Err(Error::Corrupt)
+    ));
+    fs::remove_file(&file).unwrap();
+    assert!(ClientStore::open(&path, pins()).is_err());
+    assert!(matches!(
+        ClientStore::create(&path, pins()),
+        Err(Error::AlreadyExists)
+    ));
 }
 
 #[test]
-fn malformed_records_and_valid_control() {
+fn malformed_records_and_valid_controls() {
     for mode in 0..16 {
-        store::check_records(&[mode]);
+        store::check_records(&[mode, 0xaa, 0x55]);
     }
 }
 
 #[test]
-fn write_failures_leave_the_previous_snapshot() {
+fn frontier_repair_is_separate_from_loss_of_the_certificate() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    let h = &*HISTORY;
     let mut store = create(&path);
-    let before = store.client().unwrap().snapshot().clone();
-    let block = Block::new(&path);
-    assert_matches!(store.authorize_publish(&h.entries[0]), Err(Error::Io(_)));
-    assert_matches!(store.import_revoke(&h.entries[7]), Err(Error::Io(_)));
-    drop(block);
-    assert_eq!(store.client().unwrap().snapshot(), &before);
-    assert_eq!(reopen(&path).client().unwrap().snapshot(), &before);
-    store.authorize_publish(&h.entries[0]).unwrap();
-    let pending = store.client().unwrap().snapshot().clone();
-    // At size 5 the same transaction has staged both identities, a
-    // promotion, and a conflicting publication requiring review.
-    let block = Block::new(&path);
-    assert_matches!(
-        store.ingest(&h.checkpoints[5], || Some(10), replay),
-        Err(Error::Io(_))
-    );
-    drop(block);
-    assert_eq!(store.client().unwrap().snapshot(), &pending);
-    assert_eq!(reopen(&path).client().unwrap().snapshot(), &pending);
-    drop(store);
+    store
+        .restore_pin(&CHECKPOINTS[2], Some(frontier(3)))
+        .unwrap();
+    store
+        .import_authorizations(owner(), &BACKUPS.bytes_vec("both"))
+        .unwrap();
+    store.import_revoke(event(3)).unwrap();
+    let profile = path.join("profile");
+    let mut data = fs::read(&profile).unwrap();
+    data.pop();
+    fs::write(&profile, &data).unwrap();
     let mut store = reopen(&path);
-    assert_eq!(store.client().unwrap().snapshot(), &pending);
-    assert!(advance(&mut store, 5, 11).confirmed.contains(&h.owner));
-    assert!(
-        reopen(&path).client().unwrap().snapshot().own[&h.owner]
-            .unreviewed
-            .contains_key(&3)
+    assert_eq!(store.checkpoint().unwrap(), &CHECKPOINTS[2]);
+    assert_matches!(store.authorize_pin_reset(), Err(Error::Configuration));
+    store.pin_contact("alias", owner()).unwrap();
+    let saved = Fixture::read(&path);
+    assert!(saved.roots.is_empty());
+    let mut bytes = saved.encode();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&profile, bytes).unwrap();
+    let mut store = reopen(&path);
+    assert!(store.checkpoint().is_none());
+    assert_eq!(store.resolve_sender(owner()), Sender::Revoked);
+    assert_matches!(
+        store.restore_pin(&CHECKPOINTS[1], None),
+        Err(Error::InvalidBackup)
     );
-}
-
-#[test]
-fn concurrent_local_changes_win_over_in_flight_syncs() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    let h = &*HISTORY;
-    let mut first = create(&path);
-    advance(&mut first, 5, 10);
-    let mut other = reopen(&path);
-    let result = first.ingest(
-        &h.checkpoints[6],
-        || Some(11),
-        |round| {
-            other.import_revoke(&h.entries[7]).unwrap();
-            replay(round)
-        },
+    store.authorize_pin_reset().unwrap();
+    let mut store = reopen(&path);
+    assert_matches!(
+        store.restore_pin(&CHECKPOINTS[1], None),
+        Err(Error::InvalidBackup)
     );
-    assert_matches!(result, Err(Error::Stale));
-    assert!(matches!(first.client(), Err(Error::Stale)));
-    assert!(matches!(first.pending_publish(h.owner), Err(Error::Stale)));
-    let mut first = reopen(&path);
-    let result = first.ingest(
-        &h.checkpoints[5],
-        || Some(12),
-        |round| {
-            assert!(other.review(h.owner, 3).unwrap().is_some());
-            replay(round)
-        },
-    );
-    assert_matches!(result, Err(Error::Stale));
+    store
+        .restore_pin(&CHECKPOINTS[2], Some(frontier(3)))
+        .unwrap();
     let store = reopen(&path);
-    let client = store.client().unwrap();
-    assert!(client.is_revoked(h.peer));
-    assert!(!client.snapshot().own[&h.owner].unreviewed.contains_key(&3));
-    assert_eq!(client.snapshot().frontier.size(), 5);
-    assert_eq!(client.snapshot().last_verified_sync_time, Some(1));
-}
-
-#[test]
-fn only_one_competing_sync_commits() {
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("client");
-    drop(create(&path));
-    let barrier = Barrier::new(2);
-    let run = |n: usize| {
-        let mut store = reopen(&path);
-        store.ingest(
-            &HISTORY.checkpoints[n],
-            || Some(n as u64),
-            |round| {
-                let staged = replay(round)?;
-                barrier.wait();
-                Ok(staged)
-            },
-        )
-    };
-    let winner = std::thread::scope(|scope| {
-        let a = scope.spawn(|| run(2));
-        let b = run(5);
-        match (a.join().unwrap(), b) {
-            (Ok(_), Err(Error::Stale)) => 2,
-            (Err(Error::Stale), Ok(_)) => 5,
-            pair => panic!("unexpected writer results {pair:?}"),
-        }
-    });
-    let store = reopen(&path);
-    let state = store.client().unwrap().snapshot();
-    assert_eq!(state.frontier.size(), winner);
-    assert_eq!(state.last_verified_sync_time, Some(1));
+    assert_eq!(store.contacts()["alias"], owner());
+    assert_eq!(store.revocation(owner()).unwrap(), event(3));
     assert_eq!(
-        state.own[&HISTORY.owner].unreviewed.contains_key(&3),
-        winner == 5
+        store.export_authorizations(owner()).unwrap(),
+        BACKUPS.bytes_vec("both")
     );
+    assert_eq!(
+        Fixture::read(&path).roots,
+        frontier(3).roots().as_flattened()
+    );
+    assert!(store.owners()[&owner()].audit.size.is_none());
+}
+
+#[test]
+fn failed_writes_leave_the_previous_generation_usable() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = create(&path);
+    let original = fs::read(path.join("profile")).unwrap();
+    let lock = path.join("lock");
+    let old = path.join("unavailable");
+    fs::rename(&lock, &old).unwrap();
+    assert_matches!(store.import_revoke(event(3)), Err(Error::Io(_)));
+    assert_matches!(store.pin_contact("lost", contact()), Err(Error::Io(_)));
+    assert_matches!(store.restore_pin(&CHECKPOINTS[0], None), Err(Error::Io(_)));
+    fs::rename(&old, &lock).unwrap();
+    assert_eq!(fs::read(path.join("profile")).unwrap(), original);
+    assert!(store.revocation(owner()).is_none());
+    assert!(store.contacts().is_empty() && store.checkpoint().is_none());
+    store.import_revoke(event(3)).unwrap();
+    assert_eq!(reopen(&path).revocation(owner()), Some(event(3)));
+}
+
+#[test]
+fn one_competing_writer_commits_even_when_updating_distinct_aliases() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let barrier = Barrier::new(2);
+    let first = create(&path);
+    let second = reopen(&path);
+    let winners = std::thread::scope(|scope| {
+        let writers = [(first, "first"), (second, "second")].map(|(mut store, name)| {
+            let gate = &barrier;
+            scope.spawn(move || {
+                gate.wait();
+                match store.pin_contact(name, contact()) {
+                    Ok(()) => Some(name),
+                    Err(Error::Stale) => None,
+                    result => panic!("unexpected write result {result:?}"),
+                }
+            })
+        });
+        writers
+            .into_iter()
+            .filter_map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    let store = reopen(&path);
+    assert_eq!(store.contacts().len(), 1);
+    assert_eq!(store.contacts()[winners[0]], contact());
 }
 
 #[test]
 fn recover_after_process_exit() {
-    const STORE: &str = "ACTUAL_TRASH_TEST_CLIENT_STORE";
-    let h = &*HISTORY;
-    if let Some(path) = std::env::var_os(STORE) {
-        let path = Path::new(&path);
-        let mut store = reopen(path);
-        if store.pending_publish(h.owner).unwrap().is_none() {
-            store.authorize_publish(&h.entries[0]).unwrap();
-            std::process::exit(73);
-        }
-        advance(&mut store, 5, 11);
-        store.import_revoke(&h.entries[7]).unwrap();
-        store.authorize_publish(&h.entries[5]).unwrap();
-        files::interrupt(path);
-        std::process::exit(74);
+    const CHILD: &str = "ACTUAL_TRASH_RECOVERY_TEST_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut store = create(path.as_ref());
+        store
+            .restore_pin(&CHECKPOINTS[1], Some(frontier(2)))
+            .unwrap();
+        store
+            .import_authorizations(owner(), &BACKUPS.bytes_vec("both"))
+            .unwrap();
+        store.pin_contact("pinned", contact()).unwrap();
+        store.import_revoke(event(3)).unwrap();
+        std::process::exit(73);
     }
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");
-    drop(create(&path));
-    for code in [73, 74] {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "recover_after_process_exit"])
-            .env(STORE, &path)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(code));
-        let store = reopen(&path);
-        let event = if code == 73 { 0 } else { 5 };
-        assert_eq!(
-            store.pending_publish(h.owner).unwrap().as_ref(),
-            Some(&h.entries[event])
-        );
-    }
-    let mut store = reopen(&path);
-    let client = store.client().unwrap();
-    assert_eq!(client.snapshot().frontier.size(), 5);
-    assert!(client.is_revoked(h.peer));
-    let own = &client.snapshot().own[&h.owner];
-    assert_eq!(own.authorized.len(), 2);
-    assert_eq!(own.unreviewed[&3], leaf_hash(&h.entries[3]));
-    assert!(advance(&mut store, 6, 12).confirmed.contains(&h.owner));
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "recover_after_process_exit"])
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let store = reopen(&path);
+    assert_eq!(store.contacts()["pinned"], contact());
+    assert_eq!(store.revocation(owner()), Some(event(3)));
+    assert_eq!(store.checkpoint().unwrap(), &CHECKPOINTS[1]);
+    assert_eq!(
+        store.export_authorizations(owner()).unwrap(),
+        BACKUPS.bytes_vec("both")
+    );
+    assert!(store.owners()[&owner()].recovery);
 }
 
 #[test]
-fn restore_authorizations_before_replay_keeps_unexpected_rotations_visible() {
-    let fixtures = Vector(include_str!("../../vectors/authorizations.txt"));
+fn unrelated_revocations_survive_contact_removal_and_readdition() {
     let dir = tempdir().unwrap();
-    let h = &*HISTORY;
-    let id = h.owner;
-    let mut source = create(&dir.path().join("source"));
-    let export =
-        |store: &ClientStore<'_>| store.client().unwrap().export_authorizations(id).unwrap();
-    assert_eq!(export(&source), fixtures.bytes_vec("empty"));
-    source.authorize_publish(&h.entries[0]).unwrap();
-    assert_eq!(export(&source), fixtures.bytes_vec("initial"));
-    advance(&mut source, 2, 5);
-    source.authorize_publish(&h.entries[5]).unwrap();
-    let backup = export(&source);
-    assert_eq!(backup, fixtures.bytes_vec("both"));
-
-    let path = dir.path().join("restored");
-    let mut target = create(&path);
-    for name in ["duplicate", "unordered"] {
-        assert!(
-            target
-                .import_authorizations(id, &fixtures.bytes_vec(name))
-                .is_err()
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
+    store.import_revoke(event(3)).unwrap();
+    assert!(store.contact(owner()).is_none() && store.owners().is_empty());
+    for name in ["first", "second"] {
+        store.pin_contact(name, owner()).unwrap();
+        assert_eq!(store.resolve_sender(owner()), Sender::Revoked);
+        store.remove_contact(name, owner()).unwrap();
+        store = reopen(&path);
+        assert_eq!(store.resolve_sender(owner()), Sender::Revoked);
+        assert_eq!(
+            store.resolve_sender(Identity::from_bytes([0; 64])),
+            Sender::Unchecked
         );
     }
-    // Failure to publish the updated profile must leave no partial backup.
-    let block = Block::new(&path);
-    assert_matches!(target.import_authorizations(id, &backup), Err(Error::Io(_)));
-    drop(block);
-    assert_eq!(export(&target), fixtures.bytes_vec("empty"));
-    drop(target);
-    let mut target = reopen(&path);
-    assert_eq!(export(&target), fixtures.bytes_vec("empty"));
-    assert_eq!(target.import_authorizations(id, &backup).unwrap(), 2);
+}
+
+#[cfg(feature = "sync")]
+#[tokio::test]
+async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
+    use actual_trash_client::thin::{Network, Selection, Status};
+    use actual_trash_keys::leaf_hash;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let directory = client_dir::Directory::new().await;
+    directory.set_size(2);
+    let config = store::deployment(&directory.url);
+    let network = Network::new(&config, &[]).unwrap();
+    let mut store = ClientStore::create(&path, config.clone()).unwrap();
+    let id = owner();
+    store.register_own(id).unwrap();
+    store
+        .import_authorizations(id, &BACKUPS.bytes_vec("initial"))
+        .unwrap();
+    store.pin_contact("self", id).unwrap();
+    let contact = store
+        .refresh(&network, 0, Selection::Contacts, || Some(101))
+        .await
+        .unwrap();
+    assert_eq!(contact.contacts[&id], Status::Verified);
+    assert!(contact.audits.is_empty());
+    let store_view = ClientStore::open(&path, config.clone()).unwrap();
+    assert_eq!(store_view.owners()[&id].pending, 2);
+    assert_eq!(store_view.owners()[&id].audit.size, None);
+    assert_eq!(store_view.resolve_sender(id), Sender::Unchecked);
+    let report = store
+        .refresh(&network, 0, Selection::Owner(id), || Some(101))
+        .await
+        .unwrap();
+    let hash = leaf_hash(event(1));
+    assert_eq!(report.audits[0].unknown, vec![(1, hash)]);
+    assert!(store.publication(id, hash).unwrap().current);
+    assert!(!store.publication(id, hash).unwrap().confirmed);
+    store.begin_recovery(id).unwrap();
+    let mut store = ClientStore::open(&path, config.clone()).unwrap();
+    let own = &store.owners()[&id];
+    assert!(own.restricted() && own.publications[&hash].effective);
+    assert_eq!(own.audit.size, None);
+    assert!(own.unresolved.contains(&(1, hash)));
     assert_eq!(
-        target
-            .import_authorizations(id, &fixtures.bytes_vec("initial"))
+        store
+            .import_authorizations(id, &BACKUPS.bytes_vec("both"))
             .unwrap(),
-        0
+        1
     );
-    drop(target);
-    let mut target = reopen(&path);
-    assert_eq!(export(&target), backup);
-    let report = advance(&mut target, 7, 10);
-    assert!(report.confirmed.is_empty());
-    let owned = &target.client().unwrap().snapshot().own[&id];
-    assert!(owned.active.is_none() && owned.pending.is_none());
-    assert_eq!(owned.unreviewed.keys().copied().collect::<Vec<_>>(), [3, 6]);
-    assert_matches!(
-        target.import_authorizations(id, &backup),
-        Err(Error::Protocol(
-            actual_trash_keys::client::Error::AlreadyIngested
-        ))
+    let report = store
+        .refresh(&network, 0, Selection::Owner(id), || Some(401))
+        .await
+        .unwrap();
+    assert_eq!(report.audits[0].status, Status::StaleCheckpoint);
+    assert_eq!(store.owners()[&id].audit.size, Some(2));
+    assert!(store.owners()[&id].unresolved.contains(&(1, hash)));
+    assert!(store.owners()[&id].recovery);
+    let mut store = ClientStore::open(&path, config.clone()).unwrap();
+    let report = store
+        .refresh(&network, 0, Selection::Owner(id), || Some(102))
+        .await
+        .unwrap();
+    assert_eq!(report.audits[0].status, Status::Verified);
+    assert!(store.publication(id, hash).unwrap().confirmed);
+    assert!(!store.owners()[&id].restricted());
+    directory.set_size(1);
+    assert!(
+        store
+            .refresh(&network, 0, Selection::All, || Some(103))
+            .await
+            .is_err()
     );
     assert_eq!(
-        reopen(&path).client().unwrap().snapshot().own[&id]
-            .unreviewed
-            .len(),
-        2
+        ClientStore::open(&path, config)
+            .unwrap()
+            .checkpoint()
+            .unwrap(),
+        &CHECKPOINTS[1]
     );
 }

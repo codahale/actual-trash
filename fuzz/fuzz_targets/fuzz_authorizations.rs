@@ -1,5 +1,5 @@
 #![no_main]
-use actual_trash_fuzz::key_events::client::check_authorizations;
+use actual_trash_fuzz::local::check_authorizations;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(

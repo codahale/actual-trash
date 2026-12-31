@@ -1,4 +1,4 @@
-use super::{EVENTS, Vector, client_support::CLIENT, mldsa_sign_with_rnd};
+use super::{EVENTS, mldsa_sign_with_rnd};
 use actual_trash_keys::{
     Event, Identity, SigningRequest,
     certificate::{Body, CosignResponse, Error, Pins, Signature, validate_batch},
@@ -8,8 +8,7 @@ use actual_trash_keys::{
 use std::collections::BTreeMap;
 use verified_garbage::mldsa87::SigningKey87;
 
-use crate::support::certificates::{DATA, KEYS, LOG, pins};
-const REDUCTION: Vector = Vector(include_str!("../../../vectors/reduction.txt"));
+use crate::support::certificates::{DATA, KEYS, LOG, expected, history, pins, validation_data};
 
 #[test]
 fn certificate_quorum_order_and_freshness() {
@@ -265,31 +264,6 @@ fn policy_bounds_and_maximum_certificate() {
     let cert = pins.verify(&bytes).unwrap();
     assert_eq!(cert.observed_at(600), Some(300));
     assert_eq!(cert.replies().len(), 256);
-}
-
-fn history() -> Vec<Vec<u8>> {
-    REDUCTION
-        .field("competing")
-        .split_whitespace()
-        .map(|name| EVENTS.bytes_vec(name))
-        .chain([CLIENT.bytes_vec("peer_publish")])
-        .collect()
-}
-
-fn expected(n: usize) -> Body {
-    Body::parse(&DATA.bytes_vec(&format!("body_{n}"))).unwrap()
-}
-
-fn validation_data(tree: &Directory, events: &[Vec<u8>]) -> Vec<u8> {
-    let mut ids: Vec<_> = events
-        .iter()
-        .map(|raw| Event::parse(raw).unwrap().identity())
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let mut data = events.concat();
-    data.extend(tree.witness_proof(&ids).unwrap());
-    data
 }
 
 fn lookup(tree: &Directory, body: &Body) -> BTreeMap<Identity, Leaf> {

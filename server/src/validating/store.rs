@@ -199,7 +199,7 @@ impl Store {
         }
         let binding = binding(pins, own)?;
         let data = payload(&[0; 64], &Record::genesis(pins.log()), false);
-        let primary = Slots::open(path, Role::Validator, binding, Some(&data))?;
+        let primary = Slots::open(path, Role::Witness, binding, Some(&data))?;
         let digest = primary.candidates()?.1.digest;
         let independent = Slots::open(independent, Role::Record, binding, Some(digest))?;
         Self::recover(primary, independent, pins, own)
@@ -215,7 +215,7 @@ impl Store {
             return Err(Error::Configuration);
         }
         let binding = binding(pins, own)?;
-        let primary = Slots::open(path, Role::Validator, binding, None)?;
+        let primary = Slots::open(path, Role::Witness, binding, None)?;
         let independent = Slots::open(independent, Role::Record, binding, None)?;
         Self::recover(primary, independent, pins, own)
     }

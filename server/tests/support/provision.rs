@@ -1,6 +1,6 @@
 //! Shared properties for local operator files and deployment choices.
 use crate::key_events::vector::Vector;
-use actual_trash_keys::{Identity, VerifyingKey87, checkpoint::WitnessPolicy};
+use actual_trash_keys::{Identity, VerifyingKey87, certificate::Pins};
 use actual_trash_server::provision::{signing_key, verifying_key};
 use std::{collections::BTreeSet, sync::LazyLock};
 
@@ -56,18 +56,15 @@ pub fn check_deployment(threshold: u8, faults: u8, labels: &[u8]) {
     let f = usize::from(faults);
     let n = labels.len();
     let distinct = labels.iter().copied().collect::<BTreeSet<_>>();
-    let valid = distinct.len() == n
-        && !distinct.contains(&0)
-        && ((k == 0 && f == 0) || (k <= n && 2 * k > n + f));
+    let valid = distinct.len() == n && !distinct.contains(&0) && k <= n && 2 * k > n + f;
     let key = |label| VerifyingKey87::from_bytes(&[label; VerifyingKey87::SIZE]);
     let witnesses: Vec<_> = labels.iter().copied().map(key).collect();
-    let deployment = WitnessPolicy::new(&witnesses, k, f).and_then(|policy| {
-        policy.check_log(&key(0))?;
-        Ok(policy)
-    });
+    let log = key(0);
+    let deployment = Pins::new(&log, &witnesses, k, f);
     assert_eq!(deployment.is_ok(), valid);
     if let Ok(policy) = deployment {
-        assert_eq!(policy.witness_ids().count(), n);
+        assert_eq!(policy.witnesses().len(), n);
+        assert_eq!(policy.threshold(), k);
         assert_eq!(policy.faults(), f);
     }
 }
