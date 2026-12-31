@@ -637,6 +637,26 @@ fn freshness_uses_signed_time_and_requires_reliable_local_clock() {
     assert!(report(|| None, 150).stale);
 }
 
+struct OnRead<R, F> {
+    reader: R,
+    first: Option<F>,
+}
+
+impl<R: Read, F: FnOnce()> Read for OnRead<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(f) = self.first.take() {
+            f();
+        }
+        self.reader.read(buf)
+    }
+}
+
+impl<R: Seek, F> Seek for OnRead<R, F> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.reader.seek(pos)
+    }
+}
+
 #[test]
 fn operation_and_open_reader_keep_their_original_snapshot() {
     use std::cell::Cell;
@@ -647,18 +667,6 @@ fn operation_and_open_reader_keep_their_original_snapshot() {
         let n = SAMPLES.get();
         SAMPLES.set(n + 1);
         Some(if n == 0 { 11 } else { 1000 })
-    }
-    struct OnRead<R, F> {
-        reader: R,
-        first: Option<F>,
-    }
-    impl<R: Read, F: FnOnce()> Read for OnRead<R, F> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if let Some(f) = self.first.take() {
-                f();
-            }
-            self.reader.read(buf)
-        }
     }
     let bob = Fixture::new(HISTORY.peer, Some(2));
     let mut writer = bob.reopen();
@@ -694,4 +702,74 @@ fn operation_and_open_reader_keep_their_original_snapshot() {
         new.decrypt_reader(None, Cursor::new(&*FRAME)),
         Err(Error::Revoked(id)) if id == HISTORY.owner
     );
+}
+
+#[test]
+fn indexed_reader_keeps_open_snapshot_across_refresh_policy_change_and_revocation() {
+    thread_local! {
+        static SAMPLES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    fn clock() -> Option<u64> {
+        SAMPLES.set(SAMPLES.get() + 1);
+        Some(if SAMPLES.get() == 1 { 11 } else { 1000 })
+    }
+
+    let bob = Fixture::new(HISTORY.peer, Some(2));
+    let mut writer = bob.reopen();
+    let file = &FILES[1];
+    let signature = OnRead {
+        reader: Cursor::new(&file.indexed),
+        first: Some(move || {
+            // Commit a new observation during signature I/O, before signer resolution.
+            writer
+                .update(|p| {
+                    let f = &mut p.contacts.get_mut(&HISTORY.owner).unwrap().freshness;
+                    f.observed = Some(900);
+                    f.local = Some(950);
+                    Ok(())
+                })
+                .unwrap();
+        }),
+    };
+    let view = Messages::new(&bob, Mode::Interactive, clock, 5);
+    let opened = view
+        .verified_reader(Signers::Known, Cursor::new(&file.body), signature)
+        .unwrap();
+    assert_eq!(opened.report.status, Sender::Valid);
+    assert_eq!(opened.report.last_verified_sync_time, Some(10));
+    assert!(!opened.report.stale);
+    assert_eq!(SAMPLES.get(), 1);
+
+    let (length, mut reader) = opened.value;
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte[0], file.body[0]);
+    let mut refreshed = bob.reopen();
+    let reopen = |store: &super::ClientStore<'_>, threshold| {
+        Messages::new(store, Mode::Interactive, clock, threshold)
+            .verified_reader(
+                Signers::Known,
+                Cursor::new(&file.body),
+                Cursor::new(&file.indexed),
+            )
+            .map(|out| out.report)
+    };
+    let report = reopen(&refreshed, 5).unwrap();
+    assert_eq!(report.last_verified_sync_time, Some(900));
+    assert!(report.stale);
+    assert!(!reopen(&refreshed, 100).unwrap().stale);
+
+    refreshed.import_revoke(&HISTORY.entries[8]).unwrap();
+    // Read the second leaf and reload the first after the revocation.
+    for offset in [length - 1, 1] {
+        reader.seek(SeekFrom::Start(offset)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], file.body[offset as usize]);
+    }
+    assert_eq!(SAMPLES.get(), 3);
+    assert_matches!(
+        reopen(&refreshed, 100),
+        Err(Error::Revoked(id)) if id == HISTORY.owner
+    );
+    assert_eq!(SAMPLES.get(), 4);
 }
