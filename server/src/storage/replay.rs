@@ -314,6 +314,17 @@ fn check_indexes(db: &ReadTransaction, mut frontier: Frontier, state: &State) ->
     let history = db.open_table(events::HISTORY)?;
     let heads = db.open_table(events::HEADS)?;
     let end = state.body.tree_size();
+    // Each history append has exactly one row in each table. The walk
+    // below checks the expected rows but cannot see another identity's
+    // extra history or head at the same index.
+    if owners.len()? != history.len()?
+        || owners.len()? != heads.len()?
+        || owners
+            .last()?
+            .is_some_and(|(index, _)| index.value() >= end)
+    {
+        return Err(Error::Corrupt);
+    }
     let mut batch = Vec::with_capacity(REPLAY_WIDTH as usize);
     while frontier.size() < end {
         let start = frontier.size();

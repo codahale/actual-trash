@@ -87,7 +87,7 @@ fn wrong_first_pointer_discards_only_the_private_suffix() -> Result<()> {
 }
 
 #[test]
-fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> {
+fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()> {
     use actual_trash_keys::SigningRequest;
     use verified_garbage::mldsa87::SigningKey87;
 
@@ -106,38 +106,44 @@ fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> 
     let serving = store.reader().current()?.unwrap().certificate().to_vec();
     let cert = store.pending()?.unwrap().2;
     #[derive(Debug)]
-    enum Missing {
-        Event(u64),
-        Subtree,
-        Owner,
-        History,
-        Head,
+    enum Damage {
+        MissingEvent(u64),
+        MissingSubtree,
+        MissingOwner,
+        MissingHistory,
+        MissingHead,
+        ExtraHistory,
+        ExtraHead,
+        BeyondCursor,
     }
     for damage in [
-        Missing::Event(3),
-        Missing::Event(255),
-        Missing::Subtree,
-        Missing::Owner,
-        Missing::History,
-        Missing::Head,
+        Damage::MissingEvent(3),
+        Damage::MissingEvent(255),
+        Damage::MissingSubtree,
+        Damage::MissingOwner,
+        Damage::MissingHistory,
+        Damage::MissingHead,
+        Damage::ExtraHistory,
+        Damage::ExtraHead,
+        Damage::BeyondCursor,
     ] {
         let tx = store.owned.write()?;
         match damage {
-            Missing::Event(index) => {
+            Damage::MissingEvent(index) => {
                 tx.open_table(events::EVENTS)?.remove(index)?.unwrap();
             }
-            Missing::Subtree => {
+            Damage::MissingSubtree => {
                 tx.open_table(events::SUBTREES)?.remove((3, 1))?.unwrap();
             }
-            Missing::Owner => {
+            Damage::MissingOwner => {
                 tx.open_table(events::OWNERS)?.remove(3)?.unwrap();
             }
-            Missing::History => {
+            Damage::MissingHistory => {
                 tx.open_table(events::HISTORY)?
                     .remove((id.as_bytes(), 3))?
                     .unwrap();
             }
-            Missing::Head => {
+            Damage::MissingHead => {
                 let head = *tx
                     .open_table(events::HISTORY)?
                     .get((id.as_bytes(), 3))?
@@ -146,6 +152,29 @@ fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> 
                 tx.open_table(events::HEADS)?
                     .remove((id.as_bytes(), &head))?
                     .unwrap();
+            }
+            // Event 15 belongs to a different identity. Keep all of its
+            // legitimate rows intact while adding a spurious reference.
+            Damage::ExtraHistory => {
+                assert!(
+                    tx.open_table(events::HISTORY)?
+                        .insert((id.as_bytes(), 15), &[7; 64])?
+                        .is_none()
+                );
+            }
+            Damage::ExtraHead => {
+                assert!(
+                    tx.open_table(events::HEADS)?
+                        .insert((id.as_bytes(), &[7; 64]), 15)?
+                        .is_none()
+                );
+            }
+            Damage::BeyondCursor => {
+                tx.open_table(events::OWNERS)?.insert(256, id.as_bytes())?;
+                tx.open_table(events::HISTORY)?
+                    .insert((id.as_bytes(), 256), &[7; 64])?;
+                tx.open_table(events::HEADS)?
+                    .insert((id.as_bytes(), &[7; 64]), 256)?;
             }
         }
         tx.commit()?;
@@ -168,7 +197,8 @@ fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> 
     let initial = actual_trash_keys::directory::Leaf::empty(id).head;
     let mut positions = vec![];
     assert!(
-        snapshot.history(id, &initial, &snapshot.leaf(id)?.head, |i, _| {
+        snapshot.history(id, &initial, &snapshot.leaf(id)?.head, |i, bytes| {
+            assert_eq!(bytes, raw);
             positions.push(i);
             Ok(())
         })?
