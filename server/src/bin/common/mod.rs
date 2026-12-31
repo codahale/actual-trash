@@ -1,6 +1,9 @@
 use actual_trash_keys::VerifyingKey87;
 use actual_trash_server::{https, provision};
-use axum::Router;
+use axum::{
+    Router,
+    http::{StatusCode, header::CACHE_CONTROL},
+};
 use clap::Args;
 use std::{
     fs::{self, File},
@@ -74,7 +77,9 @@ impl Listen {
             {
                 return Err("invalid literal base path".into());
             }
-            Router::new().nest(&self.base_path, router)
+            Router::new()
+                .nest(&self.base_path, router)
+                .fallback(|| async { (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")]) })
         };
         #[cfg(unix)]
         let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())?;

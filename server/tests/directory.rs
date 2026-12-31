@@ -205,6 +205,9 @@ impl Service {
         let endpoint: Endpoint = self.url.parse().unwrap();
         let tls = connector(&TLS.bytes_vec("ca")).unwrap();
         let answer = endpoint.exchange(&tls, request, 100_000).await.unwrap();
+        if answer.status().is_client_error() || answer.status().is_server_error() {
+            assert_eq!(answer.headers()["cache-control"], "no-store");
+        }
         (answer.status().as_u16(), answer.into_body())
     }
 
@@ -294,6 +297,9 @@ async fn replicate_and_restart_offline() {
         )
     };
     let replica = start();
+    for service in [&witness, &log, &replica] {
+        service.get("/unknown", 404).await;
+    }
     let genesis = replica.checkpoint(0).await;
     let log_key = key(1);
     let signer = key(2);
