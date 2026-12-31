@@ -22,6 +22,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod certificate;
 pub mod checkpoint;
 pub mod client;
 pub mod directory;

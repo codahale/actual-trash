@@ -1,0 +1,401 @@
+use super::{EVENTS, Vector, client_support::CLIENT, mldsa_sign_with_rnd};
+use actual_trash_keys::{
+    Event, Identity, SigningRequest,
+    certificate::{Body, CosignResponse, Error, Pins, Signature, validate_batch},
+    directory::{Directory, Leaf, Population, Prefix, Summary, Value, verify_group},
+    tlog::{Frontier, leaf_hash},
+};
+use std::collections::BTreeMap;
+use verified_garbage::mldsa87::SigningKey87;
+
+use crate::support::certificates::{DATA, KEYS, LOG, pins};
+const REDUCTION: Vector = Vector(include_str!("../../../vectors/reduction.txt"));
+
+#[test]
+fn certificate_quorum_order_and_freshness() {
+    let pins = pins();
+    assert_eq!(pins.max_catchup_len(), 31896);
+    for n in [0, 12] {
+        for (name, len, bitmap) in [("quorum", 18749, 0xe0), ("all", 23384, 0xf0)] {
+            let bytes = DATA.bytes_vec(&format!("{name}_{n}"));
+            let offset = Body::PREFIX + size_of::<Signature>();
+            assert_eq!(bytes.len(), len);
+            assert_eq!(bytes[offset], bitmap);
+            let cert = pins.verify(&bytes).unwrap();
+            assert_eq!(cert.body().encode(), DATA.bytes_vec(&format!("body_{n}")));
+            assert_eq!(cert.as_bytes(), bytes);
+            assert_eq!(cert.observed_at(199), None);
+            assert_eq!(cert.observed_at(200), Some(100));
+            assert_eq!(cert.observed_at(400), Some(100));
+            assert_eq!(cert.observed_at(401), None);
+            assert_eq!(cert.observed_at(460), None);
+            assert_eq!(cert.observed_at(u64::MAX), None);
+            assert_eq!(
+                pins.assemble(cert.body(), cert.signature(), cert.replies())
+                    .unwrap(),
+                bytes
+            );
+            for index in [0, 136, offset - 1, offset, offset + 1, len - 1] {
+                let mut bad = bytes.clone();
+                bad[index] ^= 1;
+                assert!(pins.verify(&bad).is_err());
+            }
+            let mut bad = bytes.clone();
+            bad[offset + 1..offset + 1 + 2 * CosignResponse::SIZE]
+                .rotate_left(CosignResponse::SIZE);
+            assert_eq!(
+                pins.verify(&bad).unwrap_err(),
+                Error::InvalidWitnessSignature
+            );
+            assert!(pins.verify(&bytes[..len - 1]).is_err());
+            let mut bad = bytes.clone();
+            bad.push(0);
+            assert!(pins.verify(&bad).is_err());
+            bad[offset] = 0xc0;
+            bad.truncate(offset + 1 + 2 * CosignResponse::SIZE);
+            assert_eq!(pins.verify(&bad).unwrap_err(), Error::InsufficientWitnesses);
+        }
+    }
+    let mut extra = DATA.bytes_vec("all_0");
+    let mut wrong = extra.clone();
+    wrong[0] ^= 1;
+    wrong[143] = 1;
+    assert_eq!(pins.verify(&wrong).unwrap_err(), Error::WrongLog);
+    *extra.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        pins.verify(&extra).unwrap_err(),
+        Error::InvalidWitnessSignature
+    );
+}
+
+fn body(size: u64, modified: u64, count: u64, splits: &[u64]) -> Body {
+    Body::from_parts(
+        Identity::from(&*LOG),
+        size,
+        [77; 64],
+        Summary {
+            modified,
+            digest: [88; 64],
+        },
+        Population::new(count, splits.to_vec(), modified).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn successor_and_extension_are_independent() {
+    let genesis = Body::genesis(&LOG);
+    let frontier = Frontier::default();
+    let mut invalid = genesis.encode();
+    for i in [71, 72, 143, 144, 215] {
+        invalid[i] ^= 1;
+        assert!(Body::parse(&invalid).is_err());
+        invalid[i] ^= 1;
+    }
+    let old = body(1000, 999, 800, &[900]);
+    assert_eq!(Body::parse(&old.encode()), Ok(old.clone()));
+    assert_eq!(old.check_successor(&old), Ok(()));
+    assert_eq!(
+        body(999, 999, 800, &[900]).check_successor(&old),
+        Err(Error::Rollback)
+    );
+    assert_eq!(
+        body(1000, 998, 800, &[900]).check_successor(&old),
+        Err(Error::Equivocation)
+    );
+    for bad in [
+        body(1001, 1001, 799, &[]),
+        body(1001, 1001, 802, &[900]),
+        body(1001, 1001, 800, &[899]),
+        body(1001, 1000, 800, &[900]),
+        body(1001, 999, 801, &[900]),
+    ] {
+        assert_eq!(bad.check_successor(&old), Err(Error::InvalidBody));
+    }
+    assert!(body(1001, 999, 800, &[900]).check_successor(&old).is_ok());
+    assert!(old.check_successor(&body(950, 900, 799, &[])).is_err());
+    assert!(old.check_successor(&body(899, 899, 799, &[])).is_ok());
+    assert!(old.check_successor(&genesis).is_ok());
+    assert!(old.extend(&genesis, &frontier, &[]).is_err());
+    let bytes = DATA.bytes_vec("body_1");
+    let first = Body::parse(&bytes).unwrap();
+    let root = leaf_hash(&EVENTS.bytes_vec("rotate"));
+    let extended = first.extend(&genesis, &frontier, &[root]).unwrap();
+    assert!(first.extend(&genesis, &extended, &[root]).is_err());
+    assert_eq!(first.extend(&first, &extended, &[]).unwrap(), extended);
+    assert!(first.extend(&first, &extended, &[root]).is_err());
+    assert!(Body::parse(&old.encode()[..216]).is_err());
+    let mut broken = old.encode();
+    broken[216..].copy_from_slice(&1000u64.to_be_bytes());
+    assert!(Body::parse(&broken).is_err());
+}
+
+#[test]
+fn policy_bounds_and_maximum_certificate() {
+    for (k, f) in [(0, 0), (2, 0), (3, 2), (5, 0), (4, 4)] {
+        assert!(Pins::new(&LOG, &*KEYS, k, f).is_err());
+    }
+    assert!(Pins::new(&LOG, [&*LOG], 1, 0).is_err());
+    assert!(Pins::new(&LOG, [&KEYS[0]; 2], 2, 0).is_err());
+    let splits: Vec<_> = (0..55).map(|i| 800u64 << i).collect();
+    let largest = body(u64::MAX, u64::MAX, u64::MAX, &splits);
+    assert_eq!(largest.encoded_len(), 656);
+    assert_eq!(largest.timestamped(0).len(), 664);
+    assert_eq!(pins().validation_budget(&largest), 67_071_676);
+    let log = SigningKey87::from_seed(&[4; 32]).unwrap();
+    let body = Body::from_parts(
+        Identity::from(log.verifying_key()),
+        u64::MAX,
+        *largest.log_root(),
+        largest.directory_root(),
+        largest.population().clone(),
+    )
+    .unwrap();
+    let signature = mldsa_sign_with_rnd(&log, Body::LOG_CONTEXT, &body.encode(), &[11; 32]);
+    let witnesses: Vec<_> = (0..=255u8)
+        .map(|i| {
+            let mut seed = [33; 32];
+            seed[0] = i;
+            SigningKey87::from_seed(&seed).unwrap()
+        })
+        .collect();
+    let keys: Vec<_> = witnesses.iter().map(SigningKey87::verifying_key).collect();
+    assert!(
+        Pins::new(
+            log.verifying_key(),
+            keys.iter().copied().chain([&KEYS[0]]),
+            256,
+            0
+        )
+        .is_err()
+    );
+    for (n, width) in [(8, 1), (9, 2), (256, 32)] {
+        let p = Pins::new(log.verifying_key(), keys[..n].iter().copied(), n, 0).unwrap();
+        assert_eq!(p.bitmap_len(), width);
+    }
+    let pins = Pins::new(log.verifying_key(), keys, 256, 0).unwrap();
+    assert_eq!(pins.validation_budget(&body), 65_903_625);
+    let message = body.timestamped(300);
+    let signed: Vec<_> = witnesses
+        .iter()
+        .map(|sk| {
+            let mut reply = 300u64.to_be_bytes().to_vec();
+            reply.extend_from_slice(
+                mldsa_sign_with_rnd(sk, Body::WITNESS_CONTEXT, &message, &[7; 32]).as_slice(),
+            );
+            (Identity::from(sk.verifying_key()), reply)
+        })
+        .collect();
+    let replies = signed
+        .iter()
+        .map(|(id, raw)| (*id, CosignResponse::parse(raw).unwrap()))
+        .collect();
+    let bytes = pins.assemble(&body, &signature, &replies).unwrap();
+    assert_eq!(bytes.len(), 1_191_875);
+    assert_eq!(pins.max_certificate_len(), bytes.len());
+    let cert = pins.verify(&bytes).unwrap();
+    assert_eq!(cert.observed_at(600), Some(300));
+    assert_eq!(cert.replies().len(), 256);
+}
+
+fn history() -> Vec<Vec<u8>> {
+    REDUCTION
+        .field("competing")
+        .split_whitespace()
+        .map(|name| EVENTS.bytes_vec(name))
+        .chain([CLIENT.bytes_vec("peer_publish")])
+        .collect()
+}
+
+fn expected(n: usize) -> Body {
+    Body::parse(&DATA.bytes_vec(&format!("body_{n}"))).unwrap()
+}
+
+fn validation_data(tree: &Directory, events: &[Vec<u8>]) -> Vec<u8> {
+    let mut ids: Vec<_> = events
+        .iter()
+        .map(|raw| Event::parse(raw).unwrap().identity())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut data = events.concat();
+    data.extend(tree.witness_proof(&ids).unwrap());
+    data
+}
+
+fn lookup(tree: &Directory, body: &Body) -> BTreeMap<Identity, Leaf> {
+    let group = Prefix::new(body.log_id(), 0).unwrap();
+    let proof = tree.group_proof(group).unwrap();
+    let buckets = verify_group(
+        body.tree_size(),
+        body.directory_root(),
+        body.population(),
+        group,
+        &proof,
+    )
+    .unwrap();
+    let mut found = BTreeMap::new();
+    for bucket in buckets {
+        let mut server = bucket.openings();
+        let mut client = bucket.openings();
+        while let Some((leaf, wire)) = tree.next_opening(&mut server).unwrap() {
+            let mut input = wire.as_slice();
+            client.verify(&leaf, &mut input).unwrap();
+            assert!(input.is_empty());
+            assert!(found.insert(leaf.id, leaf).is_none());
+        }
+        assert_eq!(client.newest_remaining(), 0);
+    }
+    found
+}
+
+#[test]
+fn every_batch_boundary_matches_independent_bodies_and_lookups() {
+    let events = history();
+    let owner = Event::parse(&events[0]).unwrap().identity();
+    let peer = Event::parse(events.last().unwrap()).unwrap().identity();
+    let missing = Identity::from_bytes([17; 64]);
+    let mut tree = Directory::default();
+    let mut frontier = Frontier::default();
+    let mut states = vec![(tree.clone(), frontier.clone())];
+    for raw in &events {
+        frontier.append(leaf_hash(raw)).unwrap();
+        tree.append(&Event::parse(raw).unwrap().verify().unwrap())
+            .unwrap();
+        states.push((tree.clone(), frontier.clone()));
+    }
+    for (start, (tree, base)) in states.iter().enumerate() {
+        let body = expected(start);
+        assert_eq!(Body::from_replay(body.log_id(), base, tree).unwrap(), body);
+        let entries = lookup(tree, &body);
+        for id in [owner, peer, missing] {
+            let actual = entries.get(&id).copied().unwrap_or_else(|| Leaf::empty(id));
+            assert_eq!(actual, tree.leaf(id).unwrap());
+        }
+        if start == 1 {
+            assert_eq!(entries[&owner].value, Value::Absent);
+            assert_eq!(entries[&owner].modified, 1);
+        } else if start == events.len() {
+            assert!(matches!(entries[&owner].value, Value::Revoked { .. }));
+            assert!(matches!(entries[&peer].value, Value::Active { .. }));
+        }
+        // Every partition consists of these consecutive subintervals.
+        for end in start + 1..=events.len() {
+            let wire = validation_data(tree, &events[start..end]);
+            let next = validate_batch(&body, base, &expected(end), &wire).unwrap();
+            assert_eq!(next, states[end].1);
+        }
+    }
+}
+
+#[test]
+fn reject_bad_batches_in_verification_order() {
+    let mut events = history();
+    let genesis = expected(0);
+    let tree = Directory::default();
+    let frontier = Frontier::default();
+    let validate = |target, data: &[u8]| validate_batch(&genesis, &frontier, target, data);
+    let first = expected(1);
+    let mut wire = validation_data(&tree, &events[..1]);
+    let n = events[0].len();
+    for len in [0, n - 1, n, n + 7, wire.len() - 1] {
+        assert_eq!(validate(&first, &wire[..len]), Err(Error::Malformed));
+    }
+    wire.push(0);
+    assert_eq!(validate(&first, &wire), Err(Error::Malformed));
+    wire.pop();
+    wire[n - 1] ^= 1;
+    assert_eq!(validate(&first, &wire), Err(Error::InvalidLogRoot));
+    let target = Body::from_parts(
+        first.log_id(),
+        1,
+        leaf_hash(&wire[..n]),
+        first.directory_root(),
+        first.population().clone(),
+    )
+    .unwrap();
+    assert_eq!(validate(&target, &wire), Err(Error::InvalidEvent));
+    wire[0] = 0;
+    assert_eq!(validate(&target, &wire), Err(Error::Malformed));
+
+    let mut tree = tree;
+    let mut frontier = frontier;
+    tree.append(&Event::parse(&events[0]).unwrap().verify().unwrap())
+        .unwrap();
+    frontier.append(leaf_hash(&events[0])).unwrap();
+    let next = expected(2);
+    let mut tail = validation_data(&tree, &events[1..2]);
+    let check = |body| validate_batch(&first, &frontier, body, &tail);
+    assert!(check(&next).is_ok());
+    let substituted = Body::from_parts(
+        first.log_id(),
+        2,
+        *next.log_root(),
+        first.directory_root(),
+        first.population().clone(),
+    )
+    .unwrap();
+    assert_eq!(check(&substituted), Err(Error::InvalidBody));
+    for i in [events[1].len() + 9, tail.len() - 1] {
+        tail[i] ^= 1;
+        assert_eq!(
+            validate_batch(&first, &frontier, &next, &tail),
+            Err(Error::InvalidProof)
+        );
+        tail[i] ^= 1;
+    }
+    events.swap(1, 2);
+    assert_eq!(
+        validate_batch(
+            &first,
+            &frontier,
+            &expected(3),
+            &validation_data(&tree, &events[1..3])
+        ),
+        Err(Error::InvalidLogRoot)
+    );
+    assert_eq!(frontier.size(), 1);
+    assert_eq!(tree.root(), first.directory_root());
+}
+
+#[test]
+fn checkpoint_split_during_direct_validation() {
+    let mut tree = Directory::default();
+    let mut frontier = Frontier::default();
+    for i in 0..799u64 {
+        let mut seed = [55; 32];
+        seed[..8].copy_from_slice(&i.to_be_bytes());
+        let sk = SigningKey87::from_seed(&seed).unwrap();
+        let request = SigningRequest::revoke(sk.verifying_key());
+        let signature = mldsa_sign_with_rnd(&sk, request.context(), request.message(), &[18; 32]);
+        let raw = request.finish(&signature).unwrap();
+        tree.append(&Event::parse(&raw).unwrap().verify().unwrap())
+            .unwrap();
+        frontier.append(leaf_hash(&raw)).unwrap();
+    }
+    let base = Body::from_replay(Identity::from(&*LOG), &frontier, &tree).unwrap();
+    let events = history();
+    let tail = validation_data(&tree, &events);
+    let mut next = frontier.clone();
+    for raw in &events {
+        tree.append(&Event::parse(raw).unwrap().verify().unwrap())
+            .unwrap();
+        next.append(leaf_hash(raw)).unwrap();
+    }
+    let target = Body::from_replay(base.log_id(), &next, &tree).unwrap();
+    assert_eq!(target.population().splits(), [800]);
+    assert_eq!(target.population().count(), 801);
+    assert_eq!(
+        validate_batch(&base, &frontier, &target, &tail).unwrap(),
+        next
+    );
+    let mut bad = target.encode();
+    bad[216..].copy_from_slice(&801u64.to_be_bytes());
+    let altered = Body::parse(&bad).unwrap();
+    assert!(altered.check_successor(&base).is_ok());
+    assert_eq!(
+        validate_batch(&base, &frontier, &altered, &tail),
+        Err(Error::InvalidBody)
+    );
+    assert_eq!(lookup(&tree, &target).len(), 801);
+}

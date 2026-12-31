@@ -81,6 +81,12 @@ root after each occurrence in `competing`. After a peer publication,
 group proof, the owner's prior leaf and witness proof, and the two
 progressive openings in descending modification order.
 
+`certificates.txt` uses the same history. Each `body_N` commits to the
+first N events. The four public witness keys are in fingerprint order.
+At genesis and after the peer publication, `quorum_N` contains the first
+three signatures and `all_N` includes all four. The two equal timestamps
+at 100 and the later timestamps at 200 and 460 exercise freshness.
+
 ## Transparency log
 
 `tlog.txt` uses the eight bytes of `u64(i)` as raw entry `i` to exercise

@@ -235,3 +235,31 @@ proptest! {
         verify_buckets(&tree);
     }
 }
+
+#[test]
+fn authenticated_owner_position_precedes_rank_failure() {
+    let mut tree = Directory::default();
+    update(&mut tree, id(1));
+    update(&mut tree, id(2));
+    let group = Prefix::new(id(1), 0).unwrap();
+    let mut proof = tree.group_proof(group).unwrap();
+    let bucket = verify_group(2, tree.root, &tree.population, group, &proof).unwrap()[0];
+    let (mut leaf, wire) = tree.next_opening(&mut bucket.openings()).unwrap().unwrap();
+
+    // A valid commitment to an inconsistent schedule. The second position
+    // cannot be zero because the first opening reveals another identity.
+    proof[72..].fill(0);
+    let root = Summary::decode(&mut proof.as_slice())
+        .unwrap()
+        .ranked([0, 0]);
+    let bucket = verify_group(2, root, &tree.population, group, &proof).unwrap()[0];
+    for expected in [true, false] {
+        let mut authenticated = false;
+        let result = bucket
+            .openings()
+            .verify_with(&leaf, &mut wire.as_slice(), || authenticated = true);
+        assert_eq!(result, Err(Error::InvalidProof));
+        assert_eq!(authenticated, expected);
+        leaf.head[0] ^= 1;
+    }
+}

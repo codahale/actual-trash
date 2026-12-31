@@ -810,6 +810,47 @@ def checkpoint_vectors(tlog):
     return fields
 
 
+def log_root(nodes):
+    if not nodes:
+        return h(LABEL + b"hash:tlog:empty")
+    if len(nodes) == 1:
+        return nodes[0]
+    mid = 1 << ((len(nodes) - 1).bit_length() - 1)
+    return h(LABEL + b"hash:tlog:node" + log_root(nodes[:mid]) + log_root(nodes[mid:]))
+
+
+def certificate_vectors(events, client, reduction, directory):
+    def key(name):
+        seed = h(b"checkpoint key " + name.encode("ascii"))[:32]
+        vk, private = mldsa_keypair(seed)
+        return pkh_mldsa(vk), private, vk
+
+    log_id, log, log_vk = key("log")
+    fields = {"log_vk": log_vk}
+    witnesses = sorted(key(f"w{i}") for i in range(4))
+    for i, (_, _, vk) in enumerate(witnesses):
+        fields[f"w{i}_vk"] = vk
+    raw = [events[name] for name in reduction["competing"].split()]
+    leaves = [h(LABEL + b"hash:tlog:leaf" + ev) for ev in raw + [client["peer_publish"]]]
+    roots = [directory["genesis"]] + [directory[f"root_{i}"] for i in range(len(raw))]
+    roots.append(directory["root_peer"])
+    for n, summary in enumerate(roots):
+        count = int(n > 0) + int(n == len(leaves))
+        body = log_id + u64(n) + log_root(leaves[:n]) + summary + u64(count)
+        fields[f"body_{n}"] = body
+        if n not in (0, len(leaves)):
+            continue
+        rnd = h(b"certificate" + body)
+        signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd[:32])
+        replies = []
+        for (wid, sk, _), time in zip(witnesses, (100, 100, 200, 460)):
+            sig = sign(sk, LABEL + b"sig:log:witness", u64(time) + body, h(rnd + wid)[:32])
+            replies.append(u64(time) + sig)
+        fields[f"quorum_{n}"] = signed + u8(0xe0) + b"".join(replies[:3])
+        fields[f"all_{n}"] = signed + u8(0xf0) + b"".join(replies)
+    return fields
+
+
 def client_vectors(events, checkpoints):
     # A second identity with an independent encryption key.
     vk, private = mldsa_keypair(h(b"client peer")[:32])
@@ -830,14 +871,6 @@ def client_vectors(events, checkpoints):
     ]
     leaves = [h(LABEL + b"hash:tlog:leaf" + raw) for raw in entries]
 
-    def root(nodes):
-        if not nodes:
-            return h(LABEL + b"hash:tlog:empty")
-        if len(nodes) == 1:
-            return nodes[0]
-        mid = 1 << ((len(nodes) - 1).bit_length() - 1)
-        return h(LABEL + b"hash:tlog:node" + root(nodes[:mid]) + root(nodes[mid:]))
-
     def key(name):
         vk, private = mldsa_keypair(checkpoints[name + "_seed"])
         return pkh_mldsa(vk), private
@@ -846,7 +879,7 @@ def client_vectors(events, checkpoints):
     witnesses = [key(f"w{i}") for i in range(3)]
 
     def checkpoint(name, nodes):
-        body = log_id + u64(len(nodes)) + root(nodes)
+        body = log_id + u64(len(nodes)) + log_root(nodes)
         rnd = h(b"client checkpoint " + name.encode("ascii"))
         signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd[:32])
         fields["checkpoint_" + name] = signed + u16(3) + b"".join(
@@ -872,20 +905,14 @@ def log_vectors(events, client, checkpoints):
            events["revoke"], client["peer_revoke"]]
     leaves = [h(LABEL + b"hash:tlog:leaf" + event) for event in raw]
 
-    def root(nodes):
-        if len(nodes) == 1:
-            return nodes[0]
-        mid = 1 << ((len(nodes) - 1).bit_length() - 1)
-        return h(LABEL + b"hash:tlog:node" + root(nodes[:mid]) + root(nodes[mid:]))
-
     fields = dict(
         statuses=b"".join(map(u16, [400, 200, 409, 409, 400, 200, 200, 200, 200, 409])),
-        roots=b"".join(root(leaves[:n]) for n in range(1, 6)),
+        roots=b"".join(log_root(leaves[:n]) for n in range(1, 6)),
         hashes=b"".join(leaves),
     )
     vk, log = mldsa_keypair(checkpoints["log_seed"])
     for n in (2, 5):
-        body = pkh_mldsa(vk) + u64(n) + root(leaves[:n])
+        body = pkh_mldsa(vk) + u64(n) + log_root(leaves[:n])
         rnd = h(b"log publication" + u64(n))[:32]
         signed = body + sign(log, LABEL + b"sig:log:checkpoint", body, rnd)
         fields[f"log_{n}_rnd"] = rnd
@@ -897,7 +924,7 @@ def log_vectors(events, client, checkpoints):
         fields[f"checkpoint_{n}"] = signed + u16(2) + b"".join(replies)
         if n == 5:
             fields["stale_2"] = u64(2)
-            fields["cosign_2_5"] = u64(2) + u8(2) + root(leaves[2:4]) + leaves[4] + signed
+            fields["cosign_2_5"] = u64(2) + u8(2) + log_root(leaves[2:4]) + leaves[4] + signed
     return fields
 
 
@@ -1204,7 +1231,9 @@ def generate(output):
     save("provisioning.txt", provisioning_vectors())
     client = client_vectors(events, checkpoints)
     save("client.txt", client)
-    save("directory.txt", directory_vectors(material, client, reduction))
+    directory = directory_vectors(material, client, reduction)
+    save("directory.txt", directory)
+    save("certificates.txt", certificate_vectors(events, client, reduction, directory))
     log = log_vectors(events, client, checkpoints)
     save("log-server.txt", log)
     save("audit.txt", audit_vectors(log))

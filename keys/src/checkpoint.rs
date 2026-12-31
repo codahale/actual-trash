@@ -1,7 +1,5 @@
-//! Checkpoint signing, assembly, and client verification (KEYS.md §6.1).
-//!
-//! Signatures authenticate a checkpoint body. A returning client must still
-//! fold new event tiles into its saved frontier and compare the resulting root.
+//! Signature primitives and the checkpoint API used by the tile-based callers.
+//! See [crate::certificate] for authenticated directory checkpoints.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,7 +8,7 @@ use crate::{
     tlog::{Frontier, Hash, empty_root},
 };
 
-/// Maximum number of entries on the wire, including untrusted witnesses.
+/// Maximum number of pinned witnesses.
 pub const MAX_WITNESSES: usize = 256;
 /// A pure-mode ML-DSA-87 signature.
 pub type Signature = [u8; VerifyingKey87::SIGNATURE_SIZE];
@@ -24,7 +22,7 @@ pub const WITNESS_MAX_AGE: u64 = 300;
 pub const WITNESS_RENEWAL: u64 = 60;
 /// One witness identity and its timestamped signature.
 pub const COSIGNATURE_SIZE: usize = Identity::SIZE + CosignResponse::SIZE;
-const LOG_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:checkpoint";
+pub(crate) const LOG_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:checkpoint";
 pub(crate) const WITNESS_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:witness";
 
 /// Failures shared by log, witness, and client operations.
@@ -32,6 +30,9 @@ pub(crate) const WITNESS_CONTEXT: &[u8] = b"actual-trash-v1 sig:log:witness";
 pub enum Error {
     Malformed,
     InvalidGenesis,
+    InvalidBody,
+    InvalidEvent,
+    InvalidLogRoot,
     WrongLog,
     InvalidLogSignature,
     InvalidWitnessSignature,
@@ -55,6 +56,9 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::Malformed => "malformed checkpoint or witness message",
             Self::InvalidGenesis => "incorrect genesis root",
+            Self::InvalidBody => "inconsistent checkpoint body",
+            Self::InvalidEvent => "invalid event in checkpoint",
+            Self::InvalidLogRoot => "log root does not match frontier",
             Self::WrongLog => "checkpoint belongs to a different log",
             Self::InvalidLogSignature => "invalid log signature",
             Self::InvalidWitnessSignature => "invalid witness signature",
@@ -65,7 +69,7 @@ impl std::fmt::Display for Error {
             Self::InsufficientWitnesses => "witness threshold unmet",
             Self::Rollback => "checkpoint size decreased",
             Self::Equivocation => "conflicting checkpoints at the same tree size",
-            Self::InvalidProof => "invalid consistency proof",
+            Self::InvalidProof => "invalid checkpoint proof",
             Self::Stale(size) => {
                 return write!(f, "witness requires a proof from tree size {size}");
             }
@@ -491,9 +495,8 @@ impl<'a> WitnessedCheckpoint<'a> {
         if let Some(old) = previous {
             self.body.check_successor(old)?;
         }
-        times.sort_unstable();
         Ok(VerifiedCheckpoint {
-            observations: Observations { times, k: policy.k },
+            observations: Observations::new(times, policy.k),
             signed,
             bytes: self.bytes,
         })
@@ -515,6 +518,11 @@ pub(crate) struct Observations {
 }
 
 impl Observations {
+    pub(crate) fn new(mut times: Vec<u64>, k: usize) -> Self {
+        times.sort_unstable();
+        Self { times, k }
+    }
+
     pub(crate) fn observed_at(&self, now: u64) -> Option<u64> {
         let end = self.times.partition_point(|&t| t <= now);
         if self.k == 0 || end < self.k {

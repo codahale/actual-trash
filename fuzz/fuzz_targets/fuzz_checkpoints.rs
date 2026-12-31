@@ -4,51 +4,43 @@ use std::sync::LazyLock;
 
 use actual_trash_fuzz::{
     Cursor,
-    key_events::checkpoints::{DATA, check_entries},
+    key_events::certificates::{DATA, pins},
     mutate_template,
 };
-use actual_trash_keys::checkpoint::{CheckpointBuilder, CosignResponse, WitnessedCheckpoint};
+use actual_trash_keys::certificate::{Body, CosignResponse, Signature};
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(
-    init: {
-        LazyLock::force(&DATA);
-    },
-    |data: &[u8]| {
-        let mut input = Cursor::new(data);
-        let mode = input.u8() % 5;
-        if mode == 0 {
-            let policy = input.u8();
-            let ops = input.rest();
-            check_entries(policy, &ops[..ops.len().min(8)]);
-            return;
-        }
-        let reply = mode >= 3;
-        let template = if reply { &DATA.replies[3] } else { &DATA.checkpoint };
-        let bytes = if mode == 1 || mode == 3 {
-            input.rest().to_vec()
-        } else {
-            mutate_template(template, input.u8(), input.u32(), input.u16(), input.rest())
-        };
-        if reply {
-            let key = &DATA.keys[0];
-            if let Ok(response) = CosignResponse::parse(&bytes)
-                && response.verify(key, &DATA.bodies[3]).is_ok() {
-                let signed = DATA.bodies[3].signing_request(&DATA.log).unwrap()
-                    .finish(DATA.checkpoint[136..4763].try_into().unwrap()).unwrap();
-                let mut builder = CheckpointBuilder::new(signed);
-                builder.add(key, &bytes).unwrap();
-                assert_eq!(DATA.verify(builder.as_bytes(), 1, 1).unwrap(), DATA.bodies[3]);
-            }
-        } else if let Ok(parsed) = WitnessedCheckpoint::parse(&bytes) {
-            assert_eq!(parsed.as_bytes(), bytes);
-            let count = usize::from(u16::from_be_bytes([bytes[4763], bytes[4764]]));
-            assert!(count <= 256);
-            assert_eq!(bytes.len(), 4765 + count * 4699);
-            if let Ok(body) = DATA.verify(&bytes, 3, 2) {
-                assert_eq!(DATA.verify(&bytes, 0, 0).unwrap(), body);
-                assert!(count >= 2);
-            }
-        }
+static CHECKPOINT: LazyLock<Vec<u8>> = LazyLock::new(|| DATA.bytes_vec("all_12"));
+
+fuzz_target!(|data: &[u8]| {
+    let mut input = Cursor::new(data);
+    let mode = input.u8() % 4;
+    let template = if mode == 1 {
+        &CHECKPOINT[..Body::PREFIX]
+    } else {
+        &CHECKPOINT
+    };
+    let bytes = if mode == 0 {
+        input.rest().to_vec()
+    } else {
+        mutate_template(template, input.u8(), input.u32(), input.u16(), input.rest())
+    };
+    if let Ok(body) = Body::parse(&bytes) {
+        assert_eq!(body.encode(), bytes);
+        assert_eq!(Body::framed_len(&bytes).unwrap(), bytes.len());
     }
-);
+    let pins = pins();
+    if let Ok(cert) = pins.verify(&bytes) {
+        let bitmap = cert.body().encoded_len() + size_of::<Signature>();
+        assert_eq!(bytes[bitmap] & 15, 0);
+        let count = bytes[bitmap].count_ones() as usize;
+        assert!(count >= 3);
+        assert_eq!(cert.replies().len(), count);
+        assert_eq!(bytes.len(), bitmap + 1 + count * CosignResponse::SIZE);
+        assert_eq!(
+            pins.assemble(cert.body(), cert.signature(), cert.replies())
+                .unwrap(),
+            bytes
+        );
+    }
+});

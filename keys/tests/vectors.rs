@@ -1,4 +1,6 @@
 //! Independent OpenSSL signatures, wire encodings, state transitions, and log trees.
+#[path = "vectors/certificate.rs"]
+mod certificate;
 #[path = "vectors/checkpoint.rs"]
 mod checkpoint;
 #[path = "vectors/client.rs"]

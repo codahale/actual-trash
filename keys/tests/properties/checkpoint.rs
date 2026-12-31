@@ -260,6 +260,34 @@ proptest! {
         if let Ok(policy) = result {
             prop_assert_eq!(policy.threshold(), k);
         }
+        let pins = actual_trash_keys::certificate::Pins::new(&DATA.log, &keys, k, f);
+        prop_assert_eq!(pins.is_ok(), valid && k > 0);
+    }
+
+    #[test]
+    fn signer_subsets(mask in 0u8..16, now in 0u64..=800) {
+        use super::support::certificates::{DATA, pins};
+        let pins = pins();
+        let wire = DATA.bytes_vec("all_12");
+        let cert = pins.verify(&wire).unwrap();
+        let mut replies = cert.replies().clone();
+        for (i, id) in pins.witnesses().keys().enumerate() {
+            if mask & (1 << i) == 0 {
+                replies.remove(id);
+            }
+        }
+        let result = pins.assemble(cert.body(), cert.signature(), &replies);
+        if mask.count_ones() < 3 {
+            prop_assert_eq!(result, Err(Error::InsufficientWitnesses));
+        } else {
+            let bytes = result.unwrap();
+            let verified = pins.verify(&bytes).unwrap();
+            prop_assert_eq!(verified.replies(), &replies);
+            let mut eligible = replies.values().map(|r| r.timestamp())
+                .filter(|&t| t <= now && now - t <= 300).collect::<Vec<_>>();
+            eligible.sort_unstable_by(|a,b| b.cmp(a));
+            prop_assert_eq!(verified.observed_at(now), eligible.get(2).copied());
+        }
     }
 
     #[test]
