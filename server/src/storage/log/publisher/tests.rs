@@ -474,6 +474,85 @@ async fn queued_advance(early_quorum: bool) {
 }
 
 #[tokio::test]
+async fn idle_ticks_keep_the_queued_renewal_ahead_of_new_requests() {
+    use std::task::{Context, Waker};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize().unwrap();
+    let log = Arc::new(Log::open(config).unwrap());
+    let genesis = log.prepare(&key, false).unwrap().unwrap();
+    expired(&log, &genesis, std::slice::from_ref(&witness));
+    let renewal = log.prepare(&key, true).unwrap().unwrap();
+    let mut server = Server::new().await;
+    let peer = Arc::new(Peer {
+        id: Identity::from(witness.verifying_key()),
+        endpoint: server.endpoint.clone(),
+        hint: Mutex::new(None),
+    });
+    let permits = Arc::new(Semaphore::new(0));
+    let (tick, ticks) = watch::channel(());
+    let mut task =
+        Box::pin(
+            peer.clone()
+                .attempt(log, Arc::new(renewal), None, permits.clone(), ticks, None),
+        );
+    // Queue the renewal, then a competing waiter. Drive cadence ticks
+    // directly so no network or wall-clock timing decides queue order.
+    let mut later = std::pin::pin!(permits.acquire());
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        for _ in 0..2 {
+            tick.send(()).unwrap();
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    let mut task = tokio::spawn(task);
+    permits.add_permits(1);
+    let request = tokio::select! {
+        result = &mut task => panic!("renewal stopped {result:?}"),
+        _ = &mut later => panic!("renewal lost its place"),
+        request = server.next() => request,
+    };
+    request.header_only(0);
+    request
+        .respond
+        .send(
+            Response::builder()
+                .header(CONTENT_TYPE, BINARY)
+                .body(Body::from(reply(&genesis.body, &witness, 2)))
+                .unwrap(),
+        )
+        .unwrap();
+    let permit = timeout(Duration::from_secs(5), later)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while peer.hint.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Another tick wakes the completed witness without replacing its task.
+    tick.send(()).unwrap();
+    drop(permit);
+    let next = server.next().await;
+    next.header_only(0);
+    drop(tick);
+    next.redirect();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(server.requests.is_empty());
+}
+
+#[tokio::test]
 async fn idle_renewal_restores_freshness_after_restart_with_a_new_quorum() {
     for remembered in [false, true] {
         let dir = tempfile::tempdir().unwrap();

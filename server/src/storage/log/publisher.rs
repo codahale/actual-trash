@@ -95,7 +95,7 @@ impl Publisher {
         let advances = Arc::new(Semaphore::new(4));
         let renewals = Arc::new(Semaphore::new(64));
         let mut tasks = JoinSet::new();
-        let mut active = None;
+        let mut active: Option<(u64, bool, watch::Sender<()>)> = None;
         let mut queued = Weak::new();
         let mut next = Instant::now();
         let mut renewal = next;
@@ -123,8 +123,16 @@ impl Publisher {
                 continue;
             };
             let end = round.body.tree_size();
-            if !round.renewal && matches!(active, Some((size, _)) if size == end) {
-                // Existing tasks keep retrying this reservation independently.
+            if let Some((size, idle, tick)) = &active
+                && *size == end
+                && *idle == round.renewal
+            {
+                // Keep one task per witness. A new idle tick wakes completed
+                // renewals without moving queued witnesses to the back.
+                if round.renewal {
+                    renewal = Instant::now() + CADENCE;
+                    tick.send_replace(());
+                }
                 continue;
             }
             renewal = Instant::now() + CADENCE;
@@ -136,8 +144,8 @@ impl Publisher {
             let round = Arc::new(round);
             // Supersede retries and probes, preserving first uploads and
             // accepting late signatures and hints for the original body.
-            let (cancel, stopped) = watch::channel(());
-            active = Some((end, cancel));
+            let (tick, ticks) = watch::channel(());
+            active = Some((end, round.renewal, tick));
             for peer in &self.peers {
                 if !round.renewal && round.signed.contains(&peer.id) {
                     continue;
@@ -147,7 +155,7 @@ impl Publisher {
                     round.clone(),
                     self.tls.clone(),
                     permits.clone(),
-                    stopped.clone(),
+                    ticks.clone(),
                     initial.clone(),
                 ));
             }
@@ -167,7 +175,7 @@ impl Peer {
         round: Arc<Round>,
         tls: Option<TlsConnector>,
         permits: Arc<Semaphore>,
-        mut stopped: watch::Receiver<()>,
+        mut ticks: watch::Receiver<()>,
         mut initial: Option<Arc<Payload>>,
     ) -> https::Result<()> {
         let session = self.endpoint.session(tls.as_ref());
@@ -179,10 +187,21 @@ impl Peer {
         loop {
             let first = initial.take();
             let cancellable = first.is_none();
-            let permit = tokio::select! {
-                biased;
-                _ = stopped.changed(), if cancellable => return Ok(()),
-                permit = permits.acquire() => permit?,
+            // Keep the same waiter across ticks so it retains its position.
+            let acquire = permits.acquire();
+            tokio::pin!(acquire);
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    tick = ticks.changed(), if cancellable => {
+                        if tick.is_err() {
+                            return Ok(());
+                        }
+                        conflict = None;
+                        backoff = Duration::from_secs(1);
+                    }
+                    permit = &mut acquire => break permit?,
+                }
             };
             // A conflict overrides even a greater remembered size for this
             // retry only. A recovery probe never sends a proof.
@@ -193,7 +212,7 @@ impl Peer {
                 spawn_blocking(move || store.build_request(&target, old, probe, first.as_deref()))
                     .await??;
             let Some(wire) = wire else { return Ok(()) };
-            if cancellable && stopped.has_changed().is_err() {
+            if cancellable && ticks.has_changed().is_err() {
                 return Ok(());
             }
             let request = Request::post("/cosign")
@@ -211,6 +230,10 @@ impl Peer {
                     let target = round.clone();
                     if spawn_blocking(move || store.collect(&target.body, id, &bytes)).await?? {
                         self.remember(end);
+                        if round.renewal && ticks.changed().await.is_ok() {
+                            backoff = Duration::from_secs(1);
+                            continue;
+                        }
                         return Ok(());
                     }
                     eprintln!("invalid signature from witness {id}");
@@ -235,7 +258,13 @@ impl Peer {
                 delay
             };
             tokio::select! {
-                _ = stopped.changed() => return Ok(()),
+                tick = ticks.changed() => {
+                    if tick.is_err() {
+                        return Ok(());
+                    }
+                    conflict = None;
+                    backoff = Duration::from_secs(1);
+                }
                 _ = sleep(delay.max(retry_after.unwrap_or_default())) => (),
             }
         }
