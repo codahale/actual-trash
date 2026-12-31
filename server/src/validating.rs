@@ -441,9 +441,9 @@ impl Session {
         let renewal = (self.header.base == self.target.tree_size()).then_some(&self.target);
         let checked = pins.check_catchup(cert, Identity::from(own), self.header.base, renewal);
         let mut store = log.lock()?;
-        if !self.need_proof(old, &store)? {
+        let Action::CatchUp(current) = self.decide(&store)? else {
             return Ok(None);
-        }
+        };
         let checked = checked.map_err(verification_status)?;
         if let Some(own_reply) = checked.own() {
             let mut intent = store.record().clone();
@@ -458,6 +458,11 @@ impl Session {
                 return Err(UNAVAILABLE.into());
             }
             return Err(INVALID.into());
+        }
+        // Partial progress invalidates the roots, but cannot explain our
+        // signature on a certificate still ahead of the durable body.
+        if current != old {
+            return Err(Rejection::Behind(current));
         }
         Ok(Some((
             checked.body().clone(),

@@ -303,13 +303,20 @@ async fn self_signature_rechecks_durable_progress_after_a_stalled_certificate() 
     let last = proof.pop().unwrap();
     direct.extend(data);
 
-    for advanced in [true, false] {
+    let (intermediate, mut partial, data) = advance(1);
+    partial.extend(data);
+    for (current, request) in [
+        (&base, direct),
+        (&Body::genesis(LOG.verifying_key()), genesis.clone()),
+        (&intermediate, partial),
+    ] {
+        let caught_up = current == &base;
         let root = tempfile::tempdir().unwrap();
         setup(root.path());
         NOW.store(40, Ordering::SeqCst);
         let app = router(root.path(), || Some(NOW.load(Ordering::SeqCst)));
         post_bytes(&app, genesis.clone(), StatusCode::OK).await;
-        let expected = if advanced {
+        let expected = if caught_up {
             StatusCode::OK
         } else {
             UNAVAILABLE
@@ -318,36 +325,41 @@ async fn self_signature_rechecks_durable_progress_after_a_stalled_certificate() 
         // before the witness can process its own signature.
         let (resume, task) = stalled(&app, proof.clone(), expected).await;
         NOW.store(100, Ordering::SeqCst);
-        let request = if advanced { &direct } else { &genesis };
         let reply = tokio::time::timeout(
             Duration::from_secs(5),
-            post_bytes(&app, request.clone(), StatusCode::OK),
+            post_bytes(&app, request, StatusCode::OK),
         )
         .await
         .unwrap();
         assert_eq!(CosignResponse::parse(&reply).unwrap().timestamp(), 100);
         let mut suffix = vec![last];
-        if advanced {
+        if caught_up {
             // The redundant proof still occupies one root for [0, 2).
             // Its contents must now be ignored.
             suffix.extend([0; 64]);
         }
         resume.send(suffix.into()).unwrap();
         let resumed = task.await.unwrap();
-        if advanced {
+        if caught_up {
             assert_eq!(resumed, reply);
         }
         drop(app);
         let app = router(root.path(), || Some(100));
-        if advanced {
+        if caught_up {
             assert_eq!(
                 post_bytes(&app, header(&base, 2, false), StatusCode::OK).await,
                 reply
             );
         } else {
-            // A concurrent renewal changed the generation at size zero.
+            // Neither a renewal at zero nor an advance to one explains
+            // our signature at two, even if the starting size is stale.
             // Halt before polling for roots and refuse even the cached reply.
-            post_bytes(&app, genesis.clone(), UNAVAILABLE).await;
+            post_bytes(
+                &app,
+                header(current, current.tree_size(), false),
+                UNAVAILABLE,
+            )
+            .await;
         }
     }
 }
