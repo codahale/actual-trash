@@ -186,6 +186,55 @@ fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()
     Ok(())
 }
 
+// Interrupt publication after the single witness's reply is durable.
+fn save_quorum(log: &Log, witness: &SigningKey87) -> Result<Arc<Signature>> {
+    let mut writer = log.lock()?;
+    let mut next = writer.head.clone();
+    let pending = next.pending.as_mut().unwrap();
+    pending.replies.insert(
+        Identity::from(witness.verifying_key()),
+        reply(&pending.body, witness, 1).into(),
+    );
+    let signature = pending.signature.clone().unwrap();
+    writer.commit(log.owned.write()?, next)?;
+    Ok(signature)
+}
+
+#[test]
+fn reopen_publishes_expired_genesis_quorum_without_exposing_admissions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, w) = fixture(dir.path());
+    config.initialize()?;
+    let log = Log::open(config.clone())?;
+    let genesis = log.prepare(&key, false)?.unwrap();
+    assert_eq!(admit(&log, &published(&w)), 0);
+    assert_eq!(admit(&log, &published(&key)), 1);
+    let signature = save_quorum(&log, &w)?;
+    assert!(log.snapshot()?.is_none());
+    drop(log);
+
+    let log = Log::open(config.clone())?;
+    let snapshot = log.snapshot()?.unwrap();
+    assert_eq!(snapshot.body(), &genesis.body);
+    let cert = config.pins()?.verify(snapshot.certificate())?;
+    assert_eq!(cert.signature(), signature.as_ref());
+    assert_eq!(cert.observed_at(1000), None);
+    assert!(snapshot.event(0).is_err());
+    assert!(snapshot.event(1).is_err());
+    let id = Identity::from(w.verifying_key());
+    assert_eq!(snapshot.leaf(id)?, Leaf::empty(id));
+    drop((snapshot, log));
+    assert_eq!(
+        config.audit(None)?,
+        Report {
+            admitted: 2,
+            published: Some(0),
+            pending: None
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -249,19 +298,15 @@ fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
 
     // A quorum in an interrupted publication must complete at reopen,
     // with no signing key, clock or network.
-    {
-        let mut writer = log.lock()?;
-        let mut next = writer.head.clone();
-        next.pending.as_mut().unwrap().replies.insert(
-            Identity::from(w.verifying_key()),
-            reply(&target, &w, 1).into(),
-        );
-        writer.commit(log.owned.write()?, next)?;
-    }
+    let signature = save_quorum(&log, &w)?;
     drop(log);
     let log = Log::open(config.clone())?;
     let snapshot = log.snapshot()?.unwrap();
     assert_eq!(snapshot.body(), &target);
+    assert_eq!(
+        config.pins()?.verify(snapshot.certificate())?.signature(),
+        signature.as_ref()
+    );
     assert_eq!(snapshot.event(0)?, first);
     assert!(snapshot.event(1).is_err());
     assert!(log.request(&recovered, None, false)?.is_none());
