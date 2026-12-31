@@ -259,17 +259,25 @@ impl Store<'_> {
     }
 
     // A reset can only repair a private suffix. Check the serving roots
-    // and that event keys form a dense prefix before considering a reset.
+    // and that the serving event keys form a dense prefix.
     pub(super) fn check_private(&mut self, db: &ReadTransaction, base: &State) -> Result<()> {
         let start = base.body.tree_size();
         base.paths(db, &[])?;
         let events = db.open_table(events::EVENTS)?;
         let count = events.len()?;
-        if count < start
-            || events.last()?.map(|(key, _)| key.value()) != count.checked_sub(1)
-            || events::roots(db, start, 0, start)? != base.frontier.roots()
-        {
+        if count < start || events::roots(db, start, 0, start)? != base.frontier.roots() {
             return Err(Error::Corrupt);
+        }
+        // Only a gap requires counting the private rows separately.
+        if events.last()?.map(|(key, _)| key.value()) != count.checked_sub(1) {
+            let mut serving = count;
+            for row in events.range(start..)? {
+                row?;
+                serving -= 1;
+            }
+            if serving != start {
+                return Err(Error::Corrupt);
+            }
         }
         // Only operator recovery can change a halted replay.
         if db.open_table(HALT)?.get(0)?.is_some() {

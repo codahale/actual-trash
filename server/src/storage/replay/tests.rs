@@ -20,12 +20,17 @@ fn interrupt(
 }
 
 fn stage(path: &Path, all: &[&[u8]]) -> Result<Store<'static>> {
+    stage_from(path, all, 1)
+}
+
+fn stage_from(path: &Path, all: &[&[u8]], size: usize) -> Result<Store<'static>> {
     let mut store = Store::create(path, Role::Directory, pins())?;
-    store.replay(&certificate(&replay(&all[..1]).1, 1), 0, &all[..1], &[], 1)?;
+    let serving = &all[..size];
+    store.replay(&certificate(&replay(serving).1, 1), 0, serving, &[], 1)?;
     store.replay(
         &certificate(&replay(all).1, 2),
-        1,
-        &all[1..256],
+        size as u64,
+        &all[size..256],
         &suffix(all, 256),
         2,
     )?;
@@ -102,12 +107,15 @@ fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> 
     let cert = store.pending()?.unwrap().2;
     #[derive(Debug)]
     enum Missing {
+        Event(u64),
         Subtree,
         Owner,
         History,
         Head,
     }
     for damage in [
+        Missing::Event(3),
+        Missing::Event(255),
         Missing::Subtree,
         Missing::Owner,
         Missing::History,
@@ -115,6 +123,9 @@ fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> 
     ] {
         let tx = store.owned.write()?;
         match damage {
+            Missing::Event(index) => {
+                tx.open_table(events::EVENTS)?.remove(index)?.unwrap();
+            }
             Missing::Subtree => {
                 tx.open_table(events::SUBTREES)?.remove((3, 1))?.unwrap();
             }
@@ -142,6 +153,9 @@ fn incomplete_private_indexes_are_discarded_before_installation() -> Result<()> 
         store = Store::open(&path, Role::Directory, pins())?;
         assert_eq!(store.reader().current()?.unwrap().certificate(), serving);
         assert!(store.pending()?.is_none(), "{damage:?}");
+        let db = store.owned.db.begin_read()?;
+        assert_eq!(db.open_table(events::EVENT_HASHES)?.len()?, 1);
+        assert_eq!(events::find(&db, 1, &raw)?, Some(0));
         store.replay(&cert, 1, &all[1..256], &suffix(&all, 256), 3)?;
     }
     drop(store);
@@ -201,7 +215,9 @@ fn damaged_serving_prefix_cannot_trigger_a_private_reset() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("directory");
     let raw = publication(12, None);
-    let store = stage(&path, &[raw.as_slice(); 258])?;
+    // At size two the frontier uses the stored subtree, so removing
+    // event zero leaves the serving root intact.
+    let store = stage_from(&path, &[raw.as_slice(); 258], 2)?;
     lose_cursor(&store, false)?;
     let tx = store.owned.write()?;
     tx.open_table(events::EVENTS)?.remove(0)?.unwrap();

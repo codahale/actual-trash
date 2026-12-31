@@ -46,9 +46,15 @@ pub(super) fn discard_after(db: &WriteTransaction, size: u64) -> Result<()> {
     for row in events.extract_if(size.., |_, _| true)? {
         let (index, event) = row?;
         let (hash, _) = event.value();
-        hashes
-            .remove((hash, index.value()))?
-            .ok_or(Error::Corrupt)?;
+        hashes.remove((hash, index.value()))?;
+    }
+    // A lost private occurrence leaves no hash to look up. Scan by
+    // position only if the suffix walk left an inconsistent index.
+    if hashes.len()? != size {
+        hashes.retain(|(_, index), _| index < size)?;
+        if hashes.len()? != size {
+            return Err(Error::Corrupt);
+        }
     }
     db.open_table(SUBTREES)?
         .retain_in((size, 0).., |_, _| false)?;
