@@ -28,19 +28,18 @@ even if another recipient tampered with the archive. The format should
 also keep the recipient list private from the recipients themselves.
 
 The sender also needs a recent encryption key for each recipient. Looking up
-those keys as the archive is created would tell a directory operator which
-identities the sender is interested in. The experiment moves that work to a
-separate synchronization step, at the cost of downloading every participant's
-key updates and sometimes working with stale keys.
+keys while creating the archive could reveal who is writing to whom and
+when. Instead, the sender refreshes groups of contacts in advance. Creating
+the archive works offline, with the risk that a key has since changed.
 
 The design splits this work between two protocols.
 
 - [Messages](MESSAGES.md) specifies multi-recipient signcryption and detached
   signatures. It takes the recipient keys and acceptable sender identities as
   inputs. All message operations are offline.
-- [Keys](KEYS.md) specifies how clients follow rotations and revocations in a
-  public transparency log. Each client resolves contacts against its own
-  verified snapshot of the log.
+- [Keys](KEYS.md) specifies how clients follow rotations and revocations
+  through an authenticated directory built from a public transparency log.
+  Clients also audit the publication history of their own identities.
 
 An identity is a 64-byte, domain-separated SHA-512 hash of a long-lived
 ML-DSA-87 verification key. People authenticate that identifier out of band
@@ -136,71 +135,114 @@ so it can authenticate a stream incrementally even on a pipe. The index
 also enables range verification. Publishing it reveals the file length and
 lets observers test guesses for individual chunks.
 
-## Key distribution without contact lookups
+## Key distribution
 
-Every client reads the same public sequence of signed events, starting at
-the beginning on first sync and fetching new entries thereafter. The client
-maintains the current state of every identity locally. Adding a contact,
-encrypting an archive, or seeing a signature causes no network lookup.
+Suppose you put your identity fingerprint in a public profile. Anyone can
+add it to their contacts offline. You might still want to keep the log
+operator from learning who follows your key changes.
+
+A **directory server** downloads and verifies the entire public log on its
+own schedule. It serves client requests from the state it has reconstructed.
+Its requests to the log are the same whether it serves thousands of lookups
+or none. You can run a directory locally or share one with other users.
+A **thin client** reads only from its configured directories and submits
+signed events directly to the log.
+
+### What the log records
 
 The identity owner signs two kinds of
 [key events](KEYS.md#4-key-events-and-state-machine).
 
-- **`Publish`** sets, replaces, or retires an identity's encryption key.
-  Each update increments a sequence number and commits to the preceding
-  publication.
+- **`Publish`** proposes an encryption key or a signing-only state. The
+  first effective publication starts at sequence zero. Each update must
+  name the preceding effective publication by hash, increment the sequence
+  number and change the key or its presence.
 - **`Revoke`** permanently revokes the identity. It deliberately omits the
   sequence number and predecessor. A revocation certificate prepared before
   the loss of a signing device still applies after someone else uses that
   device to publish a new encryption key.
 
-The client checks every publication for its own identity against a local
-record of authorized updates. Someone with temporary signing access could
-rotate to a key they control, then restore the original key before the
-owner's next sync. Checking only the latest key would miss the interval
-when senders could have encrypted to the wrong key.
+If two valid rotations name the same current publication as their predecessor,
+the first in log order takes effect. The directory commits to both the
+current state and the history of each identity, including publications
+that had no effect. The log's acknowledgement confirms only admission.
 
-The cost of lookup privacy scales with the whole community. Each rotation
-adds 8,865 bytes including the entry length. For 10,000 identities rotating
-quarterly, [rotations alone](KEYS.md#25-known-limitations) add 354.6 MB
-per client per year. A new client needs the entire history. Public event
-order, rotation activity, client IP addresses, and synchronization times
-can all be observable.
+This distinction matters if someone briefly gains access to your signing
+device. They could rotate to a key they control and restore your original
+key before your next refresh. Your client checks every intervening
+publication against the exact event hashes it saved before releasing the
+signed bytes. Once it detects an unaudited change, it blocks encryption,
+detached signing and further `Publish` events under that identity until the
+[owner audit](KEYS.md#822-owner-auditing-and-publication-confirmation)
+accounts for every publication. Back up the authorization records.
+Replaying the log can recover what was signed, but only your records show
+what you authorized. Suspected signing key compromise requires immediate
+revocation.
 
 ### What a witness attests to
 
-Each client pins one log key and any trusted witness keys out of band.
-It maintains a compact Merkle frontier, the hashes needed to extend the
-tree as new entries arrive. The client hashes every entry, checks the root
-against the log's signed checkpoint, and independently validates signatures
-and state transitions before accepting updates. With these checks alone,
-a malicious log could show two clients different histories, each internally
-consistent.
+The log signs a [checkpoint](KEYS.md#6-checkpoints-and-validating-witnesses)
+binding a prefix of the event log to the directory it produces. Before the
+log can publish the checkpoint, a quorum of witnesses must cosign it.
+Witnesses check that the log extends their saved history, verify new events
+and recompute the directory changes. A lagging witness can use a quorum
+certificate and an extension proof to catch up to an already certified
+prefix. A certificate cannot guarantee that the underlying data will stay
+available.
 
-The current witness implementation checks append-only growth without
-inspecting events. The [validating witness design](KEYS.md#6-checkpoints-and-validating-witnesses)
-also requires witnesses to verify events and recompute the directory and
-audit roots before cosigning.
+Everyone pins the same log key and witness policy out of band. To rule out
+conflicting histories, any two quorums must share an honest witness that
+retained its state. With a `k`-of-`n` policy and at most `f` faulty witnesses,
+this requires `2k − n > f`. A 3-of-4 policy tolerates one faulty witness
+for this purpose. A 2-of-3 policy tolerates none.
 
-To rule out conflicting histories, any two
-accepted quorums must share a witness that stayed honest and retained its
-state across both signatures. With a common `k`-of-`n` policy and at most
-`f` compromised witnesses, this requires `2k − n > f`. A 2-of-3 policy
-tolerates no compromised witnesses for this purpose. Disabling witnesses
-forgoes both split-view protection and freshness checks.
+### Refreshing a contact
 
-Witnesses sign their observation time with the checkpoint body. The log
-requests renewals every minute, even when idle. Clients fetch only from
-the log. At sync commit, after checking the complete prefix, a client
-requires a quorum of observations in the preceding five minutes, including
-the boundary. This depends on trustworthy client and witness clocks.
-A log or cache can replay a recent prefix within that window, delaying
-visibility of a revocation. Clock error can extend the delay.
+The client verifies the checkpoint served by its directory. When the log
+grows, a compact proof connects the new checkpoint to the one the client
+saved. The client saves that progress before looking up contacts. The
+directory groups identities into **buckets** by fingerprint prefix. A
+first lookup verifies the entire bucket, proving absence for any missing
+fingerprint.
 
-A valid older checkpoint can still deliver revocations. Offline, the client
-applies a separate local staleness limit measured from the oldest time in
-the newest qualifying quorum. Replaying the same observations cannot reset
-that timer.
+On later refreshes the client checks records in order of most recent
+history change. Each proof bounds the newest change among the remaining
+records. The client can stop once it has accounted for every change since
+the earliest coverage of any tracked contact or local identity in the
+bucket. It updates all tracked contacts there together. Owner audits commit
+separately, fetching the intervening history only when it changed.
+
+The bandwidth tradeoff depends on the population and activity. In the
+[worked example](KEYS.md#103-key-rotation-cadence-stale-dk-retention-and-directory-sync-costs)
+with 10 million active keys and 100 million revoked identities, a first
+read of a typical 420-record bucket costs about 3.18 MB. With quarterly
+rotations and the recommended request schedule, daily updates average
+about 4.1 KB per bucket, plus the checkpoint, log extension and group
+proofs. A directory server downloads about 354 GB of rotations per year.
+
+In that example a proof covers 32 buckets. Requesting it reveals 13 bits
+of the fingerprint to the directory. Fetching records reveals all 18
+prefix bits and the bucket version. Even a prefix can identify a single
+contact. An owner history request reveals the full fingerprint and both
+history endpoints. Keeping lookups private from the log depends on trusting
+the directory and the path to it, including caches. Public submissions
+and the timing of replication remain observable.
+
+### How recent is a key?
+
+Witnesses sign their observation times. The log requests renewals every
+minute, even when idle. At each contact or owner audit commit, a client
+checks for a quorum of observations within the preceding five minutes.
+A directory can replay a recent checkpoint within that window. Clock error
+can extend the delay. The bound starts when a quorum certifies an update,
+so it offers no deadline for a censored submission.
+
+Even a stale checkpoint can deliver a revocation. A verified revocation
+for a tracked contact or local identity takes effect immediately, even if
+the refresh later fails. Offline, users decide how old an observation they
+will accept. Replaying the same signatures cannot reset that clock. Each
+message or file operation uses one snapshot of local state taken at the
+start, including across reads and seeks.
 
 ## Threat model and limits
 
@@ -241,14 +283,17 @@ state protected against rollback.
 - [Keys §2](KEYS.md#2-threat-model-and-security-targets) separates event
   authenticity, log consistency, and freshness. [§8](KEYS.md#8-local-state-and-messages-integration)
   describes how local key state affects message acceptance.
+  [Appendix A](KEYS.md#appendix-a-test-vectors) lists the cases for
+  conformance testing.
   [Appendix B](KEYS.md#appendix-b-security-model-and-supporting-arguments)
   gives the supporting arguments.
-- The Rust implementations of [Messages](messages/src/lib.rs) and
-  [Keys](keys/src/lib.rs) share an [identity layer](identity/src/lib.rs).
-  The [client](client/src/lib.rs) connects the two protocols. The
-  [server](server/src/lib.rs) implements the log and witnesses.
-  The [reference vectors](vectors/README.md) come from a separate Python
-  and OpenSSL implementation.
+- The Rust [Messages](messages/src/lib.rs) and [Keys](keys/src/lib.rs)
+  crates share an [identity layer](identity/src/lib.rs). The
+  [client](client/src/lib.rs), [server](server/src/lib.rs) and
+  [Python and OpenSSL reference vectors](vectors/README.md) currently
+  cover full-log client replication and witnesses that check append-only
+  growth. Thin clients, directory servers and validating witnesses are
+  specified in Keys and remain to be implemented.
 
 ## License
 
