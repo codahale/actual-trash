@@ -15,6 +15,10 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 5] = b"ATTC\x01";
 const PROFILE: &str = "profile";
 const LOCK: &str = "lock";
+const STAGING: &str = ".actual-trash-profile.tmp";
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(all(test, feature = "sync"))]
 pub(super) mod fault {
@@ -88,6 +92,26 @@ fn lock(root: &Path) -> Result<File> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     file.lock()?;
     Ok(file)
+}
+
+// The profile lock excludes live writers. Only a rename commits a profile,
+// so even a complete staging file left by a crashed writer must be discarded.
+fn discard_staged(root: &Path) -> Result<()> {
+    let path = root.join(STAGING);
+    match check_file(&path) {
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(()) => Ok(fs::remove_file(path)?),
+    }
+}
+
+fn stage(root: &Path) -> Result<tempfile::NamedTempFile> {
+    // Another process may have crashed since this handle was opened.
+    discard_staged(root)?;
+    Ok(tempfile::Builder::new()
+        .prefix(STAGING)
+        .rand_bytes(0)
+        .tempfile_in(root)?)
 }
 
 fn read(root: &Path) -> Result<Zeroizing<Vec<u8>>> {
@@ -179,6 +203,7 @@ impl Storage {
         })?;
         let binding = deployment.binding()?;
         let _guard = lock(&path)?;
+        discard_staged(&path)?;
         // A process exit can precede directory sync after rename.
         sync_dir(&path)?;
         let bytes = read(&path)?;
@@ -265,7 +290,7 @@ impl Storage {
         bytes.extend(digest);
         bytes.extend_from_slice(cert);
         bytes.extend_from_slice(roots);
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.path)?;
+        let mut tmp = stage(&self.path)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         #[cfg(all(test, feature = "sync"))]
