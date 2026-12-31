@@ -1,7 +1,7 @@
 //! Canonical paths, witness updates, bucket groups and progressive openings (§5.3).
 
 use super::{
-    Directory, Error, Identity, Leaf, MAX_PREFIX_BITS, Population, Prefix, Summary, number,
+    Directory, Error, Identity, Leaf, MAX_PREFIX_BITS, Population, Prefix, Summary, number, take,
     tree::{BITS, bit, common},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -383,6 +383,27 @@ impl Openings {
             .last_key_value()
             .map(|(_, (prefix, _))| *prefix)
     }
+
+    /// Save the trusted inputs for an immediate owner position check (§8.2).
+    /// The selected fingerprint and depth determine the entire prefix.
+    pub fn opening_check(&self, id: Identity) -> Result<OpeningCheck, Error> {
+        let (&position, &(start, expected)) =
+            self.pending.last_key_value().ok_or(Error::InvalidProof)?;
+        if position != expected.modified || !start.contains(id) || self.seen.contains(&id) {
+            return Err(Error::InvalidProof);
+        }
+        Ok(OpeningCheck {
+            id,
+            depth: start.depth,
+            size: self.bucket.size,
+            expected,
+            pair: if start == self.bucket.prefix {
+                self.bucket.pair
+            } else {
+                None
+            },
+        })
+    }
 }
 
 impl Directory {
@@ -406,6 +427,121 @@ impl Directory {
     }
 }
 
+/// Local recovery state for one owner leaf. Persist alongside the leaf
+/// and its proof before authenticating it. This cannot establish coverage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpeningCheck {
+    id: Identity,
+    depth: u16,
+    size: u64,
+    expected: Summary,
+    pair: Option<[u64; 2]>,
+}
+
+impl OpeningCheck {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(163);
+        out.extend_from_slice(self.id.as_bytes());
+        out.extend_from_slice(&self.depth.to_be_bytes());
+        out.extend_from_slice(&self.size.to_be_bytes());
+        self.expected.encode(&mut out);
+        out.push(u8::from(self.pair.is_some()));
+        if let Some(pair) = self.pair {
+            for position in pair {
+                out.extend_from_slice(&position.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    /// Restore only from trusted local storage. The expected summary was
+    /// authenticated by an earlier traversal and is not a wire proof.
+    pub fn decode(mut bytes: &[u8]) -> Result<Self, Error> {
+        let id = Identity::from_bytes(take(&mut bytes)?);
+        let depth = u16::from_be_bytes(take(&mut bytes)?);
+        let size = number(&mut bytes)?;
+        let expected = Summary::decode(&mut bytes)?;
+        if depth > BITS || expected.modified == 0 || expected.modified > size {
+            return Err(Error::InvalidProof);
+        }
+        let pair = match take(&mut bytes)? {
+            [0] => None,
+            [1] if depth <= MAX_PREFIX_BITS => {
+                let second = number(&mut bytes)?;
+                let third = number(&mut bytes)?;
+                if second >= expected.modified || (third != 0 && third >= second) {
+                    return Err(Error::InvalidProof);
+                }
+                Some([second, third])
+            }
+            _ => return Err(Error::Malformed),
+        };
+        if !bytes.is_empty() {
+            return Err(Error::Malformed);
+        }
+        Ok(Self {
+            id,
+            depth,
+            size,
+            expected,
+            pair,
+        })
+    }
+
+    /// Authenticate the leaf from its exact proof. A later traversal error
+    /// cannot undo the owner position check.
+    pub fn verify(&self, leaf: &Leaf, mut proof: &[u8]) -> Result<(), Error> {
+        self.authenticate(leaf, &mut proof, |_, _| {})?;
+        if !proof.is_empty() {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+
+    fn authenticate(
+        &self,
+        leaf: &Leaf,
+        input: &mut &[u8],
+        mut opened: impl FnMut(Prefix, Summary),
+    ) -> Result<(), Error> {
+        if leaf.id != self.id || leaf.modified != self.expected.modified {
+            return Err(Error::InvalidProof);
+        }
+        leaf.validate(self.size)?;
+        let start = Prefix::new(self.id, self.depth)?;
+        let mut siblings = Siblings::read(usize::from(BITS - self.depth), input)?;
+        let mut stack = Vec::new();
+        for step in walk(&[leaf.id], start, BITS) {
+            let node = match step {
+                Step::Sibling(path) => {
+                    let node = siblings.next(path, self.size)?;
+                    if node.modified != 0 {
+                        opened(path, node);
+                    }
+                    node
+                }
+                Step::Target(_, _) => leaf.summary(),
+                Step::Join(path) => {
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
+                    let mut node = Summary::node(path.depth, [left, right]);
+                    if path == start
+                        && let Some(pair) = self.pair
+                    {
+                        node = node.ranked(pair);
+                    }
+                    node
+                }
+            };
+            stack.push(node);
+        }
+        if stack != [self.expected] {
+            return Err(Error::InvalidProof);
+        }
+        Ok(())
+    }
+}
+
 impl Openings {
     /// Check one record against the greatest unopened maximum. Consume
     /// exactly this opening, leaving any subsequent record in the input.
@@ -421,47 +557,14 @@ impl Openings {
         input: &mut &[u8],
         authenticated: impl FnOnce(),
     ) -> Result<(), Error> {
-        let (&position, &(start, expected)) =
-            self.pending.last_key_value().ok_or(Error::InvalidProof)?;
-        if leaf.modified != position || !start.contains(leaf.id) || self.seen.contains(&leaf.id) {
-            return Err(Error::InvalidProof);
-        }
-        leaf.validate(self.bucket.size)?;
-        let mut siblings = Siblings::read(usize::from(BITS - start.depth), input)?;
+        let check = self.opening_check(leaf.id)?;
         let mut opened = Vec::new();
-        let mut stack = Vec::new();
-        for step in walk(&[leaf.id], start, BITS) {
-            let node = match step {
-                Step::Sibling(path) => {
-                    let node = siblings.next(path, self.bucket.size)?;
-                    if node.modified != 0 {
-                        opened.push((path, node));
-                    }
-                    node
-                }
-                Step::Target(_, _) => leaf.summary(),
-                Step::Join(path) => {
-                    let right = stack.pop().unwrap();
-                    let left = stack.pop().unwrap();
-                    let mut node = Summary::node(path.depth, [left, right]);
-                    if path == self.bucket.prefix
-                        && let Some(pair) = self.bucket.pair
-                    {
-                        node = node.ranked(pair);
-                    }
-                    node
-                }
-            };
-            stack.push(node);
-        }
-        if stack != [expected] {
-            return Err(Error::InvalidProof);
-        }
+        check.authenticate(leaf, input, |path, node| opened.push((path, node)))?;
         authenticated();
         self.seen.insert(leaf.id);
         self.pending.pop_last();
         for (path, node) in opened {
-            if node.modified >= position
+            if node.modified >= leaf.modified
                 || self.pending.insert(node.modified, (path, node)).is_some()
             {
                 return Err(Error::InvalidProof);
@@ -476,5 +579,81 @@ impl Openings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two histories differing at the final path bit. The second opening
+    // starts at depth 512 and has no proof bytes.
+    fn fixture(second: u64) -> (Openings, Leaf, Leaf, Vec<u8>) {
+        let mut key = [0; 64];
+        let mut left = Leaf::empty(Identity::from_bytes(key));
+        left.modified = 1;
+        key[63] = 1;
+        let mut right = Leaf::empty(Identity::from_bytes(key));
+        right.modified = 2;
+        let mut node = Summary::node(511, [left.summary(), right.summary()]);
+        for d in (0..511).rev() {
+            node = Summary::node(d, [node, Summary::empty(d + 1)]);
+        }
+        let pair = [second, 0];
+        let bucket = Bucket {
+            prefix: root_path(),
+            summary: node.ranked(pair),
+            size: 2,
+            pair: Some(pair),
+            split: 0,
+        };
+        let mut proof = vec![0; 64];
+        proof[0] = 0x80;
+        left.summary().encode(&mut proof);
+        (bucket.openings(), right, left, proof)
+    }
+
+    #[test]
+    fn recover_each_opening_without_the_traversal() {
+        let (mut state, first, last, proof) = fixture(1);
+        let saved = state.opening_check(first.id).unwrap().encode();
+        state.verify(&first, &mut proof.as_slice()).unwrap();
+        assert!(state.opening_check(first.id).is_err());
+        let next = state.opening_check(last.id).unwrap().encode();
+        state.verify(&last, &mut &[][..]).unwrap();
+        assert!(state.opening_check(last.id).is_err());
+        drop(state);
+
+        let check = OpeningCheck::decode(&saved).unwrap();
+        check.verify(&first, &proof).unwrap();
+        assert!(check.verify(&last, &proof).is_err());
+        assert!(check.verify(&first, &proof[1..]).is_err());
+        let check = OpeningCheck::decode(&next).unwrap();
+        check.verify(&last, &[]).unwrap();
+        assert!(check.verify(&last, &[0]).is_err());
+        for mut bytes in [saved, next] {
+            for n in 0..bytes.len() {
+                assert!(OpeningCheck::decode(&bytes[..n]).is_err());
+            }
+            bytes.push(0);
+            assert!(OpeningCheck::decode(&bytes).is_err());
+            bytes.pop();
+            bytes[64..66].copy_from_slice(&513u16.to_be_bytes());
+            assert!(OpeningCheck::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn recovery_stops_at_authentication_before_ordering_checks() {
+        let (mut state, mut first, _, proof) = fixture(0);
+        let saved = state.opening_check(first.id).unwrap().encode();
+        let mut authenticated = false;
+        let result = state.verify_with(&first, &mut proof.as_slice(), || authenticated = true);
+        assert!(authenticated);
+        assert_eq!(result, Err(Error::InvalidProof));
+        let restored = OpeningCheck::decode(&saved).unwrap();
+        restored.verify(&first, &proof).unwrap();
+        first.head[0] ^= 1;
+        assert_eq!(restored.verify(&first, &proof), Err(Error::InvalidProof));
     }
 }

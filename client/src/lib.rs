@@ -40,6 +40,8 @@ mod signatures;
 pub mod store;
 #[cfg(feature = "sync")]
 pub mod sync;
+#[cfg(feature = "store")]
+pub mod thin;
 
 pub use actual_trash_keys::client::KeyUse;
 use actual_trash_keys::client::{Client, Error as PolicyError, Freshness, Sender};

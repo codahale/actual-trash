@@ -38,7 +38,7 @@ pub struct SecureEnclaveKey {
 impl SecureEnclaveKey {
     pub(super) const MAX_SIZE: usize = 65_536;
 
-    fn from_trusted(vk: Box<VerifyingKey87>, data: Zeroizing<Vec<u8>>) -> Option<Self> {
+    pub(crate) fn from_trusted(vk: Box<VerifyingKey87>, data: Zeroizing<Vec<u8>>) -> Option<Self> {
         (1..=Self::MAX_SIZE)
             .contains(&data.len())
             .then_some(Self { vk, data })
