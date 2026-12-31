@@ -131,6 +131,51 @@ async fn clock_cache_and_unsigned_advance_survive_restart() {
 }
 
 #[tokio::test]
+async fn renewal_during_direct_validation_preserves_signing_time_across_restart() {
+    static NOW: AtomicU64 = AtomicU64::new(100);
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path());
+    let mut service = Service::open(key(), vec![config(root.path())]).unwrap();
+    service.clock = || Some(NOW.load(Ordering::SeqCst));
+    let (validated, paused) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    *service.before_direct_commit.get_mut().unwrap() = Some(Box::new(move || {
+        validated.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let app = service.router();
+    let genesis = header(&Body::genesis(LOG.verifying_key()), 0, false);
+    let first = post_bytes(&app, genesis.clone(), StatusCode::OK).await;
+    assert_eq!(CosignResponse::parse(&first).unwrap().timestamp(), 100);
+
+    let (target, mut wire, data) = advance(1);
+    wire.extend(data);
+    let other = app.clone();
+    let task = tokio::spawn(async move { post_bytes(&other, wire, UNAVAILABLE).await });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .unwrap()
+        .unwrap();
+    NOW.store(160, Ordering::SeqCst);
+    let renewed = post_bytes(&app, genesis, StatusCode::OK).await;
+    assert_eq!(CosignResponse::parse(&renewed).unwrap().timestamp(), 160);
+
+    // Only the renewed timestamp makes 159 a rollback. The advance must
+    // still commit, carrying that timestamp but no signature for the new body.
+    NOW.store(159, Ordering::SeqCst);
+    resume.send(()).unwrap();
+    task.await.unwrap();
+    drop(app);
+    let state = config(root.path()).open(key().verifying_key()).unwrap();
+    assert_eq!(state.record().body, target);
+    assert_eq!(state.record().last_signed, Some(160));
+    assert!(state.record().reply.is_none());
+    drop(state);
+    let app = router(root.path(), || Some(159));
+    post_bytes(&app, header(&target, 1, false), UNAVAILABLE).await;
+}
+
+#[tokio::test]
 async fn more_than_4096_events_in_a_single_advance() {
     let root = tempfile::tempdir().unwrap();
     setup(root.path());

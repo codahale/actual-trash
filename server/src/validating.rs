@@ -271,6 +271,8 @@ pub struct Service {
     key: SigningKey87,
     logs: BTreeMap<Identity, Log>,
     clock: fn() -> Option<u64>,
+    #[cfg(test)]
+    before_direct_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     // Validation also needs heap space for proof siblings and forks.
     requests: Arc<Semaphore>,
 }
@@ -298,6 +300,8 @@ impl Service {
                     .map(|v| v.as_secs())
             },
             requests: Arc::new(Semaphore::new(2)),
+            #[cfg(test)]
+            before_direct_commit: Mutex::new(None),
         })
     }
 
@@ -501,6 +505,10 @@ impl Session {
                     let base = store.record().clone();
                     drop(store);
                     let frontier = validate_batch(&base.body, &base.frontier, &self.target, data);
+                    #[cfg(test)]
+                    if let Some(pause) = self.service.before_direct_commit.lock().unwrap().take() {
+                        pause();
+                    }
                     let mut store = log.lock()?;
                     if generation != store.generation() {
                         continue;
