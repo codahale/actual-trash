@@ -140,7 +140,8 @@ impl Messages<'_> {
         })
     }
 
-    /// Authorize an indexed signer before checking bounds or reading the file.
+    /// Check both input lengths before authorizing the indexed signer, then
+    /// check range bounds and read file bytes.
     /// Success authenticates the requested range and returns the full file length.
     pub fn verify_range(
         &self,
@@ -153,8 +154,9 @@ impl Messages<'_> {
     ) -> Result<Outcome<u64>> {
         self.run(|now| {
             let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
-            let report = self.accept_indexed(&opened, now)?;
-            let verified = opened.verify_range(file, offset, length, output)?;
+            let (verified, report) =
+                opened
+                    .verify_range_with(file, offset, length, output, |id| self.accept(*id, now))?;
             Ok(Outcome {
                 report,
                 value: verified.file_len,
@@ -171,9 +173,9 @@ impl Messages<'_> {
         signature: I,
     ) -> Result<Outcome<(u64, VerifiedReader<F, I>)>> {
         self.run(|now| {
-            let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
-            let report = self.accept_indexed(&opened, now)?;
-            let (verified, reader) = opened.into_reader(file)?;
+            let (verified, reader) =
+                VerifiedReader::open(self.signers(&selection), file, signature)?;
+            let report = self.accept(*verified.signer, now)?;
             Ok(Outcome {
                 report,
                 value: (verified.file_len, reader),

@@ -99,27 +99,44 @@ impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {
     /// Verify and copy an indexed range as in [crate::verify_range].
     pub fn verify_range(
         self,
+        file: impl Read + Seek,
+        offset: u64,
+        length: Option<u64>,
+        output: impl Write,
+    ) -> Result<Verification<'a, S>, Error> {
+        self.verify_range_with(file, offset, length, output, |_| Ok(()))
+            .map(|(verified, ())| verified)
+    }
+
+    /// Verify a range as in [Self::verify_range], authorizing the signer
+    /// after checking the signed header and both input lengths (§7.3.1 step 1).
+    /// A rejection prevents bounds checks, file reads and output.
+    pub fn verify_range_with<T, E: From<Error>>(
+        self,
         mut file: impl Read + Seek,
         offset: u64,
         length: Option<u64>,
         mut output: impl Write,
-    ) -> Result<Verification<'a, S>, Error> {
+        authorize: impl FnOnce(&'a S) -> Result<T, E>,
+    ) -> Result<(Verification<'a, S>, T), E> {
         let (mut index, base, outboard) = self.open_range(&mut file)?;
+        let approval = authorize(index.key)?;
         let size = index.length;
         let remaining = size.checked_sub(offset).ok_or(Error::InvalidLength)?;
         let len = length.unwrap_or(remaining);
         if len > remaining {
-            return Err(Error::InvalidLength);
+            return Err(Error::InvalidLength.into());
         }
         if len > 0 {
             let start = offset / S;
-            file.seek(SeekFrom::Start(base + start * S))?;
+            file.seek(SeekFrom::Start(base + start * S))
+                .map_err(Error::from)?;
             index.seek_leaf(outboard, start)?;
             index.copy_leaves(offset..offset + len, false, &mut output, |leaf| {
                 read_field(&mut file, leaf)
             })?;
         }
-        index.finish(&mut output)
+        Ok((index.finish(&mut output)?, approval))
     }
 }
 

@@ -168,11 +168,6 @@ impl Read for Untouched {
         panic!("read before policy")
     }
 }
-impl Seek for Untouched {
-    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
-        panic!("seek before policy")
-    }
-}
 impl Write for Untouched {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
         panic!("write before policy")
@@ -183,7 +178,7 @@ impl Write for Untouched {
 }
 
 #[test]
-fn revoked_index_is_checked_before_file_access_or_range_validation() {
+fn revoked_index_is_checked_before_reading_file_bytes() {
     let client = offline::state(2, true, true);
     let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
     let sig = FILES[1].indexed.as_slice();
@@ -196,20 +191,6 @@ fn revoked_index_is_checked_before_file_access_or_range_validation() {
         messages
             .verify_stream(known, Untouched, sig, Untouched)
             .unwrap_err(),
-        messages
-            .verify_range(
-                known,
-                Untouched,
-                Cursor::new(sig),
-                u64::MAX,
-                None,
-                Untouched,
-            )
-            .unwrap_err(),
-        messages
-            .verified_reader(known, Untouched, Cursor::new(sig))
-            .err()
-            .unwrap(),
     ] {
         assert_matches!(err, Error::Revoked(id) if id == HISTORY.owner);
     }
@@ -221,6 +202,65 @@ fn revoked_index_is_checked_before_file_access_or_range_validation() {
             actual_trash_messages::Error::InvalidSignature
         ))
     );
+}
+
+#[test]
+fn indexed_range_lengths_precede_revocation_but_bounds_and_leaf_reads_follow_it() {
+    struct SeekOnly(Cursor<&'static [u8]>);
+    impl Seek for SeekOnly {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    impl Read for SeekOnly {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read file data before policy")
+        }
+    }
+
+    let client = offline::state(2, true, true);
+    let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
+    let body = FILES[1].body.as_slice();
+    let sig = FILES[1].indexed.as_slice();
+    let mut long_index = sig.to_vec();
+    long_index.push(0);
+    for (file, index, valid) in [
+        (&body[..body.len() - 1], sig, false),
+        (body, &sig[..sig.len() - 1], false),
+        (body, long_index.as_slice(), false),
+        (body, sig, true),
+    ] {
+        let file = || SeekOnly(Cursor::new(file));
+        let range = |offset| {
+            messages
+                .verify_range(
+                    Signers::Known,
+                    file(),
+                    Cursor::new(index),
+                    offset,
+                    None,
+                    Untouched,
+                )
+                .unwrap_err()
+        };
+        for error in [
+            range(0),
+            range(u64::MAX),
+            messages
+                .verified_reader(Signers::Only(HISTORY.owner), file(), Cursor::new(index))
+                .err()
+                .unwrap(),
+        ] {
+            if valid {
+                assert_matches!(error, Error::Revoked(id) if id == HISTORY.owner);
+            } else {
+                assert_matches!(
+                    error,
+                    Error::Message(actual_trash_messages::Error::InvalidSignature)
+                );
+            }
+        }
+    }
 }
 
 #[test]
