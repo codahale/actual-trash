@@ -152,7 +152,7 @@ fn profile(local: Identity, size: Option<usize>) -> Profile {
             frontier.append(hash).unwrap();
             let effect = tree.append(&event.verify().unwrap()).unwrap();
             if event.is_revoke() {
-                p.revocations.insert(event.identity(), raw.clone());
+                p.revocations.insert(event.identity(), vec![raw.clone()]);
             } else if event.identity() == local {
                 let flags = owner.publications.entry(hash).or_default();
                 flags.included = true;

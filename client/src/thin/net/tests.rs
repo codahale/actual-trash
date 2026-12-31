@@ -407,7 +407,7 @@ async fn cancellation_keeps_authorization_and_stale_retries_never_send() -> Resu
     let raw = store.prepare_publish(key.software()?, Publication::Rotate)?;
     let hash = actual_trash_keys::leaf_hash(&raw);
     assert!(matches!(
-        store.submit_revocation(&network, id).await,
+        store.submit_revocation(&network, id, hash).await,
         Err(Error::InvalidEvent)
     ));
     assert!(matches!(
@@ -448,7 +448,7 @@ async fn cancellation_keeps_authorization_and_stale_retries_never_send() -> Resu
     assert!(origin.requests.is_empty());
     for status in [503, 200] {
         let (result, ()) = tokio::join!(
-            reopened.submit_revocation(&network, id),
+            reopened.submit_revocation(&network, id, actual_trash_keys::leaf_hash(&certificate)),
             origin.acknowledge(&certificate, status)
         );
         assert_eq!(result.is_ok(), status == 200);
@@ -631,11 +631,27 @@ async fn submitted_and_logged_revocations_keep_distinct_evidence() -> Result<()>
     let raw = local.as_bytes();
     assert_eq!(client.import_revoke(raw)?, id);
     assert_eq!(client.resolve_sender(id), Sender::Revoked);
-    let (submitted, ()) = tokio::join!(
-        client.submit_revocation(&network, id),
-        origin.acknowledge(raw, 200)
+    let other = client.revoke_certificate(offline::signer())?;
+    assert_ne!(raw, other.as_bytes());
+    client.activate_revoke(id, other.as_bytes())?;
+    client.import_revoke(raw)?;
+    client = ClientStore::open(&path, config.clone())?;
+    assert_eq!(
+        client.revocation_hashes(id).collect::<Vec<_>>(),
+        [leaf_hash(raw), leaf_hash(other.as_bytes())]
     );
-    submitted?;
+    assert!(matches!(
+        client.submit_revocation(&network, id, [0; 64]).await,
+        Err(Error::InvalidEvent)
+    ));
+    assert!(origin.requests.is_empty());
+    for cert in [other.as_bytes(), raw] {
+        let (submitted, ()) = tokio::join!(
+            client.submit_revocation(&network, id, leaf_hash(cert)),
+            origin.acknowledge(cert, 200)
+        );
+        submitted?;
+    }
     assert_eq!(client.logged_revocation(id), None);
 
     // Both certificates are valid for this owner. Only the logged bytes

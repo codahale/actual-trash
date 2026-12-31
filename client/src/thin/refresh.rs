@@ -65,9 +65,17 @@ impl ClientStore<'_> {
         network.submit(&self.deployment, &raw).await
     }
 
-    pub async fn submit_revocation(&self, network: &Network, id: Identity) -> Result<()> {
+    /// Submit the exact retained certificate identified by its event hash.
+    pub async fn submit_revocation(
+        &self,
+        network: &Network,
+        id: Identity,
+        hash: Hash,
+    ) -> Result<()> {
         self.check()?;
-        let raw = self.revocation(id).ok_or(Error::InvalidEvent)?;
+        let raw = self
+            .revocation_by_hash(id, hash)
+            .ok_or(Error::InvalidEvent)?;
         network.submit(&self.deployment, raw).await
     }
 

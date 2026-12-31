@@ -167,9 +167,18 @@ pub(crate) fn execute(args: Cli) -> Result<()> {
             owner_alerts(&store, id, &mut io::stderr().lock())?;
         }
         Command::Prune { id } => writeln!(stdout, "pruned={}", store.prune_retired(id)?)?,
-        Command::Revoke(Revocations::Export { id, output }) => {
+        Command::Revoke(Revocations::List { id }) => {
+            for hash in store.revocation_hashes(id) {
+                writeln!(stdout, "{}", Identity::from_bytes(hash))?;
+            }
+        }
+        Command::Revoke(Revocations::Export { id, hash, output }) => {
             files::output(&output, false, |out| {
-                let text = if let Some(raw) = store.revocation(id) {
+                let retained = match hash {
+                    Some(hash) => Some(retained_revocation(&store, id, hash)?),
+                    None => store.revocation(id),
+                };
+                let text = if let Some(raw) = retained {
                     Revocation::verify(raw)
                         .map_err(|_| StoreError::Corrupt)?
                         .encode()
@@ -358,6 +367,16 @@ fn owner_alerts(store: &ClientStore<'_>, id: Identity, out: &mut impl Write) -> 
     Ok(())
 }
 
+fn retained_revocation<'a>(
+    store: &'a ClientStore<'_>,
+    id: Identity,
+    hash: Hash,
+) -> Result<&'a [u8]> {
+    store
+        .revocation_by_hash(id, hash)
+        .ok_or_else(|| Error::reject("no retained revocation with this identity and event hash"))
+}
+
 fn certificate(path: &Path) -> Result<Revocation<'static>> {
     let mut text = Vec::new();
     files::input(path)?
@@ -495,34 +514,33 @@ async fn online(
         }
         Command::Revoke(Revocations::Submit {
             id,
+            hash,
             input,
             without_token,
         }) => {
-            let cert = certificate(&input)?;
-            if cert.identity() != id {
-                return Err(Error::reject(
-                    "revocation certificate is for a different identity",
-                ));
-            }
-            if store
-                .revocation(id)
-                .is_some_and(|raw| raw != cert.as_bytes())
-            {
-                return Err(Error::reject(
-                    "a different revocation is retained, use revoke export to retry it",
-                ));
-            }
-            store.import_certificate(&cert)?;
+            let hash = if let Some(hash) = hash {
+                retained_revocation(store, id, hash)?;
+                hash
+            } else {
+                let cert = certificate(&input)?;
+                if cert.identity() != id {
+                    return Err(Error::reject(
+                        "revocation certificate is for a different identity",
+                    ));
+                }
+                store.import_certificate(&cert)?;
+                leaf_hash(cert.as_bytes())
+            };
             eprintln!("revoked locally {id}");
             let network = network(profile, !without_token)?;
             store
-                .submit_revocation(&network, id)
+                .submit_revocation(&network, id, hash)
                 .await
                 .map_err(|e| Error::online(e.to_string()))?;
             writeln!(
                 out,
                 "admitted {id} hash={} (unconfirmed, run sync)",
-                Identity::from_bytes(leaf_hash(cert.as_bytes()))
+                Identity::from_bytes(hash)
             )?;
             return Ok(());
         }

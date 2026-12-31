@@ -523,7 +523,10 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     receive(&reopen(), &old, None);
 
     alice.import_certificate(&revoke).unwrap();
-    alice.submit_revocation(&network, a).await.unwrap();
+    alice
+        .submit_revocation(&network, a, leaf_hash(revoke.as_bytes()))
+        .await
+        .unwrap();
     fresh_checkpoint(&directory, 4).await;
     let prior = bob.contact(a).unwrap().freshness;
     let stale = bob

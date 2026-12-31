@@ -50,6 +50,7 @@ use actual_trash_keys::{
     DecapsulationKey1024, EncapsulationKey1024 as Key, Identity, VerifyingKey87,
     certificate::Pins,
     directory::{Leaf, Value},
+    leaf_hash,
     tlog::{Frontier, Hash},
 };
 use std::{
@@ -160,7 +161,8 @@ struct Profile {
     names: BTreeMap<String, Identity>,
     contacts: BTreeMap<Identity, Coverage>,
     owners: BTreeMap<Identity, Owner>,
-    revocations: BTreeMap<Identity, Vec<u8>>,
+    // Nonempty, in order of retention. The first remains the default export.
+    revocations: BTreeMap<Identity, Vec<Vec<u8>>>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -346,8 +348,26 @@ impl<'a> ClientStore<'a> {
     pub fn owners(&self) -> &BTreeMap<Identity, Owner> {
         &self.profile.owners
     }
+    /// The first certificate retained for this identity.
     pub fn revocation(&self, id: Identity) -> Option<&[u8]> {
-        self.profile.revocations.get(&id).map(Vec::as_slice)
+        Some(self.profile.revocations.get(&id)?.first()?)
+    }
+    /// Exact event hashes in order of retention, including explicit imports.
+    pub fn revocation_hashes(&self, id: Identity) -> impl Iterator<Item = Hash> {
+        self.profile
+            .revocations
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|raw| leaf_hash(raw))
+    }
+    /// Retrieve the specific certificate for export or resubmission.
+    pub fn revocation_by_hash(&self, id: Identity, hash: Hash) -> Option<&[u8]> {
+        let certificates = self.profile.revocations.get(&id)?;
+        certificates
+            .iter()
+            .find(|raw| leaf_hash(raw) == hash)
+            .map(Vec::as_slice)
     }
     pub fn checkpoint(&self) -> Option<&[u8]> {
         self.profile.pin.certificate.as_deref()

@@ -140,6 +140,13 @@ impl SavedSigner {
 }
 
 impl Profile {
+    fn retain_revocation(&mut self, id: Identity, raw: &[u8]) {
+        let certificates = self.revocations.entry(id).or_default();
+        if !certificates.iter().any(|saved| saved == raw) {
+            certificates.push(raw.to_vec());
+        }
+    }
+
     fn publisher(&self, id: Identity) -> Result<&Owner> {
         let owner = self.owners.get(&id).ok_or(Error::UnknownOwner)?;
         if self.revocations.contains_key(&id)
@@ -624,15 +631,15 @@ impl ClientStore<'_> {
     pub fn revoke(&mut self, key: &dyn Signer) -> Result<Vec<u8>> {
         let key = PinnedSigner::new(key);
         let id = Identity::from(key.verifying_key());
-        if let Some(raw) = self.profile.revocations.get(&id)
+        if let Some(raw) = self.revocation(id)
             && self.profile.owners.contains_key(&id)
         {
             self.check()?;
-            return Ok(raw.clone());
+            return Ok(raw.to_vec());
         }
         let certificate = self.revoke_certificate(&key)?;
         self.activate_revoke(id, certificate.as_bytes())?;
-        Ok(self.profile.revocations[&id].clone())
+        Ok(certificate.as_bytes().to_vec())
     }
 
     /// Activate a pre-generated certificate for the intended local identity.
@@ -643,7 +650,7 @@ impl ClientStore<'_> {
         }
         self.update(|p| {
             p.owner_mut(id)?;
-            p.revocations.entry(id).or_insert_with(|| raw.to_vec());
+            p.retain_revocation(id, raw);
             Ok(())
         })
     }
@@ -657,9 +664,7 @@ impl ClientStore<'_> {
     pub fn import_certificate(&mut self, certificate: &Revocation<'_>) -> Result<Identity> {
         let id = certificate.identity();
         self.update(|p| {
-            p.revocations
-                .entry(id)
-                .or_insert_with(|| certificate.as_bytes().to_vec());
+            p.retain_revocation(id, certificate.as_bytes());
             Ok(id)
         })
     }

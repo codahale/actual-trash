@@ -241,8 +241,12 @@ fn surviving_alerts_and_revocations_do_not_need_a_completed_audit() {
     let id = Identity::from(OWNER.verifying_key());
     let raw = signed(SigningRequest::revoke(OWNER.verifying_key()));
     let mut p = Profile::default();
-    p.revocations.insert(id, raw.clone());
-    assert_eq!(roundtrip(&p).revocations[&id], raw);
+    p.revocations.insert(id, vec![]);
+    corrupt(&p);
+    p.revocations.insert(id, vec![raw.clone(), raw.clone()]);
+    corrupt(&p);
+    p.revocations.insert(id, vec![raw.clone()]);
+    assert_eq!(roundtrip(&p).revocations[&id], [raw]);
     p.pin.highest = Some(4);
     let owner = p.owners.entry(id).or_default();
     owner.recovery = true;
@@ -271,6 +275,6 @@ fn surviving_alerts_and_revocations_do_not_need_a_completed_audit() {
         .included = false;
     corrupt(&p);
     p.owners.clear();
-    p.revocations.get_mut(&id).unwrap()[200] ^= 1;
+    p.revocations.get_mut(&id).unwrap()[0][200] ^= 1;
     corrupt(&p);
 }

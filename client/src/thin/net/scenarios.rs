@@ -328,7 +328,7 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
     assert_eq!(result.is_ok(), fault == 0);
     let revoked = (tracked || owned) && (!damaged || offset >= len);
     assert_eq!(
-        profile.revocations.get(&id).map(Vec::as_slice),
+        profile.revocations.get(&id).map(|raw| raw[0].as_slice()),
         revoked.then_some(&RECORD[..len])
     );
     if owned {

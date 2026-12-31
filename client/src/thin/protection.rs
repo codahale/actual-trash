@@ -60,7 +60,10 @@ impl Evidence {
                     return false;
                 }
                 if profile.contacts.contains_key(&id) || profile.owners.contains_key(&id) {
-                    profile.revocations.entry(id).or_insert_with(|| raw.clone());
+                    profile
+                        .revocations
+                        .entry(id)
+                        .or_insert_with(|| vec![raw.clone()]);
                 }
             }
             Self::Owner(input) => {

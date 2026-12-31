@@ -210,8 +210,8 @@ Discarding a key does not revoke the identity.
 
 ### Revocation
 
-`revoke export ID -o FILE` saves a permanent certificate. It uses a
-certificate already on file when available. Preparing one does not
+`revoke export ID -o FILE` saves the first certificate retained for this
+identity or creates a new one if none is on file. Preparing one does not
 activate it. Protect the file offline. Anyone with a copy can submit it.
 Preserve the exact text without a trailing newline.
 
@@ -220,9 +220,14 @@ ID. `revoke submit ID [FILE]` checks that the certificate matches the
 intended ID before applying it locally and sending it to the log.
 Supply the ID independently, even when submitting for someone else.
 Omit the file to read the certificate from stdin.
-A failed submission cannot undo local revocation. Retry with the same
-file. If the client already retained a different certificate, export
-and submit that one instead.
+A failed submission cannot undo local revocation.
+
+The client retains each distinct certificate you import or submit.
+`revoke list ID` prints their full event hashes, one per line. Use
+`revoke export ID --hash HASH -o FILE` to export a specific certificate.
+Retry with the same file or use `revoke submit ID --hash HASH` to send
+the exact retained bytes. Both commands reject a hash that is missing
+or belongs to another identity.
 
 Look for `revoked in log` during sync of the contact or owner.
 Even a stale audit can establish this terminal state. If the log first

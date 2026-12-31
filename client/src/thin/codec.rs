@@ -56,9 +56,12 @@ fn fields(profile: &Profile, checkpoints: &BTreeMap<&[u8], usize>, mut emit: imp
         emit(id.as_bytes());
     }
     emit(&length(profile.revocations.len()));
-    for (id, raw) in &profile.revocations {
+    for (id, certificates) in &profile.revocations {
         emit(id.as_bytes());
-        emit(raw);
+        emit(&length(certificates.len()));
+        for raw in certificates {
+            emit(raw);
+        }
     }
     let mut scratch = Vec::new();
     emit(&length(profile.contacts.len()));
@@ -498,12 +501,16 @@ pub(super) fn decode(bytes: &[u8], deployment: &Deployment<'_>) -> Result<Profil
     }
     for _ in 0..input.count(Identity::SIZE + Event::SIZES[0])? {
         let id = input.identity()?;
-        let verified = input.event(id, true)?;
-        insert(
-            &mut profile.revocations,
-            id,
-            verified.event().as_bytes().to_vec(),
-        )?;
+        let count = input.count(Event::SIZES[0])?;
+        require(count > 0)?;
+        let mut hashes = BTreeSet::new();
+        let mut certificates = Vec::with_capacity(count);
+        for _ in 0..count {
+            let raw = input.event(id, true)?.event().as_bytes();
+            require(hashes.insert(leaf_hash(raw)))?;
+            certificates.push(raw.to_vec());
+        }
+        insert(&mut profile.revocations, id, certificates)?;
     }
     let contacts = input.count(Identity::SIZE)?;
     require(contacts == named.len())?;

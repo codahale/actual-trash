@@ -633,7 +633,7 @@ fn revocation_submission_for_an_untracked_identity_does_not_start_tracking() {
 }
 
 #[test]
-fn submission_activates_before_connecting_and_cannot_replace_evidence() {
+fn submission_activates_before_connecting_and_retains_each_certificate() {
     let dir = fixture();
     let root = dir.path();
     cli(root, &["init"], &[], 0);
@@ -647,8 +647,36 @@ fn submission_activates_before_connecting_and_cannot_replace_evidence() {
     cli(root, &["revoke", "submit", &text], &certificate, 4);
     let verified = decode_revoke(std::str::from_utf8(&certificate).unwrap()).unwrap();
     assert_eq!(open(root).revocation(id), Some(verified.as_bytes()));
-    cli(root, &["revoke", "submit", &text], &other, 3);
+    cli(root, &["revoke", "submit", &text], &other, 4);
+    cli(root, &["revoke", "import"], &other, 0);
     assert_eq!(cli(root, &export, &[], 0).stdout, certificate);
+    let hashes = String::from_utf8(cli(root, &["revoke", "list", &text], &[], 0).stdout).unwrap();
+    assert_eq!(hashes.lines().count(), 2);
+    for bytes in [&certificate, &other] {
+        let cert = decode_revoke(std::str::from_utf8(bytes).unwrap()).unwrap();
+        let hash = Identity::from_bytes(leaf_hash(cert.as_bytes())).to_string();
+        assert!(hashes.lines().any(|line| line == hash));
+        assert_eq!(
+            cli(root, &["revoke", "export", &text, "--hash", &hash], &[], 0).stdout,
+            *bytes
+        );
+        cli(root, &["revoke", "submit", &text, "--hash", &hash], &[], 4);
+        cli(
+            root,
+            &["revoke", "submit", &text, "-", "--hash", &hash],
+            bytes,
+            2,
+        );
+        for command in ["export", "submit"] {
+            let denied = cli(
+                root,
+                &["revoke", command, &owner(), "--hash", &hash],
+                &[],
+                3,
+            );
+            assert!(denied.stdout.is_empty());
+        }
+    }
     assert!(
         cli(root, &["sign", "--from", &text], b"data", 3)
             .stdout

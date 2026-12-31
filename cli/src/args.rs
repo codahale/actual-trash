@@ -79,7 +79,7 @@ pub(crate) enum Command {
         #[arg(value_parser = key_hash)]
         hash: [u8; 64],
     },
-    /// Export, import locally or submit a permanent revocation.
+    /// List, export, import locally or submit a permanent revocation.
     #[command(subcommand)]
     Revoke(Revocations),
     /// Show outstanding local publication alerts and key mismatches.
@@ -258,9 +258,14 @@ pub(crate) enum Contacts {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Revocations {
+    /// List retained revocation certificates by full event hash.
+    List { id: Identity },
     /// Export a retained revocation or create an inactive backup certificate.
     Export {
         id: Identity,
+        /// Select a retained certificate by its full event hash.
+        #[arg(long, value_parser = key_hash)]
+        hash: Option<[u8; 64]>,
         #[arg(short, long, default_value = "-")]
         output: PathBuf,
     },
@@ -273,6 +278,9 @@ pub(crate) enum Revocations {
     Submit {
         /// Intended identity, checked against the certificate before activation.
         id: Identity,
+        /// Retry a retained certificate by its full event hash.
+        #[arg(long, value_parser = key_hash, conflicts_with = "input")]
+        hash: Option<[u8; 64]>,
         /// Submit without reading the publication credential.
         #[arg(long)]
         without_token: bool,

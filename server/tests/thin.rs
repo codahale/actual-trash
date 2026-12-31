@@ -383,7 +383,9 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     let cert = client.revoke_certificate(&*owner)?;
     let mut device = ClientStore::create(root.join("other"), deployment.clone())?;
     device.import_certificate(&cert)?;
-    device.submit_revocation(&network, id).await?;
+    device
+        .submit_revocation(&network, id, leaf_hash(cert.as_bytes()))
+        .await?;
     replicated(&reader, 4).await;
     assert!(client.revocation(id).is_none());
     client
