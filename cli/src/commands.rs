@@ -494,11 +494,16 @@ async fn online(
             return sync(store, profile, directory, selection, out).await;
         }
         Command::Revoke(Revocations::Submit {
+            id,
             input,
             without_token,
         }) => {
             let cert = certificate(&input)?;
-            let id = cert.identity();
+            if cert.identity() != id {
+                return Err(Error::reject(
+                    "revocation certificate is for a different identity",
+                ));
+            }
             if store
                 .revocation(id)
                 .is_some_and(|raw| raw != cert.as_bytes())

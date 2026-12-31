@@ -81,7 +81,7 @@ to HTTP.
 For an [invitation-only log](../server/README.md#optional-submission-authentication),
 set `submission_token` to the path of the private token file. Only the log
 receives the credential. After HTTP 401, check the file, sync and retry
-the exact publication. Use `revoke submit --without-token FILE` to submit
+the exact publication. Use `revoke submit ID --without-token FILE` to submit
 a revocation without reading the token.
 
 ## Identities and contacts
@@ -216,7 +216,10 @@ activate it. Protect the file offline. Anyone with a copy can submit it.
 Preserve the exact text without a trailing newline.
 
 `revoke import FILE` applies the certificate locally, even for an untracked
-ID. `revoke submit FILE` applies it locally before sending it to the log.
+ID. `revoke submit ID [FILE]` checks that the certificate matches the
+intended ID before applying it locally and sending it to the log.
+Supply the ID independently, even when submitting for someone else.
+Omit the file to read the certificate from stdin.
 A failed submission cannot undo local revocation. Retry with the same
 file. If the client already retained a different certificate, export
 and submit that one instead.
@@ -518,4 +521,4 @@ refreshes Bob's contact at that checkpoint or later. The old message
 will decrypt with a retired key under the default retention policy.
 `bob retire "$bob_id"` followed by publication and refresh disables new
 encryption to Bob. To permanently revoke Alice, use
-`alice revoke submit alice.revoke`, then sync both profiles.
+`alice revoke submit "$alice_id" alice.revoke`, then sync both profiles.

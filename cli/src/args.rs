@@ -271,6 +271,8 @@ pub(crate) enum Revocations {
     },
     /// Activate a revocation locally and submit it to the log.
     Submit {
+        /// Intended identity, checked against the certificate before activation.
+        id: Identity,
         /// Submit without reading the publication credential.
         #[arg(long)]
         without_token: bool,

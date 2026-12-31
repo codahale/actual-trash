@@ -216,13 +216,13 @@ def exercise(stack, root, bins):
     cert = run("bob", "revoke", "export", third)
     (root / "client.token").unlink()
     for _ in range(2):
-        run("bob", "revoke", "submit", "--without-token", data=cert)
-    run("alice", "revoke", "submit", "--without-token", "alice.cert")
+        run("bob", "revoke", "submit", third, "--without-token", data=cert)
+    run("alice", "revoke", "submit", alice, "--without-token", "alice.cert")
     (root / "latest").write_bytes(sync("bob", 8))
     assert b"revoked" in run("bob", "contact", "list")
     run("bob", "decrypt", data=new, expect=(3,))
     run("bob", "verify", "--signature", "signature", data=b"hello", expect=(3,))
-    run("bob", "revoke", "submit", "--without-token", data=run("bob", "revoke", "export", bob),
+    run("bob", "revoke", "submit", bob, "--without-token", data=run("bob", "revoke", "export", bob),
         expect=(4,), diagnostic=b"HTTP 429")
     assert f"{bob} state=revoked".encode() in run("bob", "status")
     stack.close()

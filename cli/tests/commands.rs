@@ -569,6 +569,47 @@ fn failed_submissions_keep_independent_exact_retries() {
 }
 
 #[test]
+fn revocation_submission_requires_the_intended_identity() {
+    let dir = fixture();
+    let root = dir.path();
+    cli(root, &["init"], &[], 0);
+    let intended = generated(root);
+    let other = generated(root);
+    let certificate = cli(root, &["revoke", "export", &other.to_string()], &[], 0).stdout;
+    cli(root, &["revoke", "submit"], &certificate, 2);
+    cli(
+        root,
+        &["revoke", "submit", &intended.to_string()],
+        &certificate,
+        3,
+    );
+    let store = open(root);
+    assert!(store.revocation(intended).is_none());
+    assert!(store.revocation(other).is_none());
+}
+
+#[test]
+fn revocation_submission_for_an_untracked_identity_does_not_start_tracking() {
+    let dir = fixture();
+    let root = dir.path();
+    cli(root, &["init"], &[], 0);
+    cli(
+        root,
+        &["revoke", "submit", &owner(), "--without-token"],
+        EVENTS.field("revoke_text").as_bytes(),
+        4,
+    );
+    let store = open(root);
+    let id = owner().parse().unwrap();
+    assert_eq!(
+        store.revocation(id),
+        Some(EVENTS.bytes_vec("revoke").as_slice())
+    );
+    assert!(store.contact(id).is_none());
+    assert!(!store.owners().contains_key(&id));
+}
+
+#[test]
 fn submission_activates_before_connecting_and_cannot_replace_evidence() {
     let dir = fixture();
     let root = dir.path();
@@ -580,10 +621,10 @@ fn submission_activates_before_connecting_and_cannot_replace_evidence() {
     let other = cli(root, &export, &[], 0).stdout;
     assert_ne!(certificate, other);
     assert!(open(root).revocation(id).is_none());
-    cli(root, &["revoke", "submit"], &certificate, 4);
+    cli(root, &["revoke", "submit", &text], &certificate, 4);
     let verified = decode_revoke(std::str::from_utf8(&certificate).unwrap()).unwrap();
     assert_eq!(open(root).revocation(id), Some(verified.as_bytes()));
-    cli(root, &["revoke", "submit"], &other, 3);
+    cli(root, &["revoke", "submit", &text], &other, 3);
     assert_eq!(cli(root, &export, &[], 0).stdout, certificate);
     assert!(
         cli(root, &["sign", "--from", &text], b"data", 3)

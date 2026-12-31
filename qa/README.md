@@ -93,7 +93,7 @@ After this exercise Alice cannot send another authenticated message under
 this identity. The emergency submission uses the unauthenticated lane.
 
 ```sh
-qa/at.py alice revoke submit --without-token target/qa/alice.revoke
+qa/at.py alice revoke submit @me --without-token target/qa/alice.revoke
 qa/at.py sync
 qa/at.py bob contact list
 qa/at.py audit

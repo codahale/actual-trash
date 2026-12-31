@@ -69,7 +69,7 @@ def exercise(root):
     assert at("bob", "decrypt", data=old) == b"delayed\0"
     with running(root):
         assert (root / "qa.json").read_bytes() == manifest
-        at("alice", "revoke", "submit", "--without-token", root / "alice.revoke")
+        at("alice", "revoke", "submit", "@me", "--without-token", root / "alice.revoke")
         synced = at("sync")
         assert synced.count(b"size=4\n") == 2 and synced.count(b"freshness=verified") >= 4
         assert b"revoked" in at("bob", "contact", "list")
