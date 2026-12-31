@@ -372,6 +372,71 @@ fn wrong_target_population_preserves_cursor_and_halts_at_completion() -> Result<
 }
 
 #[test]
+fn wrong_split_position_halts_only_at_final_replay() -> Result<()> {
+    use actual_trash_keys::directory::Population;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("directory");
+    let mut store = Store::create(&path, Role::Directory, pins())?;
+    let genesis = certificate(&Body::genesis(pins().log()), 1);
+    store.replay(&genesis, 0, &[], &[], 1)?;
+
+    // A repeat at position 800 delays the first split by one event.
+    let events: Vec<_> = (0..800).map(|i| publication(i, None)).collect();
+    let mut all: Vec<_> = events.iter().map(Vec::as_slice).collect();
+    all.insert(799, all[0]);
+    let (_, actual) = replay(&all);
+    assert_eq!(actual.population().count(), 800);
+    assert_eq!(actual.population().splits(), &[801]);
+    let target = Body::from_parts(
+        actual.log_id(),
+        actual.tree_size(),
+        *actual.log_root(),
+        actual.directory_root(),
+        Population::new(800, vec![800], actual.directory_root().modified)?,
+    )?;
+    let cert = certificate(&target, 2);
+    for start in [0, 256, 512] {
+        let end = start + 256;
+        store.replay(
+            &cert,
+            start as u64,
+            &all[start..end],
+            &suffix(&all, end as u64),
+            2,
+        )?;
+    }
+    let cursor = store.pending()?.unwrap();
+    assert_eq!(cursor.0.tree_size(), 768);
+    assert!(matches!(
+        store.replay(&cert, 768, &all[768..], &[], 3),
+        Err(Error::Verification(Verification::InvalidBody))
+    ));
+    drop(store);
+
+    let mut store = Store::open(&path, Role::Directory, pins())?;
+    assert_eq!(store.failure()?, Some((target, 768, cert.clone())));
+    assert_eq!(store.pending()?, Some(cursor));
+    assert_eq!(store.reader().current()?.unwrap().certificate(), genesis);
+    let db = store.owned.db.begin_read()?;
+    assert_eq!(db.open_table(HALT)?.get(0)?.unwrap().value(), WRONG_MAP);
+    assert_eq!(
+        db.open_table(INPUT)?.get(0)?.unwrap().value(),
+        (
+            cert.as_slice(),
+            768,
+            all[768..].concat().as_slice(),
+            &[][..]
+        )
+    );
+    assert!(matches!(
+        store.replay(&certificate(&actual, 4), 768, &all[768..], &[], 4),
+        Err(Error::ReplayHalted)
+    ));
+    Ok(())
+}
+
+#[test]
 fn lost_halt_write_preserves_previous_progress_and_evidence() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("directory");
