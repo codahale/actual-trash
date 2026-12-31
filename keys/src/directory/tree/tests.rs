@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Event,
-    directory::{Value, verify_group},
+    directory::{Value, group_targets, verify_group},
 };
 use proptest::prelude::*;
 
@@ -260,6 +260,39 @@ fn population_limits_and_group_shapes() {
             assert!(matches!(check(&bad), Err(Error::Malformed)));
         }
     }
+}
+
+#[test]
+fn maximum_group_proof() {
+    let splits: Vec<_> = (0..55).map(|d| 800u64 << d).collect();
+    let size = splits[54];
+    let mut tree = Directory {
+        size,
+        population: Population::new(size, splits, size).unwrap(),
+        ..Directory::default()
+    };
+    // Fill all 50 sibling slots on the path to the leftmost group and
+    // modify each of its 32 buckets after the last split to require a pair.
+    let mut group = Prefix::new(id(0), 0).unwrap();
+    for _ in 0..50 {
+        update(&mut tree, group.child(true).key());
+        group = group.child(false);
+    }
+    for target in group_targets(group, 55).unwrap() {
+        update(&mut tree, target);
+    }
+    let mut proof = tree.group_proof(group).unwrap();
+    assert_eq!(proof.len(), 6_423);
+    assert_eq!(&proof[32 * 72..][..7], &[255, 255, 255, 255, 255, 255, 192]);
+    let check = |wire: &[u8]| verify_group(tree.size, tree.root, &tree.population, group, wire);
+    let buckets = check(&proof).unwrap();
+    assert_eq!(buckets.len(), 32);
+    for (bucket, position) in buckets.iter().zip(size + 51..) {
+        assert_eq!(bucket.positions(), [position, 0, 0]);
+    }
+    assert!(check(&proof[..proof.len() - 1]).is_err());
+    proof.push(0);
+    assert!(matches!(check(&proof), Err(Error::Malformed)));
 }
 
 #[test]

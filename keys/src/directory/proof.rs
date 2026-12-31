@@ -644,6 +644,60 @@ mod tests {
     }
 
     #[test]
+    fn progressive_opening_checks_committed_sibling_maxima() {
+        let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
+        leaf.modified = 3;
+        for (siblings, second, valid) in [
+            ([2, 0], 2, true),
+            ([3, 0], 0, false), // tied with the opened leaf
+            ([4, 0], 0, false), // exceeds the opened leaf
+            ([2, 2], 2, false), // duplicate pending positions
+            ([1, 0], 2, false), // next maximum differs from the known rank
+            ([0, 0], 2, false), // exhausted with a rank outstanding
+        ] {
+            // Construct the commitment from the same siblings supplied by
+            // the opening. Changing the wire alone would fail the root check.
+            let mut opening = vec![0; 64];
+            let mut node = leaf.summary();
+            for d in (0..BITS).rev() {
+                let i = usize::from(BITS - d - 1);
+                let mut sibling = Summary::empty(d + 1);
+                if let Some(&modified) = siblings.get(i)
+                    && modified != 0
+                {
+                    sibling = Summary {
+                        modified,
+                        digest: [d as u8; 64],
+                    };
+                    opening[0] |= 0x80 >> i;
+                    sibling.encode(&mut opening);
+                }
+                node = Summary::node(d, [node, sibling]);
+            }
+            let pair = [second, 0];
+            let mut group = Vec::new();
+            node.encode(&mut group);
+            group.extend(pair.map(u64::to_be_bytes).as_flattened());
+            let count = 1 + u64::from(opening[0].count_ones());
+            let population = Population::new(count, vec![], 4).unwrap();
+            let bucket =
+                verify_group(4, node.ranked(pair), &population, root_path(), &group).unwrap()[0];
+            let mut state = bucket.openings();
+            let mut authenticated = false;
+            let result = state.verify_with(&leaf, &mut opening.as_slice(), || authenticated = true);
+            // A larger sibling changes the selected maximum itself. The
+            // other inconsistencies are detected only after authentication.
+            assert_eq!(authenticated, siblings[0] <= leaf.modified);
+            if valid {
+                result.unwrap();
+                assert_eq!(state.newest_remaining(), second);
+            } else {
+                assert_eq!(result, Err(Error::InvalidProof));
+            }
+        }
+    }
+
+    #[test]
     fn recovery_stops_at_authentication_before_ordering_checks() {
         let (mut state, mut first, _, proof) = fixture(0);
         let saved = state.opening_check(first.id).unwrap().encode();
