@@ -3,12 +3,17 @@ use actual_trash_https::http3_request_body;
 use axum::{
     Router,
     body::{Body, Bytes},
-    http::{Request, Response, StatusCode},
+    http::{Request, Response, StatusCode, header::DATE},
     response::IntoResponse,
 };
 use http_body_util::BodyExt;
 use quinn::crypto::rustls::QuicServerConfig;
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 use tokio_rustls::TlsAcceptor;
 
@@ -90,7 +95,18 @@ async fn respond(
         Ok(body) => dispatch(router, peer, Request::from_parts(parts, Body::new(body))).await,
         Err(_) => (StatusCode::BAD_REQUEST, [("cache-control", "no-store")]).into_response(),
     };
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    // h3 sends headers verbatim. Only format clocks in httpdate's range.
+    let now = SystemTime::now();
+    if now
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|d| d.as_secs() < 253_402_300_800)
+    {
+        parts
+            .headers
+            .entry(DATE)
+            .or_insert(httpdate::fmt_http_date(now).parse()?);
+    }
     let progress = Progress::new(REQUEST);
     let mut body = progress.track(body);
     progress

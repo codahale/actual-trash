@@ -199,6 +199,8 @@ async fn http3_log_and_witness_routes() {
     let send = |request| {
         session.request(request, |r| async {
             assert_eq!(r.version(), Version::HTTP_3);
+            let date = r.headers().get("date").expect("HTTP/3 origin date");
+            httpdate::parse_http_date(date.to_str().unwrap()).unwrap();
             let (parts, body) = r.into_parts();
             Response::from_parts(parts, to_bytes(Body::new(body), 100_000).await.unwrap())
         })
