@@ -617,6 +617,61 @@ async fn replay_resumes_a_private_target_before_polling_and_preserves_renewals()
 }
 
 #[tokio::test]
+async fn equal_size_rejects_changed_body_and_missing_quorum_without_replacing_checkpoint() {
+    use crate::storage::{
+        directory::{Replica, SCHEDULE},
+        replay::Mode,
+    };
+    use actual_trash_keys::certificate::{CosignResponse, Error};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = replica_config(dir.path());
+    config.initialize().unwrap();
+    let saved = certificate(&target(1), 1);
+    let mut replica = Replica::open(config.clone()).unwrap();
+    replica
+        .store()
+        .unwrap()
+        .replay(&saved, 0, &[&EVENT], &[], 1)
+        .unwrap();
+
+    let (_, other) = replay(&[&publication(1, None)]);
+    let changed = certificate(&other, 2);
+    // Preserve the log signature and encode an empty signer bitmap.
+    let mut no_quorum = saved.clone();
+    no_quorum.truncate(no_quorum.len() - CosignResponse::SIZE);
+    *no_quorum.last_mut().unwrap() = 0;
+    assert!(matches!(
+        pins().verify(&no_quorum),
+        Err(Error::InsufficientWitnesses)
+    ));
+
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    for rejected in [changed, no_quorum] {
+        let (tx, mut timers) = mpsc::unbounded_channel();
+        let retry = SCHEDULE.scope(tx, async {
+            tokio::select! {
+                result = replica.sync(&session, Mode::Poll) => panic!("poll ended: {result:?}"),
+                delay = timers.recv() => Ok(delay.unwrap()),
+            }
+        });
+        let delay = origin
+            .exchange("/checkpoint", false, ok(rejected), retry)
+            .await
+            .unwrap();
+        assert_eq!(delay, Duration::from_secs(1));
+        drop(replica);
+        replica = Replica::open(config.clone()).unwrap();
+        let serving = replica.reader().current().unwrap().unwrap();
+        assert_eq!(serving.certificate(), saved);
+        assert_eq!(serving.frontier(), &frontier(1));
+        assert_eq!(replica.halted().unwrap(), None);
+    }
+}
+
+#[tokio::test]
 async fn halted_replica_only_fetches_revalidated_events_on_operator_recovery() {
     use crate::{
         Error,
