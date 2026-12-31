@@ -8,15 +8,15 @@ use actual_trash_keys::{
     directory::{Leaf, Openings, Prefix, group_targets},
     tlog::{Frontier, Hash},
 };
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable};
+use redb::{OwnedAccessGuard, ReadTransaction, ReadableDatabase, ReadableTable};
 use std::sync::Arc;
 
-fn read(size: u64, row: Version<'_>) -> Result<(State, Vec<u8>)> {
+fn read(size: u64, row: Version<'_>) -> Result<State> {
     let state = State::load(row)?;
     if size != state.body.tree_size() || !row.3.starts_with(row.0) {
         return Err(Error::Corrupt);
     }
-    Ok((state, row.3.to_vec()))
+    Ok(state)
 }
 
 pub(super) fn current(db: &ReadTransaction) -> Result<Option<(State, Vec<u8>)>> {
@@ -24,7 +24,8 @@ pub(super) fn current(db: &ReadTransaction) -> Result<Option<(State, Vec<u8>)>> 
     let Some((key, row)) = versions.last()? else {
         return Ok(None);
     };
-    read(key.value(), row.value()).map(Some)
+    let data = row.value();
+    Ok(Some((read(key.value(), data)?, data.3.to_vec())))
 }
 
 #[derive(Clone)]
@@ -32,29 +33,26 @@ pub struct Reader(pub(super) Arc<Owned>);
 
 impl Reader {
     pub fn current(&self) -> Result<Option<Snapshot>> {
-        let db = self.0.db.begin_read()?;
-        let Some((state, certificate)) = current(&db)? else {
-            return Ok(None);
-        };
-        Ok(Some(Snapshot {
-            db,
-            state,
-            certificate,
+        self.retained()?.next().transpose()
+    }
+
+    /// Traverse newest first under one read transaction. A digest miss
+    /// need not copy every certificate or race a concurrent prune.
+    pub(super) fn retained(&self) -> Result<impl Iterator<Item = Result<Snapshot>>> {
+        let db = Arc::new(self.0.db.begin_read()?);
+        let versions = db.open_table(SNAPSHOTS)?.range_owned(..)?;
+        Ok(versions.rev().map(move |item| {
+            let (size, row) = item?;
+            Snapshot::load(db.clone(), size.value(), row)
         }))
     }
 
     pub fn at(&self, size: u64) -> Result<Option<Snapshot>> {
-        let db = self.0.db.begin_read()?;
-        let version = db
-            .open_table(SNAPSHOTS)?
-            .get(size)?
-            .map(|row| read(size, row.value()))
-            .transpose()?;
-        Ok(version.map(|(state, certificate)| Snapshot {
-            db,
-            state,
-            certificate,
-        }))
+        let db = Arc::new(self.0.db.begin_read()?);
+        db.open_table(SNAPSHOTS)?
+            .get_owned(size)?
+            .map(|row| Snapshot::load(db, size, row))
+            .transpose()
     }
 
     pub fn versions(&self) -> Result<Vec<u64>> {
@@ -68,17 +66,29 @@ impl Reader {
 }
 
 pub struct Snapshot {
-    db: ReadTransaction,
+    db: Arc<ReadTransaction>,
     state: State,
-    certificate: Vec<u8>,
+    row: OwnedAccessGuard<Version<'static>>,
 }
 
 impl Snapshot {
+    fn load(
+        db: Arc<ReadTransaction>,
+        size: u64,
+        row: OwnedAccessGuard<Version<'static>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            db,
+            state: read(size, row.value())?,
+            row,
+        })
+    }
+
     pub fn body(&self) -> &Body {
         &self.state.body
     }
     pub fn certificate(&self) -> &[u8] {
-        &self.certificate
+        self.row.value().3
     }
     pub fn frontier(&self) -> &Frontier {
         &self.state.frontier

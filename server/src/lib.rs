@@ -60,6 +60,7 @@ pub enum Error {
     /// The admission window is full. Delay in seconds until the next window.
     RateLimited(u64),
     Exhausted,
+    ReplayHalted,
     Corrupt,
     /// Location and cause of a failure during full log verification.
     Audit(String),
@@ -86,6 +87,7 @@ impl fmt::Display for Error {
             Self::RateLimited(delay) => {
                 return write!(f, "admission limited, retry in {delay} seconds");
             }
+            Self::ReplayHalted => "directory replay halted, operator recovery required",
             Self::Exhausted => "log index exhausted",
             Self::Corrupt => "inconsistent stored protocol state",
             Self::Audit(message) => return write!(f, "log audit failed at {message}"),

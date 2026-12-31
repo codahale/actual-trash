@@ -3,7 +3,7 @@ use actual_trash_keys::{
     DecapsulationKey1024, SigningRequest,
     certificate::CosignResponse,
     directory::{Directory, Leaf, verify_group},
-    tlog::{cover, leaf_hash},
+    tlog::{Hash, cover, leaf_hash},
 };
 use std::{sync::LazyLock, time::Instant};
 use verified_garbage::mldsa87::SigningKey87;
@@ -12,11 +12,11 @@ static LOG: LazyLock<SigningKey87> = LazyLock::new(|| SigningKey87::from_seed(&[
 static WITNESS: LazyLock<SigningKey87> =
     LazyLock::new(|| SigningKey87::from_seed(&[78; 32]).unwrap());
 
-fn pins() -> Pins<'static> {
+pub(super) fn pins() -> Pins<'static> {
     Pins::new(LOG.verifying_key(), [WITNESS.verifying_key()], 1, 0).unwrap()
 }
 
-fn certificate(body: &Body, time: u64) -> Vec<u8> {
+pub(super) fn certificate(body: &Body, time: u64) -> Vec<u8> {
     let log = LOG.sign(&body.encode(), Body::LOG_CONTEXT).unwrap();
     let mut reply = time.to_be_bytes().to_vec();
     reply.extend_from_slice(
@@ -31,7 +31,7 @@ fn certificate(body: &Body, time: u64) -> Vec<u8> {
     pins().assemble(body, &log, &[response].into()).unwrap()
 }
 
-fn publication(index: u64, dk: Option<&DecapsulationKey1024>) -> Vec<u8> {
+pub(super) fn publication(index: u64, dk: Option<&DecapsulationKey1024>) -> Vec<u8> {
     let mut seed = [0; 32];
     seed[..8].copy_from_slice(&index.to_be_bytes());
     let key = SigningKey87::from_seed(&seed).unwrap();
@@ -40,7 +40,7 @@ fn publication(index: u64, dk: Option<&DecapsulationKey1024>) -> Vec<u8> {
     req.finish(&sig).unwrap()
 }
 
-fn replay(events: &[&[u8]]) -> (Directory, Body) {
+pub(super) fn replay(events: &[&[u8]]) -> (Directory, Body) {
     let mut tree = Directory::default();
     let mut f = Frontier::default();
     for &raw in events {
@@ -52,7 +52,7 @@ fn replay(events: &[&[u8]]) -> (Directory, Body) {
     (tree, body)
 }
 
-fn suffix(events: &[&[u8]], start: u64) -> Vec<Hash> {
+pub(super) fn suffix(events: &[&[u8]], start: u64) -> Vec<Hash> {
     cover(start, events.len() as u64)
         .unwrap()
         .map(|(pos, h)| {
@@ -297,7 +297,16 @@ fn rejected_signed_target_preserves_the_base() {
         store.replay(&certificate(&test_body(&raw), 1), 0, &[&raw], &[], 0),
         Err(Error::Witness(Verification::InvalidEvent))
     ));
+    assert!(store.reader().current().unwrap().is_none());
+    assert!(store.pending().unwrap().is_none());
+    drop(store);
+    let mut halted = Store::open(&dir.path().join("bad"), Role::Directory, pins()).unwrap();
     let other = publication(1, None);
+    assert!(matches!(
+        halted.replay(&certificate(&test_body(&other), 1), 0, &[&other], &[], 0),
+        Err(Error::ReplayHalted)
+    ));
+    let mut store = Store::create(&dir.path().join("wrong-map"), Role::Directory, pins()).unwrap();
     assert!(matches!(
         store.replay(&certificate(&test_body(&other), 1), 0, &[&other], &[], 0),
         Err(Error::Witness(Verification::InvalidBody))
@@ -305,6 +314,11 @@ fn rejected_signed_target_preserves_the_base() {
     assert!(store.reader().current().unwrap().is_none());
     assert!(store.pending().unwrap().is_none());
     *raw.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        store.replay(&certificate(&body, 1), 0, &[&raw], &[], 1),
+        Err(Error::ReplayHalted)
+    ));
+    let mut store = Store::create(&dir.path().join("correct"), Role::Directory, pins()).unwrap();
     store
         .replay(&certificate(&body, 1), 0, &[&raw], &[], 1)
         .unwrap();

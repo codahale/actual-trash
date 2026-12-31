@@ -4,9 +4,11 @@
 //! replay or installs a certificate. Readers retain independent snapshots
 //! of the serving prefix while the writer commits or reclaims old versions.
 
+pub mod directory;
 mod events;
 pub mod log;
 mod map;
+mod replay;
 mod snapshot;
 pub use snapshot::{Reader, Snapshot};
 
@@ -15,7 +17,7 @@ use actual_trash_keys::{
     Event, Identity,
     certificate::{Body, Error as Verification, Pins},
     directory::{Effect, PathView, Prefix},
-    tlog::{Frontier, Hash, REPLAY_WIDTH},
+    tlog::{Frontier, REPLAY_WIDTH},
 };
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
@@ -213,18 +215,27 @@ impl<'a> Store<'a> {
             tx.open_table(SNAPSHOTS)?;
             tx.open_table(PROGRESS)?;
             tx.open_table(RETIRED)?;
+            if role == Role::Directory {
+                replay::init(&tx)?;
+            }
             events::init(&tx)?;
             map::init(&tx)?;
             tx.commit()?;
             sync_parent(path.parent().ok_or(Error::Configuration)?)?;
         }
-        let store = Self { owned, role, pins };
+        let mut store = Self { owned, role, pins };
         let db = store.owned.db.begin_read()?;
         if db.open_table(CONFIG)?.get(0)?.ok_or(Error::Schema)?.value() != config {
             return Err(Error::Configuration);
         }
         let state = store.base(&db)?;
-        recover_progress(&db, &store.pins, &state.body)?;
+        if role == Role::Directory {
+            if replay::outstanding(&db)? {
+                store.resolve(directory::now()?)?;
+            } else if !create {
+                store.check_private(&db, &state)?;
+            }
+        }
         Ok(store)
     }
 
@@ -258,83 +269,18 @@ impl<'a> Store<'a> {
         self.base(&db)?.paths(&db, ids)
     }
 
-    /// Install a renewal or one authenticated batch for a fixed target.
-    /// Verify the extension before checking event signatures. A failed
-    /// transaction leaves the serving prefix and private cursor intact.
-    pub fn replay(
-        &mut self,
-        certificate: &[u8],
-        start: u64,
-        raw: &[&[u8]],
-        remaining: &[Hash],
-        now: u64,
-    ) -> Result<()> {
+    /// Discard private directory indexes together with their occurrences.
+    pub fn discard_progress(&mut self) -> Result<()> {
         if self.role != Role::Directory {
             return Err(Error::Configuration);
         }
-        let db = self.owned.db.begin_read()?;
-        let base = self.base(&db)?;
-        let verified = self.pins.verify(certificate)?;
-        let target = verified.body();
-        target.check_successor(&base.body)?;
-        let prior = recover_progress(&db, &self.pins, &base.body)?;
-        let base_size = base.body.tree_size();
-        let state = match prior {
-            Some(p) if p.target == certificate => p.state,
-            Some(_) => return Err(Error::Stale),
-            None => base,
-        };
-        if start != state.body.tree_size() {
-            return Err(Error::Stale);
+        if replay::outstanding(&self.owned.db.begin_read()?)? {
+            return Err(Error::ReplayHalted);
         }
-        let tx = self.owned.write()?;
-        if target.tree_size() == start {
-            if !raw.is_empty() || !remaining.is_empty() {
-                return Err(Verification::Malformed.into());
-            }
-            state.install(&tx, certificate, now)?;
-        } else {
-            let end = start
-                .checked_add(raw.len() as u64)
-                .ok_or(Verification::Malformed)?;
-            if raw.is_empty()
-                || raw.len() as u64 > REPLAY_WIDTH
-                || end > target.tree_size()
-                || (end < target.tree_size() && !end.is_multiple_of(REPLAY_WIDTH))
-            {
-                return Err(Verification::Malformed.into());
-            }
-            let mut frontier = state.frontier.clone();
-            let mut parsed = Vec::with_capacity(raw.len());
-            for &bytes in raw {
-                let event = Event::parse(bytes).map_err(|_| Verification::Malformed)?;
-                events::append(&tx, &mut frontier, bytes)?;
-                parsed.push(event);
-            }
-            frontier
-                .extend(
-                    &frontier.root(),
-                    target.tree_size(),
-                    target.log_root(),
-                    remaining,
-                )
-                .map_err(|_| Verification::InvalidProof)?;
-            let next = reduce(&db, &tx, &state, frontier, parsed)?;
-            if end == target.tree_size() {
-                if next.body != *target {
-                    return Err(Verification::InvalidBody.into());
-                }
-                next.install(&tx, certificate, now)?;
-            } else {
-                next.stage(&tx, certificate, base_size)?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        self.reset_private()
     }
 
-    /// Discard private directory indexes together with their occurrences.
-    pub fn discard_progress(&mut self) -> Result<()> {
+    fn reset_private(&mut self) -> Result<()> {
         if self.role != Role::Directory {
             return Err(Error::Configuration);
         }

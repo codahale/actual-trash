@@ -1,0 +1,497 @@
+use super::*;
+use crate::{
+    https::{self, Endpoint},
+    storage::tests::{certificate, pins, publication, replay},
+};
+use actual_trash_https::BINARY;
+use actual_trash_keys::SigningRequest;
+use axum::{
+    Router,
+    http::{
+        Method,
+        header::{CONTENT_ENCODING, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION},
+    },
+};
+use std::{future::pending, sync::LazyLock, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
+use verified_garbage::mldsa87::SigningKey87;
+
+// Repeating a signed revocation leaves the directory unchanged. Use a single
+// stored event even in the 10,260-event example.
+static EVENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let key = SigningKey87::from_seed(&[64; 32]).unwrap();
+    let request = SigningRequest::revoke(key.verifying_key());
+    let sig = key.sign(request.message(), request.context()).unwrap();
+    request.finish(&sig).unwrap()
+});
+
+fn frontier(n: u64) -> Frontier {
+    let hash = leaf_hash(&EVENT);
+    let mut f = Frontier::default();
+    for _ in 0..n {
+        f.append(hash).unwrap();
+    }
+    f
+}
+
+fn target(size: u64) -> Body {
+    let (_, one) = replay(&[&EVENT]);
+    Body::from_parts(
+        one.log_id(),
+        size,
+        frontier(size).root(),
+        one.directory_root(),
+        one.population().clone(),
+    )
+    .unwrap()
+}
+
+fn roots(start: u64, end: u64) -> Vec<Hash> {
+    cover(start, end)
+        .unwrap()
+        .map(|(_, height)| frontier(1u64 << height).root())
+        .collect()
+}
+
+fn interval(start: u64, end: u64) -> Vec<u8> {
+    let next = event_end(start, end).unwrap();
+    let mut bytes = EVENT.repeat((next - start) as usize);
+    bytes.extend_from_slice(roots(next, end).as_flattened());
+    bytes
+}
+
+fn ok(bytes: impl Into<HttpBody>) -> Response<HttpBody> {
+    Response::builder()
+        .header(CONTENT_TYPE, BINARY)
+        .header(ETAG, "\"opaque\"")
+        .header(LAST_MODIFIED, "Sat, 01 Jan 2000 00:00:00 GMT")
+        .body(bytes.into())
+        .unwrap()
+}
+
+struct Origin {
+    endpoint: Endpoint,
+    requests: mpsc::UnboundedReceiver<(Request<HttpBody>, oneshot::Sender<Response<HttpBody>>)>,
+    _jobs: JoinSet<()>,
+}
+
+impl Origin {
+    async fn new() -> Self {
+        let listener = https::Listener::bind("127.0.0.1:0".parse().unwrap(), None)
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/origin", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let (tx, requests) = mpsc::unbounded_channel();
+        let router = Router::new().fallback(move |req: Request<HttpBody>| {
+            let tx = tx.clone();
+            async move {
+                let (sender, reply) = oneshot::channel();
+                tx.send((req, sender)).unwrap();
+                reply.await.unwrap()
+            }
+        });
+        let mut jobs = JoinSet::new();
+        jobs.spawn(async move { listener.serve(router, pending()).await.unwrap() });
+        Self {
+            endpoint,
+            requests,
+            _jobs: jobs,
+        }
+    }
+
+    async fn exchange<T>(
+        &mut self,
+        path: &str,
+        revalidate: bool,
+        response: Response<HttpBody>,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        timeout(Duration::from_secs(6), async {
+            let (result, ()) = tokio::join!(request, async {
+                let (req, reply) = self.requests.recv().await.unwrap();
+                assert_eq!(req.method(), Method::GET);
+                assert_eq!(
+                    req.uri().path_and_query().unwrap().as_str(),
+                    format!("/origin{path}")
+                );
+                assert_eq!(req.headers()[ACCEPT_ENCODING], "identity");
+                for name in [
+                    "range",
+                    "if-range",
+                    "if-none-match",
+                    "if-match",
+                    "if-modified-since",
+                    "if-unmodified-since",
+                ] {
+                    assert!(!req.headers().contains_key(name));
+                }
+                assert_eq!(
+                    req.headers()
+                        .get(CACHE_CONTROL)
+                        .map(|v| v.to_str().unwrap()),
+                    revalidate.then_some("no-cache")
+                );
+                reply.send(response).unwrap();
+            });
+            result
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn complete_reads_and_exact_lengths() {
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    let body = certificate(&target(1), 1);
+    for code in [206, 304, 307, 404, 503] {
+        let mut response = ok(body.clone());
+        *response.status_mut() = StatusCode::from_u16(code).unwrap();
+        response
+            .headers_mut()
+            .insert(LOCATION, "/other".parse().unwrap());
+        assert!(
+            origin
+                .exchange(
+                    "/checkpoint",
+                    false,
+                    response,
+                    checkpoint(&session, body.len())
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        origin
+            .exchange(
+                "/checkpoint",
+                false,
+                ok(body.clone()),
+                checkpoint(&session, pins().max_certificate_len())
+            )
+            .await
+            .unwrap(),
+        body
+    );
+    for length in ["0", "2", "4", "5", "-3", "+3", "x", "18446744073709551616"] {
+        let mut response = ok("abc");
+        response
+            .headers_mut()
+            .insert(CONTENT_LENGTH, length.parse().unwrap());
+        assert!(read(response, 4).await.is_err(), "{length}");
+    }
+    for (name, value) in [
+        (CONTENT_ENCODING, "gzip"),
+        (CONTENT_TYPE, "text/plain"),
+        (CONTENT_RANGE, "bytes 0-2/3"),
+    ] {
+        let mut response = ok("abc");
+        response.headers_mut().insert(name, value.parse().unwrap());
+        assert!(read(response, 3).await.is_err());
+    }
+    assert!(read(ok("abcd"), 3).await.is_err());
+    let mut response = ok("abc");
+    response
+        .headers_mut()
+        .append(CONTENT_LENGTH, "3".parse().unwrap());
+    response
+        .headers_mut()
+        .append(CONTENT_LENGTH, "3".parse().unwrap());
+    assert!(read(response, 3).await.is_err());
+    let interrupted = HttpBody::new(http_body_util::Limited::new(HttpBody::from("abcd"), 2));
+    assert!(read(ok(interrupted), 4).await.is_err());
+    let mut response = ok("abc");
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, "3".parse().unwrap());
+    assert_eq!(read(response, 3).await.unwrap(), "abc");
+}
+
+#[tokio::test]
+async fn covered_intervals_and_lost_or_damaged_cache() {
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    let target = target(1024);
+    let mut f = Frontier::default();
+    let mut cached = Vec::new();
+    for (start, end) in [(0, 1024), (256, 512), (512, 1024), (768, 1024)] {
+        assert_eq!(f, frontier(start));
+        let batch = origin
+            .exchange(
+                &format!("/events/{start}/{end}"),
+                false,
+                ok(interval(start, end)),
+                events(&session, &f, &target, &cached, false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.raw.len(), 256);
+        let next = start + 256;
+        assert_eq!(batch.remaining, roots(next, 1024));
+        if !cached.is_empty() {
+            cached[0][0] ^= 1;
+            for missing in [&[][..], cached.as_slice()] {
+                let again = origin
+                    .exchange(
+                        &format!("/events/{start}/1024"),
+                        false,
+                        ok(interval(start, 1024)),
+                        events(&session, &f, &target, missing, false),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(again.raw, batch.raw);
+                assert_eq!(again.remaining, batch.remaining);
+            }
+        }
+        for event in batch.raw {
+            assert_eq!(&event[..], EVENT.as_slice());
+            f.append(leaf_hash(&event)).unwrap();
+        }
+        cached = batch.remaining;
+        assert_eq!(
+            f.extend(&f.root(), 1024, target.log_root(), &cached)
+                .unwrap(),
+            frontier(1024)
+        );
+    }
+    assert!(cached.is_empty());
+    assert_eq!(f, frontier(1024));
+}
+
+#[tokio::test]
+async fn nonaligned_start_and_short_final_interval() {
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    for (start, end, count, proof) in [
+        (255, 257, 2, 0),
+        (255, 513, 1, 2),
+        (10_000, 10_260, 240, 2),
+        (10_240, 10_260, 20, 0),
+    ] {
+        let batch = origin
+            .exchange(
+                &format!("/events/{start}/{end}"),
+                false,
+                ok(interval(start, end)),
+                events(&session, &frontier(start), &target(end), &[], false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.raw.len(), count);
+        assert_eq!(batch.remaining.len(), proof);
+    }
+}
+
+#[tokio::test]
+async fn revalidation_preserves_cursor_and_checks_all_authenticated_bytes() {
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    let f = frontier(512);
+    let target = target(1024);
+    let cached = roots(512, 1024);
+    let path = "/events/512/1024";
+    for (i, fault) in ["tag", "event", "proof", "short", "extra", "oversize", "ok"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bytes = interval(512, 1024);
+        match fault {
+            "tag" => bytes[0] = 0xff,
+            "event" => bytes[EVENT.len() - 1] ^= 1,
+            "proof" => *bytes.last_mut().unwrap() ^= 1,
+            "short" => bytes.truncate(bytes.len() - 1),
+            "extra" => bytes.push(1),
+            "oversize" => bytes.resize(256 * Event::MAX_SIZE + 65, 0),
+            "ok" => (),
+            _ => unreachable!(),
+        }
+        let retry = i != 0;
+        let result = origin
+            .exchange(
+                path,
+                retry,
+                ok(bytes),
+                events(&session, &f, &target, &cached, retry),
+            )
+            .await;
+        assert_eq!(result.is_ok(), fault == "ok", "{fault}");
+    }
+    assert_eq!(f, frontier(512));
+    assert_eq!(cached, roots(512, 1024));
+
+    let single = |event: &[u8]| {
+        Body::from_parts(
+            target.log_id(),
+            1,
+            leaf_hash(event),
+            target.directory_root(),
+            target.population().clone(),
+        )
+        .unwrap()
+    };
+    let mut bad_flag = publication(1, None);
+    bad_flag[Event::SIZES[1] - size_of::<actual_trash_keys::certificate::Signature>() - 1] = 2;
+    for malformed in [bad_flag, EVENT[..100].to_vec()] {
+        let invalid = single(&malformed);
+        let rejected = origin
+            .exchange(
+                "/events/0/1",
+                false,
+                ok(malformed),
+                events(&session, &Frontier::default(), &invalid, &[], false),
+            )
+            .await;
+        assert!(rejected.is_err());
+    }
+
+    // After byte authentication, an invalid signature must reach the
+    // durable replay-halt path instead of becoming another HTTP retry.
+    let mut bad = EVENT.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let invalid = single(&bad);
+    let authenticated = origin
+        .exchange(
+            "/events/0/1",
+            false,
+            ok(bad),
+            events(&session, &Frontier::default(), &invalid, &[], false),
+        )
+        .await
+        .unwrap();
+    assert!(
+        Event::parse(&authenticated.raw[0])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
+}
+
+fn replica_config(dir: &std::path::Path) -> crate::storage::directory::Config {
+    crate::storage::directory::Config {
+        db: dir.join("directory"),
+        log: pins().log().clone(),
+        witnesses: pins().witnesses().values().map(|k| (**k).clone()).collect(),
+        threshold: 1,
+        faults: 0,
+    }
+}
+
+#[tokio::test]
+async fn replay_resumes_a_private_target_before_polling_and_preserves_renewals() {
+    use crate::storage::{directory::Replica, replay::Mode};
+    let mut origin = Origin::new().await;
+    let endpoint = origin.endpoint.clone();
+    let session = endpoint.session(None);
+    let dir = tempfile::tempdir().unwrap();
+    let config = replica_config(dir.path());
+    config.initialize().unwrap();
+    let saved = certificate(&target(257), 1);
+    {
+        let replica = Replica::open(config.clone()).unwrap();
+        let mut store = replica.store().unwrap();
+        store
+            .replay(&saved, 0, &[EVENT.as_slice(); 256], &roots(256, 257), 1)
+            .unwrap();
+        assert!(replica.reader().current().unwrap().is_none());
+    }
+    let mut replica = Replica::open(config).unwrap();
+    origin
+        .exchange(
+            "/events/256/257",
+            false,
+            ok(interval(256, 257)),
+            replica.sync(&session, Mode::Poll),
+        )
+        .await
+        .unwrap();
+    let prior = replica.reader().current().unwrap().unwrap();
+    assert_eq!(prior.certificate(), saved);
+    let fresh = certificate(&target(257), 900);
+    origin
+        .exchange(
+            "/checkpoint",
+            false,
+            ok(fresh.clone()),
+            replica.sync(&session, Mode::Poll),
+        )
+        .await
+        .unwrap();
+    let newer = replica.reader().current().unwrap().unwrap();
+    assert_eq!(newer.certificate(), fresh);
+    assert_eq!(newer.frontier(), prior.frontier());
+    assert_eq!(prior.certificate(), saved);
+}
+
+#[tokio::test]
+async fn client_requests_cannot_trigger_or_reschedule_log_reads() {
+    use crate::storage::directory::{Replica, router};
+    use tokio::time::Instant;
+    use tower::ServiceExt;
+    for busy in [false, true] {
+        let mut origin = Origin::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = replica_config(dir.path());
+        config.initialize().unwrap();
+        let replica = Replica::open(config).unwrap();
+        let api = router(replica.reader());
+        let mut jobs = JoinSet::new();
+        let interval_time = Duration::from_millis(100);
+        jobs.spawn(replica.run(origin.endpoint.clone(), None, interval_time));
+        let cert = certificate(&target(1), 1);
+        let steps = [
+            ("/checkpoint", false, cert.clone(), Duration::ZERO),
+            ("/events/0/1", false, vec![0], Duration::ZERO),
+            ("/events/0/1", true, interval(0, 1), Duration::from_secs(1)),
+            ("/checkpoint", false, cert.clone(), interval_time),
+        ];
+        let mut last = Instant::now();
+        for (path, revalidate, body, delay) in steps {
+            let (req, reply) = timeout(Duration::from_secs(6), origin.requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(last.elapsed() >= delay);
+            assert_eq!(req.uri().path(), format!("/origin{path}"));
+            assert_eq!(req.headers().get(CACHE_CONTROL).is_some(), revalidate);
+            assert_eq!(req.headers()[ACCEPT_ENCODING], "identity");
+            assert!(!req.headers().contains_key("range"));
+            assert!(!req.headers().contains_key("if-none-match"));
+            if busy {
+                let digest = "0".repeat(128);
+                for url in [
+                    "/checkpoint".to_owned(),
+                    "/extension/0/1".to_owned(),
+                    format!("/proof/{digest}/-"),
+                    format!("/bucket/-/{digest}/1"),
+                    format!("/audit/{digest}/{digest}/{}", "1".repeat(128)),
+                    "/bad".to_owned(),
+                ] {
+                    let res = api
+                        .clone()
+                        .oneshot(Request::get(url).body(HttpBody::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert!(matches!(res.status().as_u16(), 200 | 404));
+                    to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                }
+            }
+            assert!(origin.requests.try_recv().is_err());
+            last = Instant::now();
+            reply.send(ok(body)).unwrap();
+        }
+        jobs.shutdown().await;
+    }
+}
