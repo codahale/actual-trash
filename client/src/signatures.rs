@@ -121,18 +121,23 @@ impl Messages<'_> {
         })
     }
 
-    /// Authorize an indexed signer, then stream verified leaves to the writer.
-    pub fn verify_stream(
+    /// Stream verified leaves of an indexed file. After authenticating the
+    /// signed root and applying signer policy, call `output` once to get the
+    /// writer. Surface the report locally or return an error to abort.
+    ///
+    /// The report describes the signer. Only a successful return verifies
+    /// the entire file. A later error can leave a verified prefix in the writer.
+    pub fn verify_stream<W: Write>(
         &self,
         selection: Signers,
         file: impl Read,
         signature: impl Read,
-        output: impl Write,
+        output: impl FnOnce(&Report) -> Result<W>,
     ) -> Result<Outcome<u64>> {
         self.run(|now| {
             let opened = OpenedSignature::open(self.signers(&selection), signature)?;
             let report = self.accept_indexed(&opened, now)?;
-            let verified = opened.verify_stream(file, output)?;
+            let verified = opened.verify_stream(file, output(&report)?)?;
             Ok(Outcome {
                 report,
                 value: verified.file_len,
@@ -140,23 +145,26 @@ impl Messages<'_> {
         })
     }
 
-    /// Check both input lengths before authorizing the indexed signer, then
-    /// check range bounds and read file bytes.
+    /// Check both input lengths and apply signer policy before calling `output`
+    /// as in [Self::verify_stream]. Only then check bounds and read file bytes.
     /// Success authenticates the requested range and returns the full file length.
-    pub fn verify_range(
+    pub fn verify_range<W: Write>(
         &self,
         selection: Signers,
         file: impl Read + Seek,
         signature: impl Read + Seek,
         offset: u64,
         length: Option<u64>,
-        output: impl Write,
+        output: impl FnOnce(&Report) -> Result<W>,
     ) -> Result<Outcome<u64>> {
         self.run(|now| {
             let opened = OpenedSignature::open_seekable(self.signers(&selection), signature)?;
             let (verified, report) =
-                opened
-                    .verify_range_with(file, offset, length, output, |id| self.accept(*id, now))?;
+                opened.verify_range_with(file, offset, length, |id| -> Result<_> {
+                    let report = self.accept(*id, now)?;
+                    let writer = output(&report)?;
+                    Ok((report, writer))
+                })?;
             Ok(Outcome {
                 report,
                 value: verified.file_len,

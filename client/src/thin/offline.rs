@@ -522,14 +522,14 @@ pub fn check_signature([state, flags, op, damage, lo, hi, offset, length, fault]
     let result = match op {
         0 => messages.verify(selection, body, sig.as_slice()),
         1 => messages.verify_reader(selection, body, sig.as_slice(), &mut output),
-        2 => messages.verify_stream(selection, body, sig.as_slice(), &mut output),
+        2 => messages.verify_stream(selection, body, sig.as_slice(), |_| Ok(&mut output)),
         _ => messages.verify_range(
             selection,
             Cursor::new(body),
             Cursor::new(sig),
             start as u64,
             len,
-            &mut output,
+            |_| Ok(&mut output),
         ),
     };
     check(

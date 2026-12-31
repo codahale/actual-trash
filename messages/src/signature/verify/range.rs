@@ -104,23 +104,23 @@ impl<'a, S, R: Read + Seek> OpenedSignature<'a, S, R> {
         length: Option<u64>,
         output: impl Write,
     ) -> Result<Verification<'a, S>, Error> {
-        self.verify_range_with(file, offset, length, output, |_| Ok(()))
+        self.verify_range_with(file, offset, length, |_| Ok(((), output)))
             .map(|(verified, ())| verified)
     }
 
     /// Verify a range as in [Self::verify_range], authorizing the signer
     /// after checking the signed header and both input lengths (§7.3.1 step 1).
-    /// A rejection prevents bounds checks, file reads and output.
-    pub fn verify_range_with<T, E: From<Error>>(
+    /// Supply the approval and writer together. A rejection prevents bounds
+    /// checks, file reads and output.
+    pub fn verify_range_with<T, W: Write, E: From<Error>>(
         self,
         mut file: impl Read + Seek,
         offset: u64,
         length: Option<u64>,
-        mut output: impl Write,
-        authorize: impl FnOnce(&'a S) -> Result<T, E>,
+        authorize: impl FnOnce(&'a S) -> Result<(T, W), E>,
     ) -> Result<(Verification<'a, S>, T), E> {
         let (mut index, base, outboard) = self.open_range(&mut file)?;
-        let approval = authorize(index.key)?;
+        let (approval, mut output) = authorize(index.key)?;
         let size = index.length;
         let remaining = size.checked_sub(offset).ok_or(Error::InvalidLength)?;
         let len = length.unwrap_or(remaining);

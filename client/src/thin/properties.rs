@@ -161,7 +161,7 @@ proptest! {
     }
 }
 
-// Panics on any interaction, including a seek to discover length or a flush.
+// Panics on any read, write or flush.
 struct Untouched;
 impl Read for Untouched {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -177,6 +177,10 @@ impl Write for Untouched {
     }
 }
 
+fn unexpected_output(_: &crate::Report) -> Result<Untouched, Error> {
+    panic!("writer requested without an authorized signer")
+}
+
 #[test]
 fn revoked_index_is_checked_before_reading_file_bytes() {
     let client = offline::state(2, true, true);
@@ -189,7 +193,7 @@ fn revoked_index_is_checked_before_reading_file_bytes() {
             .verify_reader(known, Untouched, sig, Untouched)
             .unwrap_err(),
         messages
-            .verify_stream(known, Untouched, sig, Untouched)
+            .verify_stream(known, Untouched, sig, unexpected_output)
             .unwrap_err(),
     ] {
         assert_matches!(err, Error::Revoked(id) if id == HISTORY.owner);
@@ -197,7 +201,7 @@ fn revoked_index_is_checked_before_reading_file_bytes() {
     let mut corrupt = sig.to_vec();
     corrupt[actual_trash_messages::FLAT_SIGNATURE_SIZE + 8] ^= 1;
     assert_matches!(
-        messages.verify_stream(known, Untouched, corrupt.as_slice(), Untouched),
+        messages.verify_stream(known, Untouched, corrupt.as_slice(), unexpected_output),
         Err(Error::Message(
             actual_trash_messages::Error::InvalidSignature
         ))
@@ -239,7 +243,7 @@ fn indexed_range_lengths_precede_revocation_but_bounds_and_leaf_reads_follow_it(
                     Cursor::new(index),
                     offset,
                     None,
-                    Untouched,
+                    unexpected_output,
                 )
                 .unwrap_err()
         };
@@ -261,6 +265,107 @@ fn indexed_range_lengths_precede_revocation_but_bounds_and_leaf_reads_follow_it(
             }
         }
     }
+}
+
+#[test]
+fn indexed_output_gets_the_signer_warning_even_on_late_failure() {
+    let file = &FILES[1];
+    let mut corrupt = file.body.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let sig = file.indexed.as_slice();
+    for range in [false, true] {
+        let client = offline::state(1, true, true);
+        let messages = Messages::new(&client, Mode::Interactive, || Some(100), 5);
+        let mut bytes = Vec::new();
+        let writer = &mut bytes;
+        let mut warned = false;
+        let output = |info: &crate::Report| {
+            assert_eq!(info.signer, HISTORY.owner);
+            assert_eq!(info.status, Sender::Unchecked);
+            warned = true;
+            Ok(writer)
+        };
+        let result = if range {
+            messages.verify_range(
+                Signers::Known,
+                Cursor::new(&corrupt),
+                Cursor::new(sig),
+                0,
+                None,
+                output,
+            )
+        } else {
+            messages.verify_stream(Signers::Known, corrupt.as_slice(), sig, output)
+        };
+        assert_matches!(
+            result,
+            Err(Error::Message(
+                actual_trash_messages::Error::InvalidSignature
+            ))
+        );
+        assert!(warned);
+        assert_eq!(bytes, &file.body[..actual_trash_messages::CHUNK_SIZE]);
+
+        // A short writer accepts only the start of the first verified leaf.
+        let client = offline::state(0, true, true);
+        let messages = Messages::new(&client, Mode::Automated, || Some(100), 5);
+        let mut bytes = [0; 3];
+        let writer = bytes.as_mut_slice();
+        let mut warned = false;
+        let output = |info: &crate::Report| {
+            assert_eq!(info.status, Sender::Valid);
+            assert!(info.stale);
+            warned = true;
+            Ok(writer)
+        };
+        let result = if range {
+            messages.verify_range(
+                Signers::Known,
+                Cursor::new(&file.body),
+                Cursor::new(sig),
+                0,
+                None,
+                output,
+            )
+        } else {
+            messages.verify_stream(Signers::Known, file.body.as_slice(), sig, output)
+        };
+        assert_matches!(result, Err(Error::Rejected));
+        assert!(warned);
+        assert_eq!(bytes, file.body[..3]);
+    }
+}
+
+#[test]
+fn indexed_output_can_refuse_before_file_reads_or_range_bounds() {
+    let client = offline::state(1, true, true);
+    let file = &FILES[1];
+    let sig = file.indexed.as_slice();
+    let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
+    let reject = |info: &crate::Report| -> Result<Untouched, Error> {
+        assert_eq!(info.status, Sender::Unchecked);
+        Err(Error::Rejected)
+    };
+    assert_matches!(
+        messages.verify_stream(Signers::Known, Untouched, sig, reject),
+        Err(Error::Rejected)
+    );
+    assert_matches!(
+        messages.verify_range(
+            Signers::Known,
+            Cursor::new(&file.body),
+            Cursor::new(sig),
+            u64::MAX,
+            None,
+            reject
+        ),
+        Err(Error::Rejected)
+    );
+    let automated = Messages::new(&client, Mode::Automated, || Some(10), 5);
+    assert_matches!(
+        automated.verify_stream(Signers::Known, Untouched, sig, unexpected_output),
+        Err(Error::Rejected)
+    );
 }
 
 #[test]

@@ -171,11 +171,20 @@ pub(crate) fn execute(
             if let Some(range) = range {
                 let file = seekable(&path)?;
                 let sig = seekable(&signature)?;
-                output(dest.as_deref().unwrap_or(Path::new("-")), true, |out| {
-                    Ok(messages
-                        .verify_range(selection, file, sig, range.offset, range.length, out)?
-                        .report)
-                })?
+                return output(dest.as_deref().unwrap_or(Path::new("-")), true, |out| {
+                    // The writer is private. Report only after successful
+                    // verification, before releasing the staged range.
+                    let verified = messages.verify_range(
+                        selection,
+                        file,
+                        sig,
+                        range.offset,
+                        range.length,
+                        |_| Ok(out),
+                    )?;
+                    report(local, verified.report);
+                    Ok(())
+                });
             } else if let Some(dest) = dest {
                 output(&dest, false, |out| {
                     Ok(messages

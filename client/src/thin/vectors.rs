@@ -122,7 +122,7 @@ fn multi_leaf_index_and_flat_signature() {
             signer,
             file.body.as_slice(),
             file.indexed.as_slice(),
-            &mut bytes,
+            |_| Ok(&mut bytes),
         )
         .unwrap()
         .value;
@@ -137,7 +137,7 @@ fn multi_leaf_index_and_flat_signature() {
             signature.clone(),
             len - 2,
             Some(2),
-            &mut range,
+            |_| Ok(&mut range),
         )
         .unwrap();
     assert_eq!(verified.value, len);
