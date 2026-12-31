@@ -6,10 +6,18 @@ use crate::{
 };
 use verified_garbage::hashes::sha512::Sha512;
 
+mod proof;
+mod tree;
+pub use proof::{Bucket, Openings, verify_group};
+pub use tree::{Directory, MAX_PREFIX_BITS, Population, Prefix, Summary};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Malformed,
     InvalidLeaf,
+    InvalidPopulation,
+    InvalidProof,
+    InvalidPrefix,
 }
 
 impl std::fmt::Display for Error {
@@ -17,6 +25,9 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::Malformed => "malformed directory data",
             Self::InvalidLeaf => "inconsistent directory leaf",
+            Self::InvalidPopulation => "inconsistent directory population or split history",
+            Self::InvalidProof => "invalid directory proof",
+            Self::InvalidPrefix => "invalid directory prefix",
         })
     }
 }

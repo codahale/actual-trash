@@ -296,6 +296,68 @@ def reduction_vectors(material, events):
     return fields
 
 
+def directory_vectors(material, client, reduction):
+    # Rebuild every level bottom-up, using integers as path prefixes.
+    # This history stays at depth zero, so only the root is ranked.
+    def parent(depth, left, right):
+        content = h(LABEL + b"hash:dir:node" + u16(depth) + left + right)
+        return max(left[:8], right[:8]) + content
+
+    empty = {512: u64(0) + h(LABEL + b"hash:dir:empty")}
+    for d in reversed(range(512)):
+        empty[d] = parent(d, empty[d+1], empty[d+1])
+
+    def build(leaves):
+        nodes = {}
+        for identity, prior in leaves.items():
+            key = int.from_bytes(identity, "big")
+            digest = h(LABEL + b"hash:dir:leaf" + identity + prior[8:])
+            nodes[512, key] = prior[:8] + digest
+        keys = [key for depth, key in nodes]
+        for d in reversed(range(512)):
+            keys = {key >> 1 for key in keys}
+            for key in keys:
+                left, right = (nodes.get((d+1, key*2+i), empty[d+1]) for i in range(2))
+                nodes[d, key] = parent(d, left, right)
+        content = nodes[0, 0]
+        positions = sorted((p[:8] for p in leaves.values()), reverse=True)
+        ranks = b"".join(positions[1:3]).ljust(16, b"\0")
+        root = content[:8] + h(LABEL + b"hash:dir:ranked" + content[8:] + ranks)
+        return nodes, root, content, ranks
+
+    def path(nodes, identity, start):
+        # Left siblings precede the target in ascending depth, right
+        # siblings follow it in descending depth.
+        key = int.from_bytes(identity, "big")
+        left, right = [], []
+        for d in range(start+1, 513):
+            prefix = key >> (512-d)
+            (left if prefix & 1 else right).append(nodes.get((d, prefix ^ 1)))
+        order = left + right[::-1]
+        bits = "".join("1" if node else "0" for node in order)
+        bitmap = int(bits.ljust((len(bits)+7)//8*8, "0") or "0", 2)
+        return bitmap.to_bytes((len(bits)+7)//8, "big") + b"".join(filter(None, order))
+
+    fields = {"genesis": empty[0], "empty_leaf": empty[512]}
+    owner, peer = material["id"], client["peer_id"]
+    leaves = {}
+    for j, _ in enumerate(reduction["competing"].split()):
+        leaves[owner] = reduction[f"competing_{j}"]
+        _, fields[f"root_{j}"], _, _ = build(leaves)
+    raw = client["peer_publish"]
+    leaf = h(LABEL + b"hash:tlog:leaf" + raw)
+    head = h(LABEL + b"hash:audit:start" + peer)
+    head = h(LABEL + b"hash:audit:step" + head + u64(j+1) + leaf)
+    leaves[peer] = u64(j+2) + u8(2) + u64(j+1) + u64(0) + leaf + pkh_kem(raw[2666:4234]) + head
+    nodes, fields["root_peer"], content, ranks = build(leaves)
+    fields["group"] = content + ranks
+    fields["witness"] = leaves[owner] + path(nodes, owner, 0) + ranks
+    fields["first"] = path(nodes, peer, 0)
+    divergence = (int.from_bytes(owner, "big") ^ int.from_bytes(peer, "big")).bit_length()
+    fields["second"] = path(nodes, owner, 513 - divergence)
+    return fields
+
+
 def tree_leaf(domain, salt, i, chunk):
     return h(LABEL + domain + b":leaf" + salt + u64(i) + u64(len(chunk)) + chunk)
 
@@ -1133,7 +1195,8 @@ def generate(output):
     save("layout.txt", layout_vectors())
     events = key_events(material, private_s)
     save("key-events.txt", events)
-    save("reduction.txt", reduction_vectors(material, events))
+    reduction = reduction_vectors(material, events)
+    save("reduction.txt", reduction)
     tlog = tlog_vectors()
     save("tlog.txt", tlog)
     checkpoints = checkpoint_vectors(tlog)
@@ -1141,6 +1204,7 @@ def generate(output):
     save("provisioning.txt", provisioning_vectors())
     client = client_vectors(events, checkpoints)
     save("client.txt", client)
+    save("directory.txt", directory_vectors(material, client, reduction))
     log = log_vectors(events, client, checkpoints)
     save("log-server.txt", log)
     save("audit.txt", audit_vectors(log))

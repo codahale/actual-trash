@@ -75,6 +75,12 @@ give the prior-leaf encoding after each zero-based occurrence. In
 effective at index 5. `signing` starts with a signing-only identity and
 `direct` revokes an unpublished identity.
 
+`directory.txt` gives the genesis and empty leaf summaries, then the
+root after each occurrence in `competing`. After a peer publication,
+`root_peer` commits to both identities. The remaining fields give the
+group proof, the owner's prior leaf and witness proof, and the two
+progressive openings in descending modification order.
+
 ## Transparency log
 
 `tlog.txt` uses the eight bytes of `u64(i)` as raw entry `i` to exercise
