@@ -210,7 +210,9 @@ Audit checks every admission, the event and subtree indexes, replay of the
 published map and histories, saved signatures, reservations and agreement
 with the independent record. It verifies a retained checkpoint against its
 prefix regardless of age. Allow space for a temporary replay database.
-Audit makes no network requests and does not repair the independent record.
+After an unclean shutdown, redb may also need space for a full temporary
+copy of the log database to recover it. Audit leaves the original database
+and independent record unchanged and makes no network requests.
 The output reports the number `admitted` and the `published` and `pending`
 sizes, with `none` for an absent checkpoint.
 

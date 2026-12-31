@@ -56,6 +56,21 @@ fn binding(role: Role, pins: &Pins<'_>) -> Vec<u8> {
     out
 }
 
+fn check_binding(db: &ReadTransaction, expected: &[u8]) -> Result<()> {
+    if db.open_table(CONFIG)?.get(0)?.ok_or(Error::Schema)?.value() != expected {
+        return Err(Error::Configuration);
+    }
+    Ok(())
+}
+
+fn database_builder() -> redb::Builder {
+    let mut builder = Database::builder();
+    builder
+        .set_cache_size(16 * 1024 * 1024)
+        .set_check_integrity_on_open(true);
+    builder
+}
+
 struct Owned {
     db: Database,
     _lock: Ownership,
@@ -200,10 +215,7 @@ impl<'a> Store<'a> {
     fn connect(path: &Path, role: Role, pins: Pins<'a>, create: bool) -> Result<Self> {
         let path = path.canonicalize()?;
         let lock = Ownership::acquire(&path)?;
-        let mut builder = Database::builder();
-        builder
-            .set_cache_size(16 * 1024 * 1024)
-            .set_check_integrity_on_open(true);
+        let builder = database_builder();
         let db = if create {
             builder.create(&path)?
         } else {
@@ -227,9 +239,7 @@ impl<'a> Store<'a> {
         }
         let mut store = Self { owned, role, pins };
         let db = store.owned.db.begin_read()?;
-        if db.open_table(CONFIG)?.get(0)?.ok_or(Error::Schema)?.value() != config {
-            return Err(Error::Configuration);
-        }
+        check_binding(&db, &config)?;
         let state = store.base(&db)?;
         if role == Role::Directory && !create {
             store.check_private(&db, &state)?;

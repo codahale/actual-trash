@@ -75,17 +75,35 @@ impl Config {
         Ok(())
     }
 
-    /// Replay admissions and check certificates without signing or repairing.
+    /// Replay admissions and check certificates without changing either source.
+    /// An unclean shutdown may require space for a temporary database copy.
     pub fn audit(&self, retained: Option<&[u8]>) -> Result<Report> {
-        let store = Store::open(&self.db, Role::Log, self.pins()?)?;
-        let db = store.owned.db.begin_read()?;
-        let head = Head::recover(&db, &store.pins, retained)?;
-        Anchor::audit(&self.independent, &store.pins, &db, head.digest())?;
-        Ok(Report {
-            admitted: head.admitted.size(),
-            published: head.published.as_ref().map(|p| p.body.tree_size()),
-            pending: head.pending.as_ref().map(|p| p.body.tree_size()),
-        })
+        let pins = self.pins()?;
+        let path = self.db.canonicalize()?;
+        let _lock = crate::Ownership::acquire(&path)?;
+        let inspect = |db: redb::ReadTransaction| {
+            super::check_binding(&db, &super::binding(Role::Log, &pins))?;
+            let head = Head::recover(&db, &pins, retained)?;
+            Anchor::audit(&self.independent, &pins, &db, head.digest())?;
+            Ok(Report {
+                admitted: head.admitted.size(),
+                published: head.published.as_ref().map(|p| p.body.tree_size()),
+                pending: head.pending.as_ref().map(|p| p.body.tree_size()),
+            })
+        };
+        let builder = super::database_builder();
+        match builder.open_read_only(&path) {
+            Ok(db) => inspect(db.begin_read()?),
+            Err(redb::DatabaseError::RepairAborted) => {
+                // redb needs a writable file to complete crash recovery.
+                // Keep the original evidence intact even if recovery fails.
+                let mut copy = tempfile::tempfile()?;
+                io::copy(&mut std::fs::File::open(path)?, &mut copy)?;
+                let db = builder.create_with_backend(redb::backends::FileBackend::new(copy))?;
+                inspect(db.begin_read()?)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

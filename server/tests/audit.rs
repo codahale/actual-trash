@@ -168,6 +168,56 @@ fn pending(c: &Config) {
     admit(&log, &raw[2]);
 }
 
+#[test]
+fn audit_preserves_source_after_clean_and_interrupted_shutdown() {
+    const CHILD: &str = "AT_AUDIT_INTERRUPTED";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let c = config(Path::new(&root));
+        c.initialize().unwrap();
+        let log = Log::open(c).unwrap();
+        advance(&log, 0, 3);
+        admit(&log, &certificates::history()[0]);
+        std::process::exit(0);
+    }
+
+    for interrupted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = config(dir.path());
+        if interrupted {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "audit_preserves_source_after_clean_and_interrupted_shutdown",
+                ])
+                .env(CHILD, dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(matches!(
+                Database::builder().open_read_only(&c.db),
+                Err(redb::DatabaseError::RepairAborted)
+            ));
+        } else {
+            pending(&c);
+        }
+        let db = fs::read(&c.db).unwrap();
+        let independent = fs::read(&c.independent).unwrap();
+        let unchanged = || {
+            assert!(fs::read(&c.db).unwrap() == db);
+            assert!(fs::read(&c.independent).unwrap() == independent);
+        };
+        let mut wrong = c.clone();
+        wrong.threshold = 4;
+        assert!(matches!(wrong.audit(None), Err(Error::Configuration)));
+        unchanged();
+        assert_eq!(
+            c.audit(None).unwrap().admitted,
+            if interrupted { 1 } else { 3 }
+        );
+        unchanged();
+    }
+}
+
 // Mutate logical values through redb so the engine's page checksums remain
 // valid. A failed offline audit must leave both the record and evidence intact.
 fn edit(c: &Config, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
