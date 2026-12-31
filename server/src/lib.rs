@@ -23,6 +23,7 @@ pub mod provision;
 pub mod publication;
 mod service;
 mod slots;
+pub mod storage;
 pub use service::{LogService, WitnessService};
 mod witness_store;
 
@@ -42,6 +43,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
+    Database(redb::Error),
     /// An append may or may not have reached stable storage.
     JournalCommit(io::Error),
     JournalStopped,
@@ -69,6 +71,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Io(e) => return e.fmt(f),
+            Self::Database(e) => return write!(f, "database error ({e})"),
             Self::WitnessStopped => "witness stopped after storage failure",
             Self::JournalCommit(e) => return write!(f, "unconfirmed journal commit ({e})"),
             Self::JournalStopped => "journal stopped after storage failure",
@@ -93,6 +96,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) | Self::JournalCommit(e) => Some(e),
+            Self::Database(e) => Some(e),
             Self::Log(e) => Some(e),
             Self::Witness(e) => Some(e),
             _ => None,
@@ -103,6 +107,34 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+macro_rules! database_error {
+    ($($kind:ty),+) => {
+        $(impl From<$kind> for Error {
+            fn from(e: $kind) -> Self { Self::Database(e.into()) }
+        })+
+    };
+}
+
+database_error!(
+    redb::DatabaseError,
+    redb::TableError,
+    redb::StorageError,
+    redb::TransactionError,
+    redb::CommitError
+);
+
+impl From<actual_trash_keys::directory::Error> for Error {
+    fn from(_: actual_trash_keys::directory::Error) -> Self {
+        Self::Corrupt
+    }
+}
+
+impl From<actual_trash_keys::tlog::Error> for Error {
+    fn from(_: actual_trash_keys::tlog::Error) -> Self {
+        Self::Corrupt
     }
 }
 

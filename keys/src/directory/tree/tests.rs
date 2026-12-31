@@ -5,6 +5,8 @@ use crate::{
 };
 use proptest::prelude::*;
 
+mod paths;
+
 #[path = "../../../../test-support/proptest.rs"]
 mod config;
 
@@ -93,12 +95,7 @@ fn verify_buckets(tree: &Directory) {
     }
 }
 
-#[test]
-fn splits_during_witness_updates() {
-    let mut tree = Directory::default();
-    for i in 0..799 {
-        update(&mut tree, id(i));
-    }
+fn owner_events() -> [Vec<u8>; 3] {
     let data = include_str!("../../../../vectors/key-events.txt");
     let raw = |name: &str| {
         let hex = data
@@ -110,7 +107,16 @@ fn splits_during_witness_updates() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect::<Vec<_>>()
     };
-    let events = ["rotate", "initial", "revoke"].map(raw);
+    ["rotate", "initial", "revoke"].map(raw)
+}
+
+#[test]
+fn splits_during_witness_updates() {
+    let mut tree = Directory::default();
+    for i in 0..799 {
+        update(&mut tree, id(i));
+    }
+    let events = owner_events();
     let owner = Event::parse(&events[0]).unwrap().identity();
     let proof = tree.witness_proof(&[owner]).unwrap();
     let mut witness = Directory::open(

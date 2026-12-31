@@ -1,0 +1,183 @@
+use super::*;
+use crate::directory::{Fork, PathSource, PathView, group_targets, proof::root_path};
+
+#[derive(Default)]
+struct Rows {
+    first: Option<Prefix>,
+    leaves: BTreeMap<Identity, Leaf>,
+    forks: BTreeMap<Prefix, Fork>,
+    ranks: BTreeMap<u64, [u64; 2]>,
+    reads: usize,
+}
+
+impl PathSource for Rows {
+    type Error = Error;
+
+    fn leaf(&mut self, id: Identity) -> Result<Leaf, Error> {
+        self.reads += 1;
+        self.leaves.get(&id).copied().ok_or(Error::InvalidLeaf)
+    }
+    fn fork(&mut self, path: Prefix) -> Result<Fork, Error> {
+        self.reads += 1;
+        self.forks.get(&path).copied().ok_or(Error::InvalidProof)
+    }
+    fn ranks(&mut self, modified: u64) -> Result<[u64; 2], Error> {
+        self.reads += 1;
+        self.ranks
+            .get(&modified)
+            .copied()
+            .ok_or(Error::InvalidProof)
+    }
+}
+
+impl Rows {
+    fn from_tree(tree: &Directory) -> Self {
+        let first = |path| tree.first(path).map(|(p, _)| p);
+        let mut rows = Self {
+            first: first(root_path()),
+            leaves: tree.leaves.clone(),
+            ..Self::default()
+        };
+        for (&path, &summary) in &tree.forks {
+            let children = [false, true].map(|right| first(path.child(right)).unwrap());
+            rows.forks.insert(path, Fork { summary, children });
+        }
+        for &[m, s, t] in tree.ranks.values() {
+            rows.ranks.insert(m, [s, t]);
+        }
+        rows
+    }
+
+    fn load(&mut self, tree: &Directory, ids: &[Identity]) -> Result<PathView, Error> {
+        self.reads = 0;
+        PathView::load(
+            self,
+            tree.size,
+            tree.root,
+            tree.population.clone(),
+            self.first,
+            ids,
+        )
+    }
+
+    fn persist(&mut self, view: &PathView) {
+        self.first = view.first();
+        self.leaves.extend(view.changed_leaves().map(|l| (l.id, l)));
+        self.forks.extend(view.changed_forks());
+        for (position, pair) in view.changed_ranks() {
+            assert!(self.ranks.insert(position, pair).is_none());
+        }
+    }
+}
+
+#[test]
+fn reload_changed_rows_and_generate_identical_proofs() {
+    let events = owner_events();
+    let owner = Event::parse(&events[0]).unwrap().identity();
+    for n in [0, 799, 1599] {
+        let mut tree = Directory::default();
+        for i in 0..n {
+            update(&mut tree, id(i));
+        }
+        let mut rows = Rows::from_tree(&tree);
+        for batch in [&events[..1], &events[1..], &events[2..]] {
+            let mut view = rows.load(&tree, &[owner]).unwrap();
+            assert!(rows.reads < 100);
+            assert_eq!(view.leaf(owner), tree.leaf(owner));
+            assert_eq!(view.leaf(id(10)), Err(Error::InvalidProof));
+            assert_eq!(view.witness_proof(&[id(10)]), Err(Error::InvalidProof));
+            assert_eq!(view.group_proof(root_path()), Err(Error::InvalidProof));
+            assert_eq!(view.changed_leaves().count(), 0);
+            for bytes in batch {
+                let event = Event::parse(bytes).unwrap().verify().unwrap();
+                assert_eq!(view.append(&event), tree.append(&event));
+                assert_eq!(view.root(), tree.root);
+                assert_eq!(view.size(), tree.size);
+                assert_eq!(view.population(), &tree.population);
+            }
+            rows.persist(&view);
+            assert_eq!(rows.first, tree.first(root_path()).map(|(p, _)| p));
+            assert_eq!(rows.leaves, tree.leaves);
+            assert_eq!(rows.forks, Rows::from_tree(&tree).forks);
+
+            let mut ids = [owner, id(0), id(4), id(2000)];
+            ids.sort();
+            let restored = rows.load(&tree, &ids).unwrap();
+            assert_eq!(restored.witness_proof(&ids), tree.witness_proof(&ids));
+            let targets = group_targets(root_path(), tree.population.depth()).unwrap();
+            let group = rows
+                .load(&tree, &targets)
+                .unwrap()
+                .group_proof(root_path())
+                .unwrap();
+            assert_eq!(group, tree.group_proof(root_path()).unwrap());
+            let buckets =
+                verify_group(tree.size, tree.root, &tree.population, root_path(), &group).unwrap();
+            for bucket in buckets {
+                let mut state = bucket.openings();
+                let mut reference = state.clone();
+                for _ in 0..4 {
+                    let Some(&id) = tree.positions.get(&state.newest_remaining()) else {
+                        break;
+                    };
+                    let path = rows.load(&tree, &[id]).unwrap();
+                    assert_eq!(
+                        path.next_opening(&mut state).unwrap(),
+                        tree.next_opening(&mut reference).unwrap()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn corrupted_paths_cannot_be_used_for_replay() {
+    let mut tree = Directory::default();
+    let left = Identity::from_bytes([0; 64]);
+    let right = Identity::from_bytes([255; 64]);
+    update(&mut tree, left);
+    update(&mut tree, right);
+    let mut rows = Rows::from_tree(&tree);
+    assert!(rows.load(&tree, &[right, left]).is_err());
+    assert!(rows.load(&tree, &[left, left]).is_err());
+    assert!(group_targets(root_path(), 513).is_err());
+    let event = owner_events();
+    let event = Event::parse(&event[0]).unwrap().verify().unwrap();
+    let mut view = rows.load(&tree, &[left]).unwrap();
+    assert_eq!(view.append(&event), Err(Error::InvalidProof));
+    let mut state = verify_group(
+        tree.size,
+        tree.root,
+        &tree.population,
+        root_path(),
+        &tree.group_proof(root_path()).unwrap(),
+    )
+    .unwrap()[0]
+        .openings();
+    assert_eq!(view.next_opening(&mut state), Err(Error::InvalidProof));
+    rows.first = None;
+    assert!(rows.load(&tree, &[left]).is_err());
+    rows.first = Some(root_path());
+    rows.forks
+        .get_mut(&root_path())
+        .unwrap()
+        .children
+        .swap(0, 1);
+    assert!(rows.load(&tree, &[left]).is_err());
+    rows.forks
+        .get_mut(&root_path())
+        .unwrap()
+        .children
+        .swap(0, 1);
+    rows.ranks.insert(2, [2, 0]);
+    assert!(rows.load(&tree, &[left]).is_err());
+    rows.ranks.insert(2, [0, 0]);
+    assert!(rows.load(&tree, &[left]).is_err());
+    rows.ranks.insert(2, [1, 0]);
+    assert!(rows.load(&tree, &[left]).is_ok());
+    rows.leaves.get_mut(&right).unwrap().head[0] ^= 1;
+    assert!(rows.load(&tree, &[left]).is_err());
+    rows.leaves.remove(&right);
+    assert!(rows.load(&tree, &[left]).is_err());
+}

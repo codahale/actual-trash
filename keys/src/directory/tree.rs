@@ -312,23 +312,46 @@ impl Directory {
         }
     }
 
+    pub(super) fn record_ranks(
+        &mut self,
+        path: Prefix,
+        maximum: u64,
+        pair: [u64; 2],
+    ) -> Result<(), Error> {
+        let mut previous = maximum;
+        for pos in pair {
+            if pos != 0 && (pos >= previous || pos <= self.population.lower(path.depth)) {
+                return Err(Error::InvalidProof);
+            }
+            previous = pos;
+        }
+        self.ranks.insert(path, [maximum, pair[0], pair[1]]);
+        Ok(())
+    }
+
     // First and last terminal determine the highest fork in the range.
-    // Lift its cached digest through the intervening unary path.
-    pub(super) fn summary(&self, path: Prefix) -> Summary {
+    pub(super) fn first(&self, path: Prefix) -> Option<(Prefix, Summary)> {
         let mut range = self.terminals.range(path.key..=path.last());
-        let Some((&first, &(mut depth, mut node))) = range.next() else {
+        let (&first, &(depth, node)) = range.next()?;
+        if let Some((&last, _)) = range.next_back() {
+            let fork = Prefix::new(first, common(first, last)).unwrap();
+            Some((fork, self.forks[&fork]))
+        } else {
+            Some((Prefix { depth, key: first }, node))
+        }
+    }
+
+    // Lift a cached digest through the intervening unary path.
+    pub(super) fn summary(&self, path: Prefix) -> Summary {
+        let Some((first, mut node)) = self.first(path) else {
             return Summary::empty(path.depth);
         };
-        if let Some((&last, _)) = range.next_back() {
-            depth = common(first, last);
-            node = self.forks[&Prefix::new(first, depth).unwrap()];
-        }
-        for d in (path.depth..depth).rev() {
+        for d in (path.depth..first.depth).rev() {
             let mut children = [Summary::empty(d + 1); 2];
-            children[usize::from(bit(first, d))] = node;
+            children[usize::from(bit(first.key, d))] = node;
             node = Summary::node(d, children);
             if self.population.ranked(d, node.modified) {
-                let [_, second, third] = self.ranks[&Prefix::new(first, d).unwrap()];
+                let [_, second, third] = self.ranks[&Prefix::new(first.key, d).unwrap()];
                 node = node.ranked([second, third]);
             }
         }

@@ -1,7 +1,7 @@
 //! Canonical paths, witness updates, bucket groups and progressive openings (§5.3).
 
 use super::{
-    Directory, Error, Identity, Leaf, Population, Prefix, Summary, number,
+    Directory, Error, Identity, Leaf, MAX_PREFIX_BITS, Population, Prefix, Summary, number,
     tree::{BITS, bit, common},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,8 +99,9 @@ impl<'a> Siblings<'a> {
     }
 }
 
-fn group_targets(prefix: Prefix, b: u16) -> Result<Vec<Identity>, Error> {
-    if prefix.depth != b.saturating_sub(5) {
+/// Zero-padded fingerprints opening every bucket prefix in this group.
+pub fn group_targets(prefix: Prefix, b: u16) -> Result<Vec<Identity>, Error> {
+    if b > MAX_PREFIX_BITS || prefix.depth != b.saturating_sub(5) {
         return Err(Error::InvalidPrefix);
     }
     let mut paths = vec![prefix];
@@ -113,7 +114,7 @@ fn group_targets(prefix: Prefix, b: u16) -> Result<Vec<Identity>, Error> {
     Ok(paths.into_iter().map(Prefix::key).collect())
 }
 
-fn root_path() -> Prefix {
+pub(super) fn root_path() -> Prefix {
     Prefix {
         depth: 0,
         key: Identity::from_bytes([0; 64]),
@@ -281,17 +282,9 @@ impl Directory {
             return Ok(content);
         }
         let pair = [number(input)?, number(input)?];
-        let mut previous = content.modified;
-        for pos in pair {
-            if pos != 0 && (pos >= previous || pos <= self.population.lower(path.depth)) {
-                return Err(Error::InvalidProof);
-            }
-            previous = pos;
-        }
         // A descendant's maximum cannot exceed its parent's. The disjoint
         // split intervals therefore preclude nested ranks on an opened path.
-        self.ranks
-            .insert(path, [content.modified, pair[0], pair[1]]);
+        self.record_ranks(path, content.modified, pair)?;
         Ok(content.ranked(pair))
     }
 }

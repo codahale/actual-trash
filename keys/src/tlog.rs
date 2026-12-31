@@ -137,7 +137,20 @@ impl Frontier {
 
     /// Append one complete aligned subtree. A leaf has height zero.
     pub fn append_subtree(&mut self, height: u32, root: Hash) -> Result<(), Error> {
-        self.merge(height, root, |_, _, _| {})
+        self.merge(height, root, |_, _, _| Ok(()))
+    }
+
+    /// Append a leaf, reporting each newly completed subtree from height
+    /// zero upwards. Coordinates match [cover]. A failed callback leaves
+    /// the frontier unchanged. Stage its writes in a single transaction.
+    pub fn append_indexed<E: From<Error>>(
+        &mut self,
+        leaf: Hash,
+        mut emit: impl FnMut(u64, u32, Hash) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.merge(0, leaf, |end, height, hash| {
+            emit(end - (1 << height), height, hash)
+        })
     }
 
     /// Verify a compact extension on a copy. For replication, old_root
@@ -177,25 +190,26 @@ impl Frontier {
                 let tile = HashTile::for_size(size, u64::from(height / 8), index).unwrap();
                 emit(tile, hash);
             }
+            Ok(())
         })
     }
 
-    fn merge(
+    fn merge<E: From<Error>>(
         &mut self,
         base: u32,
         mut hash: Hash,
-        mut emit: impl FnMut(u64, u32, Hash),
-    ) -> Result<(), Error> {
+        mut emit: impl FnMut(u64, u32, Hash) -> Result<(), E>,
+    ) -> Result<(), E> {
         let width = 1u64.checked_shl(base).ok_or(Error::InvalidProof)?;
         if !self.size.is_multiple_of(width) {
-            return Err(Error::InvalidProof);
+            return Err(Error::InvalidProof.into());
         }
         let size = self.size.checked_add(width).ok_or(Error::TreeFull)?;
         let merges = size.trailing_zeros() - base;
-        emit(size, base, hash);
+        emit(size, base, hash)?;
         for i in 1..=merges {
             hash = node(&self.roots[self.roots.len() - i as usize], &hash);
-            emit(size, base + i, hash);
+            emit(size, base + i, hash)?;
         }
         // Commit only after all callbacks return. Avoid doubling a restored
         // frontier's allocation past the maximum of 64 hashes.

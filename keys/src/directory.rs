@@ -6,9 +6,11 @@ use crate::{
 };
 use verified_garbage::hashes::sha512::Sha512;
 
+mod paths;
 mod proof;
 mod tree;
-pub use proof::{Bucket, Openings, verify_group};
+pub use paths::{Fork, PathSource, PathView};
+pub use proof::{Bucket, Openings, group_targets, verify_group};
 pub use tree::{Directory, MAX_PREFIX_BITS, Population, Prefix, Summary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
