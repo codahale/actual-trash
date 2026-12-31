@@ -60,8 +60,8 @@ fn router(dir: &Path, init: bool) -> Router {
 
 // Two occurrences of the same signed publication, then a direct advance
 // that revokes the identity. Size two needs just one catch-up root from zero.
-fn history() -> (Body, Body, Vec<u8>) {
-    let owner = key(6);
+fn history(owner_seed: u8) -> (Body, Body, Vec<u8>) {
+    let owner = key(owner_seed);
     let sign = |req: SigningRequest<'_>| {
         let sig = owner.sign(req.message(), req.context()).unwrap();
         req.finish(&sig).unwrap()
@@ -173,7 +173,7 @@ fn verify(target: &Body, wire: &[u8]) {
 async fn catch_up_commits_before_a_failed_direct_advance() {
     let dir = tempfile::tempdir().unwrap();
     let app = router(dir.path(), true);
-    let (base, target, tail) = history();
+    let (base, target, tail) = history(6);
     let retry = header(2, &target, false);
     assert_eq!(
         post(&app, withhold(retry.clone()), 409).await.as_ref(),
@@ -213,8 +213,15 @@ async fn catch_up_commits_before_a_failed_direct_advance() {
     *advance.last_mut().unwrap() ^= 1;
     post(&app, advance.clone(), 422).await;
     *advance.last_mut().unwrap() ^= 1;
-    let reply = post(&app, advance, 200).await;
+    let reply = post(&app, advance.clone(), 200).await;
     verify(&target, &reply);
+    // A conflicting target takes precedence over the different base.
+    // Reject it before reading the proof and retain the cached reply.
+    let (_, conflict, _) = history(7);
+    assert_eq!(conflict.tree_size(), target.tree_size());
+    assert_ne!(conflict, target);
+    post(&app, withhold(header(1, &conflict, true)), 422).await;
+    assert_eq!(post(&app, advance, 200).await, reply);
     drop(app);
 
     let app = router(dir.path(), false);
@@ -232,7 +239,7 @@ async fn catch_up_commits_before_a_failed_direct_advance() {
 async fn redundant_catch_up_checks_framing_only() {
     let dir = tempfile::tempdir().unwrap();
     let app = router(dir.path(), true);
-    let (base, target, tail) = history();
+    let (base, target, tail) = history(6);
     let mut renewal = through_certificate(&base, &base, false);
     renewal.extend(base.log_root());
     let reply = post(&app, renewal, 200).await;
@@ -261,7 +268,7 @@ async fn self_signature_ahead_halts_before_roots_and_survives_restart() {
     let genesis = Body::genesis(LOG.verifying_key());
     let cached = header(0, &genesis, false);
     verify(&genesis, &post(&app, cached.clone(), 200).await);
-    let (base, target, _) = history();
+    let (base, target, _) = history(6);
     let mut request = through_certificate(&base, &target, true);
     *request.last_mut().unwrap() ^= 1;
     post(&app, withhold(request.clone()), 422).await;
