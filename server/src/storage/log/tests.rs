@@ -20,6 +20,53 @@ fn confirm(log: &Log, round: &Round, key: &SigningKey87, time: u64) {
     );
 }
 
+#[tokio::test]
+async fn submission_waits_for_durable_append() -> Result<()> {
+    use axum::{body::to_bytes, extract::Request};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir()?;
+    let (config, _, owner) = fixture(dir.path());
+    config.initialize()?;
+    let log = Arc::new(Log::open(config.clone())?);
+    let app = router(log.clone(), None, Limits::default());
+    let raw = published(&owner);
+    let submit = || {
+        let request = Request::post("/submit/event")
+            .header("content-type", actual_trash_https::BINARY)
+            .body(axum::body::Body::from(raw.clone()))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+
+    // Occupy redb's single write transaction. Only the admission worker can
+    // take the log writer lock, and it cannot append until we release redb.
+    let blocker = log.owned.write()?;
+    let pending = submit();
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        reply = &mut pending => panic!("premature response: {reply:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            while log.writer.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        }) => result.expect("admission did not reach the writer"),
+    }
+    drop(blocker);
+    // Simulate losing the first acknowledgement and retry the exact bytes.
+    assert_eq!(pending.await.unwrap().status(), 200);
+    assert_eq!(log.lock()?.head.admitted.size(), 1);
+    let reply = submit().await.unwrap();
+    assert_eq!(reply.status(), 200);
+    assert!(to_bytes(reply.into_body(), 0).await.unwrap().is_empty());
+    drop(app);
+    drop(log);
+    assert_eq!(config.audit(None)?.admitted, 1);
+    Ok(())
+}
+
 #[test]
 fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()> {
     let dir = tempfile::tempdir()?;
