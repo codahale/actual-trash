@@ -268,6 +268,43 @@ async fn representation(router: &Router, path: &str, cache: &str, expected: &[u8
 }
 
 #[tokio::test]
+async fn buffered_responses_hold_reader_capacity_until_the_last_slice_drops() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize()?;
+    let log = Arc::new(Log::open(config)?);
+    let mut access = Access::new(log.clone(), None, Limits::default());
+    access.readers = Arc::new(Semaphore::new(1));
+    let app = Arc::new(access).router();
+    accepted(&app, &signed(8, false)).await;
+    for _ in 0..2 {
+        let body = log.prepare(&key, false)?.unwrap().body;
+        assert!(log.collect(
+            &body,
+            Identity::from(witness.verifying_key()),
+            &reply(&body, &witness, 2),
+        )?);
+    }
+
+    for path in ["/events/0/1", "/checkpoint"] {
+        let get = || Request::get(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        send(&app, get(), 503).await;
+        // A transport may retain just a slice after consuming the entire body.
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let last = bytes.slice(bytes.len() - 1..);
+        drop(bytes);
+        send(&app, get(), 503).await;
+        drop(last);
+        // Dropping an unread response also returns its permit.
+        let unread = app.clone().oneshot(get()).await.unwrap();
+        assert_eq!(unread.status(), 200);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn published_prefix_only_and_exact_concurrent_retries() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (config, key, witness) = fixture(dir.path());

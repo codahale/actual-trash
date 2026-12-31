@@ -24,7 +24,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CHECKPOINT: &str = "public, max-age=5, must-revalidate, no-transform";
 const EVENTS: &str = "public, max-age=31536000, immutable, no-transform";
@@ -222,16 +222,13 @@ async fn payload(request: Request, max: usize) -> Http<Bytes> {
 
 async fn run(
     pool: Arc<Semaphore>,
-    work: impl FnOnce() -> Result<Response> + Send + 'static,
+    work: impl FnOnce(OwnedSemaphorePermit) -> Result<Response> + Send + 'static,
 ) -> Http<Response> {
     let permit = pool.try_acquire_owned().map_err(|_| UNAVAILABLE)?;
     // A cancelled request can still have a running admission transaction.
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        work()
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)?;
+    let result = tokio::task::spawn_blocking(move || work(permit))
+        .await
+        .map_err(|_| UNAVAILABLE)?;
     match result {
         Ok(response) => Ok(response),
         Err(Error::RateLimited(delay)) => Ok((
@@ -253,6 +250,19 @@ fn number(raw: &str) -> Http<u64> {
     raw.parse().map_err(|_| BAD)
 }
 
+// The transport can retain slices after it finishes polling the response.
+// Keep the permit with the allocation until the last slice is dropped.
+struct ReadBuffer {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for ReadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response> {
     // Inspect raw path segments. Percent decoding could hide noncanonical integers.
     let interval = match req.uri().path() {
@@ -270,7 +280,7 @@ async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response>
         }
     };
     payload(req, 0).await?;
-    run(access.readers.clone(), move || {
+    run(access.readers.clone(), move |permit| {
         let Some(snapshot) = access.log.snapshot()? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
@@ -282,7 +292,11 @@ async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response>
         } else {
             (CHECKPOINT, snapshot.certificate().to_vec())
         };
-        Ok(([(CONTENT_TYPE, BINARY), (CACHE_CONTROL, cache)], data).into_response())
+        let bytes = Bytes::from_owner(ReadBuffer {
+            data,
+            _permit: permit,
+        });
+        Ok(([(CONTENT_TYPE, BINARY), (CACHE_CONTROL, cache)], bytes).into_response())
     })
     .await
 }
@@ -311,7 +325,7 @@ async fn submit(State(access): State<Arc<Access>>, req: Request) -> Http<Respons
     } else {
         access.publish.workers.clone()
     };
-    run(workers, move || {
+    run(workers, move |_permit| {
         let Ok(event) = Event::parse(&raw) else {
             return Ok(BAD.into_response());
         };
