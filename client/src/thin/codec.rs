@@ -268,11 +268,7 @@ impl<'a> Input<'a> {
                     .is_some_and(|age| age <= WITNESS_MAX_AGE),
             )?;
         }
-        match status {
-            None => require(observed.is_none())?,
-            Some(Status::Verified) => require(observed.is_some())?,
-            _ => {}
-        }
+        require(status != Some(Status::Verified) || observed.is_some())?;
         Ok(Coverage {
             size,
             entry,
@@ -357,7 +353,9 @@ impl<'a> Input<'a> {
         };
         owner.checkpoint = match index {
             0 => {
-                require(owner.audit.size.is_none())?;
+                // Only a surviving audit checkpoint can carry verified
+                // times across a reset to the empty replay base.
+                require(owner.audit.size.is_none() && owner.audit.freshness.observed.is_none())?;
                 None
             }
             n => {
@@ -511,7 +509,9 @@ pub(super) fn decode(bytes: &[u8], deployment: &Deployment<'_>) -> Result<Profil
     require(contacts == named.len())?;
     for id in named {
         require(id == input.identity()?)?;
-        profile.contacts.insert(id, input.coverage(id, &profile)?);
+        let contact = input.coverage(id, &profile)?;
+        require(contact.size.is_some() || contact.freshness.observed.is_none())?;
+        profile.contacts.insert(id, contact);
     }
     let mut certs = input.checkpoints(&pins)?;
     let log_id = Identity::from(pins.log());

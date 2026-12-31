@@ -72,6 +72,25 @@ fn counts_order_tags_and_contact_bindings_are_strict() {
 }
 
 #[test]
+fn verified_times_need_a_committed_contact_or_owner_checkpoint() {
+    let mut p = Profile::default();
+    let id = Identity::from(OWNER.verifying_key());
+    let mut empty = Coverage::default();
+    empty.freshness.observed = Some(100);
+    empty.freshness.local = Some(101);
+    p.names.insert("contact".into(), id);
+    p.contacts.insert(id, empty.clone());
+    corrupt(&p);
+
+    p.names.clear();
+    p.contacts.clear();
+    let owner = p.owners.entry(id).or_default();
+    owner.recovery = true;
+    owner.audit = empty;
+    corrupt(&p);
+}
+
+#[test]
 fn owner_certificates_are_shared_verified_and_independent_of_pin_repair() {
     let body = Body::genesis(LOG.verifying_key());
     let mut cert = body.encode();

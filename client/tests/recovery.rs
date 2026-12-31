@@ -320,6 +320,9 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
         .unwrap();
     let hash = leaf_hash(event(1));
     assert_eq!(report.audits[0].unknown, vec![(1, hash)]);
+    assert_eq!(report.audits[0].status, Status::Verified);
+    let prior = store.owners()[&id].audit.freshness;
+    assert_eq!((prior.observed, prior.local), (Some(100), Some(101)));
     assert!(store.publication(id, hash).unwrap().current);
     assert!(!store.publication(id, hash).unwrap().confirmed);
     store.begin_recovery(id).unwrap();
@@ -327,6 +330,7 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
     let own = &store.owners()[&id];
     assert!(own.restricted() && own.publications[&hash].effective);
     assert_eq!(own.audit.size, None);
+    assert_eq!(store.resolve_sender(id), Sender::Unchecked);
     assert!(own.unresolved.contains(&(1, hash)));
     assert_eq!(
         store
@@ -334,15 +338,22 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
             .unwrap(),
         1
     );
-    let report = store
-        .refresh(&network, 0, Selection::Owner(id), || Some(401))
-        .await
-        .unwrap();
-    assert_eq!(report.audits[0].status, Status::StaleCheckpoint);
-    assert_eq!(store.owners()[&id].audit.size, Some(2));
-    assert!(store.owners()[&id].unresolved.contains(&(1, hash)));
-    assert!(store.owners()[&id].recovery);
-    let mut store = ClientStore::open(&path, config.clone()).unwrap();
+    // The quorum qualifies at 100, but the previous local sample was 101.
+    for (now, expected) in [(100, Status::ClockError), (401, Status::StaleCheckpoint)] {
+        let report = store
+            .refresh(&network, 0, Selection::Owner(id), || Some(now))
+            .await
+            .unwrap();
+        assert_eq!(report.audits[0].status, expected);
+        store = ClientStore::open(&path, config.clone()).unwrap();
+        let own = &store.owners()[&id];
+        assert_eq!(own.audit.size, Some(2));
+        assert_eq!(own.audit.freshness.status, Some(expected));
+        assert_eq!(own.audit.freshness.observed, prior.observed);
+        assert_eq!(own.audit.freshness.local, prior.local);
+        assert!(own.unresolved.contains(&(1, hash)));
+        assert!(own.recovery);
+    }
     let report = store
         .refresh(&network, 0, Selection::Owner(id), || Some(102))
         .await

@@ -2,8 +2,7 @@
 //! Never hold a profile lock while prompting for a hardware signature.
 
 use super::{
-    ClientStore, Coverage, Error, Hash, Identity, Key, Owner, Profile, Receiver, Result,
-    SavedSigner, Value,
+    ClientStore, Error, Hash, Identity, Key, Owner, Profile, Receiver, Result, SavedSigner, Value,
 };
 use actual_trash_identity::{PinnedSigner, SignError, Signer, SigningKey87};
 use actual_trash_keys::{
@@ -292,13 +291,15 @@ impl ClientStore<'_> {
     }
 
     /// Begin recovery from the initial empty history. Preserve the pin,
-    /// last owner checkpoint, pending audit position, keys, revocations
-    /// and all publication facts.
+    /// last owner checkpoint and verified times, pending audit position,
+    /// keys, revocations and all publication facts.
     pub fn begin_recovery(&mut self, id: Identity) -> Result<()> {
         self.update(|p| {
             let owner = p.owner_mut(id)?;
             owner.recovery = true;
-            owner.audit = Coverage::default();
+            owner.audit.size = None;
+            owner.audit.entry = None;
+            owner.audit.freshness.status = None;
             Ok(())
         })
     }

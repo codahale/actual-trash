@@ -460,11 +460,12 @@ impl Owner {
 
 impl ClientStore<'_> {
     /// Local identities always resolve via the owner's completed audit.
+    /// Retained timestamps alone supply no coverage during recovery.
     pub fn coverage(&self, id: Identity) -> Option<&Coverage> {
-        self.owners()
-            .get(&id)
-            .map(|o| &o.audit)
-            .or_else(|| self.contact(id))
+        match self.owners().get(&id) {
+            Some(owner) => owner.audit.size.map(|_| &owner.audit),
+            None => self.contact(id),
+        }
     }
 
     /// Resolve a fingerprint in this view. File operations call this only
