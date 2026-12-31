@@ -5,6 +5,7 @@
 //! of the serving prefix while the writer commits or reclaims old versions.
 
 mod events;
+pub mod log;
 mod map;
 mod snapshot;
 pub use snapshot::{Reader, Snapshot};

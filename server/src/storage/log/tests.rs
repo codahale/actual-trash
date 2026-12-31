@@ -1,0 +1,287 @@
+use super::*;
+use actual_trash_keys::{Event, SigningRequest, directory::Leaf};
+
+fn published(key: &SigningKey87) -> Vec<u8> {
+    let r = SigningRequest::publish(key.verifying_key(), None, None).unwrap();
+    let sig = key.sign(r.message(), r.context()).unwrap();
+    r.finish(&sig).unwrap()
+}
+
+fn admit(log: &Log, raw: &[u8]) -> u64 {
+    let verified = Event::parse(raw).unwrap().verify().unwrap();
+    log.admit(&verified, Limits::default(), 1).unwrap()
+}
+
+fn confirm(log: &Log, round: &Round, key: &SigningKey87, time: u64) {
+    let id = Identity::from(key.verifying_key());
+    assert!(
+        log.collect(&round.body, id, &reply(&round.body, key, time))
+            .unwrap()
+    );
+}
+
+#[test]
+fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut config, key, d) = fixture(dir.path());
+    let [a, b, c] = [2, 3, 4].map(|n| SigningKey87::from_seed(&[n; 32]).unwrap());
+    config
+        .witnesses
+        .extend([&a, &b, &c].map(|k| k.verifying_key().clone()));
+    config.threshold = 3;
+    config.faults = 1;
+    config.initialize()?;
+    let pins = config.pins()?;
+    let log = Log::open(config.clone())?;
+    let owner = SigningKey87::from_seed(&[23; 32]).unwrap();
+    let raw = published(&owner);
+    assert_eq!(admit(&log, &raw), 0);
+    let genesis = log.prepare(&key, false)?.unwrap();
+    for w in [&a, &b] {
+        confirm(&log, &genesis, w, 1);
+    }
+    assert!(log.snapshot()?.is_none());
+    confirm(&log, &genesis, &c, 1);
+    let first = log.prepare(&key, false)?.unwrap();
+    let bad = reply(&genesis.body, &a, 1);
+    assert!(!log.collect(&first.body, Identity::from(a.verifying_key()), &bad)?);
+    assert!(!log.collect(
+        &first.body,
+        Identity::from(b.verifying_key()),
+        &reply(&first.body, &a, 1)
+    )?);
+    confirm(&log, &first, &a, 1);
+    std::thread::scope(|scope| {
+        for (w, t) in [(&b, 998), (&b, 500), (&c, 999), (&c, 999)] {
+            let (log, first) = (&log, &first);
+            scope.spawn(move || confirm(log, first, w, t));
+        }
+    });
+    assert!(log.prepare(&key, false)?.is_none());
+    let frozen = log.snapshot()?.unwrap();
+    let early = pins.verify(frozen.certificate())?;
+    assert!(early.observed_at(1000).is_none());
+    assert_eq!(early.replies().len(), 3);
+    let renew = log.prepare(&key, true)?.unwrap();
+    assert!(renew.renewal);
+    let conflicting = published(&owner);
+    assert_ne!(conflicting, raw);
+    assert_eq!(admit(&log, &conflicting), 1);
+    let second = log.prepare(&key, false)?.unwrap();
+    assert!(log.request(&renew, None, false)?.is_none());
+    let small = log.request(&second, Some(0), false)?.unwrap();
+    confirm(&log, &first, &d, 1000);
+    let latest = log.snapshot()?.unwrap();
+    let late = pins.verify(latest.certificate())?;
+    assert_eq!(late.replies().len(), 4);
+    assert_eq!(late.signature(), early.signature());
+    assert_eq!(late.observed_at(1000), Some(998));
+    assert_eq!(
+        log.request(&second, Some(0), false)?.unwrap().len(),
+        small.len() + CosignResponse::SIZE
+    );
+    for w in [&a, &b, &c] {
+        confirm(&log, &second, w, 1001);
+    }
+    confirm(&log, &first, &a, 2000);
+    let current = log.snapshot()?.unwrap();
+    assert_eq!(current.body(), &second.body);
+    assert_eq!(frozen.body(), &first.body);
+    assert_eq!(
+        current.interval(0, 2)?,
+        [raw.clone(), conflicting.clone()].concat()
+    );
+    let id = Identity::from(owner.verifying_key());
+    let leaf = current.leaf(id)?;
+    assert_eq!(leaf.modified, 2);
+    let mut history = Vec::new();
+    assert!(
+        current.history(id, &Leaf::empty(id).head, &leaf.head, |i, raw| {
+            history.push((i, raw.to_vec()));
+            Ok(())
+        })?
+    );
+    assert_eq!(history, [(0, raw), (1, conflicting)]);
+    let archived = frozen.certificate().to_vec();
+    drop((frozen, current, latest, log));
+    assert_eq!(config.audit(Some(&archived))?.published, Some(2));
+    Ok(())
+}
+
+#[test]
+fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, w) = fixture(dir.path());
+    config.initialize()?;
+    assert_eq!(
+        config.audit(None)?,
+        Report {
+            admitted: 0,
+            published: None,
+            pending: Some(0)
+        }
+    );
+    let log = Log::open(config.clone())?;
+    let first = published(&w);
+    let suffix = published(&key);
+    assert_eq!(admit(&log, &first), 0);
+    let genesis = log.prepare(&key, true)?.unwrap();
+    let bytes = log.request(&genesis, None, false)?.unwrap();
+    drop(log);
+    let log = Log::open(config.clone())?;
+    let again = log.prepare(&key, false)?.unwrap();
+    assert_eq!(log.request(&again, None, false)?.unwrap(), bytes);
+    confirm(&log, &again, &w, 1);
+
+    // Interrupt between the reservation and signing, then admit a suffix.
+    let target = {
+        let mut writer = log.lock()?;
+        let db = log.owned.db.begin_read()?;
+        let (base, _) = snapshot::current(&db)?.unwrap();
+        let batch = Batch::select(&db, &base, 1, &config.pins()?)?;
+        let mut next = writer.head.clone();
+        next.pending = Some(Proposal::reserve(batch.body.clone(), batch.data));
+        writer.commit(log.owned.write()?, next)?;
+        batch.body
+    };
+    assert_eq!(admit(&log, &suffix), 1);
+    drop(log);
+    assert_eq!(
+        config.audit(None)?,
+        Report {
+            admitted: 2,
+            published: Some(0),
+            pending: Some(1)
+        }
+    );
+    let log = Log::open(config.clone())?;
+    assert_eq!(admit(&log, &suffix), 1);
+    let signed = log.prepare(&key, false)?.unwrap();
+    assert_eq!(signed.body, target);
+    let request = log.request(&signed, None, false)?.unwrap();
+    drop(log);
+    let log = Log::open(config.clone())?;
+    let recovered = log.prepare(&key, false)?.unwrap();
+    assert!(recovered.recovered);
+    assert_eq!(log.request(&recovered, None, false)?.unwrap(), request);
+    let probe = log.request(&recovered, Some(0), true)?.unwrap();
+    assert_eq!(probe.len(), 4852);
+    assert_eq!(probe[..8], 1u64.to_be_bytes());
+    assert_eq!(probe[8..], request[8..4852]);
+
+    // A quorum in an interrupted publication must complete at reopen,
+    // with no signing key, clock or network.
+    {
+        let mut writer = log.lock()?;
+        let mut next = writer.head.clone();
+        next.pending.as_mut().unwrap().replies.insert(
+            Identity::from(w.verifying_key()),
+            reply(&target, &w, 1).into(),
+        );
+        writer.commit(log.owned.write()?, next)?;
+    }
+    drop(log);
+    let log = Log::open(config.clone())?;
+    let snapshot = log.snapshot()?.unwrap();
+    assert_eq!(snapshot.body(), &target);
+    assert_eq!(snapshot.event(0)?, first);
+    assert!(snapshot.event(1).is_err());
+    assert!(log.request(&recovered, None, false)?.is_none());
+    let next = log.prepare(&key, false)?.unwrap();
+    assert_eq!(next.base, 1);
+    assert_eq!(next.body.tree_size(), 2);
+    confirm(&log, &next, &w, 2);
+    assert_eq!(log.snapshot()?.unwrap().event(1)?, suffix);
+    drop((snapshot, log));
+    assert_eq!(
+        config.audit(None)?,
+        Report {
+            admitted: 2,
+            published: Some(2),
+            pending: None
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn rollback_cannot_discard_a_reservation_or_later_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, w) = fixture(dir.path());
+    config.initialize()?;
+    let log = Log::open(config.clone())?;
+    let genesis = log.prepare(&key, false)?.unwrap();
+    confirm(&log, &genesis, &w, 1);
+    admit(&log, &published(&w));
+    drop(log);
+    let earlier = dir.path().join("before");
+    std::fs::copy(&config.db, &earlier)?;
+    let log = Log::open(config.clone())?;
+    let target = log.prepare(&key, false)?.unwrap();
+    drop(log);
+    let reserved = dir.path().join("reserved");
+    std::fs::copy(&config.db, &reserved)?;
+    let log = Log::open(config.clone())?;
+    admit(&log, &published(&key));
+    drop(log);
+    let current = dir.path().join("current");
+    std::fs::copy(&config.db, &current)?;
+    for stale in [earlier, reserved] {
+        std::fs::copy(stale, &config.db)?;
+        assert!(matches!(Log::open(config.clone()), Err(Error::Rollback)));
+        assert!(config.audit(None).is_err());
+    }
+    std::fs::copy(current, &config.db)?;
+    let log = Log::open(config.clone())?;
+    assert_eq!(log.prepare(&key, false)?.unwrap().body, target.body);
+    Ok(())
+}
+
+#[test]
+fn recovery_validates_even_a_guarded_pending_record() -> Result<()> {
+    for failure in ["signature", "reply", "body"] {
+        let dir = tempfile::tempdir()?;
+        let (config, key, w) = fixture(dir.path());
+        config.initialize()?;
+        let log = Log::open(config.clone())?;
+        let genesis = log.prepare(&key, false)?.unwrap();
+        confirm(&log, &genesis, &w, 1);
+        admit(&log, &published(&w));
+        let target = log.prepare(&key, false)?.unwrap();
+        {
+            let mut writer = log.lock()?;
+            let mut next = writer.head.clone();
+            let pending = next.pending.as_mut().unwrap();
+            match failure {
+                "signature" => Arc::make_mut(pending.signature.as_mut().unwrap())[42] ^= 1,
+                "reply" => {
+                    pending.replies.insert(
+                        Identity::from(w.verifying_key()),
+                        reply(&genesis.body, &w, 1).into(),
+                    );
+                }
+                _ => {
+                    // A valid but different root, with the same size and pins.
+                    let b = &target.body;
+                    let mut wrong = *b.log_root();
+                    wrong[0] ^= 1;
+                    pending.body = Body::from_parts(
+                        b.log_id(),
+                        b.tree_size(),
+                        wrong,
+                        b.directory_root(),
+                        b.population().clone(),
+                    )?;
+                    pending.signature = None;
+                }
+            }
+            writer.commit(log.owned.write()?, next)?;
+        }
+        drop(log);
+        let guard = std::fs::read(&config.independent)?;
+        assert!(Log::open(config.clone()).is_err(), "{failure}");
+        assert!(config.audit(None).is_err(), "{failure}");
+        assert_eq!(guard, std::fs::read(&config.independent)?);
+    }
+    Ok(())
+}

@@ -59,10 +59,11 @@ pub enum Error {
     Unauthorized,
     /// The admission window is full. Delay in seconds until the next window.
     RateLimited(u64),
+    Exhausted,
     Corrupt,
     /// Location and cause of a failure during full log verification.
     Audit(String),
-    /// The witness state disagrees with its independent signing record.
+    /// The stored state disagrees with the independent rollback record.
     Rollback,
     /// A competing writer changed the expected records.
     Stale,
@@ -85,9 +86,10 @@ impl fmt::Display for Error {
             Self::RateLimited(delay) => {
                 return write!(f, "admission limited, retry in {delay} seconds");
             }
+            Self::Exhausted => "log index exhausted",
             Self::Corrupt => "inconsistent stored protocol state",
             Self::Audit(message) => return write!(f, "log audit failed at {message}"),
-            Self::Rollback => "witness checkpoint rollback or inconsistency, signing disabled",
+            Self::Rollback => "rollback or inconsistent durable state, signing disabled",
             Self::Stale => "durable state changed",
             Self::Signing => "signer unavailable",
             Self::Log(e) => return e.fmt(f),

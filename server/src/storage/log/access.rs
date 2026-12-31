@@ -1,0 +1,342 @@
+//! Log HTTP access and independent publication and revocation budgets.
+
+use super::Log;
+use crate::{Error, Result};
+use actual_trash_https::{BINARY, SubmissionToken, binary};
+use actual_trash_keys::{Event, tlog::Hash};
+use axum::{
+    Router,
+    body::{Bytes, to_bytes},
+    extract::{Request, State},
+    http::{
+        HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE},
+    },
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use redb::{ReadableTable, TableDefinition, WriteTransaction};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::IpAddr,
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Semaphore;
+
+const CHECKPOINT: &str = "public, max-age=5, must-revalidate, no-transform";
+const EVENTS: &str = "public, max-age=31536000, immutable, no-transform";
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+/// Fixed Unix-time windows. Identity and peer limits apply separately to
+/// each event type. An absent cap disables that limit.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub window_seconds: NonZeroU32,
+    pub publications: Option<NonZeroU32>,
+    pub revocations: Option<NonZeroU32>,
+    pub per_identity: Option<NonZeroU32>,
+    pub per_ip: Option<NonZeroU32>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            window_seconds: NonZeroU32::new(3600).unwrap(),
+            publications: None,
+            revocations: None,
+            per_identity: None,
+            per_ip: None,
+        }
+    }
+}
+
+impl Limits {
+    fn through(self, now: u64) -> u64 {
+        let width = u64::from(self.window_seconds.get());
+        now.saturating_add(width - 1 - now % width)
+    }
+}
+
+fn increment(used: u32, cap: Option<NonZeroU32>, through: u64, now: u64) -> Result<u32> {
+    if cap.is_some_and(|n| used >= n.get()) {
+        return Err(Error::RateLimited((through - now).saturating_add(1)));
+    }
+    Ok(used.saturating_add(1))
+}
+
+const WINDOWS: TableDefinition<u8, (u64, u32)> = TableDefinition::new("admission_windows");
+const PUBLISHERS: TableDefinition<&Hash, u32> = TableDefinition::new("publishers");
+const REVOKERS: TableDefinition<&Hash, u32> = TableDefinition::new("revokers");
+
+/// Called only after standalone verification and exact deduplication. The
+/// accepted counters and the append must commit in the same transaction.
+pub(super) fn charge(
+    tx: &WriteTransaction,
+    limits: Limits,
+    event: Event<'_>,
+    now: u64,
+) -> Result<()> {
+    let (cap, identities) = if event.is_revoke() {
+        (limits.revocations, REVOKERS)
+    } else {
+        (limits.publications, PUBLISHERS)
+    };
+    if cap.is_none() && limits.per_identity.is_none() {
+        return Ok(());
+    }
+    let lane = u8::from(event.is_revoke());
+    let mut windows = tx.open_table(WINDOWS)?;
+    let (through, total) = match windows.get(lane)?.map(|row| row.value()) {
+        Some((end, count)) if now <= end => (end, count),
+        _ => {
+            tx.delete_table(identities)?;
+            (limits.through(now), 0)
+        }
+    };
+    let total = increment(total, cap, through, now)?;
+    if limits.per_identity.is_some() {
+        let mut table = tx.open_table(identities)?;
+        let id = event.identity();
+        let used = table.get(id.as_bytes())?.map_or(0, |row| row.value());
+        table.insert(
+            id.as_bytes(),
+            increment(used, limits.per_identity, through, now)?,
+        )?;
+    }
+    windows.insert(lane, (through, total))?;
+    Ok(())
+}
+
+const PEERS: usize = 4096;
+
+// Attempts include failed authentication and duplicate submissions. Keep
+// socket addresses in memory only, bounded independently in each lane.
+#[derive(Default)]
+struct Attempts {
+    through: u64,
+    counts: HashMap<IpAddr, u32>,
+    order: VecDeque<IpAddr>,
+}
+
+impl Attempts {
+    fn check(&mut self, ip: IpAddr, limits: Limits, now: u64) -> Result<()> {
+        if self.counts.is_empty() || now > self.through {
+            self.through = limits.through(now);
+            self.counts.clear();
+            self.order.clear();
+        }
+        let ip = ip.to_canonical();
+        if !self.counts.contains_key(&ip) {
+            if self.order.len() == PEERS {
+                self.counts.remove(&self.order.pop_front().unwrap());
+            }
+            self.order.push_back(ip);
+        }
+        let count = self.counts.entry(ip).or_default();
+        *count = increment(*count, limits.per_ip, self.through, now)?;
+        Ok(())
+    }
+}
+
+struct Lane {
+    workers: Arc<Semaphore>,
+    attempts: Mutex<Attempts>,
+}
+
+impl Lane {
+    fn new(slots: usize) -> Self {
+        Self {
+            workers: Arc::new(Semaphore::new(slots)),
+            attempts: Mutex::default(),
+        }
+    }
+}
+
+struct Access {
+    log: Arc<Log>,
+    token: Option<SubmissionToken>,
+    limits: Limits,
+    readers: Arc<Semaphore>,
+    publish: Lane,
+    revoke: Lane,
+}
+
+impl Access {
+    fn new(log: Arc<Log>, token: Option<SubmissionToken>, limits: Limits) -> Self {
+        Self {
+            log,
+            token,
+            limits,
+            readers: Arc::new(Semaphore::new(16)),
+            publish: Lane::new(16),
+            revoke: Lane::new(2),
+        }
+    }
+
+    fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/checkpoint", get(read))
+            .route("/events", get(read))
+            .route("/events/", get(read))
+            .route("/events/{*interval}", get(read))
+            .route("/submit/event", post(submit))
+            .layer(middleware::map_response(
+                |mut response: Response| async move {
+                    response
+                        .headers_mut()
+                        .entry(CACHE_CONTROL)
+                        .or_insert(HeaderValue::from_static("no-store"));
+                    response
+                },
+            ))
+            .with_state(self)
+    }
+}
+
+pub fn router(log: Arc<Log>, token: Option<SubmissionToken>, limits: Limits) -> Router {
+    Arc::new(Access::new(log, token, limits)).router()
+}
+
+type Http<T> = std::result::Result<T, StatusCode>;
+
+async fn payload(request: Request, max: usize) -> Http<Bytes> {
+    let (parts, body) = request.into_parts();
+    if parts.uri.query().is_some() {
+        return Err(BAD);
+    }
+    let bytes = to_bytes(body, max).await.map_err(|_| BAD)?;
+    let mut lengths = parts.headers.get_all(CONTENT_LENGTH).iter();
+    if let Some(length) = lengths.next()
+        && (lengths.next().is_some()
+            || !length.as_bytes().iter().all(u8::is_ascii_digit)
+            || length.to_str().ok().and_then(|n| n.parse::<usize>().ok()) != Some(bytes.len()))
+    {
+        return Err(BAD);
+    }
+    Ok(bytes)
+}
+
+async fn run(
+    pool: Arc<Semaphore>,
+    work: impl FnOnce() -> Result<Response> + Send + 'static,
+) -> Http<Response> {
+    let permit = pool.try_acquire_owned().map_err(|_| UNAVAILABLE)?;
+    // A cancelled request can still have a running admission transaction.
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?;
+    match result {
+        Ok(response) => Ok(response),
+        Err(Error::RateLimited(delay)) => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, delay.to_string())],
+        )
+            .into_response()),
+        Err(error) => {
+            eprintln!("log operation failed: {error}");
+            Err(UNAVAILABLE)
+        }
+    }
+}
+
+fn number(raw: &str) -> Http<u64> {
+    if (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    raw.parse().map_err(|_| BAD)
+}
+
+async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response> {
+    // Inspect raw path segments. Percent decoding could hide noncanonical integers.
+    let interval = match req.uri().path() {
+        "/checkpoint" => None,
+        path => {
+            let (start, end) = path
+                .strip_prefix("/events/")
+                .and_then(|s| s.split_once('/'))
+                .ok_or(BAD)?;
+            let (start, end) = (number(start)?, number(end)?);
+            if start >= end {
+                return Err(BAD);
+            }
+            Some((start, end))
+        }
+    };
+    payload(req, 0).await?;
+    run(access.readers.clone(), move || {
+        let Some(snapshot) = access.log.snapshot()? else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        let (cache, data) = if let Some((start, end)) = interval {
+            if end > snapshot.body().tree_size() {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            }
+            (EVENTS, snapshot.interval(start, end)?)
+        } else {
+            (CHECKPOINT, snapshot.certificate().to_vec())
+        };
+        Ok(([(CONTENT_TYPE, BINARY), (CACHE_CONTROL, cache)], data).into_response())
+    })
+    .await
+}
+
+fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|t| t.as_secs())
+        .map_err(|_| Error::Configuration)
+}
+
+async fn submit(State(access): State<Arc<Access>>, req: Request) -> Http<Response> {
+    if !binary(req.headers()) {
+        return Err(BAD);
+    }
+    let peer = req.extensions().get::<IpAddr>().copied();
+    let authorized = access
+        .token
+        .as_ref()
+        .is_none_or(|token| token.accepts(req.headers()));
+    let raw = payload(req, Event::MAX_SIZE).await?;
+    // Only Revoke has the shortest wire length. Parse and verify the
+    // complete frame under a permit before trusting the identity.
+    let workers = if raw.len() == Event::SIZES[0] {
+        access.revoke.workers.clone()
+    } else {
+        access.publish.workers.clone()
+    };
+    run(workers, move || {
+        let Ok(event) = Event::parse(&raw) else {
+            return Ok(BAD.into_response());
+        };
+        if access.limits.per_ip.is_some() {
+            let lane = if event.is_revoke() {
+                &access.revoke
+            } else {
+                &access.publish
+            };
+            lane.attempts
+                .lock()
+                .map_err(|_| Error::Configuration)?
+                .check(peer.ok_or(Error::Configuration)?, access.limits, now()?)?;
+        }
+        if !event.is_revoke() && !authorized {
+            return Ok((StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response());
+        }
+        let Ok(verified) = event.verify() else {
+            return Ok(BAD.into_response());
+        };
+        access.log.admit(&verified, access.limits, now()?)?;
+        Ok(StatusCode::OK.into_response())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

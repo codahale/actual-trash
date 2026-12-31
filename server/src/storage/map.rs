@@ -11,13 +11,14 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, Write
 use std::ops::Bound::{Excluded, Unbounded};
 
 type NodeKey = (&'static [u8; 66], u64);
-const NODES: TableDefinition<NodeKey, &[u8]> = TableDefinition::new("map_nodes");
-const RANKS: TableDefinition<u64, [u64; 2]> = TableDefinition::new("map_ranks");
+pub(super) const NODES: TableDefinition<NodeKey, &[u8]> = TableDefinition::new("map_nodes");
+pub(super) const RANKS: TableDefinition<u64, [u64; 2]> = TableDefinition::new("map_ranks");
 
 // Each change names the version it superseded, or zero for a new path.
 // Index by version so both pruning and abandoning a private suffix visit
 // only affected rows. Discard this index through the oldest retained size.
-const CHANGES: TableDefinition<(u64, &[u8; 66]), u64> = TableDefinition::new("map_changes");
+pub(super) const CHANGES: TableDefinition<(u64, &[u8; 66]), u64> =
+    TableDefinition::new("map_changes");
 
 pub(super) fn init(db: &WriteTransaction) -> Result<()> {
     db.open_table(NODES)?;

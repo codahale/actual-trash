@@ -1,0 +1,282 @@
+//! Drive the durable log's pending checkpoint and idle renewals (§6.3).
+//! A witness's progress selects only the next catch-up proof. All retries
+//! must obtain fresh permission from the log before sending anything.
+
+use super::{Log, Round};
+use crate::https::{self, Endpoint};
+use actual_trash_https::{BINARY, TlsConnector, binary};
+use actual_trash_keys::{
+    Identity,
+    certificate::{CosignResponse, WITNESS_RENEWAL},
+};
+use axum::{
+    body::{Body, Bytes, to_bytes},
+    http::{
+        HeaderMap, Request, Response, StatusCode,
+        header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
+    },
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::{JoinSet, spawn_blocking},
+    time::{Instant, sleep, sleep_until},
+};
+use verified_garbage::mldsa87::SigningKey87;
+
+const CADENCE: Duration = Duration::from_secs(WITNESS_RENEWAL);
+
+pub struct Publisher {
+    log: Arc<Log>,
+    key: Arc<SigningKey87>,
+    peers: Vec<Arc<Peer>>,
+    tls: Option<TlsConnector>,
+}
+
+struct Peer {
+    id: Identity,
+    endpoint: Endpoint,
+    hint: Mutex<Option<u64>>,
+}
+
+impl Publisher {
+    pub fn new(
+        log: Arc<Log>,
+        key: SigningKey87,
+        peers: BTreeMap<Identity, Endpoint>,
+        tls: Option<TlsConnector>,
+    ) -> https::Result<Self> {
+        let pins = log.pins();
+        if pins.log().as_bytes() != key.verifying_key().as_bytes()
+            || !pins.witnesses().keys().eq(peers.keys())
+        {
+            return Err(crate::Error::Configuration.into());
+        }
+        if tls.is_none() && peers.values().any(Endpoint::is_https) {
+            return Err("missing witness trust anchors".into());
+        }
+        if peers.values().any(|peer| !peer.is_https()) {
+            eprintln!("warning: development HTTP trusts the network to reach witnesses");
+        }
+        let peers = peers
+            .into_iter()
+            .map(|(id, endpoint)| {
+                Arc::new(Peer {
+                    id,
+                    endpoint,
+                    hint: Mutex::new(None),
+                })
+            })
+            .collect();
+        Ok(Self {
+            log,
+            key: Arc::new(key),
+            peers,
+            tls,
+        })
+    }
+
+    /// Returning from the worker stops the listener on a local failure.
+    /// Network failures affect only the corresponding witness.
+    pub async fn run(self, interval: Duration) {
+        if let Err(error) = self.publish(interval).await {
+            eprintln!("log publication stopped: {error}");
+        }
+    }
+
+    async fn publish(self, interval: Duration) -> https::Result<()> {
+        let interval = interval.clamp(Duration::from_millis(1), CADENCE);
+        // Bound full uploads separately so a stalled renewal cannot delay
+        // the next advance. A full request can be as large as 64 MiB.
+        let advances = Arc::new(Semaphore::new(4));
+        let renewals = Arc::new(Semaphore::new(64));
+        let mut tasks = JoinSet::new();
+        let mut active = None;
+        let mut next = Instant::now();
+        let mut renewal = next;
+        loop {
+            tokio::select! {
+                _ = sleep_until(next) => (),
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    result??;
+                    continue;
+                }
+            }
+            let now = Instant::now();
+            let renew = now >= renewal;
+            let log = self.log.clone();
+            let key = self.key.clone();
+            let round = spawn_blocking(move || log.prepare(&key, renew)).await??;
+            next = Instant::now() + interval;
+            if renewal > now {
+                next = next.min(renewal);
+            }
+            let Some(round) = round else { continue };
+            let end = round.body.tree_size();
+            if !round.renewal && matches!(active, Some((size, _)) if size == end) {
+                // Existing tasks keep retrying this reservation independently.
+                continue;
+            }
+            renewal = Instant::now() + CADENCE;
+            let permits = if round.renewal { &renewals } else { &advances };
+            let round = Arc::new(round);
+            // Closing the previous channel wakes waiters. In-flight requests
+            // still deliver late signatures and hints for the original body.
+            let (cancel, stopped) = watch::channel(());
+            active = Some((end, cancel));
+            for peer in &self.peers {
+                if !round.renewal && round.signed.contains(&peer.id) {
+                    continue;
+                }
+                tasks.spawn(peer.clone().attempt(
+                    self.log.clone(),
+                    round.clone(),
+                    self.tls.clone(),
+                    permits.clone(),
+                    stopped.clone(),
+                ));
+            }
+        }
+    }
+}
+
+impl Peer {
+    fn remember(&self, size: u64) {
+        let mut hint = self.hint.lock().unwrap();
+        *hint = (*hint).max(Some(size));
+    }
+
+    async fn attempt(
+        self: Arc<Self>,
+        log: Arc<Log>,
+        round: Arc<Round>,
+        tls: Option<TlsConnector>,
+        permits: Arc<Semaphore>,
+        mut stopped: watch::Receiver<()>,
+    ) -> https::Result<()> {
+        let session = self.endpoint.session(tls.as_ref());
+        let end = round.body.tree_size();
+        let advance = round.base < end;
+        let mut probe = advance && round.recovered;
+        let mut conflict = None;
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let permit = tokio::select! {
+                biased;
+                _ = stopped.changed() => return Ok(()),
+                permit = permits.acquire() => permit?,
+            };
+            // A conflict overrides even a greater remembered size for this
+            // retry only. A recovery probe never sends a proof.
+            let old = conflict.or_else(|| *self.hint.lock().unwrap());
+            let store = log.clone();
+            let target = round.clone();
+            let wire = spawn_blocking(move || store.request(&target, old, probe)).await??;
+            let Some(wire) = wire else { return Ok(()) };
+            if stopped.has_changed().is_err() {
+                return Ok(());
+            }
+            let request = Request::post("/cosign")
+                .header(CONTENT_TYPE, BINARY)
+                .body(wire)?;
+            let response = session.request(request, |r| read(r.map(Body::new))).await;
+            drop(permit);
+            let immediate = conflict.is_none();
+            conflict = None;
+            let mut retry_after = None;
+            let id = self.id;
+            match response {
+                Ok(Reply::Signature(bytes)) => {
+                    let store = log.clone();
+                    let target = round.clone();
+                    if spawn_blocking(move || store.collect(&target.body, id, &bytes)).await?? {
+                        self.remember(end);
+                        return Ok(());
+                    }
+                    eprintln!("invalid signature from witness {id}");
+                }
+                Ok(Reply::Conflict(size, delay)) => {
+                    self.remember(size);
+                    conflict = Some(size);
+                    retry_after = delay;
+                }
+                Ok(Reply::Failure(status, delay)) => {
+                    eprintln!("witness {id} failed to cosign ({status})");
+                    retry_after = delay;
+                }
+                Err(error) => eprintln!("witness {id} unavailable: {error}"),
+            }
+            probe = advance && conflict.is_none();
+            let delay = if immediate && conflict.is_some() {
+                Duration::ZERO
+            } else {
+                let delay = backoff;
+                backoff = (backoff * 2).min(CADENCE);
+                delay
+            };
+            tokio::select! {
+                _ = stopped.changed() => return Ok(()),
+                _ = sleep(delay.max(retry_after.unwrap_or_default())) => (),
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    Signature(Bytes),
+    Conflict(u64, Option<Duration>),
+    Failure(StatusCode, Option<Duration>),
+}
+
+// Discard diagnostics without reading. Bound both declared and received
+// lengths, including the eight-byte exception for 409.
+async fn read(response: Response<Body>) -> Reply {
+    let (parts, body) = response.into_parts();
+    let after = retry_after(&parts.headers, SystemTime::now());
+    let failure = Reply::Failure(parts.status, after);
+    let length = match parts.status {
+        StatusCode::OK => CosignResponse::SIZE,
+        StatusCode::CONFLICT => 8,
+        _ => return failure,
+    };
+    if !binary(&parts.headers)
+        || parts.headers.get_all(CONTENT_LENGTH).iter().any(|v| {
+            let Ok(value) = v.to_str() else { return true };
+            !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<usize>() != Ok(length)
+        })
+    {
+        return failure;
+    }
+    let Ok(bytes) = to_bytes(body, length).await else {
+        return failure;
+    };
+    if bytes.len() != length {
+        return failure;
+    }
+    if parts.status == StatusCode::OK {
+        Reply::Signature(bytes)
+    } else {
+        Reply::Conflict(u64::from_be_bytes(*bytes.first_chunk().unwrap()), after)
+    }
+}
+
+fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
+        Duration::from_secs(value.parse().ok()?)
+    } else {
+        httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(now)
+            .unwrap_or_default()
+    };
+    Some(delay.min(Duration::from_secs(86400)))
+}
+
+#[cfg(test)]
+mod tests;

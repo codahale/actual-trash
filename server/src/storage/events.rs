@@ -14,13 +14,15 @@ use std::borrow::Cow;
 // A single 8,861-byte value would use four 4 KiB pages. Leave room for
 // the hash and table overhead in two pages and pack the tails separately.
 const INLINE: usize = 8000;
-const EVENTS: TableDefinition<u64, (&Hash, &[u8])> = TableDefinition::new("events");
-const TAILS: TableDefinition<u64, &[u8]> = TableDefinition::new("event_tails");
-const EVENT_HASHES: TableDefinition<(&Hash, u64), ()> = TableDefinition::new("event_hashes");
-const SUBTREES: TableDefinition<(u64, u32), &Hash> = TableDefinition::new("subtrees");
-const HISTORY: TableDefinition<(&Hash, u64), &Hash> = TableDefinition::new("history");
-const HEADS: TableDefinition<(&Hash, &Hash), u64> = TableDefinition::new("history_heads");
-const OWNERS: TableDefinition<u64, &Hash> = TableDefinition::new("history_owners");
+pub(super) const EVENTS: TableDefinition<u64, (&Hash, &[u8])> = TableDefinition::new("events");
+pub(super) const TAILS: TableDefinition<u64, &[u8]> = TableDefinition::new("event_tails");
+pub(super) const EVENT_HASHES: TableDefinition<(&Hash, u64), ()> =
+    TableDefinition::new("event_hashes");
+pub(super) const SUBTREES: TableDefinition<(u64, u32), &Hash> = TableDefinition::new("subtrees");
+pub(super) const HISTORY: TableDefinition<(&Hash, u64), &Hash> = TableDefinition::new("history");
+pub(super) const HEADS: TableDefinition<(&Hash, &Hash), u64> =
+    TableDefinition::new("history_heads");
+pub(super) const OWNERS: TableDefinition<u64, &Hash> = TableDefinition::new("history_owners");
 
 pub(super) fn init(db: &WriteTransaction) -> Result<()> {
     db.open_table(EVENTS)?;

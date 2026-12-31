@@ -1,0 +1,346 @@
+//! Admission and publication for a single log (§§6.3, 7.2–7.3).
+//!
+//! Keep the independent record outside the database's restore domain.
+//! Never initialize a previously used key, even if both files are missing.
+//! A joint rollback requires independent operator reconciliation.
+
+mod anchor;
+mod audit;
+mod batch;
+
+mod access;
+mod publisher;
+mod record;
+use super::{Owned, Reader, Role, Snapshot, Store, events, snapshot};
+use crate::{Error, Result};
+pub use access::{Limits, router};
+use actual_trash_keys::{
+    Identity, VerifiedEvent, VerifyingKey87,
+    certificate::{Body, CosignResponse, MAX_BATCH_BYTES, Pins},
+    tlog::Frontier,
+};
+use anchor::Anchor;
+use axum::body::Bytes;
+use batch::Batch;
+pub use publisher::Publisher;
+use record::{Head, Proposal};
+use redb::{ReadableDatabase, WriteTransaction};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use verified_garbage::mldsa87::SigningKey87;
+
+#[derive(Clone)]
+pub struct Config {
+    pub db: PathBuf,
+    pub independent: PathBuf,
+    pub log: VerifyingKey87,
+    pub witnesses: Vec<VerifyingKey87>,
+    pub threshold: usize,
+    pub faults: usize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Report {
+    pub admitted: u64,
+    pub published: Option<u64>,
+    pub pending: Option<u64>,
+}
+
+impl Config {
+    pub fn pins(&self) -> Result<Pins<'_>> {
+        Ok(Pins::new(
+            &self.log,
+            &self.witnesses,
+            self.threshold,
+            self.faults,
+        )?)
+    }
+
+    /// Exclusively create both records and reserve the unique genesis.
+    pub fn initialize(&self) -> Result<()> {
+        let store = Store::create(&self.db, Role::Log, self.pins()?)?;
+        let tx = store.owned.write()?;
+        let head = Head {
+            admitted: Frontier::default(),
+            published: None,
+            certificate: Bytes::new(),
+            pending: Some(Proposal::reserve(Body::genesis(&self.log), Bytes::new())),
+        };
+        let digest = head.save(&tx)?;
+        Anchor::create(&self.independent, &store.pins, tx, digest)?;
+        Ok(())
+    }
+
+    /// Replay admissions and check certificates without signing or repairing.
+    pub fn audit(&self, retained: Option<&[u8]>) -> Result<Report> {
+        let store = Store::open(&self.db, Role::Log, self.pins()?)?;
+        let db = store.owned.db.begin_read()?;
+        let head = Head::recover(&db, &store.pins, retained)?;
+        Anchor::audit(&self.independent, &store.pins, &db, head.digest())?;
+        Ok(Report {
+            admitted: head.admitted.size(),
+            published: head.published.as_ref().map(|p| p.body.tree_size()),
+            pending: head.pending.as_ref().map(|p| p.body.tree_size()),
+        })
+    }
+}
+
+struct Writer {
+    anchor: Anchor,
+    head: Head,
+}
+
+impl Writer {
+    fn commit(&mut self, tx: WriteTransaction, next: Head) -> Result<()> {
+        let digest = next.save(&tx)?;
+        self.anchor.commit(tx, digest)?;
+        self.head = next;
+        Ok(())
+    }
+}
+
+pub struct Log {
+    config: Config,
+    owned: Arc<Owned>,
+    writer: Mutex<Writer>,
+}
+
+#[derive(Clone)]
+pub struct Round {
+    pub body: Body,
+    pub base: u64,
+    pub renewal: bool,
+    pub signed: BTreeSet<Identity>,
+    pub recovered: bool,
+}
+
+impl Log {
+    pub fn open(config: Config) -> Result<Self> {
+        let store = Store::open(&config.db, Role::Log, config.pins()?)?;
+        let db = store.owned.db.begin_read()?;
+        let head = Head::recover(&db, &store.pins, None)?;
+        let anchor = Anchor::open(&config.independent, &store.pins, &db, head.digest())?;
+        let owned = store.owned;
+        let mut writer = Writer { anchor, head };
+        if writer
+            .head
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.replies.len() >= config.threshold)
+        {
+            let tx = owned.write()?;
+            let mut next = writer.head.clone();
+            next.publish(&db, &tx, &store.pins)?;
+            writer.commit(tx, next)?;
+        }
+        Ok(Self {
+            config,
+            owned,
+            writer: Mutex::new(writer),
+        })
+    }
+
+    fn pins(&self) -> Pins<'_> {
+        self.config
+            .pins()
+            .expect("validated immutable log configuration")
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Writer>> {
+        let mut writer = self.writer.lock().map_err(|_| Error::Rollback)?;
+        writer.anchor.check()?;
+        Ok(writer)
+    }
+
+    /// Start a read transaction outside the interval between the database
+    /// commit and the independent record update.
+    pub fn snapshot(&self) -> Result<Option<Snapshot>> {
+        let _guard = self.lock()?;
+        Reader(self.owned.clone()).current()
+    }
+
+    pub fn admit(&self, verified: &VerifiedEvent<'_>, limits: Limits, now: u64) -> Result<u64> {
+        let event = verified.event();
+        let raw = event.as_bytes();
+        let mut writer = self.lock()?;
+        let index = writer.head.admitted.size();
+        let db = self.owned.db.begin_read()?;
+        if let Some(prior) = events::find(&db, index, raw)? {
+            return Ok(prior);
+        }
+        if index == u64::MAX {
+            return Err(Error::Exhausted);
+        }
+        let mut next = writer.head.clone();
+        let tx = self.owned.write()?;
+        access::charge(&tx, limits, event, now)?;
+        events::append(&tx, &mut next.admitted, raw)?;
+        writer.commit(tx, next)?;
+        Ok(index)
+    }
+
+    /// Keep admissions available during proof construction. Recheck the
+    /// base after reacquiring the lock, then reserve and sign separately.
+    pub fn prepare(&self, key: &SigningKey87, renew: bool) -> Result<Option<Round>> {
+        if Identity::from(key.verifying_key()) != Identity::from(&self.config.log) {
+            return Err(Error::Configuration);
+        }
+        let mut writer = self.lock()?;
+        if writer.head.pending.is_none() {
+            let published = writer.head.published.as_ref().ok_or(Error::Corrupt)?;
+            let size = writer.head.admitted.size();
+            if published.body.tree_size() == size {
+                return Ok(renew.then(|| published.round(size, true)));
+            }
+            let db = self.owned.db.begin_read()?;
+            drop(writer);
+            let (base, _) = snapshot::current(&db)?.ok_or(Error::Corrupt)?;
+            let batch = Batch::select(&db, &base, size, &self.pins())?;
+            writer = self.lock()?;
+            if writer.head.pending.is_none() {
+                if writer.head.published.as_ref().map(|p| &p.body) != Some(&base.body) {
+                    return Ok(None);
+                }
+                let mut next = writer.head.clone();
+                next.pending = Some(Proposal::reserve(batch.body, batch.data));
+                writer.commit(self.owned.write()?, next)?;
+            }
+        }
+        if writer.head.pending.as_ref().unwrap().signature.is_none() {
+            let mut next = writer.head.clone();
+            let target = next.pending.as_mut().unwrap();
+            let signature = key
+                .sign(&target.body.encode(), Body::LOG_CONTEXT)
+                .map_err(|_| Error::Signing)?;
+            target.body.verify_log(&self.config.log, &signature)?;
+            target.signature = Some(Arc::new(signature));
+            writer.commit(self.owned.write()?, next)?;
+        }
+        let base = writer
+            .head
+            .published
+            .as_ref()
+            .map_or(0, |p| p.body.tree_size());
+        Ok(Some(
+            writer.head.pending.as_ref().unwrap().round(base, false),
+        ))
+    }
+
+    /// Recheck the live target on every retry. A probe recovers a missing
+    /// response and cannot carry a proof to an uncertified body.
+    pub fn request(&self, round: &Round, old: Option<u64>, probe: bool) -> Result<Option<Bytes>> {
+        let writer = self.lock()?;
+        let head = &writer.head;
+        let current = if round.renewal {
+            head.published.as_ref().filter(|_| head.pending.is_none())
+        } else {
+            head.pending.as_ref()
+        };
+        let Some(target) = current.filter(|p| p.body == round.body) else {
+            return Ok(None);
+        };
+        let base = head.published.as_ref().map_or(0, |p| p.body.tree_size());
+        if base != round.base {
+            return Err(Error::Stale);
+        }
+        let old = old.filter(|n| !probe && *n < base);
+        let start = if probe { target.body.tree_size() } else { base };
+        let mut header = start.to_be_bytes().to_vec();
+        header.extend(target.body.encode());
+        header.extend_from_slice(target.signature.as_deref().ok_or(Error::Signing)?);
+        header.push(u8::from(old.is_some()));
+        if let Some(old) = old {
+            header.extend(old.to_be_bytes());
+            header.extend_from_slice(&head.certificate);
+            let db = self.owned.db.begin_read()?;
+            header.extend_from_slice(events::roots(&db, base, old, base)?.as_flattened());
+        }
+        let data = if probe || round.renewal {
+            Bytes::new()
+        } else {
+            target.validation.clone()
+        };
+        drop(writer);
+        if header.len() + data.len() > MAX_BATCH_BYTES {
+            return Err(Error::Corrupt);
+        }
+        header.extend_from_slice(&data);
+        Ok(Some(header.into()))
+    }
+
+    /// Return whether this peer actually signed this body. A late valid
+    /// reply confirms progress even if its target has been superseded.
+    pub fn collect(&self, body: &Body, id: Identity, bytes: &[u8]) -> Result<bool> {
+        let pins = self.pins();
+        let (Some(key), Ok(reply)) = (pins.witnesses().get(&id), CosignResponse::parse(bytes))
+        else {
+            return Ok(false);
+        };
+        if body.log_id() != Identity::from(&self.config.log)
+            || body.verify_reply(key, reply).is_err()
+        {
+            return Ok(false);
+        }
+        let mut writer = self.lock()?;
+        let mut next = writer.head.clone();
+        let pending = next.pending.as_ref().is_some_and(|p| &p.body == body);
+        let record = if pending {
+            &mut next.pending
+        } else {
+            &mut next.published
+        };
+        let Some(target) = record
+            .as_mut()
+            .filter(|p| &p.body == body && p.signature.is_some())
+        else {
+            return Ok(true);
+        };
+        if let Some(old) = target.replies.get(&id)
+            && CosignResponse::parse(old)?.timestamp() >= reply.timestamp()
+        {
+            return Ok(true);
+        }
+        target.replies.insert(id, Bytes::copy_from_slice(bytes));
+        let tx = self.owned.write()?;
+        if !pending || target.replies.len() >= pins.threshold() {
+            let db = self.owned.db.begin_read()?;
+            next.publish(&db, &tx, &pins)?;
+        }
+        writer.commit(tx, next)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+fn fixture(dir: &std::path::Path) -> (Config, SigningKey87, SigningKey87) {
+    let log = SigningKey87::from_seed(&[9; 32]).unwrap();
+    let witness = SigningKey87::from_seed(&[5; 32]).unwrap();
+    (
+        Config {
+            db: dir.join("log.redb"),
+            independent: dir.join("log.guard"),
+            log: log.verifying_key().clone(),
+            witnesses: vec![witness.verifying_key().clone()],
+            threshold: 1,
+            faults: 0,
+        },
+        log,
+        witness,
+    )
+}
+
+#[cfg(test)]
+fn reply(body: &Body, key: &SigningKey87, time: u64) -> Vec<u8> {
+    let mut raw = time.to_be_bytes().to_vec();
+    raw.extend(
+        key.sign(&body.timestamped(time), Body::WITNESS_CONTEXT)
+            .unwrap(),
+    );
+    raw
+}
+
+#[cfg(test)]
+mod tests;
