@@ -183,10 +183,11 @@ async fn refresh(
     trace: &Mutex<Trace>,
     tree: &Directory,
     prior: usize,
+    selection: Selection,
 ) -> Trace {
     let size = tree.size() as usize;
     let report = client
-        .refresh(network, 0, Selection::Contacts, || Some(1), |_| {})
+        .refresh(network, 0, selection, || Some(1), |_| {})
         .await
         .unwrap();
     assert_eq!(report.size, tree.size());
@@ -336,9 +337,28 @@ async fn cold_and_incremental_coverage_match_replay() {
         }
         assert_eq!(store.reader().current().unwrap().unwrap().body(), &body);
         let mut cold = make_client(&format!("cold-{size}"));
-        let all = refresh(&mut cold, &network, &trace, &tree, 0).await;
+        let all = refresh(&mut cold, &network, &trace, &tree, 0, Selection::Contacts).await;
         check_records(&events[..size], &tree, &all);
-        let delta = refresh(&mut incremental, &network, &trace, &tree, prior).await;
+        if size == 610 {
+            // With one bucket, selecting the newest or the oldest contact
+            // must consume the same complete transcript as refreshing all.
+            for name in ["610", "1"] {
+                let mut paired = make_client(&format!("selected-{name}"));
+                let selection = Selection::Contact(paired.contacts()[name]);
+                let batches = refresh(&mut paired, &network, &trace, &tree, 0, selection).await;
+                assert!(batches == all);
+                check_records(&events[..size], &tree, &batches);
+            }
+        }
+        let delta = refresh(
+            &mut incremental,
+            &network,
+            &trace,
+            &tree,
+            prior,
+            Selection::Contacts,
+        )
+        .await;
         assert!(all.starts_with(&delta));
         for client in [&cold, &incremental] {
             assert_eq!(client.checkpoint().unwrap(), cert);
@@ -358,9 +378,18 @@ async fn cold_and_incremental_coverage_match_replay() {
             let id = Event::parse(&events[600]).unwrap().identity();
             assert!(cold.contact(id).is_none());
             other.pin_contact("other", id).unwrap();
-            let same_bucket = refresh(&mut other, &network, &trace, &tree, 0).await;
+            let same_bucket =
+                refresh(&mut other, &network, &trace, &tree, 0, Selection::Contacts).await;
             assert!(same_bucket == all);
-            let unchanged = refresh(&mut incremental, &network, &trace, &tree, size).await;
+            let unchanged = refresh(
+                &mut incremental,
+                &network,
+                &trace,
+                &tree,
+                size,
+                Selection::Contacts,
+            )
+            .await;
             assert!(unchanged.is_empty());
         }
         prior = size;

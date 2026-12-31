@@ -543,6 +543,110 @@ async fn directory_transcript(
 }
 
 #[tokio::test]
+async fn contact_selection_preserves_bucket_checks_and_independent_clocks() -> Result<()> {
+    use crate::thin::{ClientStore, Entry, Freshness, Selection, Status};
+    use actual_trash_keys::{Event, Identity, tlog::Frontier};
+
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let config = scenarios::deployment(&url);
+    let network = Network::new(&config, &[])?;
+    let checkpoint = CLIENT.bytes_vec("checkpoint_1");
+    let root = config.pins()?.verify(&checkpoint)?.body().directory_root();
+    let digest = Identity::from(root.digest);
+    let a = Identity::from_bytes(CLIENT.bytes("owner"));
+    let b = Identity::from_bytes(CLIENT.bytes("contact"));
+    let mut frontier = Frontier::default();
+    frontier.append(CLIENT.bytes("extension_1"))?;
+    for selected in [a, b] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("client");
+        let mut client = ClientStore::create(&path, config.clone())?;
+        client.pin_contact("a", a)?;
+        client.pin_contact("b", b)?;
+        client.restore_pin(&checkpoint, Some(frontier.clone()))?;
+        client.update(|p| {
+            // A still needs the opening. Only B has seen the clock past 200.
+            for (id, size, observed, local) in [(a, 0, 50, 90), (b, 1, 80, 201)] {
+                let prior = p.contacts.get_mut(&id).unwrap();
+                prior.size = Some(size);
+                prior.entry = Some(Entry::empty(id));
+                prior.freshness = Freshness {
+                    status: Some(Status::Verified),
+                    observed: Some(observed),
+                    local: Some(local),
+                };
+            }
+            Ok(())
+        })?;
+        let before = client.profile.contacts.clone();
+        for damaged in [true, false] {
+            let mut record = CLIENT.bytes_vec("bucket_1");
+            if damaged {
+                record[Event::SIZES[2] - 1] ^= 1;
+            }
+            let serve = async {
+                origin
+                    .respond("/checkpoint", binary_response(checkpoint.clone()))
+                    .await;
+                origin
+                    .respond(
+                        &format!("/proof/{digest}/-"),
+                        binary_response(CLIENT.bytes_vec("group_1")),
+                    )
+                    .await;
+                origin
+                    .respond(&format!("/bucket/-/{digest}/1"), binary_response(record))
+                    .await;
+            };
+            let refresh = client.refresh(
+                &network,
+                0,
+                Selection::Contact(selected),
+                || Some(200),
+                |_| {},
+            );
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(refresh, serve)
+            })
+            .await
+            .unwrap();
+            assert!(origin.requests.is_empty());
+            client = ClientStore::open(&path, config.clone())?;
+            if damaged {
+                assert!(matches!(result, Err(Error::InvalidEvent)));
+                assert_eq!(client.profile.contacts, before);
+                continue;
+            }
+            let report = result?;
+            for (id, status, observed, local) in [
+                (a, Status::Verified, 100, 200),
+                (b, Status::ClockError, 80, 201),
+            ] {
+                assert_eq!(report.contacts[&id], status);
+                let saved = client.contact(id).unwrap();
+                assert_eq!(saved.size, Some(1));
+                assert_eq!(
+                    saved.freshness,
+                    Freshness {
+                        status: Some(status),
+                        observed: Some(observed),
+                        local: Some(local),
+                    }
+                );
+            }
+            let first = client.contact(a).unwrap();
+            let second = client.contact(b).unwrap();
+            assert_eq!(first.entry.as_ref().unwrap().leaf.value.index(), Some(0));
+            assert_eq!(second.entry, Some(Entry::empty(b)));
+            assert!(!first.freshness.stale(Some(202), 110));
+            assert!(second.freshness.stale(Some(202), 110));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn incremental_and_cold_refresh_agree_after_a_damaged_response() -> Result<()> {
     use crate::thin::{ClientStore, Selection, Status};
     use actual_trash_keys::Identity;
