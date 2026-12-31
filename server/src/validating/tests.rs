@@ -331,6 +331,55 @@ async fn advance_during_a_stalled_request() {
 }
 
 #[tokio::test]
+async fn partial_advance_supersedes_a_stalled_invalid_certificate() -> Result<()> {
+    let mut signers = [key(), SigningKey87::from_seed(&[6; 32]).unwrap()];
+    signers.sort_by_key(|k| Identity::from(k.verifying_key()));
+    let (base, _, _) = advance(2);
+    let mut proof = header(&base, 2, true);
+    let end = proof.len() - 1;
+    proof.extend(0u64.to_be_bytes());
+    proof.extend_from_within(8..end);
+    proof.push(0xc0);
+    let replies = proof.len();
+    for signer in &signers {
+        proof.extend(100u64.to_be_bytes());
+        proof.extend(
+            signer
+                .sign(&base.timestamped(100), Body::WITNESS_CONTEXT)
+                .unwrap(),
+        );
+    }
+    let (current, mut partial, data) = advance(1);
+    partial.extend(data);
+    for i in 0..2 {
+        let root = tempfile::tempdir()?;
+        let config = Config {
+            witnesses: signers.iter().map(|k| k.verifying_key().clone()).collect(),
+            threshold: 2,
+            ..config(root.path())
+        };
+        config.initialize(key().verifying_key())?;
+        let mut service = Service::open(key(), vec![config])?;
+        service.clock = || Some(100);
+        let app = service.router();
+        // Exercise both the deferred local signature and a peer signature.
+        let mut invalid = proof.clone();
+        invalid[replies + i * CosignResponse::SIZE + 8] ^= 1;
+        post_bytes(&app, invalid.clone(), INVALID).await;
+        let last = invalid.pop().unwrap();
+        let (resume, task) = stalled(&app, invalid, StatusCode::CONFLICT).await;
+        let reply = post_bytes(&app, partial.clone(), StatusCode::OK).await;
+        resume.send(Bytes::from(vec![last])).unwrap();
+        assert_eq!(task.await.unwrap().as_ref(), &1u64.to_be_bytes());
+        assert_eq!(
+            post_bytes(&app, header(&current, 1, false), StatusCode::OK).await,
+            reply
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn self_signature_rechecks_durable_progress_after_a_stalled_certificate() {
     static NOW: AtomicU64 = AtomicU64::new(40);
     let genesis = header(&Body::genesis(LOG.verifying_key()), 0, false);

@@ -449,10 +449,12 @@ impl Session {
         let Action::CatchUp(current) = self.decide(&store)? else {
             return Ok(None);
         };
-        let checked = checked.map_err(verification_status)?;
-        if let Some(own_reply) = checked.own() {
+        let mut checked = checked.map_err(verification_status);
+        if let Ok(candidate) = &checked
+            && let Some(own_reply) = candidate.own()
+        {
             let mut intent = store.record().clone();
-            intent.intent = Some((checked.body().clone(), Box::new(*own_reply.as_bytes())));
+            intent.intent = Some((candidate.body().clone(), Box::new(*own_reply.as_bytes())));
             store.commit(intent)?;
             resolve_intent(&mut store, own)?;
             if store.record().halted {
@@ -462,13 +464,14 @@ impl Session {
                 );
                 return Err(UNAVAILABLE.into());
             }
-            return Err(INVALID.into());
+            checked = Err(INVALID);
         }
-        // Partial progress invalidates the roots, but cannot explain our
-        // signature on a certificate still ahead of the durable body.
+        // A valid signature ahead of our state always halts above. Otherwise
+        // a stale starting size takes precedence over certificate errors.
         if current != old {
             return Err(Rejection::Behind(current));
         }
+        let checked = checked?;
         Ok(Some((
             checked.body().clone(),
             Box::new(*checked.signature()),
