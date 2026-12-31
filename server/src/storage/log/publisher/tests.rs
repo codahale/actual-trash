@@ -474,6 +474,94 @@ async fn queued_advance(early_quorum: bool) {
 }
 
 #[tokio::test]
+async fn late_conflict_selects_the_first_proof_on_the_next_advance() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, key, peers, late) = four_witnesses(dir.path());
+    let id = Identity::from(late.verifying_key());
+    let app = validator(dir.path(), &config, late);
+    let log = Arc::new(Log::open(config).unwrap());
+    expired(&log, &log.prepare(&key, false).unwrap().unwrap(), &peers);
+    admit(&log, 21);
+    let first = log.prepare(&key, false).unwrap().unwrap();
+    let wire = log.request(&first, None, false).unwrap().unwrap();
+    assert_eq!(post(&app, wire).await.status(), StatusCode::OK);
+    expired(&log, &first, &peers);
+    admit(&log, 22);
+    expired(&log, &log.prepare(&key, false).unwrap().unwrap(), &peers);
+
+    // D is at 1 with no hint at the log. Hold its response to [2, 3)
+    // until the other three witnesses have certified size 3.
+    admit(&log, 23);
+    let round = log.prepare(&key, false).unwrap().unwrap();
+    let mut d = Server::new().await;
+    let mut endpoints = BTreeMap::from([(id, d.endpoint.clone())]);
+    let mut others = Vec::new();
+    for signer in peers {
+        let server = Server::new().await;
+        endpoints.insert(
+            Identity::from(signer.verifying_key()),
+            server.endpoint.clone(),
+        );
+        others.push((server, signer));
+    }
+    let worker = Publisher::new(log.clone(), key, endpoints, None).unwrap();
+    let peer = worker.peers.iter().find(|p| p.id == id).unwrap().clone();
+    d.jobs.spawn(worker.run(Duration::from_millis(30)));
+    let stalled = d.next().await;
+    assert_eq!(stalled.wire[4851], 0);
+    for (server, signer) in &mut others {
+        let upload = server.next().await;
+        assert_eq!(upload.wire, stalled.wire);
+        upload
+            .respond
+            .send(
+                Response::builder()
+                    .header(CONTENT_TYPE, BINARY)
+                    .body(Body::from(reply(&round.body, signer, 1)))
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    published(&log, 3).await;
+    let base = log.snapshot().unwrap().unwrap();
+    stalled.conflict(&app, 1).await;
+    let wait_for_hint = async |size| {
+        timeout(Duration::from_secs(5), async {
+            while *peer.hint.lock().unwrap() != Some(size) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for_hint(1).await;
+
+    // The very next request must be [3, 4), with both missing leaves
+    // and the certificate at 3. A retry of [2, 3) would arrive first.
+    admit(&log, 24);
+    let next = d.next().await;
+    let bare = others[0].0.next().await;
+    assert_eq!(bare.wire[..8], 3u64.to_be_bytes());
+    assert_eq!(bare.wire[72..80], 4u64.to_be_bytes());
+    assert_eq!(bare.wire[4851], 0);
+    let mut expected = bare.wire[..4851].to_vec();
+    expected.push(1);
+    expected.extend(1u64.to_be_bytes());
+    expected.extend_from_slice(base.certificate());
+    for index in [1, 2] {
+        expected.extend(actual_trash_keys::tlog::leaf_hash(
+            &base.event(index).unwrap(),
+        ));
+    }
+    expected.extend_from_slice(&bare.wire[4852..]);
+    assert_eq!(next.wire.as_ref(), expected);
+    let signed = next.validate(&app).await;
+    assert_eq!(signed.status(), StatusCode::OK);
+    next.respond.send(signed).unwrap();
+    wait_for_hint(4).await;
+}
+
+#[tokio::test]
 async fn idle_ticks_keep_the_queued_renewal_ahead_of_new_requests() {
     use std::task::{Context, Waker};
 
