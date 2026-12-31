@@ -160,6 +160,44 @@ async fn direct_revocation_has_separate_capacity_and_budget() -> Result<()> {
 }
 
 #[tokio::test]
+async fn early_rejections_charge_only_peer_attempts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, _, _) = fixture(dir.path());
+    config.initialize()?;
+    let log = Arc::new(Log::open(config.clone())?);
+    let token = || SubmissionToken::read(&[b'a'; 64][..]).unwrap();
+    let app = router(
+        log,
+        Some(token()),
+        Limits {
+            window_seconds: NonZeroU32::MAX,
+            per_ip: NonZeroU32::new(1),
+            per_identity: NonZeroU32::new(1),
+            publications: NonZeroU32::new(1),
+            ..Limits::default()
+        },
+    );
+    let authorized = |raw: &[u8], peer: u8| {
+        let mut request = submission(raw);
+        request
+            .extensions_mut()
+            .insert(IpAddr::from([127, 0, 0, peer]));
+        token().attach(&mut request);
+        request
+    };
+    let valid = signed(7, false);
+    let mut invalid = valid.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    send(&app, submission(&invalid), 401).await;
+    send(&app, authorized(&invalid, 1), 429).await;
+    send(&app, authorized(&invalid, 2), 400).await;
+    send(&app, authorized(&valid, 3), 200).await;
+    drop(app);
+    assert_eq!(config.audit(None)?.admitted, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn malformed_requests_do_not_charge_identity_limits() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (config, _, _) = fixture(dir.path());
