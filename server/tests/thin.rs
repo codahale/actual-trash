@@ -276,7 +276,9 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     client.pin_contact("self", id)?;
     let absent = Identity::from([7; 64]);
     client.pin_contact("absent", absent)?;
-    let report = client.refresh(&network, 0, Selection::All, clock).await?;
+    let report = client
+        .refresh(&network, 0, Selection::All, clock, |_| {})
+        .await?;
     assert_eq!(report.size, 0);
     assert_eq!(report.audits[0].status, Status::Verified);
     paths.lock().unwrap().clear();
@@ -289,7 +291,7 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     replicated(&reader, 1).await;
 
     let report = client
-        .refresh(&network, 0, Selection::Contacts, clock)
+        .refresh(&network, 0, Selection::Contacts, clock, |_| {})
         .await?;
     assert_eq!(report.size, 1);
     assert!(report.audits.is_empty());
@@ -316,7 +318,7 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
         Err(Error::Restricted)
     ));
     let report = client
-        .refresh(&network, 0, Selection::Owner(id), clock)
+        .refresh(&network, 0, Selection::Owner(id), clock, |_| {})
         .await?;
     assert!(report.audits[0].unknown.is_empty());
     assert_eq!(report.audits[0].status, Status::Verified);
@@ -339,7 +341,9 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     client.submit_publish(&network, id, second).await?;
     client.submit_publish(&network, id, first).await?;
     replicated(&reader, 3).await;
-    let report = client.refresh(&network, 0, Selection::All, clock).await?;
+    let report = client
+        .refresh(&network, 0, Selection::All, clock, |_| {})
+        .await?;
     assert!(!report.audits[0].missing_receiver);
     assert!(report.audits[0].unknown.is_empty());
     let winner = client.publication(id, second)?;
@@ -389,7 +393,7 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     replicated(&reader, 4).await;
     assert!(client.revocation(id).is_none());
     client
-        .refresh(&network, 0, Selection::Contact(id), clock)
+        .refresh(&network, 0, Selection::Contact(id), clock, |_| {})
         .await?;
     drop(client);
     let client = ClientStore::open(&path, deployment)?;

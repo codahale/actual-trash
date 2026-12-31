@@ -417,7 +417,7 @@ async fn sync(
     }
     let network = network(profile, false)?;
     let result = store
-        .refresh_with_warnings(
+        .refresh(
             &network,
             directory,
             selection,

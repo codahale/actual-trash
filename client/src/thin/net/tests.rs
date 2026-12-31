@@ -526,7 +526,13 @@ async fn directory_transcript(
             )
             .await;
     };
-    let refresh = store.refresh(network, 0, crate::thin::Selection::All, || Some(now));
+    let refresh = store.refresh(
+        network,
+        0,
+        crate::thin::Selection::All,
+        || Some(now),
+        |_| {},
+    );
     let (result, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(refresh, serve)
     })
@@ -583,7 +589,13 @@ async fn incremental_and_cold_refresh_agree_after_a_damaged_response() -> Result
         .exchange(
             "/checkpoint",
             binary_response(CLIENT.bytes_vec("checkpoint_3")),
-            client.refresh(&network, 0, Selection::All, || panic!("accepted rollback")),
+            client.refresh(
+                &network,
+                0,
+                Selection::All,
+                || panic!("accepted rollback"),
+                |_| {},
+            ),
         )
         .await;
     assert!(matches!(rejected, Err(Error::InvalidProof)));

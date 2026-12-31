@@ -228,7 +228,7 @@ async fn observe_genesis(
     let proof = tree.group_proof(Prefix::new(id, 0)?)?;
     let route = format!("/proof/{}/-", Identity::from(tree.root().digest));
     let (result, ()) = tokio::join!(
-        store.refresh(network, 0, Selection::All, || Some(1)),
+        store.refresh(network, 0, Selection::All, || Some(1), |_| {}),
         async {
             origin.respond("/checkpoint", binary_response(cert)).await;
             origin.respond(&route, binary_response(proof)).await;
@@ -318,7 +318,10 @@ async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()>
             Write::Protection => 2,
         },
     );
-    let (result, ()) = tokio::join!(store.refresh(&network, 0, Selection::All, clock), serve);
+    let (result, ()) = tokio::join!(
+        store.refresh(&network, 0, Selection::All, clock, |_| {}),
+        serve
+    );
     drop(origin);
     let replaced = point == Point::AfterPersist;
     match result {

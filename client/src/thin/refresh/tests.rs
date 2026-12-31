@@ -20,7 +20,13 @@ async fn retry_recovers_uncertain_pin_before_contacting_the_directory() -> Resul
     let extension = cert.body().log_root().to_vec();
     fault::arm(Point::AfterPersist, 0);
     let (result, ()) = tokio::join!(
-        client.refresh(&network, 0, Selection::All, || panic!("uncertain commit")),
+        client.refresh(
+            &network,
+            0,
+            Selection::All,
+            || panic!("uncertain commit"),
+            |_| {}
+        ),
         async {
             origin
                 .respond("/checkpoint", binary_response(checkpoint.clone()))
@@ -39,7 +45,13 @@ async fn retry_recovers_uncertain_pin_before_contacting_the_directory() -> Resul
         .exchange(
             "/checkpoint",
             binary_response(""),
-            client.refresh(&network, 0, Selection::All, || panic!("invalid response")),
+            client.refresh(
+                &network,
+                0,
+                Selection::All,
+                || panic!("invalid response"),
+                |_| {},
+            ),
         )
         .await;
     assert!(matches!(retry, Err(Error::InvalidProof)));
@@ -50,7 +62,7 @@ async fn retry_recovers_uncertain_pin_before_contacting_the_directory() -> Resul
 }
 
 #[tokio::test]
-async fn remote_failures_skip_only_dependent_contacts() -> Result<()> {
+async fn remote_failures_warn_before_independent_work_and_preserve_its_warnings() -> Result<()> {
     for bad_group in [true, false] {
         let mut origin = Origin::new().await;
         let url = origin.url.clone();
@@ -68,6 +80,7 @@ async fn remote_failures_skip_only_dependent_contacts() -> Result<()> {
         let root = Identity::from_bytes(cert.body().directory_root().digest);
         let extension = cert.body().log_root().to_vec();
         let warnings = Cell::new(0);
+        let warned = tokio::sync::Notify::new();
         let stale = Cell::new(None);
         let serve = async {
             origin
@@ -89,22 +102,36 @@ async fn remote_failures_skip_only_dependent_contacts() -> Result<()> {
                     .respond(&format!("/bucket/000000/{bucket}/1"), binary_response(""))
                     .await;
             }
+            // Withhold the independent proof until the caller has learned
+            // of the failure. Waiting for the final result would deadlock.
+            warned.notified().await;
+            assert_eq!(warnings.get(), 1);
+            assert_eq!(stale.get(), None);
             origin
                 .respond(
                     &format!("/proof/{root}/1"),
                     binary_response(CERTS.bytes_vec("group_right")),
                 )
                 .await;
-            assert_eq!(warnings.get(), 1);
         };
-        let refresh = client.refresh_with_warnings(
+        let refresh = client.refresh(
             &network,
             0,
             Selection::Contacts,
             || Some(if bad_group { 401 } else { 300 }),
             |warning| match warning {
-                RefreshWarning::Lookup(_) => warnings.set(warnings.get() + 1),
-                RefreshWarning::Contact(id, Status::StaleCheckpoint) => stale.set(Some(id)),
+                RefreshWarning::Lookup(_) => {
+                    warnings.set(warnings.get() + 1);
+                    warned.notify_one();
+                }
+                RefreshWarning::Contact(id, Status::StaleCheckpoint) => {
+                    assert_eq!(stale.replace(Some(id)), None);
+                    let saved = ClientStore::open(&path, config.clone()).unwrap();
+                    assert_eq!(
+                        saved.contact(id).unwrap().freshness.status,
+                        Some(Status::StaleCheckpoint)
+                    );
+                }
                 other => panic!("{other:?}"),
             },
         );
@@ -164,12 +191,18 @@ async fn concurrent_observation_restarts_from_the_durable_pin() -> Result<()> {
     let group = CERTS.bytes_vec("group_right");
     let pinned = tokio::sync::Notify::new();
     let samples = Cell::new(0usize);
-    let refresh = client.refresh(&network, 0, Selection::Contacts, || {
-        let n = samples.get();
-        samples.set(n + 1);
-        pinned.notify_one();
-        Some([250, 310, 320][n])
-    });
+    let refresh = client.refresh(
+        &network,
+        0,
+        Selection::Contacts,
+        || {
+            let n = samples.get();
+            samples.set(n + 1);
+            pinned.notify_one();
+            Some([250, 310, 320][n])
+        },
+        |_| {},
+    );
     let serve = async {
         origin
             .respond("/checkpoint", binary_response(checkpoint.clone()))
@@ -181,7 +214,7 @@ async fn concurrent_observation_restarts_from_the_durable_pin() -> Result<()> {
         // Commit a later observation while the original proof is outstanding.
         let mut concurrent = ClientStore::open(&path, config.clone()).unwrap();
         let (result, ()) = tokio::join!(
-            concurrent.refresh(&network, 1, Selection::Contacts, || Some(300)),
+            concurrent.refresh(&network, 1, Selection::Contacts, || Some(300), |_| {}),
             async {
                 other
                     .respond("/checkpoint", binary_response(checkpoint.clone()))

@@ -500,7 +500,7 @@ async fn independent_owner_audits_survive_snapshot_eviction()
     let task = tokio::spawn(listener.serve(app, std::future::pending()));
     assert!(matches!(
         client
-            .refresh(&network, 0, Selection::All, || Some(1))
+            .refresh(&network, 0, Selection::All, || Some(1), |_| {})
             .await,
         Err(ClientError::Http(404))
     ));
@@ -516,7 +516,7 @@ async fn independent_owner_audits_survive_snapshot_eviction()
     assert_eq!(client.owners()[&b].pending, 0);
     assert!(client.publication(b, leaf_hash(&second))?.confirmed);
     client
-        .refresh(&network, 0, Selection::Owner(a), || Some(1))
+        .refresh(&network, 0, Selection::Owner(a), || Some(1), |_| {})
         .await?;
     assert!(client.publication(a, leaf_hash(&first))?.confirmed);
 
@@ -539,14 +539,14 @@ async fn independent_owner_audits_survive_snapshot_eviction()
     assert_eq!(missing.headers()["cache-control"], "no-store");
 
     client
-        .refresh(&network, 0, Selection::All, || Some(2))
+        .refresh(&network, 0, Selection::All, || Some(2), |_| {})
         .await?;
     drop(client);
     let client = ClientStore::open(&path, config.clone())?;
     let mut cold = ClientStore::create(tmp.path().join("cold"), config)?;
     cold.pin_contact("first", a)?;
     cold.pin_contact("second", b)?;
-    cold.refresh(&network, 0, Selection::Contacts, || Some(2))
+    cold.refresh(&network, 0, Selection::Contacts, || Some(2), |_| {})
         .await?;
     for id in ids {
         let owner = &client.owners()[&id];

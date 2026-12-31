@@ -287,7 +287,7 @@ async fn concurrent_observation_restarts_the_bucket_clock() -> Result<()> {
     };
     let (result, served) = timeout(Duration::from_secs(10), async {
         tokio::join!(
-            store.refresh(&network, 0, Selection::Contacts, sample),
+            store.refresh(&network, 0, Selection::Contacts, sample, |_| {}),
             serve
         )
     })

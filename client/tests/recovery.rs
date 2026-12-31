@@ -305,7 +305,7 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
         .unwrap();
     store.pin_contact("self", id).unwrap();
     let contact = store
-        .refresh(&network, 0, Selection::Contacts, || Some(101))
+        .refresh(&network, 0, Selection::Contacts, || Some(101), |_| {})
         .await
         .unwrap();
     assert_eq!(contact.contacts[&id], Status::Verified);
@@ -315,7 +315,7 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
     assert_eq!(store_view.owners()[&id].audit.size, None);
     assert_eq!(store_view.resolve_sender(id), Sender::Unchecked);
     let report = store
-        .refresh(&network, 0, Selection::Owner(id), || Some(101))
+        .refresh(&network, 0, Selection::Owner(id), || Some(101), |_| {})
         .await
         .unwrap();
     let hash = leaf_hash(event(1));
@@ -341,7 +341,7 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
     // The quorum qualifies at 100, but the previous local sample was 101.
     for (now, expected) in [(100, Status::ClockError), (401, Status::StaleCheckpoint)] {
         let report = store
-            .refresh(&network, 0, Selection::Owner(id), || Some(now))
+            .refresh(&network, 0, Selection::Owner(id), || Some(now), |_| {})
             .await
             .unwrap();
         assert_eq!(report.audits[0].status, expected);
@@ -355,7 +355,7 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
         assert!(own.recovery);
     }
     let report = store
-        .refresh(&network, 0, Selection::Owner(id), || Some(102))
+        .refresh(&network, 0, Selection::Owner(id), || Some(102), |_| {})
         .await
         .unwrap();
     assert_eq!(report.audits[0].status, Status::Verified);
@@ -364,7 +364,7 @@ async fn replay_recovers_the_history_but_only_original_hashes_resolve_alerts() {
     directory.set_size(1);
     assert!(
         store
-            .refresh(&network, 0, Selection::All, || Some(103))
+            .refresh(&network, 0, Selection::All, || Some(103), |_| {})
             .await
             .is_err()
     );

@@ -186,7 +186,7 @@ async fn refresh(
 ) -> Trace {
     let size = tree.size() as usize;
     let report = client
-        .refresh(network, 0, Selection::Contacts, || Some(1))
+        .refresh(network, 0, Selection::Contacts, || Some(1), |_| {})
         .await
         .unwrap();
     assert_eq!(report.size, tree.size());

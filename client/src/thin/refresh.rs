@@ -79,23 +79,14 @@ impl ClientStore<'_> {
         network.submit(&self.deployment, raw).await
     }
 
+    /// Report failed lookups and commits without fresh observations to the
+    /// local user through `notify` before proceeding to independent work.
+    /// A partial refresh returns an error even when some commits succeeded.
+    ///
     /// An unsuccessful attempt may already have committed the pin, some
     /// contacts, audits or immediate restrictions. Switching origins starts
     /// a new attempt and checks the current durable checkpoint again.
     pub async fn refresh(
-        &mut self,
-        network: &Network,
-        directory: usize,
-        selection: Selection,
-        clock: impl Fn() -> Option<u64>,
-    ) -> Result<Report> {
-        self.refresh_with_warnings(network, directory, selection, clock, |_| {})
-            .await
-    }
-
-    /// Report failed lookups and commits without fresh observations before
-    /// attempting independent work. A partial refresh still returns an error.
-    pub async fn refresh_with_warnings(
         &mut self,
         network: &Network,
         directory: usize,

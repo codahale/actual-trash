@@ -489,7 +489,7 @@ async fn audited_receiver_rotation_retirement_pruning_and_revocation() {
     for i in 0..3 {
         directory.set_size(i + 1);
         let report = store
-            .refresh(&network, 0, Selection::Owner(id), || Some(100))
+            .refresh(&network, 0, Selection::Owner(id), || Some(100), |_| {})
             .await
             .unwrap();
         assert_eq!(report.audits[0].status, Status::Verified);
@@ -533,7 +533,7 @@ async fn audited_receiver_rotation_retirement_pruning_and_revocation() {
     assert_eq!(store.export_authorizations(id).unwrap(), original);
     directory.set_size(4);
     store
-        .refresh(&network, 0, Selection::Owner(id), || Some(110))
+        .refresh(&network, 0, Selection::Owner(id), || Some(110), |_| {})
         .await
         .unwrap();
     let store = ClientStore::open(&path, deployment).unwrap();

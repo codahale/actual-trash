@@ -303,7 +303,7 @@ fn published(root: &Path) {
             assert!(store.owners()[&id].recovery);
             let report = tokio::time::timeout(
                 Duration::from_secs(10),
-                store.refresh(&network, 0, Selection::Owner(id), || Some(100)),
+                store.refresh(&network, 0, Selection::Owner(id), || Some(100), |_| {}),
             )
             .await
             .unwrap()

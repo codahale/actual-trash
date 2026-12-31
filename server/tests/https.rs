@@ -448,7 +448,7 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     );
     for (client, id, raw) in [(&mut alice, a, &first), (&mut bob, b, &other)] {
         let report = client
-            .refresh(&network, 0, Selection::All, clock)
+            .refresh(&network, 0, Selection::All, clock, |_| {})
             .await
             .unwrap();
         assert_eq!(report.audits[0].status, Status::Verified);
@@ -503,14 +503,14 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     drop(alice);
     let mut alice = ClientStore::open(root.join("alice"), deployment.clone()).unwrap();
     alice
-        .refresh(&network, 0, Selection::All, clock)
+        .refresh(&network, 0, Selection::All, clock, |_| {})
         .await
         .unwrap();
     let new = send(&alice);
     let mut bob = reopen();
     receive(&bob, &new, Some(KeyUse::Pending));
     receive(&bob, &old, Some(KeyUse::Current));
-    bob.refresh(&network, 0, Selection::All, clock)
+    bob.refresh(&network, 0, Selection::All, clock, |_| {})
         .await
         .unwrap();
     assert!(bob.publication(b, hash).unwrap().confirmed);
@@ -530,7 +530,13 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     fresh_checkpoint(&directory, 4).await;
     let prior = bob.contact(a).unwrap().freshness;
     let stale = bob
-        .refresh(&network, 0, Selection::All, || Some(clock().unwrap() + 301))
+        .refresh(
+            &network,
+            0,
+            Selection::All,
+            || Some(clock().unwrap() + 301),
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(stale.contacts[&a], Status::StaleCheckpoint);
