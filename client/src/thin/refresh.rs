@@ -114,6 +114,9 @@ impl ClientStore<'_> {
         clock: &dyn Fn() -> Option<u64>,
         notify: &mut dyn FnMut(RefreshWarning<'_>),
     ) -> Result<Report> {
+        // Reopen a stale or uncertain profile before requesting a checkpoint.
+        // Release the generation lock before any network I/O.
+        drop(self.storage.serial()?);
         let mut bytes = Default::default();
         let certificate = pin::pin(self, session, &mut bytes).await?;
         let sample = clock();

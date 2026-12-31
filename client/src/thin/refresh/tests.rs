@@ -6,6 +6,50 @@ use crate::thin::net::{
 use std::{cell::Cell, time::Duration};
 
 #[tokio::test]
+async fn retry_recovers_uncertain_pin_before_contacting_the_directory() -> Result<()> {
+    use crate::thin::storage::fault::{self, Point};
+
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let config = deployment(&url);
+    let network = Network::new(&config, &[])?;
+    let temp = tempfile::tempdir()?;
+    let mut client = ClientStore::create(temp.path().join("client"), config.clone())?;
+    let checkpoint = CERTS.bytes_vec("group_checkpoint");
+    let cert = config.pins()?.verify(&checkpoint)?;
+    let extension = cert.body().log_root().to_vec();
+    fault::arm(Point::AfterPersist, 0);
+    let (result, ()) = tokio::join!(
+        client.refresh(&network, 0, Selection::All, || panic!("uncertain commit")),
+        async {
+            origin
+                .respond("/checkpoint", binary_response(checkpoint.clone()))
+                .await;
+            origin
+                .respond("/extension/0/32768", binary_response(extension))
+                .await;
+        }
+    );
+    assert!(matches!(result, Err(Error::CommitUnknown(_))));
+    assert!(client.checkpoint().is_none());
+
+    // The very first read fails. Recovery must already have restored both
+    // components, even though this attempt never reaches the next commit.
+    let retry = origin
+        .exchange(
+            "/checkpoint",
+            binary_response(""),
+            client.refresh(&network, 0, Selection::All, || panic!("invalid response")),
+        )
+        .await;
+    assert!(matches!(retry, Err(Error::InvalidProof)));
+    assert_eq!(client.checkpoint(), Some(checkpoint.as_slice()));
+    cert.body()
+        .check_frontier(client.profile.pin.frontier.as_ref().unwrap())?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn remote_failures_skip_only_dependent_contacts() -> Result<()> {
     for bad_group in [true, false] {
         let mut origin = Origin::new().await;
