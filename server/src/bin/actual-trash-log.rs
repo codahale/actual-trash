@@ -48,7 +48,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Reserve genesis under a previously unused log key.
+    /// Reserve genesis only after independently establishing first use of the log key.
     Init,
     /// Replay the stopped log offline and check its independent record.
     Audit {

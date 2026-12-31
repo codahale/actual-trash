@@ -249,6 +249,33 @@ fn admission_beyond_a_partial_round_survives_process_exit() {
 }
 
 #[test]
+fn initialization_refuses_either_surviving_record() {
+    for lose_primary in [false, true] {
+        let dir = tempdir().unwrap();
+        let log = config(dir.path());
+        let pair = witness(dir.path(), 1);
+        let own = key(1);
+        let check = |primary: &Path, independent: &Path, init: &dyn Fn() -> Result<(), Error>| {
+            init().unwrap();
+            let (lost, surviving) = if lose_primary {
+                (primary, independent)
+            } else {
+                (independent, primary)
+            };
+            let original = fs::read(surviving).unwrap();
+            fs::remove_file(lost).unwrap();
+            assert!(init().is_err());
+            assert!(!lost.try_exists().unwrap(), "recreated {}", lost.display());
+            assert!(fs::read(surviving).unwrap() == original);
+        };
+        check(&pair.primary, &pair.independent, &|| {
+            pair.initialize(own.verifying_key())
+        });
+        check(&log.db, &log.independent, &|| log.initialize());
+    }
+}
+
+#[test]
 fn initialization_binds_roles_keys_and_policy() {
     let dir = tempdir().unwrap();
     let root = dir.path();

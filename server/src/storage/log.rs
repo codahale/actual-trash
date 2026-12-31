@@ -60,8 +60,12 @@ impl Config {
         )?)
     }
 
-    /// Exclusively create both records and reserve the unique genesis.
+    /// Exclusively create both records and reserve genesis. The caller must
+    /// independently establish first use of the log key before calling this.
     pub fn initialize(&self) -> Result<()> {
+        if self.db == self.independent || self.independent.try_exists()? {
+            return Err(Error::Configuration);
+        }
         let store = Store::create(&self.db, Role::Log, self.pins()?)?;
         let tx = store.owned.write()?;
         let head = Head {

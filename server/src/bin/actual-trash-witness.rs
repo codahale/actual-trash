@@ -42,7 +42,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize one previously unused witness and log key pair.
+    /// Initialize only after independently establishing first use of this witness and log pair.
     Init,
     /// Serve provisioned logs and retain durable signing halts.
     Serve(common::Listen),

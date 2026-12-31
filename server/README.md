@@ -35,6 +35,19 @@ raw bytes. Creation refuses existing destinations. Distribute only the
 public keys and compare fingerprints over a trusted channel. Pass
 `--signing-vk` alongside `--signing-seed` to detect a seed mismatch.
 
+Before running `init`, independently establish first use of the log key
+or, for a witness, the specific pair of log and witness keys. For example,
+generate a fresh signer for this deployment, record its fingerprint and
+assignment outside the service's restore domain, and keep exclusive
+custody through initialization. A witness already serving another log
+needs evidence of first use with this log.
+
+If the key or pair has already been used or its history is uncertain,
+stop and follow [restart and recovery](#restart-and-recovery). Both
+signing services refuse `init` if either configured record survives.
+They cannot detect prior use from empty paths after total state loss
+or a change of paths.
+
 Every role independently pins the same log key, witness set, signature
 threshold `k` and fault bound `f` from genesis. Each witness includes
 itself. For `n` distinct witnesses require `1 ≤ k ≤ n ≤ 256`, `0 ≤ f < k`
@@ -219,8 +232,8 @@ sizes, with `none` for an absent checkpoint.
 ## Restart and recovery
 
 Stop with Ctrl-C or SIGTERM on Unix. Keep the same paths and pins when
-restarting with `serve`. Log initialization requires an unused log key.
-Witness initialization requires a previously unused witness and log pair.
+restarting with `serve`. Reserve `init` for
+[first use](#trust-and-provisioning) of a log key or witness and log pair.
 A new directory can initialize against an existing log at any time.
 
 - **Log.** Startup replays admissions, verifies publication and reconstructs

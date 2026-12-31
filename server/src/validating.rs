@@ -189,7 +189,8 @@ impl Config {
         Ok(pins)
     }
 
-    /// Only for previously unused key pairs.
+    /// The caller must independently establish first use of this witness
+    /// and log key pair before calling this method.
     pub fn initialize(&self, own: &VerifyingKey87) -> Result<()> {
         Store::create(&self.primary, &self.independent, &self.pins(own)?, own)?;
         Ok(())
