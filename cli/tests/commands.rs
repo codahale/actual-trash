@@ -426,6 +426,7 @@ fn offline_encryption_range_and_authentication() {
     let report = String::from_utf8(result.stderr).unwrap();
     assert!(report.contains("key=Current"));
     assert!(report.contains("warning: stale witness observation"));
+    assert!(report.contains("key may have rotated or an identity may have been revoked"));
     fs::write(root.join("message"), &frame).unwrap();
     check_warning_on_broken_pipe(root, &["decrypt", "message"]);
     check_warning_on_broken_pipe(root, &["decrypt", "--range", "1:3", "message"]);
@@ -449,6 +450,73 @@ fn offline_encryption_range_and_authentication() {
     assert!(cli(root, &["decrypt"], bad, 3).stdout.is_empty());
     cli(root, &["decrypt", "-o", "plaintext"], &frame, 0);
     assert_eq!(fs::read(root.join("plaintext")).unwrap(), b"message");
+}
+
+#[tokio::test]
+async fn remote_recipient_requires_verified_coverage_and_warns_when_it_ages() {
+    let dir = fixture();
+    let root = dir.path();
+    let directory = client_dir::Directory::new().await;
+    let config = CONFIG.replace("https://127.0.0.1:2", &directory.url);
+    let profile = root.join("profile/profile.toml");
+    fs::write(&profile, &config).unwrap();
+    let pins = Deployment {
+        directories: vec![&directory.url],
+        ..deployment()
+    };
+    let network = Network::new(&pins, &TLS.bytes_vec("ca")).unwrap();
+    let mut store = ClientStore::create(root.join("profile/client.store"), pins).unwrap();
+    let sender = store.generate_identity().unwrap();
+    let recipient = owner().parse().unwrap();
+    let report = store
+        .refresh(&network, 0, Selection::Owner(sender), || Some(100), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(report.audits[0].status, Status::Verified);
+    store.pin_contact("friend", recipient).unwrap();
+    let id = sender.to_string();
+    let encrypt = ["encrypt", "--from", &id, "--to", "friend"];
+    let rejected = cli(root, &encrypt, b"message", 3);
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(rejected.stderr).unwrap(),
+        format!(
+            "actual-trash: contact {recipient} has no verified coverage. Refresh the contact before encrypting\n"
+        )
+    );
+    let opaque = cli(
+        root,
+        &["--automated", "encrypt", "--from", &id, "--to", "friend"],
+        b"message",
+        3,
+    );
+    assert!(opaque.stdout.is_empty());
+    assert_eq!(opaque.stderr, b"actual-trash: operation rejected\n");
+
+    for (now, expected) in [
+        (100, "verified stale=true"),
+        (401, "stale-checkpoint stale=false"),
+    ] {
+        // On the second pass only the last refresh failed the freshness check.
+        if now == 401 {
+            fs::write(&profile, config.replace("3600", &i64::MAX.to_string())).unwrap();
+        }
+        store
+            .refresh(&network, 0, Selection::Contacts, || Some(now), |_| {})
+            .await
+            .unwrap();
+        let result = cli(root, &encrypt, b"message", 0);
+        assert!(!result.stdout.is_empty());
+        let warnings = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            warnings.contains(&format!("{recipient} freshness={expected}")),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("key may have rotated or an identity may have been revoked"),
+            "{warnings}"
+        );
+    }
 }
 
 #[test]

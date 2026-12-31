@@ -40,8 +40,10 @@ fn report(local: &ClientStore<'_>, info: &Report) {
     if info.stale {
         eprintln!("warning: stale witness observation or unreliable local clock");
     }
+    let mut warn = info.stale || info.freshness.is_some_and(|s| s != Status::Verified);
     for other in &info.participants {
         if other.stale || other.status != Some(Status::Verified) {
+            warn = true;
             eprintln!(
                 "warning: {} freshness={} stale={}",
                 other.id,
@@ -49,6 +51,9 @@ fn report(local: &ClientStore<'_>, info: &Report) {
                 other.stale
             );
         }
+    }
+    if warn {
+        eprintln!("warning: a key may have rotated or an identity may have been revoked");
     }
     for id in std::iter::once(info.signer).chain(info.participants.iter().map(|o| o.id)) {
         if let Some(owner) = local.owners().get(&id) {

@@ -181,6 +181,7 @@ pub enum Error {
     InvalidBackup,
     InvalidNickname,
     ContactConflict,
+    UncheckedContact(Identity),
     UnknownOwner,
     Revoked,
     Restricted,
@@ -240,6 +241,7 @@ impl fmt::Display for Error {
             Self::InvalidBackup => "invalid or mismatched backup",
             Self::InvalidNickname => "invalid contact nickname",
             Self::ContactConflict => "unknown contact or conflicting contact binding",
+            Self::UncheckedContact(id) => return write!(f, "contact {id} has no verified coverage. Refresh the contact before encrypting"),
             Self::UnknownOwner => "unknown local identity",
             Self::Revoked => "identity revoked",
             Self::Restricted => "owner audit or recovery incomplete, or unknown publication detected",
@@ -527,7 +529,7 @@ impl ClientStore<'_> {
             return Ok(key);
         }
         match self.resolve_sender(id) {
-            Sender::Unchecked => Err(Error::Restricted),
+            Sender::Unchecked => Err(Error::UncheckedContact(id)),
             Sender::Revoked => Err(Error::Revoked),
             Sender::Valid => self
                 .contact(id)

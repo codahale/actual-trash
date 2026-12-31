@@ -61,6 +61,7 @@ impl From<StoreError> for Error {
             | StoreError::UnknownOwner
             | StoreError::NoPendingPublication
             | StoreError::ContactConflict
+            | StoreError::UncheckedContact(_)
             | StoreError::MissingReceiver
             | StoreError::KeyMismatch
             | StoreError::SigningKeyConflict
