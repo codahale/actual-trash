@@ -197,7 +197,9 @@ impl Replica {
             }
         };
         let mut cached = Vec::new();
-        let mut revalidate = false;
+        // Operator recovery can retry any interval from an earlier invocation.
+        // Revalidate throughout replay without persisting a separate retry log.
+        let mut revalidate = mode == Mode::Recover;
         delay = Duration::from_secs(1);
         loop {
             let start = frontier.size();
@@ -245,7 +247,7 @@ impl Replica {
             };
             frontier = next;
             cached = remaining;
-            revalidate = false;
+            revalidate = mode == Mode::Recover;
             delay = Duration::from_secs(1);
         }
     }

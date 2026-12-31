@@ -555,7 +555,7 @@ async fn replay_resumes_a_private_target_before_polling_and_preserves_renewals()
 }
 
 #[tokio::test]
-async fn halted_replica_never_polls_the_origin_after_restart() {
+async fn halted_replica_only_fetches_revalidated_events_on_operator_recovery() {
     use crate::{
         Error,
         storage::{directory::Replica, replay::Mode},
@@ -582,7 +582,7 @@ async fn halted_replica_never_polls_the_origin_after_restart() {
         ));
         assert_eq!(replica.halted().unwrap(), Some((target.clone(), 0)));
     }
-    let mut replica = Replica::open(config).unwrap();
+    let mut replica = Replica::open(config.clone()).unwrap();
     let poll = timeout(Duration::from_secs(6), replica.sync(&session, Mode::Poll));
     tokio::select! {
         result = poll => {
@@ -590,6 +590,16 @@ async fn halted_replica_never_polls_the_origin_after_restart() {
             assert!(matches!(error.downcast_ref::<Error>(), Some(Error::ReplayHalted)));
         }
         _ = origin.requests.recv() => panic!("halted directory contacted the log"),
+    }
+    // Each invocation starts from disk. The preceding attempt may have
+    // encountered malformed data or a valid event under the wrong root.
+    for response in [vec![0], EVENT.clone(), bad] {
+        let recover = replica.recover(origin.endpoint.clone(), None);
+        origin
+            .exchange("/events/0/1", true, ok(response), recover)
+            .await
+            .unwrap_err();
+        replica = Replica::open(config.clone()).unwrap();
     }
     assert_eq!(replica.halted().unwrap(), Some((target, 0)));
     assert_eq!(
