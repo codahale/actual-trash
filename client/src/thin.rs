@@ -138,6 +138,8 @@ pub struct Owner {
     pub checkpoint: Option<Arc<[u8]>>,
     pub pending: u64,
     pub recovery: bool,
+    // A released encryption publication can still take effect after key deletion.
+    authorized_encryption: bool,
     pub publications: BTreeMap<Hash, Flags>,
     pub unresolved: BTreeSet<(u64, Hash)>,
     retries: BTreeMap<Hash, Vec<u8>>,
@@ -446,7 +448,7 @@ impl Owner {
             return false;
         }
         match self.audit.entry.as_ref().map(|e| e.leaf.value) {
-            None => self.receivers.is_empty(),
+            None => !self.authorized_encryption,
             Some(Value::Absent) => true,
             Some(Value::Active { hash, .. }) => {
                 self.publications.get(&hash).is_some_and(|f| f.authorized)

@@ -80,6 +80,7 @@ fn fields(profile: &Profile, checkpoints: &BTreeMap<&[u8], usize>, mut emit: imp
         ));
         emit(&owner.pending.to_be_bytes());
         emit(&[u8::from(owner.recovery)]);
+        emit(&[u8::from(owner.authorized_encryption)]);
         emit(&length(owner.publications.len()));
         for (hash, flags) in &owner.publications {
             emit(hash);
@@ -351,6 +352,7 @@ impl<'a> Input<'a> {
             audit,
             pending,
             recovery: self.flag()?,
+            authorized_encryption: self.flag()?,
             ..Owner::default()
         };
         owner.checkpoint = match index {
@@ -446,6 +448,7 @@ impl<'a> Input<'a> {
                     && owner.publications.get(&hash).is_some_and(|f| f.authorized),
             )?;
             if let Some(key) = event.encapsulation_key() {
+                require(owner.authorized_encryption)?;
                 pending_keys.insert(pkh_kem(key));
             }
             insert(&mut owner.retries, hash, raw.to_vec())?;

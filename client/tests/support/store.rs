@@ -142,7 +142,9 @@ pub fn check_records(input: &[u8]) {
     const CONTACT: usize = 10 + 8 + 8 + 4 + 64 + 8 + 8;
     const OWNER: usize = CONTACT + 64 + 4 + 8 + 8;
     const PENDING: usize = OWNER + 64 + 4 + 8;
-    const FLAGS: usize = PENDING + 8 + 1 + 8 + 64;
+    const AUTHORIZED_ENCRYPTION: usize = PENDING + 8 + 1;
+    const FLAGS: usize = AUTHORIZED_ENCRYPTION + 1 + 8 + 64;
+    assert_eq!(f.payload[AUTHORIZED_ENCRYPTION], 0);
     assert_eq!(f.payload[FLAGS], 1);
     let value = data
         .iter()

@@ -148,6 +148,7 @@ fn keyring_and_exact_retry_are_bound_to_the_owner_and_authorization() {
     let owner = p.owners.entry(id).or_default();
     owner.signer = Some(SavedSigner::Software(Zeroizing::new([3; 32])));
     owner.publications.entry(hash).or_default().authorized = true;
+    owner.authorized_encryption = true;
     owner.retries.insert(hash, raw.clone());
     owner.receivers.push(Receiver {
         key: key.clone(),
@@ -156,6 +157,9 @@ fn keyring_and_exact_retry_are_bound_to_the_owner_and_authorization() {
     });
     assert_eq!(roundtrip(&p).owners[&id].retries[&hash], raw);
 
+    let mut bad = p.clone();
+    bad.owners.get_mut(&id).unwrap().authorized_encryption = false;
+    corrupt(&bad);
     let mut bad = p.clone();
     bad.owners.get_mut(&id).unwrap().receivers[0].seed[0] ^= 1;
     corrupt(&bad);

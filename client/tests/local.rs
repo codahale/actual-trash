@@ -52,6 +52,48 @@ fn check_frame(store: &ClientStore<'_>, id: Identity, bytes: &[u8], usage: Optio
 }
 
 #[test]
+fn deleting_the_last_receiver_cannot_restore_signing_before_the_first_audit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("client");
+    let mut store = ClientStore::create(&path, pins()).unwrap();
+    let id = store.generate_identity().unwrap();
+    let signer = store.signer(id).unwrap();
+    let key = signer.software().unwrap();
+    let sign = |store: &ClientStore<'_>| {
+        Messages::new(store, Mode::Interactive, || Some(110), 30)
+            .sign(key, b"file".as_slice())
+            .map(|out| out.report.status)
+    };
+    assert_eq!(sign(&store).unwrap(), Sender::Unchecked);
+    store
+        .prepare_publish(key, Publication::SigningOnly)
+        .unwrap();
+    let mut store = reopen(&path);
+    assert_eq!(sign(&store).unwrap(), Sender::Unchecked);
+
+    let raw = store.prepare_publish(key, Publication::Rotate).unwrap();
+    let mut store = reopen(&path);
+    let restricted = |store: &ClientStore<'_>| {
+        assert_matches!(
+            sign(store),
+            Err(actual_trash_client::Error::Policy(Error::Restricted))
+        );
+    };
+    restricted(&store);
+    store
+        .discard_receiver(id, &local::public(&raw).unwrap())
+        .unwrap();
+    restricted(&store);
+    let mut store = reopen(&path);
+    assert!(store.owners()[&id].receiver_keys().next().is_none());
+    restricted(&store);
+    store
+        .prepare_publish(key, Publication::SigningOnly)
+        .unwrap();
+    restricted(&reopen(&path));
+}
+
+#[test]
 fn pending_keys_decrypt_independently_and_only_the_discarded_retry_stops() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("client");

@@ -441,6 +441,7 @@ impl ClientStore<'_> {
             let owner = profile.owner_mut(id)?;
             if let Some(dk) = &dk {
                 owner.save(dk)?;
+                owner.authorized_encryption = true;
             }
             owner.publications.entry(hash).or_default().authorized = true;
             owner.retries.insert(hash, raw.clone());

@@ -144,6 +144,10 @@ fn trusted_backup_and_recovery_preserve_alerts() -> Result<()> {
     );
     assert_eq!(store.import_authorizations(id, &first)?, 1);
     assert_eq!(store.import_authorizations(id, &first)?, 0);
+    assert!(matches!(
+        store.signing_owner(id, false),
+        Err(Error::Restricted)
+    ));
     assert_eq!(store.export_authorizations(id)?, first);
     assert_matches!(store.retry(id, hash), Err(Error::Restricted));
     let mut store = ClientStore::open(&path, deployment())?;
@@ -486,6 +490,8 @@ fn audited_hash_drives_retirement_even_after_receiver_loss() -> Result<()> {
     store.discard_receiver(id, &public(&first))?;
     let mut store = ClientStore::open(&path, deployment())?;
     assert_matches!(store.retry(id, hash), Err(Error::NoPendingPublication));
+    // The completed audit establishes the signing policy despite key loss.
+    store.signing_owner(id, false)?;
     let retirement = store.prepare_publish(&*key, Publication::SigningOnly)?;
     let replacement = store.prepare_publish(&*key, Publication::Rotate)?;
     for raw in [&retirement, &replacement] {

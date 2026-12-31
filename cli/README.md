@@ -410,8 +410,10 @@ changed or been revoked since the client last checked it.
   Every local recipient, even one selected by nickname, needs an eligible
   owner audit and the private key matching its audited encryption key.
   A single ineligible recipient prevents encryption.
-- `sign --from ID` can use a newly generated signing identity offline
-  before its first sync, with a warning. Owner restrictions still apply.
+- `sign --from ID` can use a newly generated signing-only identity offline
+  before its first owner audit, with a warning. Once you authorize an
+  encryption publication, you must complete an owner audit before signing,
+  even if submission failed or you deleted the receiver key.
 - `authenticate` and `decrypt` consider known contacts and local identities
   by default. Repeat `--sender ID` to supply an exact set, including an ID
   you verified separately. `--no-senders` selects an empty set and rejects

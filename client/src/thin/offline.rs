@@ -135,6 +135,7 @@ fn profile(local: Identity, size: Option<usize>) -> Profile {
             .or_default()
             .authorized = true;
         owner.retries.insert(leaf_hash(raw), raw.clone());
+        owner.authorized_encryption = true;
         let seed = if sender {
             KEYS.bytes("kem_seed_0")
         } else {
