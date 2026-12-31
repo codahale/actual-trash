@@ -6,7 +6,19 @@ use super::replay::{Batch, Mode};
 use actual_trash_https::{Endpoint, Session, TlsConnector};
 use actual_trash_keys::tlog::Frontier;
 use axum::body::Bytes;
+#[cfg(not(test))]
 use tokio::time::sleep;
+
+#[cfg(test)]
+tokio::task_local! {
+    static SCHEDULE: tokio::sync::mpsc::UnboundedSender<Duration>;
+}
+
+#[cfg(test)]
+fn sleep(delay: Duration) -> tokio::time::Sleep {
+    let _ = SCHEDULE.try_with(|tx| tx.send(delay));
+    tokio::time::sleep(delay)
+}
 
 use super::{Owned, Reader, Role, Store, recover_progress};
 use crate::{Error, Result, https};

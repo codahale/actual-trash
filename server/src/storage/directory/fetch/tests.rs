@@ -608,13 +608,28 @@ async fn halted_replica_only_fetches_revalidated_events_on_operator_recovery() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn client_requests_cannot_trigger_or_reschedule_log_reads() {
-    use crate::storage::directory::{Replica, router};
-    use tokio::time::Instant;
+    // Keep Tokio from advancing the clock while loopback or blocking
+    // database work is pending. Bound the wait with a real clock.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    tokio::select! {
+        () = compare_schedules() => (),
+        () = async {
+            while std::time::Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+        } => panic!("replication missed its scheduled poll"),
+    }
+}
+
+async fn compare_schedules() {
+    use crate::storage::directory::{Replica, SCHEDULE, router};
+    use tokio::time::{Instant, advance};
     use tower::ServiceExt;
+    let mut traces = Vec::new();
+    let mut origin = Origin::new().await;
     for busy in [false, true] {
-        let mut origin = Origin::new().await;
         let dir = tempfile::tempdir().unwrap();
         let config = replica_config(dir.path());
         config.initialize().unwrap();
@@ -622,7 +637,11 @@ async fn client_requests_cannot_trigger_or_reschedule_log_reads() {
         let api = router(replica.reader());
         let mut jobs = JoinSet::new();
         let interval_time = Duration::from_millis(100);
-        jobs.spawn(replica.run(origin.endpoint.clone(), None, interval_time));
+        let (tx, mut timers) = mpsc::unbounded_channel();
+        jobs.spawn(SCHEDULE.scope(
+            tx,
+            replica.run(origin.endpoint.clone(), None, interval_time),
+        ));
         let cert = certificate(&target(1), 1);
         let steps = [
             ("/checkpoint", false, cert.clone(), Duration::ZERO),
@@ -630,18 +649,13 @@ async fn client_requests_cannot_trigger_or_reschedule_log_reads() {
             ("/events/0/1", true, interval(0, 1), Duration::from_secs(1)),
             ("/checkpoint", false, cert.clone(), interval_time),
         ];
-        let mut last = Instant::now();
+        let start = Instant::now();
+        let mut trace = Vec::new();
         for (path, revalidate, body, delay) in steps {
-            let (req, reply) = timeout(Duration::from_secs(6), origin.requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(last.elapsed() >= delay);
-            assert_eq!(req.uri().path(), format!("/origin{path}"));
-            assert_eq!(req.headers().get(CACHE_CONTROL).is_some(), revalidate);
-            assert_eq!(req.headers()[ACCEPT_ENCODING], "identity");
-            assert!(!req.headers().contains_key("range"));
-            assert!(!req.headers().contains_key("if-none-match"));
+            if !delay.is_zero() {
+                assert_eq!(timers.recv().await.unwrap(), delay);
+                advance(delay / 2).await;
+            }
             if busy {
                 let digest = "0".repeat(128);
                 for url in [
@@ -661,10 +675,22 @@ async fn client_requests_cannot_trigger_or_reschedule_log_reads() {
                     to_bytes(res.into_body(), 1 << 20).await.unwrap();
                 }
             }
+            if !delay.is_zero() {
+                assert!(origin.requests.try_recv().is_err());
+                advance(delay / 2 + Duration::from_millis(1)).await;
+            }
+            let (req, reply) = origin.requests.recv().await.unwrap();
+            assert_eq!(req.uri().path(), format!("/origin{path}"));
+            assert_eq!(req.headers().get(CACHE_CONTROL).is_some(), revalidate);
+            assert_eq!(req.headers()[ACCEPT_ENCODING], "identity");
+            assert!(!req.headers().contains_key("range"));
+            assert!(!req.headers().contains_key("if-none-match"));
+            trace.push((start.elapsed(), req.uri().clone(), req.headers().clone()));
             assert!(origin.requests.try_recv().is_err());
-            last = Instant::now();
             reply.send(ok(body)).unwrap();
         }
+        traces.push(trace);
         jobs.shutdown().await;
     }
+    assert_eq!(traces[0], traces[1]);
 }
