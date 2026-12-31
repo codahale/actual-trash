@@ -86,6 +86,25 @@ fn owner() -> String {
     KEYS.field("id").into()
 }
 
+fn check_warning_on_broken_pipe(root: &Path, args: &[&str]) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_actual-trash"))
+        .current_dir(root)
+        .args(["--config", "profile/profile.toml"])
+        .args(args)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(result.status.code(), Some(1), "{args:?} {stderr}");
+    assert_eq!(
+        stderr.matches("warning: stale witness observation").count(),
+        1,
+        "{args:?} {stderr}"
+    );
+}
+
 #[test]
 fn python_transcript() {
     let dir = fixture();
@@ -326,6 +345,7 @@ fn offline_signed_files_ranges_pipes_and_atomic_outputs() {
         0,
     );
     assert_eq!(copy.stdout, bytes);
+    check_warning_on_broken_pipe(root, &["verify", "--signature", "idx", "-o", "-", "file"]);
     let offset = format!("{}:5", CHUNK_SIZE - 1);
     let range = ["verify", "--signature", "idx", "--range", &offset, "file"];
     assert_eq!(cli(root, &range, &[], 0).stdout, b"\x01test");
@@ -407,6 +427,8 @@ fn offline_encryption_range_and_authentication() {
     assert!(report.contains("key=Current"));
     assert!(report.contains("warning: stale witness observation"));
     fs::write(root.join("message"), &frame).unwrap();
+    check_warning_on_broken_pipe(root, &["decrypt", "message"]);
+    check_warning_on_broken_pipe(root, &["decrypt", "--range", "1:3", "message"]);
     assert_eq!(
         cli(root, &["decrypt", "--range", "1:3", "message"], &[], 0).stdout,
         b"ess"
@@ -495,6 +517,7 @@ fn a_late_decryption_error_withholds_the_entire_requested_range() {
     let range = format!("{}:2", CHUNK_SIZE - 1);
     let rejected = cli(root, &["decrypt", "--range", &range, "damaged"], &[], 3);
     assert!(rejected.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("signer="));
 }
 
 fn generated(root: &Path) -> Identity {

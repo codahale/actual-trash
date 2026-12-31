@@ -44,8 +44,8 @@ proptest! {
         let message = FailReadAfter::new(&FRAME, at % FRAME.len());
         let body = FailReadAfter::new(&file.body, at % file.body.len());
         for error in [
-            view.decrypt(None, message, Untouched).unwrap_err(),
-            view.verify_reader(Signers::Known, body, signature.as_slice(), Untouched).unwrap_err(),
+            view.decrypt(None, message, unexpected_output).unwrap_err(),
+            view.verify_reader(Signers::Known, body, signature.as_slice(), unexpected_output).unwrap_err(),
         ] {
             if automated {
                 prop_assert!(matches!(error, Error::Rejected));
@@ -115,7 +115,7 @@ proptest! {
         let bob = Messages::new(&recipient, Mode::Interactive, || Some(10), 5);
         for (id, messages) in [(h.owner, view), (h.peer, bob)] {
             let mut copy = Vec::new();
-            let result = messages.decrypt(None, encrypted.as_slice(), &mut copy);
+            let result = messages.decrypt(None, encrypted.as_slice(), |_| Ok(&mut copy));
             prop_assert_eq!(result.is_ok(), ids.contains(&id));
             if let Ok(out) = result {
                 prop_assert_eq!(out.report.receiver, Some((id, KeyUse::Current)));
@@ -190,7 +190,7 @@ fn revoked_index_is_checked_before_reading_file_bytes() {
     for err in [
         messages.verify(known, Untouched, sig).unwrap_err(),
         messages
-            .verify_reader(known, Untouched, sig, Untouched)
+            .verify_reader(known, Untouched, sig, unexpected_output)
             .unwrap_err(),
         messages
             .verify_stream(known, Untouched, sig, unexpected_output)
@@ -369,18 +369,49 @@ fn indexed_output_can_refuse_before_file_reads_or_range_bounds() {
 }
 
 #[test]
+fn staged_output_can_refuse_an_unchecked_signer() {
+    let client = offline::state(1, true, true);
+    let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
+    let reject = |info: &crate::Report| -> Result<Untouched, Error> {
+        assert_eq!(info.status, Sender::Unchecked);
+        Err(Error::Rejected)
+    };
+    assert_matches!(
+        messages.decrypt(None, FRAME.as_slice(), reject),
+        Err(Error::Rejected)
+    );
+    let file = &FILES[1];
+    for signature in [&file.flat, &file.indexed] {
+        assert_matches!(
+            messages.verify_reader(
+                Signers::Known,
+                file.body.as_slice(),
+                signature.as_slice(),
+                reject
+            ),
+            Err(Error::Rejected)
+        );
+    }
+}
+
+#[test]
 fn revoked_only_after_flat_or_trailer_verification() {
     let client = offline::state(2, true, true);
     let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
     let file = &FILES[1];
     let flat = file.flat.as_slice();
-    let verified = messages.verify_reader(Signers::Known, file.body.as_slice(), flat, Untouched);
+    let verified = messages.verify_reader(
+        Signers::Known,
+        file.body.as_slice(),
+        flat,
+        unexpected_output,
+    );
     assert_matches!(verified, Err(Error::Revoked(id)) if id == HISTORY.owner);
     let invalid = messages.verify_reader(
         Signers::Known,
         &file.body[..file.body.len() - 1],
         flat,
-        Untouched,
+        unexpected_output,
     );
     assert_matches!(
         invalid,
@@ -393,7 +424,7 @@ fn revoked_only_after_flat_or_trailer_verification() {
     for err in [
         messages.authenticate(None, frame.as_slice()).unwrap_err(),
         messages
-            .decrypt(None, frame.as_slice(), Untouched)
+            .decrypt(None, frame.as_slice(), unexpected_output)
             .unwrap_err(),
         messages
             .decrypt_reader(None, Cursor::new(&frame))
@@ -405,7 +436,7 @@ fn revoked_only_after_flat_or_trailer_verification() {
         );
     }
     assert_matches!(
-        messages.decrypt(None, FRAME.as_slice(), Untouched),
+        messages.decrypt(None, FRAME.as_slice(), unexpected_output),
         Err(Error::Revoked(_))
     );
 }
@@ -617,7 +648,7 @@ fn explicit_selection_and_retained_receiver_keys() {
     let no_key = offline::state(0, true, false);
     let view = Messages::new(&no_key, Mode::Interactive, || Some(11), 5);
     assert_matches!(
-        view.decrypt(None, Untouched, Untouched),
+        view.decrypt(None, Untouched, unexpected_output),
         Err(Error::Rejected)
     );
     let revoked = offline::state(2, false, true);
@@ -628,7 +659,7 @@ fn explicit_selection_and_retained_receiver_keys() {
     );
     let interactive = Messages::new(&revoked, Mode::Interactive, || Some(11), 5);
     assert_matches!(
-        interactive.decrypt(Some(&[h.owner]), FRAME.as_slice(), Untouched),
+        interactive.decrypt(Some(&[h.owner]), FRAME.as_slice(), unexpected_output),
         Err(Error::Revoked(id)) if id == h.owner
     );
     for (size, usage) in [
@@ -640,10 +671,12 @@ fn explicit_selection_and_retained_receiver_keys() {
         let view = Messages::new(&bob, Mode::Interactive, || Some(11), 5);
         let mut copy = Vec::new();
         assert!(
-            view.decrypt(Some(&[h.peer]), FRAME.as_slice(), Untouched)
+            view.decrypt(Some(&[h.peer]), FRAME.as_slice(), unexpected_output)
                 .is_err()
         );
-        let out = view.decrypt(None, FRAME.as_slice(), &mut copy).unwrap();
+        let out = view
+            .decrypt(None, FRAME.as_slice(), |_| Ok(&mut copy))
+            .unwrap();
         assert_eq!(out.report.receiver, Some((h.peer, usage)));
         assert_eq!(copy, *BODY);
     }
@@ -789,7 +822,7 @@ fn operation_and_open_reader_keep_their_original_snapshot() {
         }),
     };
     let mut output = Vec::new();
-    let result = view.decrypt(None, input, &mut output).unwrap();
+    let result = view.decrypt(None, input, |_| Ok(&mut output)).unwrap();
     assert_eq!(output, *BODY);
     assert_eq!(SAMPLES.get(), 1);
     assert_eq!(result.report.status, Sender::Valid);

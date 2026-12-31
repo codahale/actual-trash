@@ -470,7 +470,8 @@ async fn two_local_identities_rotate_restart_and_revoke() {
     let receive = |store: &ClientStore<'_>, frame: &[u8], usage: Option<KeyUse>| {
         let mut output = Vec::new();
         let outcome =
-            Messages::new(store, Mode::Automated, clock, 300).decrypt(None, frame, &mut output);
+            Messages::new(store, Mode::Automated, clock, 300)
+                .decrypt(None, frame, |_| Ok(&mut output));
         if let Some(usage) = usage {
             let report = outcome.unwrap().report;
             assert_eq!(report.signer, store.contacts()["Alice"]);

@@ -36,7 +36,7 @@ fn offline_decisions_at_every_prefix() {
         if encrypt[i] == 1 {
             let mut copy = Vec::new();
             let out = recipient
-                .decrypt(None, encrypted.as_slice(), &mut copy)
+                .decrypt(None, encrypted.as_slice(), |_| Ok(&mut copy))
                 .unwrap();
             assert_eq!(out.report.receiver, Some((h.peer, KeyUse::Current)));
             assert_eq!(copy, *BODY);
@@ -62,7 +62,10 @@ fn offline_decisions_at_every_prefix() {
         }
 
         let mut copy = Vec::new();
-        let plaintext = incoming(recipient.decrypt(None, FRAME.as_slice(), &mut copy), status);
+        let plaintext = incoming(
+            recipient.decrypt(None, FRAME.as_slice(), |_| Ok(&mut copy)),
+            status,
+        );
         assert_eq!(
             copy,
             if plaintext.is_some() {
@@ -111,7 +114,9 @@ fn multi_leaf_index_and_flat_signature() {
         );
         let mut bytes = Vec::new();
         let verified = messages
-            .verify_reader(signer, file.body.as_slice(), sig.as_slice(), &mut bytes)
+            .verify_reader(signer, file.body.as_slice(), sig.as_slice(), |_| {
+                Ok(&mut bytes)
+            })
             .unwrap();
         assert_eq!(bytes, file.body);
         assert_eq!(verified.value, bytes.len() as u64);

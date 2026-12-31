@@ -39,7 +39,7 @@ fn frame(key: &SigningKey87, raw: &[u8]) -> Vec<u8> {
 fn check_frame(store: &ClientStore<'_>, id: Identity, bytes: &[u8], usage: Option<KeyUse>) {
     let messages = Messages::new(store, Mode::Interactive, || Some(110), 30);
     let mut body = Vec::new();
-    let result = messages.decrypt(None, bytes, &mut body);
+    let result = messages.decrypt(None, bytes, |_| Ok(&mut body));
     if let Some(usage) = usage {
         let report = result.unwrap().report;
         assert_eq!(report.receiver, Some((id, usage)));

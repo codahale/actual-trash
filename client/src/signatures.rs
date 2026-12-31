@@ -106,13 +106,14 @@ impl Messages<'_> {
     }
 
     /// Verify either encoding and stage all bytes privately until both signer
-    /// policy and whole-file verification succeed.
-    pub fn verify_reader(
+    /// policy and whole-file verification succeed. Then call `output` once
+    /// with the report to obtain the writer or abort before releasing bytes.
+    pub fn verify_reader<W: Write>(
         &self,
         selection: Signers,
         file: impl Read,
         signature: impl Read,
-        output: impl Write,
+        output: impl FnOnce(&Report) -> Result<W>,
     ) -> Result<Outcome<u64>> {
         self.run(|now| {
             stage(output, |staging| {

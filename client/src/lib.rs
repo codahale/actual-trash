@@ -6,8 +6,9 @@
 //!
 //! Whole-file output is staged in anonymous temporary files. Choose a trusted
 //! temporary directory with enough room for the plaintext. Dropping a file
-//! discards it but does not guarantee secure erasure. Streamed and ranged
-//! operations can release a verified prefix before a later I/O or data error.
+//! discards it but does not guarantee secure erasure. Surface the report in
+//! the output callback. A failed copy can leave a verified prefix in the
+//! writer, as can a later data error during streamed or ranged verification.
 //!
 //! ```
 //! use actual_trash_client::{Messages, Mode, Sender, Signers, thin::{ClientStore,Deployment}};
@@ -297,11 +298,13 @@ impl<'a> Messages<'a> {
 
     /// Authenticate the entire message before releasing plaintext. An omitted
     /// sender list selects all known identities. An explicit list is exact.
-    pub fn decrypt(
+    /// After authentication and sender approval, `output` receives the report
+    /// once. Return a writer to release the plaintext or an error to abort.
+    pub fn decrypt<W: Write>(
         &self,
         senders: Option<&[Identity]>,
         input: impl Read,
-        output: impl Write,
+        output: impl FnOnce(&Report) -> Result<W>,
     ) -> Result<Outcome<()>> {
         self.run(|now| {
             stage(output, |staging| {
@@ -344,13 +347,14 @@ impl<'a> Messages<'a> {
     }
 }
 
-fn stage<T>(
-    mut output: impl Write,
-    verify: impl FnOnce(&mut std::fs::File) -> Result<T>,
-) -> Result<T> {
+fn stage<T, W: Write>(
+    output: impl FnOnce(&Report) -> Result<W>,
+    verify: impl FnOnce(&mut std::fs::File) -> Result<Outcome<T>>,
+) -> Result<Outcome<T>> {
     let mut staging = tempfile::tempfile()?;
     let verified = verify(&mut staging)?;
     staging.rewind()?;
+    let mut output = output(&verified.report)?;
     io::copy(&mut staging, &mut output)?;
     output.flush()?;
     Ok(verified)

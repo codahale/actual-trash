@@ -391,7 +391,12 @@ pub fn check_message([state, flags, op, damage, lo, hi, offset, length, fault]: 
     match op {
         0 => {
             let mut output = Output::new(ok.then_some(&BODY), fault);
-            let result = messages.decrypt(senders, frame.as_slice(), &mut output);
+            let result = messages.decrypt(senders, frame.as_slice(), |report| {
+                assert!(ok);
+                assert_eq!(report.status, status);
+                assert_eq!(report.receiver, receiver);
+                Ok(&mut output)
+            });
             check(&result, ok && output.succeeds(), status, opaque);
             if let Ok(out) = result {
                 output.complete();
@@ -522,7 +527,11 @@ pub fn check_signature([state, flags, op, damage, lo, hi, offset, length, fault]
     let mut output = Output::new(expected, fault);
     let result = match op {
         0 => messages.verify(selection, body, sig.as_slice()),
-        1 => messages.verify_reader(selection, body, sig.as_slice(), &mut output),
+        1 => messages.verify_reader(selection, body, sig.as_slice(), |report| {
+            assert!(ok);
+            assert_eq!(report.status, status);
+            Ok(&mut output)
+        }),
         2 => messages.verify_stream(selection, body, sig.as_slice(), |_| Ok(&mut output)),
         _ => messages.verify_range(
             selection,
@@ -544,6 +553,44 @@ pub fn check_signature([state, flags, op, damage, lo, hi, offset, length, fault]
         assert!(out.report.receiver.is_none());
         if op != 0 {
             output.complete();
+        }
+    }
+}
+
+#[test]
+fn staged_output_reports_status_before_write_and_flush_failures() {
+    let file = &FILES[1];
+    for (index, status) in [(1, Sender::Unchecked), (0, Sender::Valid)] {
+        let client = state(index, true, true);
+        let messages = Messages::new(&client, Mode::Interactive, || Some(100), 5);
+        for signature in [None, Some(&file.flat), Some(&file.indexed)] {
+            let expected = if signature.is_some() {
+                file.body.as_slice()
+            } else {
+                BODY.as_slice()
+            };
+            for fault in [1, 2] {
+                let mut output = Output::new(Some(expected), fault);
+                let writer = &mut output;
+                let mut warned = false;
+                let open = |report: &crate::Report| {
+                    assert_eq!(report.signer, HISTORY.owner);
+                    assert_eq!(report.status, status);
+                    assert_eq!(report.stale, status == Sender::Valid);
+                    warned = true;
+                    Ok(writer)
+                };
+                let error = match signature {
+                    None => messages.decrypt(None, FRAME.as_slice(), open).unwrap_err(),
+                    Some(sig) => messages
+                        .verify_reader(Signers::Known, file.body.as_slice(), sig.as_slice(), open)
+                        .unwrap_err(),
+                };
+                std::assert_matches!(error, Error::Message(actual_trash_messages::Error::Io(_)));
+                assert!(warned);
+                assert_eq!(output.flushed, fault == 1);
+                assert_eq!(output.written, if fault == 1 { expected.len() } else { 3 });
+            }
         }
     }
 }

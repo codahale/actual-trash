@@ -29,7 +29,7 @@ pub(crate) fn freshness(value: Option<Status>) -> &'static str {
     }
 }
 
-fn report(local: &ClientStore<'_>, info: Report) {
+fn report(local: &ClientStore<'_>, info: &Report) {
     eprintln!("signer={} status={:?}", info.signer, info.status);
     if info.status == Sender::Unchecked {
         eprintln!("warning: unchecked sender status, no verified log sync");
@@ -113,27 +113,32 @@ pub(crate) fn execute(
             range: None,
             io,
             senders,
-        } => output(&io.output, false, |out| {
-            Ok(messages
-                .decrypt(senders.selection(), input(&io.input)?, out)?
-                .report)
-        })?,
+        } => {
+            return output(&io.output, false, |out| {
+                let _ = messages.decrypt(senders.selection(), input(&io.input)?, |info| {
+                    report(local, info);
+                    Ok(out)
+                })?;
+                Ok(())
+            });
+        }
         Command::Decrypt {
             range: Some(range),
             senders,
             io,
         } => {
             let opened = messages.decrypt_reader(senders.selection(), seekable(&io.input)?)?;
-            output(&io.output, true, |out| {
+            return output(&io.output, true, |out| {
                 copy_range(opened.value, range, out).map_err(|e| {
                     if mode == Mode::Automated {
                         Error::reject("operation rejected")
                     } else {
                         e
                     }
-                })
-            })?;
-            opened.report
+                })?;
+                report(local, &opened.report);
+                Ok(())
+            });
         }
         Command::Authenticate {
             input: path,
@@ -182,15 +187,22 @@ pub(crate) fn execute(
                         range.length,
                         |_| Ok(out),
                     )?;
-                    report(local, verified.report);
+                    report(local, &verified.report);
                     Ok(())
                 });
             } else if let Some(dest) = dest {
-                output(&dest, false, |out| {
-                    Ok(messages
-                        .verify_reader(selection, input(&path)?, input(&signature)?, out)?
-                        .report)
-                })?
+                return output(&dest, false, |out| {
+                    let _ = messages.verify_reader(
+                        selection,
+                        input(&path)?,
+                        input(&signature)?,
+                        |info| {
+                            report(local, info);
+                            Ok(out)
+                        },
+                    )?;
+                    Ok(())
+                });
             } else {
                 let result = messages.verify(selection, input(&path)?, input(&signature)?)?;
                 writeln!(io::stdout().lock(), "{}", result.value)?;
@@ -199,7 +211,7 @@ pub(crate) fn execute(
         }
         _ => unreachable!("non-message command"),
     };
-    report(local, info);
+    report(local, &info);
     Ok(())
 }
 
