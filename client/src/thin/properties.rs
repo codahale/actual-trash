@@ -370,18 +370,18 @@ fn indexed_output_gets_the_signer_warning_even_on_late_failure() {
     }
 }
 
-#[test]
-fn indexed_output_can_refuse_before_file_reads_or_range_bounds() {
-    let client = offline::state(1, true, true);
+fn assert_indexed_refusal(messages: &Messages<'_>, check: impl Fn(&crate::Report)) {
     let file = &FILES[1];
     let sig = file.indexed.as_slice();
-    let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
-    let reject = |info: &crate::Report| -> Result<Untouched, Error> {
-        assert_eq!(info.status, Sender::Unchecked);
+    let mut calls = 0;
+    let mut reject = |info: &crate::Report| -> Result<Untouched, Error> {
+        assert_eq!(info.signer, HISTORY.owner);
+        check(info);
+        calls += 1;
         Err(Error::Rejected)
     };
     assert_matches!(
-        messages.verify_stream(Signers::Known, Untouched, sig, reject),
+        messages.verify_stream(Signers::Known, Untouched, sig, &mut reject),
         Err(Error::Rejected)
     );
     assert_matches!(
@@ -395,11 +395,48 @@ fn indexed_output_can_refuse_before_file_reads_or_range_bounds() {
         ),
         Err(Error::Rejected)
     );
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn indexed_output_can_refuse_before_file_reads_or_range_bounds() {
+    let client = offline::state(1, true, true);
+    let messages = Messages::new(&client, Mode::Interactive, || Some(10), 5);
+    assert_indexed_refusal(&messages, |info| assert_eq!(info.status, Sender::Unchecked));
     let automated = Messages::new(&client, Mode::Automated, || Some(10), 5);
     assert_matches!(
-        automated.verify_stream(Signers::Known, Untouched, sig, unexpected_output),
+        automated.verify_stream(
+            Signers::Known,
+            Untouched,
+            FILES[1].indexed.as_slice(),
+            unexpected_output
+        ),
         Err(Error::Rejected)
     );
+}
+
+#[test]
+fn indexed_output_can_refuse_stale_or_not_fresh_signers() {
+    let mut client = Fixture::new(HISTORY.peer, Some(2));
+    for (status, threshold, stale) in [
+        (Status::Verified, 4, true),
+        (Status::StaleCheckpoint, 5, false),
+    ] {
+        client
+            .store
+            .update(|p| {
+                p.contacts.get_mut(&HISTORY.owner).unwrap().freshness.status = Some(status);
+                Ok(())
+            })
+            .unwrap();
+        let messages = Messages::new(&client, Mode::Interactive, || Some(15), threshold);
+        assert_indexed_refusal(&messages, |info| {
+            assert_eq!(info.status, Sender::Valid);
+            assert_eq!(info.last_verified_sync_time, Some(10));
+            assert_eq!(info.freshness, Some(status));
+            assert_eq!(info.stale, stale);
+        });
+    }
 }
 
 #[test]
