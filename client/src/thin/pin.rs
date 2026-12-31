@@ -75,7 +75,7 @@ impl Profile {
             };
             let certificate = pins.verify(bytes)?;
             let body = certificate.body();
-            if owner.audit.size != Some(body.tree_size()) {
+            if !owner.accepts_checkpoint(body.tree_size()) {
                 return Err(Error::Corrupt);
             }
             if body.tree_size() > highest.tree_size() {

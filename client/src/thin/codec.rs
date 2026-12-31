@@ -343,27 +343,29 @@ impl<'a> Input<'a> {
         {
             require(contact.entry == audit.entry)?;
         }
-        let checkpoint = match self.index()? {
-            0 => {
-                require(audit.size.is_none())?;
-                None
-            }
-            n => {
-                let cert = certs.get_mut(n - 1).ok_or(Error::Corrupt)?;
-                require(audit.size == Some(cert.size))?;
-                cert.used = true;
-                Some(cert.bytes.clone())
-            }
-        };
+        let index = self.index()?;
         let pending = self.number()?;
         let highest = profile.pin.highest.unwrap_or_default();
         require(pending == 0 || (pending > audit.size.unwrap_or_default() && pending <= highest))?;
         let mut owner = Owner {
             audit,
-            checkpoint,
             pending,
             recovery: self.flag()?,
             ..Owner::default()
+        };
+        owner.checkpoint = match index {
+            0 => {
+                require(owner.audit.size.is_none())?;
+                None
+            }
+            n => {
+                let cert = certs.get_mut(n - 1).ok_or(Error::Corrupt)?;
+                require(
+                    Some(cert.size) <= profile.pin.highest && owner.accepts_checkpoint(cert.size),
+                )?;
+                cert.used = true;
+                Some(cert.bytes.clone())
+            }
         };
         self.publications(&mut owner, highest)?;
         self.keyring(&mut owner, id, highest)?;

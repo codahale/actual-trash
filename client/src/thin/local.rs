@@ -292,12 +292,12 @@ impl ClientStore<'_> {
     }
 
     /// Begin recovery from the initial empty history. Preserve the pin,
-    /// pending audit position, keys, revocations and all publication facts.
+    /// last owner checkpoint, pending audit position, keys, revocations
+    /// and all publication facts.
     pub fn begin_recovery(&mut self, id: Identity) -> Result<()> {
         self.update(|p| {
             let owner = p.owner_mut(id)?;
             owner.recovery = true;
-            owner.checkpoint = None;
             owner.audit = Coverage::default();
             Ok(())
         })

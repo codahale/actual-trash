@@ -133,6 +133,8 @@ struct Receiver {
 #[derive(Clone, Default)]
 pub struct Owner {
     pub audit: Coverage,
+    /// Last completed audit's checkpoint. During recovery it can survive
+    /// as a continuity anchor even when replay starts from an empty audit.
     pub checkpoint: Option<Arc<[u8]>>,
     pub pending: u64,
     pub recovery: bool,
@@ -419,6 +421,10 @@ impl ClientStore<'_> {
 }
 
 impl Owner {
+    fn accepts_checkpoint(&self, size: u64) -> bool {
+        self.audit.size.map_or(self.recovery, |n| n == size)
+    }
+
     /// Public keys for all retained receiver secrets. Pending also
     /// includes keys not yet ruled out by a completed audit.
     pub fn receiver_keys(&self) -> impl Iterator<Item = (&Key, KeyUse)> {

@@ -124,6 +124,17 @@ fn owner_certificates_are_shared_verified_and_independent_of_pin_repair() {
     p.owners.get_mut(&id).unwrap().audit.size = Some(0);
     p.owners.get_mut(&id).unwrap().pending = 4;
     corrupt(&p);
+
+    // A checkpoint with no audit coverage is only valid during recovery.
+    let owner = p.owners.get_mut(&id).unwrap();
+    owner.pending = 0;
+    owner.audit = Coverage::default();
+    corrupt(&p);
+    p.owners.get_mut(&id).unwrap().recovery = true;
+    roundtrip(&p);
+    p.owners.retain(|key, _| *key == id);
+    p.pin.highest = None;
+    corrupt(&p);
 }
 
 #[test]

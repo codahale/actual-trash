@@ -147,6 +147,11 @@ async fn rebuild_missing_frontier_through_retained_checkpoint() -> Result<()> {
 #[tokio::test]
 async fn reset_requires_highest_surviving_owner_and_detects_changed_pending_position() -> Result<()>
 {
+    check_reset(false).await?;
+    check_reset(true).await
+}
+
+async fn check_reset(recover_owner: bool) -> Result<()> {
     let mut origin = Origin::new().await;
     let url = origin.url.clone();
     let dir = tempfile::tempdir()?;
@@ -171,7 +176,23 @@ async fn reset_requires_highest_surviving_owner_and_detects_changed_pending_posi
         Err(Error::PinLost)
     ));
     store.authorize_pin_reset()?;
+    if recover_owner {
+        store.begin_recovery(owner)?;
+    }
     let mut store = ClientStore::open(&path, deployment(&url))?;
+    if recover_owner {
+        assert_eq!(
+            store.owners()[&owner].audit,
+            crate::thin::Coverage::default()
+        );
+        assert_eq!(
+            store
+                .profile
+                .pinned_body(&store.deployment.pins()?)?
+                .tree_size(),
+            100
+        );
+    }
     assert!(
         fetch(&mut origin, &mut store, &signed(149, [2; 4]), &[])
             .await
@@ -206,7 +227,10 @@ async fn reset_requires_highest_surviving_owner_and_detects_changed_pending_posi
     assert_eq!(restored.checkpoint(), Some(new.as_slice()));
     assert_eq!(restored.profile.pin.frontier, Some(replay(0, 150)));
     assert_eq!(restored.owners()[&owner].pending, 140);
-    assert_eq!(restored.owners()[&owner].audit.size, Some(100));
+    assert_eq!(
+        restored.owners()[&owner].audit.size,
+        (!recover_owner).then_some(100)
+    );
     assert_eq!(restored.owners()[&older].audit.size, Some(80));
     Ok(())
 }
