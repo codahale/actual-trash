@@ -457,3 +457,71 @@ async fn uncertain_log_state_rejects_retries_and_new_events() -> Result<()> {
     assert_eq!(config.audit(None)?.admitted, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_retries_are_bounded_and_leave_room_for_revocations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, _, _) = fixture(dir.path());
+    config.initialize()?;
+    let log = Arc::new(Log::open(config.clone())?);
+    let queue = Queue::new(2, Duration::from_secs(60))?;
+    let publish = signed(7, false);
+    let publish = Event::parse(&publish).unwrap().verify().unwrap();
+    let revoke = signed(8, true);
+    let revoke = Event::parse(&revoke).unwrap().verify().unwrap();
+    let push = |event| queue.push(log.clone(), Admission::new(event, Limits::default(), 10));
+    let first = push(&publish).unwrap();
+    // Cancellation releases the HTTP task, but each queued channel still
+    // counts against the bound until the group's outcome is known.
+    for _ in 1..queue::PER_LANE {
+        drop(push(&publish).unwrap());
+    }
+    assert!(push(&publish).is_none());
+    let direct = push(&revoke).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap()?;
+    direct.await.unwrap()?;
+    assert_eq!(queue.stats.counts(), (1, 2));
+    drop(log);
+    assert_eq!(config.audit(None)?.admitted, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_retries_preserve_each_window_and_retry_after() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, _, _) = fixture(dir.path());
+    config.initialize()?;
+    let log = Arc::new(Log::open(config.clone())?);
+    let queue = Queue::new(4, Duration::ZERO)?;
+    let limits = Limits {
+        publications: NonZeroU32::new(1),
+        window_seconds: NonZeroU32::new(10).unwrap(),
+        ..Limits::default()
+    };
+    let first = signed(6, false);
+    let first = Event::parse(&first).unwrap().verify().unwrap();
+    let next = signed(7, false);
+    let next = Event::parse(&next).unwrap().verify().unwrap();
+    let push = |event, now| {
+        queue
+            .push(log.clone(), Admission::new(event, limits, now))
+            .unwrap()
+    };
+    drop(push(&first, 10));
+    let denied = push(&next, 10);
+    let retry = push(&next, 10);
+    let later = push(&next, 11);
+    let new_window = push(&next, 20);
+    for result in [denied, retry] {
+        assert!(matches!(result.await.unwrap(), Err(Error::RateLimited(10))));
+    }
+    assert!(matches!(later.await.unwrap(), Err(Error::RateLimited(9))));
+    new_window.await.unwrap()?;
+    assert_eq!(queue.stats.counts(), (1, 4));
+    drop(log);
+    assert_eq!(config.audit(None)?.admitted, 2);
+    Ok(())
+}

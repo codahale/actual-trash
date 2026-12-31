@@ -1,6 +1,8 @@
 //! Log HTTP access and independent publication and revocation budgets.
 
-use super::Log;
+mod queue;
+
+use super::{Admission, Log};
 use crate::{Error, Result};
 use actual_trash_https::{BINARY, SubmissionToken, binary};
 use actual_trash_keys::{Event, tlog::Hash};
@@ -16,15 +18,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+pub use queue::GroupStats;
+use queue::Queue;
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
     num::NonZeroU32,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 const CHECKPOINT: &str = "public, max-age=5, must-revalidate, no-transform";
 const EVENTS: &str = "public, max-age=31536000, immutable, no-transform";
@@ -163,6 +167,7 @@ struct Access {
     readers: Arc<Semaphore>,
     publish: Lane,
     revoke: Lane,
+    queue: Arc<Queue>,
 }
 
 impl Access {
@@ -174,6 +179,7 @@ impl Access {
             readers: Arc::new(Semaphore::new(16)),
             publish: Lane::new(16),
             revoke: Lane::new(2),
+            queue: Queue::new(128, Duration::from_millis(1)).unwrap(),
         }
     }
 
@@ -201,6 +207,21 @@ pub fn router(log: Arc<Log>, token: Option<SubmissionToken>, limits: Limits) -> 
     Arc::new(Access::new(log, token, limits)).router()
 }
 
+/// Configure the maximum entries per group (1–256) and delay from the
+/// first queued event. An ongoing commit can delay the next group further.
+pub fn router_with_grouping(
+    log: Arc<Log>,
+    token: Option<SubmissionToken>,
+    limits: Limits,
+    max_events: usize,
+    delay: Duration,
+) -> Result<(Router, Arc<GroupStats>)> {
+    let mut access = Access::new(log, token, limits);
+    access.queue = Queue::new(max_events, delay)?;
+    let stats = access.queue.stats.clone();
+    Ok((Arc::new(access).router(), stats))
+}
+
 type Http<T> = std::result::Result<T, StatusCode>;
 
 async fn payload(request: Request, max: usize) -> Http<Bytes> {
@@ -220,15 +241,17 @@ async fn payload(request: Request, max: usize) -> Http<Bytes> {
     Ok(bytes)
 }
 
-async fn run(
+async fn run<T: Send + 'static>(
     pool: Arc<Semaphore>,
-    work: impl FnOnce(OwnedSemaphorePermit) -> Result<Response> + Send + 'static,
-) -> Http<Response> {
+    work: impl FnOnce(OwnedSemaphorePermit) -> Result<T> + Send + 'static,
+) -> Http<Result<T>> {
     let permit = pool.try_acquire_owned().map_err(|_| UNAVAILABLE)?;
-    // A cancelled request can still have a running admission transaction.
-    let result = tokio::task::spawn_blocking(move || work(permit))
+    tokio::task::spawn_blocking(move || work(permit))
         .await
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| UNAVAILABLE)
+}
+
+fn respond(result: Result<Response>) -> Http<Response> {
     match result {
         Ok(response) => Ok(response),
         Err(Error::RateLimited(delay)) => Ok((
@@ -280,7 +303,7 @@ async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response>
         }
     };
     payload(req, 0).await?;
-    run(access.readers.clone(), move |permit| {
+    let result = run(access.readers.clone(), move |permit| {
         let Some(snapshot) = access.log.snapshot()? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
@@ -298,7 +321,8 @@ async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response>
         });
         Ok(([(CONTENT_TYPE, BINARY), (CACHE_CONTROL, cache)], bytes).into_response())
     })
-    .await
+    .await?;
+    respond(result)
 }
 
 fn now() -> Result<u64> {
@@ -306,6 +330,11 @@ fn now() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map(|t| t.as_secs())
         .map_err(|_| Error::Configuration)
+}
+
+enum Submission {
+    Rejected(Response),
+    Queued(oneshot::Receiver<Result<()>>),
 }
 
 async fn submit(State(access): State<Arc<Access>>, req: Request) -> Http<Response> {
@@ -325,9 +354,9 @@ async fn submit(State(access): State<Arc<Access>>, req: Request) -> Http<Respons
     } else {
         access.publish.workers.clone()
     };
-    run(workers, move |_permit| {
+    let result = run(workers, move |_permit| {
         let Ok(event) = Event::parse(&raw) else {
-            return Ok(BAD.into_response());
+            return Ok(Submission::Rejected(BAD.into_response()));
         };
         if access.limits.per_ip.is_some() {
             let lane = if event.is_revoke() {
@@ -341,15 +370,29 @@ async fn submit(State(access): State<Arc<Access>>, req: Request) -> Http<Respons
                 .check(peer.ok_or(Error::Configuration)?, access.limits, now()?)?;
         }
         if !event.is_revoke() && !authorized {
-            return Ok((StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response());
+            return Ok(Submission::Rejected(
+                (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response(),
+            ));
         }
         let Ok(verified) = event.verify() else {
-            return Ok(BAD.into_response());
+            return Ok(Submission::Rejected(BAD.into_response()));
         };
-        access.log.admit(&verified, access.limits, now()?)?;
-        Ok(StatusCode::OK.into_response())
+        let request = Admission::new(&verified, access.limits, now()?);
+        Ok(match access.queue.push(access.log.clone(), request) {
+            Some(reply) => Submission::Queued(reply),
+            None => Submission::Rejected(UNAVAILABLE.into_response()),
+        })
     })
-    .await
+    .await?;
+    // Do not occupy a verification worker while waiting for either sync.
+    respond(match result {
+        Ok(Submission::Rejected(reply)) => Ok(reply),
+        Ok(Submission::Queued(reply)) => reply
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .map(|()| StatusCode::OK.into_response()),
+        Err(error) => Err(error),
+    })
 }
 
 #[cfg(test)]

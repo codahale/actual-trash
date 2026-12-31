@@ -13,7 +13,7 @@ mod publisher;
 mod record;
 use super::{Owned, Reader, Role, Snapshot, Store, events, snapshot};
 use crate::{Error, Result};
-pub use access::{Limits, router};
+pub use access::{GroupStats, Limits, router, router_with_grouping};
 use actual_trash_keys::{
     Identity, VerifiedEvent, VerifyingKey87,
     certificate::{Body, CosignResponse, MAX_BATCH_BYTES, Pins, Signature},
@@ -125,6 +125,23 @@ impl Writer {
     }
 }
 
+// Only standalone-verified bytes may enter the writer queue.
+struct Admission {
+    raw: Bytes,
+    limits: Limits,
+    now: u64,
+}
+
+impl Admission {
+    fn new(verified: &VerifiedEvent<'_>, limits: Limits, now: u64) -> Self {
+        Self {
+            raw: Bytes::copy_from_slice(verified.event().as_bytes()),
+            limits,
+            now,
+        }
+    }
+}
+
 pub struct Log {
     config: Config,
     max_batch_bytes: usize,
@@ -225,23 +242,47 @@ impl Log {
     }
 
     pub fn admit(&self, verified: &VerifiedEvent<'_>, limits: Limits, now: u64) -> Result<u64> {
-        let event = verified.event();
-        let raw = event.as_bytes();
+        self.admit_group(&[Admission::new(verified, limits, now)])?
+            .pop()
+            .unwrap()
+    }
+
+    // Invalidating a group must never release a success or advance a quota.
+    // A policy rejection affects only that entry, in enqueue order.
+    fn admit_group(&self, requests: &[Admission]) -> Result<Vec<Result<u64>>> {
         let mut writer = self.lock()?;
-        let index = writer.head.admitted.size();
-        let db = self.owned.db.begin_read()?;
-        if let Some(prior) = events::find(&db, index, raw)? {
-            return Ok(prior);
-        }
-        if index == u64::MAX {
-            return Err(Error::Exhausted);
-        }
         let mut next = writer.head.clone();
+        let db = self.owned.db.begin_read()?;
         let tx = self.owned.write()?;
-        access::charge(&tx, limits, event, now)?;
-        events::append(&tx, &mut next.admitted, raw)?;
-        writer.commit(tx, next)?;
-        Ok(index)
+        let mut staged = std::collections::HashMap::new();
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let raw = &request.raw;
+            let index = next.admitted.size();
+            if let Some(&prior) = staged.get(raw) {
+                results.push(Ok(prior));
+            } else if let Some(prior) = events::find(&db, writer.head.admitted.size(), raw)? {
+                results.push(Ok(prior));
+            } else if index == u64::MAX {
+                results.push(Err(Error::Exhausted));
+            } else {
+                let event = actual_trash_keys::Event::parse(raw).map_err(|_| Error::Corrupt)?;
+                match access::charge(&tx, request.limits, event, request.now) {
+                    Err(e @ Error::RateLimited(_)) => results.push(Err(e)),
+                    Err(e) => return Err(e),
+                    Ok(()) => {
+                        events::append(&tx, &mut next.admitted, raw)?;
+                        staged.insert(raw, index);
+                        results.push(Ok(index));
+                    }
+                }
+            }
+        }
+        drop(db);
+        if !staged.is_empty() {
+            writer.commit(tx, next)?;
+        }
+        Ok(results)
     }
 
     /// Keep admissions available during proof construction. Recheck the
