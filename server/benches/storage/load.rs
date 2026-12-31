@@ -1,0 +1,145 @@
+//! Exercise the actual submission handler, including verification and overload,
+//! while a local witness certifies prefixes. No socket or TLS costs.
+use actual_trash_https::BINARY;
+use actual_trash_keys::Event;
+use actual_trash_server::storage::log::{Config, Limits, Log, router};
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    http::{Request, StatusCode, header::CONTENT_TYPE},
+};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use tokio::task::JoinSet;
+use tower::ServiceExt;
+
+async fn submit(app: &Router, raw: Bytes) -> StatusCode {
+    let request = Request::post("/submit/event")
+        .header(CONTENT_TYPE, BINARY)
+        .body(Body::from(raw))
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
+pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
+    assert!(concurrency > 0);
+    let is_revoke = |bytes: &[u8]| Event::parse(bytes).unwrap().is_revoke();
+    let publications = raw.iter().filter(|bytes| !is_revoke(bytes)).count();
+    // Reserve one rotation to check that the accepted event budget is exact.
+    let withheld = raw.iter().rposition(|bytes| !is_revoke(bytes)).unwrap();
+    let limits = Limits {
+        window_seconds: NonZeroU32::MAX,
+        publications: NonZeroU32::new((publications - 1).try_into().unwrap()),
+        revocations: NonZeroU32::new((raw.len() - publications).try_into().unwrap()),
+        per_identity: NonZeroU32::new(2),
+        per_ip: None,
+    };
+    let log = Arc::new(Log::open(config.clone()).unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let app = router(log.clone(), None, limits);
+        let (stop, done) = mpsc::channel::<()>();
+        let writer = log.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            let mut rounds = Vec::new();
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                done.recv_timeout(Duration::from_millis(50))
+            {
+                let end = crate::publish(&writer);
+                if end > 0 {
+                    rounds.push((end, Instant::now()));
+                }
+            }
+            loop {
+                let end = crate::publish(&writer);
+                if end == 0 {
+                    return rounds;
+                }
+                rounds.push((end, Instant::now()));
+            }
+        });
+        let requests = raw
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != withheld)
+            .flat_map(|(i, bytes)| {
+                let copies = 1 + usize::from(i.is_multiple_of(16));
+                std::iter::repeat_n((i, Bytes::copy_from_slice(bytes)), copies)
+            });
+        let mut tasks = JoinSet::new();
+        let mut completed = Vec::new();
+        let start = Instant::now();
+        for (i, bytes) in requests {
+            if tasks.len() == concurrency {
+                completed.push(tasks.join_next().await.unwrap().unwrap());
+            }
+            if gap_us != 0 {
+                tokio::time::sleep(Duration::from_micros(gap_us)).await;
+            }
+            let app = app.clone();
+            tasks.spawn(async move {
+                let sent = Instant::now();
+                let mut busy = 0u64;
+                loop {
+                    match submit(&app, bytes.clone()).await {
+                        StatusCode::OK => return (i, sent, sent.elapsed(), busy),
+                        StatusCode::SERVICE_UNAVAILABLE
+                            if sent.elapsed() < Duration::from_secs(30) =>
+                        {
+                            busy += 1;
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        status => panic!("submission {i} failed with {status}"),
+                    }
+                }
+            });
+        }
+        completed.extend(tasks.join_all().await);
+        let elapsed = start.elapsed().as_secs_f64();
+        stop.send(()).unwrap();
+        let rounds = publisher.await.unwrap();
+        let size = raw.len() - 1;
+        let busy: u64 = completed.iter().map(|r| r.3).sum();
+        println!(
+            "http concurrency={concurrency} gap_us={gap_us} unique={size} retries_503={busy} \
+             duplicates={} rounds={} elapsed_s={elapsed:.4} unique_per_s={:.2}",
+            completed.len() - size,
+            rounds.len(),
+            size as f64 / elapsed
+        );
+        assert_eq!(
+            submit(&app, raw[withheld].clone().into()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(submit(&app, raw[0].clone().into()).await, StatusCode::OK);
+        let snapshot = log.snapshot().unwrap().unwrap();
+        assert_eq!(snapshot.body().tree_size(), size as u64);
+        assert_eq!(snapshot.find(&raw[withheld]).unwrap(), None);
+        let mut ack = vec![];
+        let mut revoke = vec![];
+        let mut inclusion = vec![];
+        completed.sort_unstable_by_key(|r| (r.0, r.1));
+        let mut prior = None;
+        for (i, sent, latency, _) in completed {
+            ack.push(latency);
+            if prior == Some(i) {
+                continue;
+            }
+            prior = Some(i);
+            let pos = snapshot.find(&raw[i]).unwrap().unwrap();
+            let round = rounds.partition_point(|(end, _)| *end <= pos);
+            inclusion.push(rounds[round].1.duration_since(sent));
+            if is_revoke(&raw[i]) {
+                revoke.push(latency);
+            }
+        }
+        crate::stats("http_ack", &mut ack);
+        crate::stats("http_inclusion", &mut inclusion);
+        if !revoke.is_empty() {
+            crate::stats("http_revoke_ack", &mut revoke);
+        }
+    });
+}
