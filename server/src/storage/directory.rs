@@ -62,6 +62,7 @@ impl Config {
 pub struct Replica {
     config: Arc<Config>,
     owned: Arc<Owned>,
+    revalidate: bool,
 }
 
 impl Replica {
@@ -71,6 +72,9 @@ impl Replica {
         Ok(Self {
             config: Arc::new(config),
             owned,
+            // A previous poll can have stopped during retry backoff, even
+            // before its first private commit. Keep this across idle polls.
+            revalidate: true,
         })
     }
 
@@ -118,6 +122,7 @@ impl Replica {
         let replica = Self {
             config: self.config.clone(),
             owned: self.owned.clone(),
+            revalidate: self.revalidate,
         };
         tokio::task::spawn_blocking(move || op(&mut replica.store()?))
             .await
@@ -209,9 +214,6 @@ impl Replica {
             }
         };
         let mut cached = Vec::new();
-        // Operator recovery can retry any interval from an earlier invocation.
-        // Revalidate throughout replay without persisting a separate retry log.
-        let mut revalidate = mode == Mode::Recover;
         delay = Duration::from_secs(1);
         loop {
             let start = frontier.size();
@@ -221,11 +223,15 @@ impl Replica {
                     remaining: vec![],
                 }
             } else {
-                match fetch::events(session, &frontier, &target, &cached, revalidate).await {
-                    Ok(batch) => batch,
+                match fetch::events(session, &frontier, &target, &cached, self.revalidate).await {
+                    Ok(batch) => {
+                        // Operator recovery can repeat any earlier interval.
+                        self.revalidate = mode == Mode::Recover;
+                        batch
+                    }
                     Err(e) if mode == Mode::Recover => return Err(e),
                     Err(e) => {
-                        revalidate = true;
+                        self.revalidate = true;
                         backoff(e, &mut delay).await;
                         continue;
                     }
@@ -259,7 +265,6 @@ impl Replica {
             };
             frontier = next;
             cached = remaining;
-            revalidate = mode == Mode::Recover;
             delay = Duration::from_secs(1);
         }
     }

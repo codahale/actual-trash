@@ -509,6 +509,68 @@ fn replica_config(dir: &std::path::Path) -> crate::storage::directory::Config {
 }
 
 #[tokio::test]
+async fn polling_restart_revalidates_the_interrupted_interval_before_resuming_cache_use() {
+    use crate::storage::directory::{Replica, SCHEDULE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = replica_config(dir.path());
+    config.initialize().unwrap();
+    let mut origin = Origin::new().await;
+    let cert = certificate(&target(1024), 1);
+    let mut bad_root = interval(512, 1024);
+    *bad_root.last_mut().unwrap() ^= 1;
+    // Interrupt backoff once before any private commit and once at 512.
+    // At 512 the saved target must be used without a checkpoint request.
+    let attempts = [
+        vec![
+            ("/checkpoint", false, cert.clone()),
+            ("/events/0/1024", true, vec![0xff]),
+        ],
+        vec![
+            ("/checkpoint", false, cert.clone()),
+            ("/events/0/1024", true, interval(0, 1024)),
+            ("/events/256/512", false, interval(256, 512)),
+            ("/events/512/1024", false, bad_root),
+        ],
+        vec![
+            ("/events/512/1024", true, interval(512, 1024)),
+            ("/events/768/1024", false, interval(768, 1024)),
+        ],
+    ];
+    let poll = Duration::from_secs(60);
+    for (i, steps) in attempts.into_iter().enumerate() {
+        let replica = Replica::open(config.clone()).unwrap();
+        let mut jobs = JoinSet::new();
+        let (tx, mut timers) = mpsc::unbounded_channel();
+        jobs.spawn(SCHEDULE.scope(tx, replica.run(origin.endpoint.clone(), None, poll)));
+        timeout(Duration::from_secs(10), async {
+            for (path, retry, body) in steps {
+                let (req, reply) = origin.requests.recv().await.unwrap();
+                assert_eq!(req.uri().path(), format!("/origin{path}"));
+                assert_eq!(
+                    req.headers()
+                        .get(CACHE_CONTROL)
+                        .map(|v| v.to_str().unwrap()),
+                    retry.then_some("no-cache"),
+                    "attempt {i} {path}"
+                );
+                reply.send(ok(body)).unwrap();
+            }
+            let delay = if i < 2 { Duration::from_secs(1) } else { poll };
+            assert_eq!(timers.recv().await.unwrap(), delay);
+        })
+        .await
+        .unwrap();
+        jobs.shutdown().await;
+    }
+    let replica = Replica::open(config).unwrap();
+    assert_eq!(
+        replica.reader().current().unwrap().unwrap().certificate(),
+        cert
+    );
+}
+
+#[tokio::test]
 async fn replay_resumes_a_private_target_before_polling_and_preserves_renewals() {
     use crate::storage::{directory::Replica, replay::Mode};
     let mut origin = Origin::new().await;
@@ -530,7 +592,7 @@ async fn replay_resumes_a_private_target_before_polling_and_preserves_renewals()
     origin
         .exchange(
             "/events/256/257",
-            false,
+            true,
             ok(interval(256, 257)),
             replica.sync(&session, Mode::Poll),
         )
@@ -642,12 +704,19 @@ async fn compare_schedules() {
             tx,
             replica.run(origin.endpoint.clone(), None, interval_time),
         ));
-        let cert = certificate(&target(1), 1);
+        let cert = certificate(&target(2), 2);
         let steps = [
-            ("/checkpoint", false, cert.clone(), Duration::ZERO),
-            ("/events/0/1", false, vec![0], Duration::ZERO),
-            ("/events/0/1", true, interval(0, 1), Duration::from_secs(1)),
+            (
+                "/checkpoint",
+                false,
+                certificate(&target(1), 1),
+                Duration::ZERO,
+            ),
+            ("/events/0/1", true, interval(0, 1), Duration::ZERO),
             ("/checkpoint", false, cert.clone(), interval_time),
+            ("/events/1/2", false, vec![0], Duration::ZERO),
+            ("/events/1/2", true, interval(1, 2), Duration::from_secs(1)),
+            ("/checkpoint", false, cert, interval_time),
         ];
         let start = Instant::now();
         let mut trace = Vec::new();
