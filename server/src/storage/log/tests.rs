@@ -144,9 +144,12 @@ fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()
     assert_eq!(late.replies().len(), 4);
     assert_eq!(late.signature(), early.signature());
     assert_eq!(late.observed_at(1000), Some(998));
+    let updated = log.request(&second, Some(0), false)?.unwrap();
+    assert_eq!(updated.len(), small.len() + CosignResponse::SIZE);
+    // A queued first upload uses all replies available at dispatch.
     assert_eq!(
-        log.request(&second, Some(0), false)?.unwrap().len(),
-        small.len() + CosignResponse::SIZE
+        log.build_request(&second, Some(0), false, initial.as_ref())?,
+        Some(updated)
     );
     for w in [&a, &b, &c] {
         confirm(&log, &second, w, 1001);

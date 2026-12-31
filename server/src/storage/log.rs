@@ -322,6 +322,7 @@ impl Log {
         let writer = self.lock()?;
         let head = &writer.head;
         let base = round.base;
+        let published = head.published.as_ref().map_or(0, |p| p.body.tree_size());
         let live;
         let payload = if let Some(first) = initial {
             first
@@ -334,7 +335,7 @@ impl Log {
             let Some(target) = current.filter(|p| p.body == round.body) else {
                 return Ok(None);
             };
-            if head.published.as_ref().map_or(0, |p| p.body.tree_size()) != base {
+            if published != base {
                 return Err(Error::Stale);
             }
             live = Payload::new(target, &head.certificate)?;
@@ -348,7 +349,13 @@ impl Log {
         header.push(u8::from(old.is_some()));
         if let Some(old) = old {
             header.extend(old.to_be_bytes());
-            header.extend_from_slice(&payload.certificate);
+            // Late replies can enlarge the certificate while this upload
+            // waits for capacity. Only use the snapshot after publication.
+            header.extend_from_slice(if published == base {
+                &head.certificate
+            } else {
+                &payload.certificate
+            });
             let db = self.owned.db.begin_read()?;
             header.extend_from_slice(events::roots(&db, base, old, base)?.as_flattened());
         }
