@@ -1,6 +1,6 @@
 //! Two fixed-size slots, one outstanding write. Integers are big endian.
-//! Each slot holds magic/version, role, payload length, generation, log and
-//! witness IDs, payload, zero padding and SHA-512 of all preceding bytes.
+//! Each slot holds magic/version, role, payload length, generation, a pair
+//! of binding hashes, payload, zero padding and SHA-512 of all preceding bytes.
 //! A torn slot is usable as free space only after checking the other file.
 
 use crate::{Error, Ownership, Result, sync_parent};
@@ -20,13 +20,17 @@ const DIGEST: usize = size_of::<Hash>();
 pub(super) enum Role {
     Primary = 1,
     Record = 2,
+    Validator = 3,
 }
 
 impl Role {
-    fn size(self) -> usize {
+    pub(super) const fn size(self) -> usize {
         match self {
             Self::Primary => 16384,
             Self::Record => 4096,
+            // The witness may need to finish checking its own signature
+            // on a second body before it can sign again.
+            Self::Validator => 24576,
         }
     }
 }
@@ -189,7 +193,7 @@ mod tests {
     #[test]
     fn every_interrupted_overwrite_preserves_the_current_slot() {
         let dir = tempfile::tempdir().unwrap();
-        for role in [Role::Primary, Role::Record] {
+        for role in [Role::Primary, Role::Record, Role::Validator] {
             let mut slots = Slots::open(
                 &dir.path().join((role as u8).to_string()),
                 role,

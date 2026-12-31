@@ -68,6 +68,75 @@ fn certificate_quorum_order_and_freshness() {
     );
 }
 
+#[test]
+fn catchup_defers_only_the_local_witness() {
+    let pins = pins();
+    let bytes = DATA.bytes_vec("quorum_12");
+    let cert = pins.verify(&bytes).unwrap();
+    let base = cert.body();
+    let absent = Identity::from(&KEYS[3]);
+    let checked = pins.check_catchup(&bytes, absent, 12, Some(base)).unwrap();
+    assert_eq!(checked.body(), base);
+    assert_eq!(checked.signature(), cert.signature());
+    assert!(checked.own().is_none());
+
+    let offset = base.encoded_len() + size_of::<Signature>() + pins.bitmap_len();
+    for (i, key) in KEYS[..3].iter().enumerate() {
+        let own = Identity::from(key);
+        let checked = pins.check_catchup(&bytes, own, 12, None).unwrap();
+        let reply = checked.own().unwrap();
+        assert_eq!(reply, cert.replies()[&own]);
+        checked.body().verify_reply(key, reply).unwrap();
+
+        let mut corrupt = bytes.clone();
+        corrupt[offset + i * CosignResponse::SIZE] ^= 1;
+        let deferred = pins.check_catchup(&corrupt, own, 12, Some(base)).unwrap();
+        assert_eq!(
+            deferred.body().verify_reply(key, deferred.own().unwrap()),
+            Err(Error::InvalidWitnessSignature)
+        );
+        assert_eq!(
+            pins.verify(&corrupt).unwrap_err(),
+            Error::InvalidWitnessSignature
+        );
+        assert_eq!(
+            pins.check_catchup(&corrupt, absent, 12, None).unwrap_err(),
+            Error::InvalidWitnessSignature
+        );
+    }
+}
+
+#[test]
+fn catchup_checks_the_policy_quorum_and_exact_base() {
+    let pins = pins();
+    let bytes = DATA.bytes_vec("all_12");
+    let own = Identity::from(&KEYS[0]);
+    let check =
+        |data: &[u8], id, size, renewal| pins.check_catchup(data, id, size, renewal).unwrap_err();
+    assert_eq!(
+        check(&bytes, Identity::from(&*LOG), 12, None),
+        Error::InvalidPolicy
+    );
+    assert_eq!(check(&bytes, own, 11, None), Error::InvalidBody);
+    let conflicting = body(12, 12, 2, &[]);
+    assert_eq!(
+        check(&bytes, own, 12, Some(&conflicting)),
+        Error::InvalidBody
+    );
+    let offset = Body::PREFIX + size_of::<Signature>();
+    let mut bad = bytes.clone();
+    bad[offset - 1] ^= 1;
+    assert_eq!(check(&bad, own, 12, None), Error::InvalidLogSignature);
+    let mut bad = bytes.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&bad, own, 12, None), Error::InvalidWitnessSignature);
+    bad[offset] = 0xc0;
+    bad.truncate(offset + 1 + 2 * CosignResponse::SIZE);
+    assert_eq!(check(&bad, own, 12, None), Error::InsufficientWitnesses);
+    bad.push(0);
+    assert_eq!(check(&bad, own, 12, None), Error::Malformed);
+}
+
 fn body(size: u64, modified: u64, count: u64, splits: &[u64]) -> Body {
     Body::from_parts(
         Identity::from(&*LOG),

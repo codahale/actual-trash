@@ -1,4 +1,4 @@
-//! Bounded HTTP/1.1, HTTP/2 and HTTP/3 connections for both server roles.
+//! Bounded HTTP/1.1, HTTP/2 and HTTP/3 connections for key distribution services.
 mod http3;
 pub use actual_trash_https::{Endpoint, Result, SubmissionToken, connector};
 use axum::{

@@ -301,6 +301,73 @@ async fn http3_log_and_witness_routes() {
 }
 
 #[tokio::test]
+async fn http3_delivers_early_errors_during_large_uploads() {
+    use axum::routing::post;
+    use http_body_util::BodyExt;
+
+    const HINT: [u8; 8] = 10_000u64.to_be_bytes();
+    const SIZE: usize = 256 * 1024;
+    let (calls, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/{path}",
+        post(
+            move |Extension(peer): Extension<SocketAddr>, request: Request| async move {
+                let (parts, mut body) = request.into_parts();
+                let (held, response) = match parts.uri.path() {
+                    "/conflict" => {
+                        // Keep the unread tail open until the response has been sent.
+                        // The upload cannot fit in the server's 64 KiB stream window.
+                        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                        assert!(!first.is_empty() && first.len() < SIZE);
+                        (
+                            Some(body),
+                            (StatusCode::CONFLICT, HINT.to_vec()).into_response(),
+                        )
+                    }
+                    "/reject" => (None, StatusCode::PAYLOAD_TOO_LARGE.into_response()),
+                    "/accept" => {
+                        assert_eq!(to_bytes(body, SIZE).await.unwrap().len(), SIZE);
+                        (None, StatusCode::OK.into_response())
+                    }
+                    _ => unreachable!(),
+                };
+                calls.send((peer, held)).unwrap();
+                response
+            },
+        ),
+    );
+    let (listener, url, _tcp) = listener(Version::HTTP_3).await;
+    let server = tokio::spawn(listener.serve(router, std::future::pending()));
+    let tls = connector(&fixture("ca")).unwrap();
+    let session = url.session(Some(&tls));
+    let mut peer = None;
+    for (path, status, expected) in [
+        ("/conflict", StatusCode::CONFLICT, HINT.as_slice()),
+        ("/reject", StatusCode::PAYLOAD_TOO_LARGE, &[]),
+        ("/accept", StatusCode::OK, &[]),
+    ] {
+        let request = Request::post(path)
+            .header("content-length", SIZE)
+            .body(Bytes::from(vec![1; SIZE]))
+            .unwrap();
+        let send = session.request(request, |response| async move {
+            assert_eq!(response.version(), Version::HTTP_3);
+            assert_eq!(response.status(), status);
+            to_bytes(Body::new(response.into_body()), 8).await.unwrap()
+        });
+        let reply = timeout(Duration::from_secs(3), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.as_ref(), expected);
+        let (source, _held) = received.try_recv().unwrap();
+        assert_eq!(*peer.get_or_insert(source), source);
+        assert!(received.is_empty());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn http3_rejects_wrong_lengths_and_enforces_reader_limits() {
     let router = Router::new()
         .route(

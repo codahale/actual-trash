@@ -1,4 +1,7 @@
-//! Local storage for the Actual Trash log and blind witnesses (KEYS.md §§5–7).
+//! Actual Trash key distribution services and durable state.
+//!
+//! [validating] verifies directory updates and records witness decisions.
+//! [storage] provides separate transactional indexes for logs and directories.
 //!
 //! A [LogStore] holds exclusive ownership of an append-only journal. Clone
 //! the handle for concurrent requests. Opening replays the history and may
@@ -24,6 +27,7 @@ pub mod publication;
 mod service;
 mod slots;
 pub mod storage;
+pub mod validating;
 pub use service::{LogService, WitnessService};
 mod witness_store;
 

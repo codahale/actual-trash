@@ -65,21 +65,47 @@ impl Sender {
         bytes: Bytes,
     ) -> Result<Response<Incoming>> {
         let head = parts.method == Method::HEAD;
-        let mut stream = self
+        let stream = self
             .requests
             .send_request(Request::from_parts(parts, ()))
             .await?;
-        if !bytes.is_empty() {
-            stream.send_data(bytes).await?;
-        }
-        stream.finish().await?;
-        let response = loop {
-            let response = stream.recv_response().await?;
-            if !response.status().is_informational() {
-                break response;
+        let (mut send, mut recv) = stream.split();
+        // A server can reject a request while its upload is flow controlled,
+        // or stop reading before the error response reaches us.
+        let (response, stop_upload) = {
+            let upload = async {
+                if !bytes.is_empty() {
+                    send.send_data(bytes).await?;
+                }
+                send.finish().await
+            };
+            let headers = async {
+                loop {
+                    let response = recv.recv_response().await?;
+                    if !response.status().is_informational() {
+                        break Result::Ok(response);
+                    }
+                }
+            };
+            tokio::pin!(upload, headers);
+            let (response, sent) = tokio::select! {
+                result = &mut upload => (headers.await?, Some(result)),
+                response = &mut headers => (response?, None),
+            };
+            let status = response.status();
+            if status.is_client_error() || status.is_server_error() {
+                (response, sent.is_none())
+            } else {
+                match sent {
+                    Some(result) => result?,
+                    None => upload.await?,
+                }
+                (response, false)
             }
         };
-        let (_, recv) = stream.split();
+        if stop_upload {
+            send.stop_stream(h3::error::Code::H3_NO_ERROR);
+        }
         let empty = head
             || matches!(
                 response.status(),

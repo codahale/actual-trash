@@ -342,6 +342,47 @@ impl<'a> Pins<'a> {
 
     /// Verify an exact certificate under the pinned keys (§6.1, steps 1–5).
     pub fn verify<'b>(&self, bytes: &'b [u8]) -> Result<Certificate<'b>, Error> {
+        let mut replies = BTreeMap::new();
+        let mut times = Vec::new();
+        let checked = self.check_signatures(bytes, None, |id, reply| {
+            times.push(reply.timestamp());
+            replies.insert(id, reply);
+        })?;
+        Ok(Certificate {
+            body: checked.body,
+            signature: checked.signature,
+            replies,
+            observations: Observations::new(times, self.threshold()),
+            bytes,
+        })
+    }
+
+    /// Check a catch-up certificate except for this witness's own reply.
+    /// Supply the exact proposed target for a renewal. A present [Catchup::own]
+    /// requires the durable self-signature check in §6.2 before reading roots.
+    pub fn check_catchup<'b>(
+        &self,
+        bytes: &'b [u8],
+        own: Identity,
+        base: u64,
+        renewal: Option<&Body>,
+    ) -> Result<Catchup<'b>, Error> {
+        if !self.witnesses().contains_key(&own) {
+            return Err(Error::InvalidPolicy);
+        }
+        let checked = self.check_signatures(bytes, Some(own), |_, _| {})?;
+        if checked.body.tree_size() != base || renewal.is_some_and(|body| *body != checked.body) {
+            return Err(Error::InvalidBody);
+        }
+        Ok(checked)
+    }
+
+    fn check_signatures<'b>(
+        &self,
+        bytes: &'b [u8],
+        defer: Option<Identity>,
+        mut verified: impl FnMut(Identity, CosignResponse<'b>),
+    ) -> Result<Catchup<'b>, Error> {
         let len = Body::framed_len(bytes)?;
         let (body, rest) = bytes.split_at_checked(len).ok_or(Error::Malformed)?;
         let (signature, rest) = rest.split_first_chunk().ok_or(Error::Malformed)?;
@@ -364,25 +405,50 @@ impl<'a> Pins<'a> {
             .verify(raw, LOG_CONTEXT, signature)
             .map_err(|_| Error::InvalidLogSignature)?;
         let mut message = body.timestamped(0);
-        let mut replies = BTreeMap::new();
-        let mut times = Vec::with_capacity(count);
+        let mut own = None;
         for (i, (&id, &key)) in self.witnesses().iter().enumerate() {
             if bitmap[i / 8] & (0x80 >> (i % 8)) != 0 {
                 let (raw, tail) = rest.split_at(CosignResponse::SIZE);
                 rest = tail;
                 let reply = CosignResponse::parse(raw)?;
-                check_reply(key, reply, &mut message)?;
-                times.push(reply.timestamp());
-                replies.insert(id, reply);
+                if defer == Some(id) {
+                    own = Some(reply);
+                } else {
+                    check_reply(key, reply, &mut message)?;
+                    verified(id, reply);
+                }
             }
         }
-        Ok(Certificate {
+        Ok(Catchup {
             body,
             signature,
-            replies,
-            observations: Observations::new(times, self.threshold()),
-            bytes,
+            own,
         })
+    }
+}
+
+/// A catch-up candidate with the log and all other witnesses verified.
+/// If [Self::own] is present, persist the pending check under the signing
+/// lock before calling [Body::verify_reply]. An invalid reply rejects the
+/// proof. A valid reply ahead of durable state requires a signing halt.
+#[derive(Debug)]
+pub struct Catchup<'a> {
+    body: Body,
+    signature: &'a Signature,
+    own: Option<CosignResponse<'a>>,
+}
+
+impl<'a> Catchup<'a> {
+    pub fn body(&self) -> &Body {
+        &self.body
+    }
+
+    pub fn signature(&self) -> &'a Signature {
+        self.signature
+    }
+
+    pub fn own(&self) -> Option<CosignResponse<'a>> {
+        self.own
     }
 }
 
