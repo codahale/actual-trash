@@ -90,7 +90,7 @@ The `deep_*` fields use five history-only leaves with heads
 `SHA-512(u64(i))` at positions 1 through 5. Their IDs start with hex
 `20`, `e0`, `80`, `a0`, `a0` respectively. The remaining bits are zero
 except for the final bit of the fourth ID. Opening the fifth ID visits
-nonempty siblings at depths 1, 3, 512 and 2 in that order. At depth 512
+nonempty siblings at depths 512, 3, 2 and 1 in that order. At depth 512
 `deep_witness` carries the fourth ID's raw leaf summary and `deep_opening`
 carries its bound singleton summary.
 

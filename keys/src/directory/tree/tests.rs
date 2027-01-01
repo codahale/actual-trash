@@ -430,8 +430,8 @@ fn deepest_sibling_wire_encodings() {
     let mut root = Vec::new();
     tree.root.encode(&mut root);
     assert_eq!(root, data.bytes_vec("deep_root"));
-    // Both traversals visit siblings at depths 1, 3, 512 and 2. The
-    // witness sends the raw leaf at depth 512. The opening binds its ID.
+    // The witness visits depths 1, 3, 512 and 2 and sends the raw leaf at
+    // depth 512. The opening visits 512, 3, 2 and 1 and binds the leaf ID.
     let witness = tree.witness_proof(&[target]).unwrap();
     assert_eq!(witness, data.bytes_vec("deep_witness"));
     Directory::open(
@@ -446,6 +446,9 @@ fn deepest_sibling_wire_encodings() {
     let (leaf, proof) = tree.next_opening(&mut state).unwrap().unwrap();
     assert_eq!(leaf.id, target);
     assert_eq!(proof, data.bytes_vec("deep_opening"));
+    assert_eq!(proof[2], 0x80);
+    assert_eq!(proof[65], 0x07);
+    assert!(proof[3..65].iter().all(|&b| b == 0));
 }
 
 #[test]

@@ -382,11 +382,8 @@ class Directory:
         # A group cut can place the authenticated start below the singleton.
         end = max(start, next(d for (d, _), key in self.singletons.items() if key == identity))
         key = int.from_bytes(identity, "big")
-        left, right = [], []
-        for d in range(start + 1, end + 1):
-            prefix = key >> (512 - d)
-            (left if prefix & 1 else right).append(self.nodes.get((d, prefix ^ 1)))
-        order = left + right[::-1]
+        order = [self.nodes.get((d, (key >> (512 - d)) ^ 1))
+                 for d in range(end, start, -1)]
         bits = "".join("1" if node else "0" for node in order)
         size = (len(bits) + 7) // 8
         bitmap = int(bits.ljust(size * 8, "0") or "0", 2)

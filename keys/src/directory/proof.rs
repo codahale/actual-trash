@@ -4,27 +4,14 @@ use super::{
     Directory, Error, Identity, Leaf, MAX_PREFIX_BITS, Population, Prefix, Summary, number, take,
     tree::{BITS, bit},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-enum Step {
-    Sibling(Prefix),
-    Target,
-    Join(Prefix),
-}
-
-// In left-first order we visit left siblings on the way down to the
-// target, then right siblings on the way back up, just before each join.
-fn walk(id: Identity, start: Prefix, end: u16) -> impl Iterator<Item = Step> {
-    let levels = (start.depth..end).map(move |d| Prefix::new(id, d).unwrap());
-    let left = levels
-        .clone()
-        .filter(move |path| bit(id, path.depth))
-        .map(|path| Step::Sibling(path.child(false)));
-    let ascent = levels.rev().flat_map(move |path| {
-        let right = (!bit(id, path.depth)).then(|| Step::Sibling(path.child(true)));
-        right.into_iter().chain([Step::Join(path)])
-    });
-    left.chain([Step::Target]).chain(ascent)
+// The first bitmap bit describes the sibling at the terminal depth.
+fn siblings(id: Identity, start: u16, end: u16) -> impl Iterator<Item = (Prefix, bool)> {
+    (start..end).rev().map(move |depth| {
+        let right = bit(id, depth);
+        (Prefix::new(id, depth).unwrap().child(!right), right)
+    })
 }
 
 // Traverse only the union of actual searches. One early terminal can
@@ -92,43 +79,10 @@ pub fn opening_sibling_count(start: u16, end: u16, bitmap: &[u8]) -> Result<usiz
     if used != 0 && bitmap[bitmap.len() - 1] & (0xff >> used) != 0 {
         return Err(Error::Malformed);
     }
+    if start < end && bitmap[0] & 0x80 == 0 {
+        return Err(Error::InvalidProof);
+    }
     Ok(bitmap.iter().map(|b| b.count_ones() as usize).sum())
-}
-
-struct Siblings<'a> {
-    bitmap: &'a [u8],
-    data: &'a [u8],
-    index: usize,
-}
-
-impl<'a> Siblings<'a> {
-    fn read(start: u16, end: u16, input: &mut &'a [u8]) -> Result<Self, Error> {
-        let (bitmap, rest) = input
-            .split_at_checked(opening_bitmap_len(start, end)?)
-            .ok_or(Error::Malformed)?;
-        let len = opening_sibling_count(start, end, bitmap)? * Summary::SIZE;
-        let (data, rest) = rest.split_at_checked(len).ok_or(Error::Malformed)?;
-        *input = rest;
-        Ok(Self {
-            bitmap,
-            data,
-            index: 0,
-        })
-    }
-
-    fn next(&mut self, path: Prefix, size: u64) -> Result<Summary, Error> {
-        let i = self.index;
-        self.index += 1;
-        if self.bitmap[i / 8] & (0x80 >> (i % 8)) == 0 {
-            return Ok(Summary::empty(path.depth));
-        }
-        let node = Summary::decode(&mut self.data)?;
-        if node == Summary::empty(path.depth) {
-            return Err(Error::Malformed);
-        }
-        node.validate(path.depth, size)?;
-        Ok(node)
-    }
 }
 
 /// Zero-padded fingerprints opening every bucket prefix in this group.
@@ -401,9 +355,9 @@ impl Bucket {
             pending.insert(self.summary.modified, (self.prefix, self.summary));
         }
         Openings {
-            bucket: self,
+            size: self.size,
             pending,
-            seen: BTreeSet::new(),
+            ranks: self.summary.pair.into_iter(),
         }
     }
 }
@@ -462,9 +416,9 @@ pub fn verify_group_with(
 /// across batch boundaries. Discard it if an opening fails.
 #[derive(Clone)]
 pub struct Openings {
-    bucket: Bucket,
+    size: u64,
     pending: BTreeMap<u64, (Prefix, Summary)>,
-    seen: BTreeSet<Identity>,
+    ranks: std::array::IntoIter<u64, 2>,
 }
 
 impl Openings {
@@ -485,13 +439,13 @@ impl Openings {
     pub fn opening_check(&self, id: Identity) -> Result<OpeningCheck, Error> {
         let (&position, &(start, expected)) =
             self.pending.last_key_value().ok_or(Error::InvalidProof)?;
-        if position != expected.modified || !start.contains(id) || self.seen.contains(&id) {
+        if position != expected.modified || !start.contains(id) {
             return Err(Error::InvalidProof);
         }
         Ok(OpeningCheck {
             id,
             depth: start.depth,
-            size: self.bucket.size,
+            size: self.size,
             expected,
         })
     }
@@ -515,15 +469,11 @@ impl Directory {
         let end = self.sibling_depth(id).max(start.depth);
         out.extend_from_slice(&end.to_be_bytes());
         out.resize(2 + opening_bitmap_len(start.depth, end)?, 0);
-        let mut i = 0;
-        for step in walk(id, start, end) {
-            if let Step::Sibling(path) = step {
-                let node = self.summary(path);
-                if node.modified != 0 {
-                    out[2 + i / 8] |= 0x80 >> (i % 8);
-                    node.encode(&mut out);
-                }
-                i += 1;
+        for (i, (path, _)) in siblings(id, start.depth, end).enumerate() {
+            let node = self.summary(path);
+            if node.modified != 0 {
+                out[2 + i / 8] |= 0x80 >> (i % 8);
+                node.encode(&mut out);
             }
         }
         state.verify(&leaf, &mut out.as_slice())?;
@@ -596,31 +546,34 @@ impl OpeningCheck {
             return Err(Error::InvalidProof);
         }
         leaf.validate(self.size)?;
-        let start = Prefix::new(self.id, self.depth)?;
         let end = u16::from_be_bytes(take(input)?);
-        let mut required = self.depth;
-        let mut siblings = Siblings::read(self.depth, end, input)?;
-        let mut stack = Vec::new();
-        for step in walk(leaf.id, start, end) {
-            let node = match step {
-                Step::Sibling(path) => {
-                    let node = siblings.next(path, self.size)?;
-                    if node.modified != 0 {
-                        required = required.max(path.depth);
-                        opened(path, node);
-                    }
-                    node
+        let (bitmap, rest) = input
+            .split_at_checked(opening_bitmap_len(self.depth, end)?)
+            .ok_or(Error::Malformed)?;
+        let len = opening_sibling_count(self.depth, end, bitmap)? * Summary::SIZE;
+        let (mut data, rest) = rest.split_at_checked(len).ok_or(Error::Malformed)?;
+        *input = rest;
+        let mut node = leaf.summary().singleton(leaf.id);
+        for (i, (path, right)) in siblings(leaf.id, self.depth, end).enumerate() {
+            let sibling = if bitmap[i / 8] & (0x80 >> (i % 8)) == 0 {
+                Summary::empty(path.depth)
+            } else {
+                let sibling = Summary::decode(&mut data)?;
+                if sibling == Summary::empty(path.depth) {
+                    return Err(Error::Malformed);
                 }
-                Step::Target => leaf.summary().singleton(leaf.id),
-                Step::Join(path) => {
-                    let right = stack.pop().unwrap();
-                    let left = stack.pop().unwrap();
-                    Summary::node(path.depth, [left, right])
-                }
+                sibling.validate(path.depth, self.size)?;
+                opened(path, sibling);
+                sibling
             };
-            stack.push(node);
+            let children = if right {
+                [sibling, node]
+            } else {
+                [node, sibling]
+            };
+            node = Summary::node(path.depth - 1, children);
         }
-        if end != required || stack != [self.expected] {
+        if node != self.expected {
             return Err(Error::InvalidProof);
         }
         Ok(())
@@ -646,7 +599,8 @@ impl Openings {
         let mut opened = Vec::new();
         check.authenticate(leaf, input, |path, node| opened.push((path, node)))?;
         authenticated();
-        self.seen.insert(leaf.id);
+        // The disjoint siblings exclude the opened fingerprint from every
+        // remaining prefix. Their maxima must also be strictly smaller.
         self.pending.pop_last();
         for (path, node) in opened {
             if node.modified >= leaf.modified
@@ -655,7 +609,7 @@ impl Openings {
                 return Err(Error::InvalidProof);
             }
         }
-        if let Some(&rank) = self.bucket.summary.pair.get(self.seen.len() - 1)
+        if let Some(rank) = self.ranks.next()
             && self.newest_remaining() != rank
         {
             return Err(Error::InvalidProof);
