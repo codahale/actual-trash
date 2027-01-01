@@ -54,6 +54,9 @@ struct Pool {
     slots: Arc<tokio::sync::Semaphore>,
     path: PathBuf,
     idle: Mutex<Vec<Connection>>,
+    // A retained log snapshot can outlive the service. Closing its last
+    // connection can still change the WAL, so hold ownership through close.
+    _lock: crate::Ownership,
 }
 
 pub(crate) struct Read {
@@ -80,36 +83,42 @@ impl Drop for Read {
 }
 
 pub(crate) struct Database {
-    writer: Mutex<Connection>,
+    writer: Arc<Mutex<Connection>>,
     readers: Arc<Pool>,
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 impl Database {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        let lock = crate::Ownership::acquire(path)?;
         let db = connect(path, false)?;
         if db.pragma_query_one::<String>(None, "integrity_check")? != "ok" {
             return Err(Error::Corrupt);
         }
         let checkpoint = connect(path, false)?;
+        checkpoint.busy_timeout(Duration::ZERO)?;
+        let writer = Arc::new(Mutex::new(db));
+        let gate = writer.clone();
         let (stop, rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("sqlite-wal".into())
             .spawn(move || {
+                let mut previous = None;
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_millis(250))
                 {
-                    if let Err(e) = maintain(&checkpoint) {
+                    if let Err(e) = maintain(&checkpoint, &gate, &mut previous) {
                         eprintln!("WAL checkpoint failed: {e}");
                     }
                 }
             })?;
         Ok(Self {
-            writer: Mutex::new(db),
+            writer,
             readers: Arc::new(Pool {
                 slots: Arc::new(tokio::sync::Semaphore::new(32)),
                 path: path.into(),
                 idle: Mutex::default(),
+                _lock: lock,
             }),
             stop,
             worker: Some(worker),
@@ -150,11 +159,24 @@ impl Drop for Database {
     }
 }
 
-// Only ask for a reset if a large WAL was fully copied. The busy timeout
-// bounds the time this can block a competing writer.
-fn maintain(db: &Connection) -> Result<()> {
-    let start = Instant::now();
+// PASSIVE can run alongside a writer. RESTART also needs the SQLite
+// writer lock, so only attempt it between transactions and never wait
+// for readers. Skip idle databases after a successful checkpoint.
+fn maintain(db: &Connection, writer: &Mutex<Connection>, previous: &mut Option<i64>) -> Result<()> {
+    let version = db.pragma_query_one::<i64>(None, "data_version")?;
+    if *previous == Some(version) {
+        return Ok(());
+    }
     for mode in ["PASSIVE", "RESTART"] {
+        let _gate = if mode == "RESTART" {
+            let Ok(guard) = writer.try_lock() else {
+                return Ok(());
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let start = Instant::now();
         let (busy, frames, copied): (i32, i64, i64) =
             db.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -163,10 +185,14 @@ fn maintain(db: &Connection) -> Result<()> {
         if busy != 0 || elapsed >= Duration::from_millis(100) || frames > copied {
             eprintln!("WAL {mode} {elapsed:?} busy={busy} frames={frames} copied={copied}");
         }
-        if frames < 4096 || frames != copied {
+        if busy != 0 || frames != copied {
+            return Ok(());
+        }
+        if frames < 4096 {
             break;
         }
     }
+    *previous = Some(version);
     Ok(())
 }
 

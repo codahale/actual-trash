@@ -1,7 +1,6 @@
 use super::*;
 use crate::storage::{Role, Store};
 use actual_trash_keys::{SigningRequest, directory::Directory, tlog::Frontier};
-use redb::ReadableDatabase;
 use verified_garbage::mldsa87::SigningKey87;
 
 fn signed(seed: u8, revoke: bool) -> Vec<u8> {
@@ -43,6 +42,7 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
     let first = Batch::select(&db, &genesis, 2, pins, MAX_BATCH_BYTES)?;
     let tx = store.owned.write()?;
     let base = first.install(&db, &tx, &genesis)?;
+    drop(db);
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
     let full = Batch::select(&db, &base, 5, pins, MAX_BATCH_BYTES)?;
@@ -67,6 +67,7 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
     assert_eq!(recovered.data, shorter.data);
     let tx = store.owned.write()?;
     let installed = recovered.install(&db, &tx, &base)?;
+    drop(db);
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
     let last = Batch::select(&db, &installed, 5, pins, cap - 1)?;

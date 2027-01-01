@@ -4,7 +4,7 @@
 use super::{Batch, Round, audit};
 use crate::{
     Error, Result,
-    storage::{PROGRESS, SNAPSHOTS, State, map, snapshot},
+    storage::{State, map, snapshot, sql::key},
 };
 use actual_trash_keys::{
     Identity,
@@ -12,11 +12,19 @@ use actual_trash_keys::{
     tlog::{Frontier, Hash},
 };
 use axum::body::Bytes;
-use redb::{ReadTransaction, ReadableTableMetadata, TableDefinition, WriteTransaction};
+use rusqlite::{Connection, OptionalExtension};
 use std::{collections::BTreeMap, sync::Arc};
 use verified_garbage::hashes::sha512::Sha512;
 
-const RECORD: TableDefinition<u8, &[u8]> = TableDefinition::new("log_state");
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE log_state (
+            id INTEGER PRIMARY KEY CHECK (id = 0),
+            record BLOB NOT NULL
+        ) STRICT;",
+    )?;
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(super) struct Proposal {
@@ -142,18 +150,31 @@ impl Head {
         self.hash(&self.encode())
     }
 
-    pub fn save(&self, tx: &WriteTransaction) -> Result<Hash> {
+    pub fn save(&self, tx: &Connection) -> Result<Hash> {
         let bytes = self.encode();
-        tx.open_table(RECORD)?.insert(0, bytes.as_slice())?;
+        tx.prepare_cached(
+            "INSERT INTO log_state(id, record) VALUES (0, ?1)
+             ON CONFLICT(id) DO UPDATE SET record = excluded.record",
+        )?
+        .execute([&bytes])?;
         Ok(self.hash(&bytes))
     }
 
-    pub fn recover(db: &ReadTransaction, pins: &Pins<'_>, retained: Option<&[u8]>) -> Result<Self> {
-        if db.open_table(SNAPSHOTS)?.len()? > 1 || !db.open_table(PROGRESS)?.is_empty()? {
+    pub fn recover(db: &Connection, pins: &Pins<'_>, retained: Option<&[u8]>) -> Result<Self> {
+        if db.query_row(
+            "SELECT (SELECT count(*) FROM serving) > 1 OR EXISTS (SELECT 1 FROM private)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
             return Err(Error::Corrupt);
         }
-        let row = db.open_table(RECORD)?.get_owned(0)?.ok_or(Error::Corrupt)?;
-        let (size, mut bytes) = row.value().split_first_chunk::<8>().ok_or(Error::Corrupt)?;
+        let record: Vec<u8> = db
+            .query_row("SELECT record FROM log_state WHERE id = 0", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Corrupt)?;
+        let (size, mut bytes) = record.split_first_chunk::<8>().ok_or(Error::Corrupt)?;
         let size = u64::from_be_bytes(*size);
         let roots = bytes
             .split_off(..size.count_ones() as usize * size_of::<Hash>())
@@ -201,12 +222,7 @@ impl Head {
 
     /// Publish on quorum, or refresh a certified base even while the next
     /// body is pending. Existing database readers keep their old snapshots.
-    pub fn publish(
-        &mut self,
-        db: &ReadTransaction,
-        tx: &WriteTransaction,
-        pins: &Pins<'_>,
-    ) -> Result<()> {
+    pub fn publish(&mut self, db: &Connection, tx: &Connection, pins: &Pins<'_>) -> Result<()> {
         let current = snapshot::current(db)?.map(|(state, _)| state);
         let advance = self
             .pending
@@ -220,9 +236,13 @@ impl Head {
             };
             let state = if let Some(base) = current {
                 let state = batch.install(db, tx, &base)?;
-                tx.open_table(SNAPSHOTS)?
-                    .remove(base.body.tree_size())?
-                    .ok_or(Error::Corrupt)?;
+                if tx.execute(
+                    "DELETE FROM serving WHERE size = ?1",
+                    [key(base.body.tree_size())],
+                )? != 1
+                {
+                    return Err(Error::Corrupt);
+                }
                 map::prune(tx, state.body.tree_size())?;
                 state
             } else {

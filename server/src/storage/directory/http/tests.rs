@@ -131,7 +131,7 @@ async fn reject_noncanonical_paths_and_extra_input() -> Result<()> {
 
 #[tokio::test]
 async fn maximum_extension_in_wire_order() -> Result<()> {
-    use crate::storage::{State as Version, events};
+    use crate::storage::{State as Version, sql::key};
     use actual_trash_keys::{certificate::Body as Checkpoint, tlog::Frontier};
 
     let (_dir, store, api) = setup()?;
@@ -147,11 +147,15 @@ async fn maximum_extension_in_wire_order() -> Result<()> {
         frontier.append_subtree(height, *root)?;
         let last = frontier.size() - 1;
         if height == 0 {
-            tx.open_table(events::EVENTS)?
-                .insert(last, (root, &[][..]))?;
+            tx.execute(
+                "INSERT INTO events VALUES(?,?,?)",
+                rusqlite::params![key(last), root, raw],
+            )?;
         } else {
-            tx.open_table(events::SUBTREES)?
-                .insert((last, height), root)?;
+            tx.execute(
+                "INSERT INTO subtrees VALUES(?,?,?)",
+                rusqlite::params![key(last), height, root],
+            )?;
         }
     }
     assert_eq!(frontier.size(), u64::MAX);

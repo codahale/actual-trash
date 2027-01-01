@@ -2,244 +2,167 @@
 //! zero-based, including the rightmost leaf of each complete subtree.
 //! Deleting an abandoned suffix also drops each subtree that crosses it.
 
+use super::sql::{key, number};
 use crate::{Error, Result};
 use actual_trash_keys::{
     Event, Identity,
     directory::Leaf,
     tlog::{Frontier, Hash, cover, event_end, leaf_hash},
 };
-use redb::{
-    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
-};
-use std::borrow::Cow;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::ops::Deref;
 
-// A single 8,861-byte value would use four 4 KiB pages. Leave room for
-// the hash and table overhead in two pages and pack the tails separately.
-const INLINE: usize = 8000;
-pub(super) const EVENTS: TableDefinition<u64, (&Hash, &[u8])> = TableDefinition::new("events");
-pub(super) const TAILS: TableDefinition<u64, &[u8]> = TableDefinition::new("event_tails");
-pub(super) const EVENT_HASHES: TableDefinition<(&Hash, u64), ()> =
-    TableDefinition::new("event_hashes");
-pub(super) const SUBTREES: TableDefinition<(u64, u32), &Hash> = TableDefinition::new("subtrees");
-pub(super) const HISTORY: TableDefinition<(&Hash, u64), &Hash> = TableDefinition::new("history");
-pub(super) const HEADS: TableDefinition<(&Hash, &Hash), u64> =
-    TableDefinition::new("history_heads");
-pub(super) const OWNERS: TableDefinition<u64, &Hash> = TableDefinition::new("history_owners");
-
-pub(super) fn init(db: &WriteTransaction) -> Result<()> {
-    db.open_table(EVENTS)?;
-    db.open_table(TAILS)?;
-    db.open_table(EVENT_HASHES)?;
-    db.open_table(SUBTREES)?;
-    db.open_table(HISTORY)?;
-    db.open_table(HEADS)?;
-    db.open_table(OWNERS)?;
+pub(super) fn init(db: &Connection) -> Result<()> {
+    let [revoke, publish, with_key] = Event::SIZES;
+    db.execute_batch(&format!(
+        "CREATE TABLE events (
+            idx INTEGER PRIMARY KEY,
+            hash BLOB NOT NULL CHECK (length(hash) = 64),
+            raw BLOB NOT NULL CHECK (length(raw) IN ({revoke}, {publish}, {with_key}))
+        ) STRICT;
+        CREATE INDEX event_hashes ON events(hash);
+        CREATE TABLE subtrees (
+            idx INTEGER NOT NULL,
+            height INTEGER NOT NULL CHECK (height BETWEEN 1 AND 63),
+            hash BLOB NOT NULL CHECK (length(hash) = 64),
+            PRIMARY KEY (idx, height)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE history (
+            idx INTEGER PRIMARY KEY,
+            owner BLOB NOT NULL CHECK (length(owner) = 64),
+            head BLOB NOT NULL CHECK (length(head) = 64)
+        ) STRICT;
+        CREATE INDEX history_by_owner ON history(owner, idx);
+        CREATE UNIQUE INDEX history_heads ON history(owner, head);"
+    ))?;
     Ok(())
 }
 
 /// Remove private occurrences at or above size and just their index entries.
-/// The transaction's readers continue to observe their original versions.
-pub(super) fn discard_after(db: &WriteTransaction, size: u64) -> Result<()> {
-    let mut events = db.open_table(EVENTS)?;
-    db.open_table(TAILS)?.retain_in(size.., |_, _| false)?;
-    let mut hashes = db.open_table(EVENT_HASHES)?;
-    for row in events.extract_if(size.., |_, _| true)? {
-        let (index, event) = row?;
-        let (hash, _) = event.value();
-        hashes.remove((hash, index.value()))?;
-    }
-    // A lost private occurrence leaves no hash to look up. Scan by
-    // position only if the suffix walk left an inconsistent index.
-    if hashes.len()? != size {
-        hashes.retain(|(_, index), _| index < size)?;
-        if hashes.len()? != size {
-            return Err(Error::Corrupt);
-        }
-    }
-    db.open_table(SUBTREES)?
-        .retain_in((size, 0).., |_, _| false)?;
-    let mut owners = db.open_table(OWNERS)?;
-    let mut history = db.open_table(HISTORY)?;
-    let mut heads = db.open_table(HEADS)?;
-    // Missing cross-references make the usual suffix walk incomplete.
-    // Only in this case scan both owner-keyed tables by event position.
-    if owners.len()? != history.len()? || owners.len()? != heads.len()? {
-        owners.retain_in(size.., |_, _| false)?;
-        history.retain(|(_, index), _| index < size)?;
-        heads.retain(|_, index| index < size)?;
-        if owners.len()? != history.len()? || owners.len()? != heads.len()? {
-            return Err(Error::Corrupt);
-        }
-        return Ok(());
-    }
-    for row in owners.extract_if(size.., |_, _| true)? {
-        let (index, owner) = row?;
-        let head = history
-            .remove((owner.value(), index.value()))?
-            .ok_or(Error::Corrupt)?;
-        let at = heads
-            .remove((owner.value(), head.value()))?
-            .ok_or(Error::Corrupt)?;
-        if at.value() != index.value() {
-            return Err(Error::Corrupt);
-        }
-    }
+pub(super) fn discard_after(db: &Connection, size: u64) -> Result<()> {
+    let from = [key(size)];
+    db.execute("DELETE FROM history WHERE idx >= ?1", from)?;
+    db.execute("DELETE FROM subtrees WHERE idx >= ?1", from)?;
+    db.execute("DELETE FROM events WHERE idx >= ?1", from)?;
     Ok(())
 }
 
 /// Stage the exact bytes of one verified occurrence and every new root in
 /// the writer's transaction. Replay can encounter identical bytes twice.
-pub(super) fn append(db: &WriteTransaction, frontier: &mut Frontier, raw: &[u8]) -> Result<()> {
-    let index = frontier.size();
-    let (inline, tail) = raw.split_at(raw.len().min(INLINE));
+pub(super) fn append(db: &Connection, frontier: &mut Frontier, raw: &[u8]) -> Result<()> {
+    let idx = key(frontier.size());
     frontier.append_indexed(leaf_hash(raw), |_, height, hash| {
         if height == 0 {
-            if db
-                .open_table(EVENTS)?
-                .insert(index, (&hash, inline))?
-                .is_some()
-                || (!tail.is_empty() && db.open_table(TAILS)?.insert(index, tail)?.is_some())
-                || db
-                    .open_table(EVENT_HASHES)?
-                    .insert((&hash, index), ())?
-                    .is_some()
-            {
-                return Err(Error::Corrupt);
-            }
-        } else if db
-            .open_table(SUBTREES)?
-            .insert((index, height), &hash)?
-            .is_some()
-        {
-            return Err(Error::Corrupt);
+            db.prepare_cached("INSERT INTO events (idx, hash, raw) VALUES (?1, ?2, ?3)")?
+                .execute(params![idx, hash, raw])?;
+        } else {
+            db.prepare_cached("INSERT INTO subtrees (idx, height, hash) VALUES (?1, ?2, ?3)")?
+                .execute(params![idx, height, hash])?;
         }
         Ok(())
     })
 }
 
 /// Check exact bytes for log admission against the entire admitted prefix.
-pub(super) fn find(db: &ReadTransaction, size: u64, raw: &[u8]) -> Result<Option<u64>> {
-    let hash = leaf_hash(raw);
-    let events = db.open_table(EVENTS)?;
-    let hashes = db.open_table(EVENT_HASHES)?;
-    for row in hashes.range((&hash, 0)..(&hash, size))? {
-        let index = row?.0.value().1;
-        let hit = events.get(index)?.ok_or(Error::Corrupt)?;
-        if payload(db, index, hit.value().1)? == raw {
-            return Ok(Some(index));
-        }
-    }
-    Ok(None)
+pub(super) fn find(db: &Connection, size: u64, raw: &[u8]) -> Result<Option<u64>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT idx FROM events WHERE hash = ?1 AND idx < ?2 AND raw = ?3 ORDER BY idx LIMIT 1",
+    )?;
+    Ok(stmt
+        .query_row(params![leaf_hash(raw), key(size), raw], |row| row.get(0))
+        .optional()?
+        .map(number))
 }
 
-fn payload<'a>(db: &ReadTransaction, index: u64, inline: &'a [u8]) -> Result<Cow<'a, [u8]>> {
-    if inline.len() != INLINE {
-        return Ok(Cow::Borrowed(inline));
-    }
-    let tails = db.open_table(TAILS)?;
-    let tail = tails.get(index)?.ok_or(Error::Corrupt)?;
-    if tail.value().len() != Event::MAX_SIZE - INLINE {
-        return Err(Error::Corrupt);
-    }
-    Ok(Cow::Owned([inline, tail.value()].concat()))
-}
-
-fn occurrence<'a>(
-    db: &ReadTransaction,
-    index: u64,
-    (hash, inline): (&Hash, &'a [u8]),
-) -> Result<Cow<'a, [u8]>> {
-    let raw = payload(db, index, inline)?;
-    if !Event::SIZES.contains(&raw.len()) || leaf_hash(&raw) != *hash {
+// SELECTs with payloads start with the stored hash and event bytes.
+fn occurrence<'a>(row: &'a Row<'_>) -> Result<&'a [u8]> {
+    let raw = row.get_ref(1)?.as_blob().map_err(|_| Error::Corrupt)?;
+    if !Event::SIZES.contains(&raw.len()) || leaf_hash(raw) != row.get::<_, Hash>(0)? {
         return Err(Error::Corrupt);
     }
     Ok(raw)
 }
 
-pub(super) fn event(db: &ReadTransaction, size: u64, index: u64) -> Result<Vec<u8>> {
+pub(super) fn event(db: &Connection, size: u64, index: u64) -> Result<Vec<u8>> {
     if index >= size {
         return Err(Error::Corrupt);
     }
-    let events = db.open_table(EVENTS)?;
-    let value = events.get(index)?.ok_or(Error::Corrupt)?;
-    Ok(occurrence(db, index, value.value())?.into_owned())
+    let mut stmt = db.prepare_cached("SELECT hash, raw FROM events WHERE idx = ?1")?;
+    let mut rows = stmt.query([key(index)])?;
+    Ok(occurrence(rows.next()?.ok_or(Error::Corrupt)?)?.to_vec())
 }
 
 /// Cover exactly [old, new) at the requested snapshot, including an
 /// empty proof after the final event of a replication response.
-pub(super) fn roots(db: &ReadTransaction, size: u64, old: u64, new: u64) -> Result<Vec<Hash>> {
+pub(super) fn roots(db: &Connection, size: u64, old: u64, new: u64) -> Result<Vec<Hash>> {
     if new > size {
         return Err(Error::Corrupt);
     }
-    let events = db.open_table(EVENTS)?;
-    let nodes = db.open_table(SUBTREES)?;
+    let mut leaves = db.prepare_cached("SELECT hash FROM events WHERE idx = ?1")?;
+    let mut nodes =
+        db.prepare_cached("SELECT hash FROM subtrees WHERE idx = ?1 AND height = ?2")?;
     let mut result = Vec::new();
     for (start, height) in cover(old, new)? {
         let hash = if height == 0 {
-            *events.get(start)?.ok_or(Error::Corrupt)?.value().0
+            leaves.query_row([key(start)], |row| row.get(0))
         } else {
             let last = start + (1u64 << height) - 1;
-            *nodes.get((last, height))?.ok_or(Error::Corrupt)?.value()
+            nodes.query_row(params![key(last), height], |row| row.get(0))
         };
-        result.push(hash);
+        result.push(hash.optional()?.ok_or(Error::Corrupt)?);
     }
     Ok(result)
 }
 
 /// Raw events followed by the compact cover of the remaining interval (§7.2).
-pub(super) fn interval(db: &ReadTransaction, size: u64, start: u64, end: u64) -> Result<Vec<u8>> {
+pub(super) fn interval(db: &Connection, size: u64, start: u64, end: u64) -> Result<Vec<u8>> {
     if end > size {
         return Err(Error::Corrupt);
     }
     let stop = event_end(start, end)?;
-    let events = db.open_table(EVENTS)?;
-    let mut rows = events.range(start..stop)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT hash, raw, idx FROM events WHERE idx >= ?1 AND idx < ?2 ORDER BY idx",
+    )?;
+    let mut rows = stmt.query([key(start), key(stop)])?;
     let mut bytes = Vec::with_capacity((stop - start) as usize * Event::MAX_SIZE);
     for index in start..stop {
-        let (at, value) = rows.next().ok_or(Error::Corrupt)??;
-        if index != at.value() {
+        let row = rows.next()?.ok_or(Error::Corrupt)?;
+        if key(index) != row.get::<_, i64>(2)? {
             return Err(Error::Corrupt);
         }
-        bytes.extend_from_slice(&occurrence(db, index, value.value())?);
+        bytes.extend_from_slice(occurrence(row)?);
     }
     bytes.extend_from_slice(roots(db, size, stop, end)?.as_flattened());
     Ok(bytes)
 }
 
 /// Called after every history append, including ineffective publications.
-pub(super) fn record(db: &WriteTransaction, leaf: &Leaf) -> Result<()> {
+pub(super) fn record(db: &Connection, leaf: &Leaf) -> Result<()> {
     let index = leaf.modified.checked_sub(1).ok_or(Error::Corrupt)?;
-    let id = leaf.id.as_bytes();
-    if db.open_table(OWNERS)?.insert(index, id)?.is_some()
-        || db
-            .open_table(HISTORY)?
-            .insert((id, index), &leaf.head)?
-            .is_some()
-        || db
-            .open_table(HEADS)?
-            .insert((id, &leaf.head), index)?
-            .is_some()
-    {
-        return Err(Error::Corrupt);
-    }
+    db.prepare_cached("INSERT INTO history (idx, owner, head) VALUES (?1, ?2, ?3)")?
+        .execute(params![key(index), leaf.id.as_bytes(), leaf.head])?;
     Ok(())
 }
 
 /// Resolve a one-based maximum selected by progressive opening.
-pub(super) fn owner(db: &ReadTransaction, size: u64, position: u64) -> Result<Identity> {
+pub(super) fn owner(db: &Connection, size: u64, position: u64) -> Result<Identity> {
     if position > size {
         return Err(Error::Corrupt);
     }
     let index = position.checked_sub(1).ok_or(Error::Corrupt)?;
-    let table = db.open_table(OWNERS)?;
-    let id = table.get(index)?.ok_or(Error::Corrupt)?;
-    Ok(Identity::from_bytes(*id.value()))
+    let id = db
+        .prepare_cached("SELECT owner FROM history WHERE idx = ?1")?
+        .query_row([key(index)], |row| row.get(0))
+        .optional()?
+        .ok_or(Error::Corrupt)?;
+    Ok(Identity::from_bytes(id))
 }
 
-/// Emit the nonempty audit interval (old, new] in order, one borrowed
-/// event at a time. Missing or reversed endpoints produce no output.
-pub(super) fn history(
-    db: &ReadTransaction,
+/// Emit the nonempty audit interval (old, new] in order. Missing or
+/// reversed endpoints produce no output. The serving prefix is immutable.
+/// Finish each read transaction before waiting for the consumer.
+pub(super) fn history<R: Deref<Target = Connection>>(
+    mut read: impl FnMut() -> Result<R>,
     size: u64,
     id: Identity,
     old: &Hash,
@@ -249,41 +172,56 @@ pub(super) fn history(
     if old == new {
         return Ok(false);
     }
-    let heads = db.open_table(HEADS)?;
-    let Some(end) = heads.get((id.as_bytes(), new))? else {
-        return Ok(false);
-    };
-    let last = end.value();
-    if last >= size {
-        return Ok(false);
-    }
-    let first = if *old == Leaf::empty(id).head {
-        0
-    } else {
-        let Some(previous) = heads.get((id.as_bytes(), old))? else {
+    let (mut first, last) = {
+        let db = read()?;
+        let mut heads = db.prepare_cached(
+            "SELECT idx FROM history WHERE owner = ?1 AND head = ?2 AND idx < ?3",
+        )?;
+        let mut locate = |hash: &Hash| {
+            heads
+                .query_row(params![id.as_bytes(), hash, key(size)], |row| row.get(0))
+                .optional()
+                .map(|idx| idx.map(number))
+        };
+        let Some(last) = locate(new)? else {
             return Ok(false);
         };
-        if previous.value() >= last {
-            return Ok(false);
-        }
-        previous.value() + 1
+        let first = if *old == Leaf::empty(id).head {
+            0
+        } else {
+            let Some(previous) = locate(old)? else {
+                return Ok(false);
+            };
+            if previous >= last {
+                return Ok(false);
+            }
+            previous + 1
+        };
+        (first, last)
     };
-
-    let events = db.open_table(EVENTS)?;
-    let history = db.open_table(HISTORY)?;
-    let mut seen = None;
-    for row in history.range((id.as_bytes(), first)..=(id.as_bytes(), last))? {
-        let (key, head) = row?;
-        let index = key.value().1;
-        if index == last && head.value() != new {
-            return Err(Error::Corrupt);
+    while first <= last {
+        let mut chunk = Vec::new();
+        {
+            let db = read()?;
+            let mut stmt = db.prepare_cached(
+                "SELECT e.hash, e.raw, h.idx, h.head
+                 FROM history h LEFT JOIN events e ON e.idx = h.idx
+                 WHERE h.owner = ?1 AND h.idx BETWEEN ?2 AND ?3
+                 ORDER BY h.idx LIMIT 16",
+            )?;
+            let mut rows = stmt.query(params![id.as_bytes(), key(first), key(last)])?;
+            while let Some(row) = rows.next()? {
+                let index = number(row.get(2)?);
+                if index == last && row.get::<_, Hash>(3)? != *new {
+                    return Err(Error::Corrupt);
+                }
+                chunk.push((index, occurrence(row)?.to_vec()));
+            }
         }
-        let value = events.get(index)?.ok_or(Error::Corrupt)?;
-        emit(index, &occurrence(db, index, value.value())?)?;
-        seen = Some(index);
-    }
-    if seen != Some(last) {
-        return Err(Error::Corrupt);
+        first = chunk.last().ok_or(Error::Corrupt)?.0 + 1;
+        for (index, bytes) in chunk {
+            emit(index, &bytes)?;
+        }
     }
     Ok(true)
 }
@@ -294,11 +232,13 @@ mod tests {
     use actual_trash_keys::{SigningRequest, directory::Effect};
     use verified_garbage::mldsa87::SigningKey87;
 
-    use redb::{Database, ReadableDatabase};
+    use super::super::sql::Database;
 
     fn database() -> Result<(Database, tempfile::TempDir)> {
         let dir = tempfile::tempdir()?;
-        let db = Database::create(dir.path().join("events.redb"))?;
+        let path = dir.path().join("events.sqlite");
+        std::fs::File::create_new(&path)?;
+        let db = Database::open(&path)?;
         let tx = db.begin_write()?;
         init(&tx)?;
         tx.commit()?;
@@ -368,14 +308,14 @@ mod tests {
         let tx = database.begin_write()?;
         discard_after(&tx, 255)?;
         tx.commit()?;
-        assert!(roots(&database.begin_read()?, 513, 0, 256).is_err());
+        assert!(roots(&*database.begin_read()?, 513, 0, 256).is_err());
         actual = expected[255].clone();
         let tx = database.begin_write()?;
         append(&tx, &mut actual, &raw[2])?;
         tx.commit()?;
         assert_ne!(actual.root(), expected[256].root());
         assert_eq!(
-            roots(&database.begin_read()?, 256, 0, 256)?,
+            roots(&*database.begin_read()?, 256, 0, 256)?,
             [actual.root()]
         );
         assert_eq!(roots(&db, 256, 0, 256)?, [expected[256].root()]);
@@ -416,11 +356,18 @@ mod tests {
         assert!(owner(&db, 6, 0).is_err());
         let read = |size, old, new| -> Result<Vec<u64>> {
             let mut delivered = Vec::new();
-            let found = history(&db, size, id, &old, &new, |index, bytes| {
-                assert_eq!(bytes, raw[index as usize]);
-                delivered.push(index);
-                Ok(())
-            })?;
+            let found = history(
+                || Ok(&*db),
+                size,
+                id,
+                &old,
+                &new,
+                |index, bytes| {
+                    assert_eq!(bytes, raw[index as usize]);
+                    delivered.push(index);
+                    Ok(())
+                },
+            )?;
             assert_eq!(found, !delivered.is_empty());
             Ok(delivered)
         };
@@ -432,10 +379,17 @@ mod tests {
         assert!(read(6, [7; 64], heads[3])?.is_empty());
         assert!(read(6, heads[0], [7; 64])?.is_empty());
         let mut calls = 0;
-        let failed = history(&db, 6, id, &heads[0], &heads[4], |_, _| {
-            calls += 1;
-            Err(Error::Stale)
-        });
+        let failed = history(
+            || Ok(&*db),
+            6,
+            id,
+            &heads[0],
+            &heads[4],
+            |_, _| {
+                calls += 1;
+                Err(Error::Stale)
+            },
+        );
         assert!(matches!(failed, Err(Error::Stale)));
         assert_eq!(calls, 1);
         let tx = database.begin_write()?;
@@ -447,7 +401,7 @@ mod tests {
         assert_eq!(owner(&current, 3, 3)?, id);
         assert!(owner(&current, 6, 4).is_err());
         assert!(!history(
-            &current,
+            || database.begin_read(),
             6,
             id,
             &heads[0],
@@ -457,10 +411,10 @@ mod tests {
         assert_eq!(read(6, heads[0], heads[4])?, [0, 2, 3, 5]);
         // A matching index hash alone cannot deduplicate different bytes.
         let tx = database.begin_write()?;
-        tx.open_table(EVENT_HASHES)?
-            .insert((&leaf_hash(&peer), 0), ())?;
-        tx.open_table(EVENTS)?
-            .insert(0, (&leaf_hash(&peer), publish.as_slice()))?;
+        tx.execute(
+            "UPDATE events SET hash = ?1 WHERE idx = ?2",
+            params![leaf_hash(&peer), key(0)],
+        )?;
         tx.commit()?;
         let db = database.begin_read()?;
         assert_eq!(find(&db, 1, &peer)?, None);
@@ -479,15 +433,18 @@ mod tests {
         let old = frontier.clone();
         let tx = database.begin_write()?;
         // A conflicting parent triggers failure after staging the leaf.
-        tx.open_table(SUBTREES)?.insert((1, 1), &[0; 64])?;
+        tx.execute(
+            "INSERT INTO subtrees (idx, height, hash) VALUES (?1, 1, zeroblob(64))",
+            [key(1)],
+        )?;
         assert!(append(&tx, &mut frontier, &raw).is_err());
         assert_eq!(frontier, old);
         tx.abort()?;
-        assert!(event(&database.begin_read()?, 2, 1).is_err());
+        assert!(event(&*database.begin_read()?, 2, 1).is_err());
         let tx = database.begin_write()?;
         append(&tx, &mut frontier, &raw)?;
         tx.commit()?;
-        assert_eq!(roots(&database.begin_read()?, 2, 0, 2)?, [frontier.root()]);
+        assert_eq!(roots(&*database.begin_read()?, 2, 0, 2)?, [frontier.root()]);
         Ok(())
     }
 

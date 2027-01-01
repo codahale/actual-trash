@@ -11,7 +11,7 @@ use actual_trash_keys::{
     tlog::leaf_hash,
 };
 use axum::body::Bytes;
-use redb::{ReadTransaction, WriteTransaction};
+use rusqlite::Connection;
 
 pub(super) struct Batch {
     pub(super) body: Body,
@@ -20,7 +20,7 @@ pub(super) struct Batch {
 
 impl Batch {
     pub(super) fn select(
-        db: &ReadTransaction,
+        db: &Connection,
         base: &State,
         admitted: u64,
         pins: &Pins<'_>,
@@ -33,7 +33,7 @@ impl Batch {
     }
 
     pub(super) fn recover(
-        db: &ReadTransaction,
+        db: &Connection,
         base: &State,
         reserved: &Body,
         pins: &Pins<'_>,
@@ -49,7 +49,7 @@ impl Batch {
     }
 
     fn build(
-        db: &ReadTransaction,
+        db: &Connection,
         base: &State,
         end: u64,
         fixed: bool,
@@ -137,12 +137,7 @@ impl Batch {
 
     /// Materialize the reserved prefix in the publication transaction.
     /// Recheck it against the snapshot, independently of the proof bytes.
-    pub(super) fn install(
-        &self,
-        db: &ReadTransaction,
-        tx: &WriteTransaction,
-        base: &State,
-    ) -> Result<State> {
+    pub(super) fn install(&self, db: &Connection, tx: &Connection, base: &State) -> Result<State> {
         let start = base.body.tree_size();
         let end = self.body.tree_size();
         if start >= end {

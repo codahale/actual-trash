@@ -17,7 +17,7 @@ use actual_trash_server::{
 };
 use audit::{admit, advance, certificate, config, reply};
 use key_events::{KEYS, certificates, vector::Vector};
-use redb::{Database, ReadableTable, TableDefinition};
+use rusqlite::Connection;
 use std::{fs, path::Path, process::Command};
 
 const REDUCTION: Vector = Vector(include_str!("../../vectors/reduction.txt"));
@@ -176,6 +176,8 @@ fn audit_preserves_source_after_clean_and_interrupted_shutdown() {
         c.initialize().unwrap();
         let log = Log::open(c).unwrap();
         advance(&log, 0, 3);
+        // Hold the old prefix open so the admission remains in the WAL.
+        let _reader = log.snapshot().unwrap().unwrap();
         admit(&log, &certificates::history()[0]);
         std::process::exit(0);
     }
@@ -193,19 +195,18 @@ fn audit_preserves_source_after_clean_and_interrupted_shutdown() {
                 .status()
                 .unwrap();
             assert!(status.success());
-            assert!(matches!(
-                Database::builder().open_read_only(&c.db),
-                Err(redb::DatabaseError::RepairAborted)
-            ));
+            assert!(dir.path().join("log.db-wal").metadata().unwrap().len() > 32);
         } else {
             pending(&c);
         }
-        let db = fs::read(&c.db).unwrap();
-        let independent = fs::read(&c.independent).unwrap();
-        let unchanged = || {
-            assert!(fs::read(&c.db).unwrap() == db);
-            assert!(fs::read(&c.independent).unwrap() == independent);
+        let image = || {
+            ["log.db", "log.db-wal", "log.db-shm", "record"].map(|name| {
+                let path = dir.path().join(name);
+                path.try_exists().unwrap().then(|| fs::read(path).unwrap())
+            })
         };
+        let before = image();
+        let unchanged = || assert!(image() == before);
         let mut wrong = c.clone();
         wrong.threshold = 4;
         assert!(matches!(wrong.audit(None), Err(Error::Configuration)));
@@ -218,21 +219,23 @@ fn audit_preserves_source_after_clean_and_interrupted_shutdown() {
     }
 }
 
-// Mutate logical values through redb so the engine's page checksums remain
-// valid. A failed offline audit must leave both the record and evidence intact.
+// Mutate logical values through SQLite, keeping its indexes intact.
 fn edit(c: &Config, f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
-    const STATE: TableDefinition<u8, &[u8]> = TableDefinition::new("log_state");
-    let db = Database::open(&c.db).unwrap();
-    let tx = db.begin_write().unwrap();
-    let mut table = tx.open_table(STATE).unwrap();
-    let mut record = table.get(0).unwrap().unwrap().value().to_vec();
+    let db = Connection::open(&c.db).unwrap();
+    let original: Vec<u8> = db
+        .query_row("SELECT record FROM log_state WHERE id = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mut record = original.clone();
     f(&mut record);
-    if table.get(0).unwrap().unwrap().value() == record {
-        return record;
+    if record != original {
+        assert_eq!(
+            db.execute("UPDATE log_state SET record = ?1 WHERE id = 0", [&record])
+                .unwrap(),
+            1
+        );
     }
-    table.insert(0, record.as_slice()).unwrap();
-    drop(table);
-    tx.commit().unwrap();
     record
 }
 
@@ -285,44 +288,29 @@ fn audit_checks_the_pending_signature_replies_and_reserved_range() {
 
 #[test]
 fn audit_checks_the_unpublished_suffix_and_deduplication_index() {
-    const EVENTS: TableDefinition<u64, (&Hash, &[u8])> = TableDefinition::new("events");
-    const HASHES: TableDefinition<(&Hash, u64), ()> = TableDefinition::new("event_hashes");
+    // The sign bit is flipped to preserve unsigned ordering.
+    let idx = i64::MIN + 2;
     let dir = tempfile::tempdir().unwrap();
     let c = config(dir.path());
     pending(&c);
     let original = fs::read(&c.db).unwrap();
     for change in 0..4 {
         fs::write(&c.db, &original).unwrap();
-        let db = Database::open(&c.db).unwrap();
-        let tx = db.begin_write().unwrap();
-        {
-            let mut table = tx.open_table(EVENTS).unwrap();
-            let (hash, bytes) = table
-                .get(if change == 0 { 0 } else { 2 })
-                .unwrap()
-                .map(|row| {
-                    let (h, bytes) = row.value();
-                    (*h, bytes.to_vec())
-                })
-                .unwrap();
-            match change {
-                0 => {
-                    table.insert(2, (&hash, bytes.as_slice())).unwrap();
-                }
-                1 => {
-                    table.insert(2, (&hash, &bytes[..bytes.len() - 1])).unwrap();
-                }
-                2 => {
-                    table.remove(2).unwrap();
-                }
-                _ => {
-                    let mut hashes = tx.open_table(HASHES).unwrap();
-                    hashes.remove((&hash, 2)).unwrap().unwrap();
-                    hashes.insert((&[0; 64], 2), ()).unwrap();
-                }
+        let db = Connection::open(&c.db).unwrap();
+        let rows = match change {
+            0 => db.execute(
+                "UPDATE events SET (hash,raw) = (SELECT hash,raw FROM events WHERE idx = ?1) WHERE idx = ?2",
+                [i64::MIN, idx],
+            ),
+            1 => {
+                let mut raw: Vec<u8> = db.query_row("SELECT raw FROM events WHERE idx = ?1", [idx], |row| row.get(0)).unwrap();
+                *raw.last_mut().unwrap() ^= 1;
+                db.execute("UPDATE events SET raw = ?1 WHERE idx = ?2", rusqlite::params![raw,idx])
             }
-        }
-        tx.commit().unwrap();
+            2 => db.execute("DELETE FROM events WHERE idx = ?1", [idx]),
+            _ => db.execute("UPDATE events SET hash = zeroblob(64) WHERE idx = ?1", [idx]),
+        };
+        assert_eq!(rows.unwrap(), 1);
         drop(db);
         let Err(Error::Audit(message)) = c.audit(None) else {
             panic!("missed suffix damage {change}");

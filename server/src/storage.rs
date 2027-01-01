@@ -10,35 +10,25 @@ pub mod log;
 mod map;
 mod replay;
 mod snapshot;
-// Exercise the SQLite indexes alongside the active redb store before cutover.
-#[cfg(test)]
 mod sql;
-#[cfg(test)]
-mod sqlite_events;
-#[cfg(test)]
-mod sqlite_map;
 pub use snapshot::{Reader, Snapshot};
 
-use crate::{Error, Ownership, Result, sync_parent};
+use crate::{Error, Result, sync_parent};
 use actual_trash_keys::{
     Event, Identity,
     certificate::{Body, Error as Verification, Pins},
     directory::{Effect, PathView, Prefix},
     tlog::{Frontier, REPLAY_WIDTH},
 };
-use redb::{
-    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
-};
+use rusqlite::{Connection, params};
+use sql::{Database, Write, key, number};
 use std::{fs::File, path::Path, sync::Arc};
 
-/// Body, frontier, first fork or leaf, and exact certificate. During
-/// replay the certificate belongs to the fixed target.
-type Version<'a> = (&'a [u8], &'a [u8], Option<&'a [u8; 66]>, &'a [u8]);
-
-const CONFIG: TableDefinition<u8, &[u8]> = TableDefinition::new("deployment");
-const SNAPSHOTS: TableDefinition<u64, Version<'_>> = TableDefinition::new("serving");
-const RETIRED: TableDefinition<u64, u64> = TableDefinition::new("retired");
-const PROGRESS: TableDefinition<u8, (Version<'_>, u64)> = TableDefinition::new("private");
+fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
 
 pub const RETENTION: u64 = 600;
 
@@ -63,32 +53,51 @@ fn binding(role: Role, pins: &Pins<'_>) -> Vec<u8> {
     out
 }
 
-fn check_binding(db: &ReadTransaction, expected: &[u8]) -> Result<()> {
-    if db.open_table(CONFIG)?.get(0)?.ok_or(Error::Schema)?.value() != expected {
+fn check_binding(db: &Connection, expected: &[u8]) -> Result<()> {
+    let saved: Vec<u8> = db.query_row("SELECT binding FROM deployment WHERE id=0", [], |r| {
+        r.get(0)
+    })?;
+    if saved != expected {
         return Err(Error::Configuration);
     }
     Ok(())
 }
 
-fn database_builder() -> redb::Builder {
-    let mut builder = Database::builder();
-    builder
-        .set_cache_size(16 * 1024 * 1024)
-        .set_check_integrity_on_open(true);
-    builder
-}
-
 struct Owned {
     db: Database,
-    _lock: Ownership,
 }
 
 impl Owned {
-    fn write(&self) -> Result<WriteTransaction> {
-        let mut tx = self.db.begin_write()?;
-        tx.set_two_phase_commit(true);
-        Ok(tx)
+    fn write(&self) -> Result<Write<'_>> {
+        self.db.begin_write()
     }
+}
+
+// Both serving and private rows use the same state columns. Private
+// certificates refer to the final target, not the current cursor.
+fn load_version(row: &rusqlite::Row<'_>) -> Result<(State, Vec<u8>)> {
+    let size = number(row.get(0)?);
+    let body = Body::parse(&row.get::<_, Vec<u8>>(1)?)?;
+    let bytes: Vec<u8> = row.get(2)?;
+    let (roots, extra) = bytes.as_chunks::<64>();
+    let frontier = Frontier::restore(size, roots)?;
+    body.check_frontier(&frontier)?;
+    let first = row
+        .get::<_, Option<[u8; 66]>>(3)?
+        .as_ref()
+        .map(|p| map::decode(p))
+        .transpose()?;
+    if size != body.tree_size() || !extra.is_empty() || first.is_none() != (size == 0) {
+        return Err(Error::Corrupt);
+    }
+    Ok((
+        State {
+            body,
+            frontier,
+            first,
+        },
+        row.get(4)?,
+    ))
 }
 
 struct State {
@@ -106,61 +115,43 @@ impl State {
         }
     }
 
-    fn load((body, roots, first, _): Version<'_>) -> Result<Self> {
-        let body = Body::parse(body)?;
-        let (roots, extra) = roots.as_chunks::<64>();
-        let frontier = Frontier::restore(body.tree_size(), roots)?;
-        body.check_frontier(&frontier)?;
-        let first = first.map(|path| map::decode(path)).transpose()?;
-        if !extra.is_empty() || first.is_none() != (body.tree_size() == 0) {
-            return Err(Error::Corrupt);
-        }
-        Ok(Self {
-            body,
-            frontier,
-            first,
-        })
-    }
-
-    fn paths(&self, db: &ReadTransaction, ids: &[Identity]) -> Result<PathView> {
+    fn paths(&self, db: &Connection, ids: &[Identity]) -> Result<PathView> {
         map::load(db, &self.body, self.first, ids)
     }
 
-    fn install(&self, db: &WriteTransaction, cert: &[u8], now: u64) -> Result<()> {
+    fn install(&self, db: &Connection, cert: &[u8], now: u64) -> Result<()> {
         let size = self.body.tree_size();
-        let mut versions = db.open_table(SNAPSHOTS)?;
-        if let Some((prior, _)) = versions.last()?
-            && prior.value() < size
-        {
-            db.open_table(RETIRED)?.insert(prior.value(), now)?;
-        }
-        let first = self.first.map(map::encode);
-        versions.insert(
-            size,
-            (
-                self.body.encode().as_slice(),
-                self.frontier.roots().as_flattened(),
-                first.as_ref(),
-                cert,
-            ),
+        db.execute(
+            "UPDATE serving SET retired=? WHERE retired IS NULL AND size < ?",
+            [key(now), key(size)],
         )?;
-        db.open_table(PROGRESS)?.remove(0)?;
+        db.execute(
+            "INSERT INTO serving(size,body,frontier,first,certificate) VALUES(?,?,?,?,?)
+            ON CONFLICT(size) DO UPDATE SET certificate=excluded.certificate",
+            params![
+                key(size),
+                self.body.encode(),
+                self.frontier.roots().as_flattened(),
+                self.first.map(map::encode),
+                cert
+            ],
+        )?;
+        db.execute("DELETE FROM private", [])?;
         Ok(())
     }
 
-    fn stage(&self, db: &WriteTransaction, target: &[u8], base: u64) -> Result<()> {
-        let first = self.first.map(map::encode);
-        db.open_table(PROGRESS)?.insert(
-            0,
-            (
-                (
-                    self.body.encode().as_slice(),
-                    self.frontier.roots().as_flattened(),
-                    first.as_ref(),
-                    target,
-                ),
-                base,
-            ),
+    fn stage(&self, db: &Connection, target: &[u8], base: u64) -> Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO private(id,size,body,frontier,first,certificate,origin)
+            VALUES(0,?,?,?,?,?,?)",
+            params![
+                key(self.body.tree_size()),
+                self.body.encode(),
+                self.frontier.roots().as_flattened(),
+                self.first.map(map::encode),
+                target,
+                key(base)
+            ],
         )?;
         Ok(())
     }
@@ -171,19 +162,17 @@ struct Progress {
     target: Vec<u8>,
 }
 
-fn recover_progress(
-    db: &ReadTransaction,
-    pins: &Pins<'_>,
-    base: &Body,
-) -> Result<Option<Progress>> {
-    let table = db.open_table(PROGRESS)?;
-    let Some(row) = table.get(0)? else {
+fn recover_progress(db: &Connection, pins: &Pins<'_>, base: &Body) -> Result<Option<Progress>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT size,body,frontier,first,certificate,origin FROM private WHERE id=0",
+    )?;
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let (data, origin) = row.value();
-    let state = State::load(data)?;
-    let target = data.3;
-    let verified = pins.verify(target)?;
+    let (state, target) = load_version(row)?;
+    let origin = number(row.get(5)?);
+    let verified = pins.verify(&target)?;
     let size = state.body.tree_size();
     if origin != base.tree_size()
         || size <= base.tree_size()
@@ -196,10 +185,7 @@ fn recover_progress(
     // and the private reduction must reach the durable halt at completion.
     state.body.check_successor(base)?;
     verified.body().check_successor(base)?;
-    Ok(Some(Progress {
-        state,
-        target: target.to_vec(),
-    }))
+    Ok(Some(Progress { state, target }))
 }
 
 /// Single writer. Readers can finish an existing lookup during a commit.
@@ -211,6 +197,11 @@ pub struct Store<'a> {
 
 impl<'a> Store<'a> {
     pub fn create(path: &Path, role: Role, pins: Pins<'a>) -> Result<Self> {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if sidecar(path, suffix).try_exists()? {
+                return Err(Error::Configuration);
+            }
+        }
         File::create_new(path)?;
         Self::connect(path, role, pins, true)
     }
@@ -221,21 +212,17 @@ impl<'a> Store<'a> {
 
     fn connect(path: &Path, role: Role, pins: Pins<'a>, create: bool) -> Result<Self> {
         let path = path.canonicalize()?;
-        let lock = Ownership::acquire(&path)?;
-        let builder = database_builder();
-        let db = if create {
-            builder.create(&path)?
-        } else {
-            builder.open(&path)?
-        };
-        let owned = Arc::new(Owned { db, _lock: lock });
+        let db = Database::open(&path)?;
+        let owned = Arc::new(Owned { db });
         let config = binding(role, &pins);
         if create {
             let tx = owned.write()?;
-            tx.open_table(CONFIG)?.insert(0, config.as_slice())?;
-            tx.open_table(SNAPSHOTS)?;
-            tx.open_table(PROGRESS)?;
-            tx.open_table(RETIRED)?;
+            tx.execute_batch("CREATE TABLE deployment(id INTEGER PRIMARY KEY CHECK(id=0),binding BLOB NOT NULL) STRICT;
+                CREATE TABLE serving(size INTEGER PRIMARY KEY,body BLOB NOT NULL,frontier BLOB NOT NULL,
+                    first BLOB,certificate BLOB NOT NULL,retired INTEGER) STRICT;
+                CREATE TABLE private(id INTEGER PRIMARY KEY CHECK(id=0),size INTEGER NOT NULL,body BLOB NOT NULL,
+                    frontier BLOB NOT NULL,first BLOB,certificate BLOB NOT NULL,origin INTEGER NOT NULL) STRICT;")?;
+            tx.execute("INSERT INTO deployment VALUES(0,?)", [&config])?;
             if role == Role::Directory {
                 replay::init(&tx)?;
             }
@@ -251,6 +238,7 @@ impl<'a> Store<'a> {
         if role == Role::Directory && !create {
             store.check_private(&db, &state)?;
             if replay::outstanding(&db)? {
+                drop(db);
                 store.resolve(directory::now()?)?;
             }
         }
@@ -261,7 +249,7 @@ impl<'a> Store<'a> {
         Reader(self.owned.clone())
     }
 
-    fn base(&self, db: &ReadTransaction) -> Result<State> {
+    fn base(&self, db: &Connection) -> Result<State> {
         match snapshot::current(db)? {
             Some((state, certificate)) => {
                 if self.pins.verify(&certificate)?.body() != &state.body {
@@ -292,7 +280,7 @@ impl<'a> Store<'a> {
         if self.role != Role::Directory {
             return Err(Error::Configuration);
         }
-        if replay::outstanding(&self.owned.db.begin_read()?)? {
+        if replay::outstanding(&*self.owned.db.begin_read()?)? {
             return Err(Error::ReplayHalted);
         }
         self.reset_private()
@@ -302,11 +290,11 @@ impl<'a> Store<'a> {
         if self.role != Role::Directory {
             return Err(Error::Configuration);
         }
-        let size = self.base(&self.owned.db.begin_read()?)?.body.tree_size();
+        let size = self.base(&*self.owned.db.begin_read()?)?.body.tree_size();
         let tx = self.owned.write()?;
         map::discard_after(&tx, size)?;
         events::discard_after(&tx, size)?;
-        tx.open_table(PROGRESS)?.remove(0)?;
+        tx.execute("DELETE FROM private", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -317,16 +305,10 @@ impl<'a> Store<'a> {
             return Ok(());
         };
         let tx = self.owned.write()?;
-        {
-            let mut versions = tx.open_table(SNAPSHOTS)?;
-            let mut retired = tx.open_table(RETIRED)?;
-            for item in retired.extract_if(.., |_, time| time <= cutoff)? {
-                let (key, _) = item?;
-                versions.remove(key.value())?.ok_or(Error::Corrupt)?;
-            }
-            if let Some((n, _)) = versions.first()? {
-                map::prune(&tx, n.value())?;
-            }
+        tx.execute("DELETE FROM serving WHERE retired<=?", [key(cutoff)])?;
+        let first: Option<i64> = tx.query_row("SELECT min(size) FROM serving", [], |r| r.get(0))?;
+        if let Some(n) = first {
+            map::prune(&tx, number(n))?;
         }
         tx.commit()?;
         Ok(())
@@ -335,8 +317,8 @@ impl<'a> Store<'a> {
 
 // All index updates here are private to the caller's transaction.
 fn reduce(
-    db: &ReadTransaction,
-    tx: &WriteTransaction,
+    db: &Connection,
+    tx: &Connection,
     state: &State,
     frontier: Frontier,
     events: Vec<Event<'_>>,

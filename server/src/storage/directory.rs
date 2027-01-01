@@ -27,7 +27,7 @@ use actual_trash_keys::{
     certificate::{Body, Pins},
 };
 pub use http::router;
-use redb::ReadableDatabase;
+
 use std::{
     path::PathBuf,
     sync::Arc,

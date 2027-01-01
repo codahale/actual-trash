@@ -1,5 +1,5 @@
 use super::*;
-use redb::{Database, ReadableDatabase};
+use crate::storage::sql::Database;
 use std::{fs, io, sync::LazyLock};
 use verified_garbage::mldsa87::SigningKey87;
 
@@ -11,8 +11,12 @@ fn pins() -> Pins<'static> {
 }
 
 fn create(dir: &Path) -> Result<(Database, Anchor)> {
-    let db = Database::create(dir.join("log"))?;
-    let anchor = Anchor::create(&dir.join("record"), &pins(), db.begin_write()?, [0; 64])?;
+    let path = dir.join("log");
+    fs::File::create_new(&path)?;
+    let db = Database::open(&path)?;
+    let tx = db.begin_write()?;
+    init(&tx)?;
+    let anchor = Anchor::create(&dir.join("record"), &pins(), tx, [0; 64])?;
     Ok((db, anchor))
 }
 
@@ -109,7 +113,7 @@ fn histories_with_the_same_generation_cannot_be_spliced() -> Result<()> {
     for image in [alternate, spliced] {
         fs::write(&path, &image)?;
         assert!(matches!(
-            Anchor::open(&path, &pins(), &db.begin_read()?, [2; 64]),
+            Anchor::open(&path, &pins(), &*db.begin_read()?, [2; 64]),
             Err(Error::Rollback)
         ));
         assert_eq!(fs::read(&path)?, image);
@@ -130,9 +134,30 @@ fn lost_sync_result_latches_until_checked_reopen() -> Result<()> {
     assert!(anchor.check().is_err());
     assert!(anchor.commit(db.begin_write()?, [2; 64]).is_err());
     drop(anchor);
-    let mut anchor = Anchor::open(&path, &pins(), &db.begin_read()?, [1; 64])?;
+    let mut anchor = Anchor::open(&path, &pins(), &*db.begin_read()?, [1; 64])?;
     anchor.commit(db.begin_write()?, [2; 64])?;
     drop(anchor);
-    Anchor::open(&path, &pins(), &db.begin_read()?, [2; 64])?;
+    Anchor::open(&path, &pins(), &*db.begin_read()?, [2; 64])?;
+    Ok(())
+}
+
+#[test]
+fn stale_anchor_cannot_commit() -> Result<()> {
+    for update in [
+        "UPDATE log_anchor SET generation = generation + 1",
+        "UPDATE log_anchor SET parent = zeroblob(64)",
+        "UPDATE log_anchor SET state = parent",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("record");
+        let (db, mut anchor) = create(dir.path())?;
+        let before = fs::read(&path)?;
+        let tx = db.begin_write()?;
+        tx.execute(update, [])?;
+        assert!(matches!(anchor.commit(tx, [1; 64]), Err(Error::Rollback)));
+        assert_eq!(fs::read(&path)?, before);
+        drop(anchor);
+        Anchor::audit(&path, &pins(), &*db.begin_read()?, [0; 64])?;
+    }
     Ok(())
 }

@@ -40,8 +40,8 @@ async fn submission_waits_for_durable_append() -> Result<()> {
         app.clone().oneshot(request)
     };
 
-    // Occupy redb's single write transaction. Only the admission worker can
-    // take the log writer lock, and it cannot append until we release redb.
+    // Occupy SQLite's single write transaction. Only the admission worker can
+    // take the log writer lock, and it cannot append until we release the transaction.
     let blocker = log.owned.write()?;
     let pending = submit();
     tokio::pin!(pending);
@@ -451,5 +451,23 @@ fn recovery_validates_even_a_guarded_pending_record() -> Result<()> {
         assert!(config.audit(None).is_err(), "{failure}");
         assert_eq!(guard, std::fs::read(&config.independent)?);
     }
+    Ok(())
+}
+
+#[test]
+fn last_snapshot_keeps_exclusive_ownership_through_wal_close() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize()?;
+    let log = Log::open(config.clone())?;
+    let genesis = log.prepare(&key, false)?.unwrap();
+    confirm(&log, &genesis, &witness, 1);
+    let snapshot = log.snapshot()?.unwrap();
+    drop(log);
+    assert!(config.audit(None).is_err());
+    assert!(Log::open(config.clone()).is_err());
+    assert_eq!(snapshot.body(), &genesis.body);
+    drop(snapshot);
+    assert_eq!(config.audit(None)?.published, Some(0));
     Ok(())
 }

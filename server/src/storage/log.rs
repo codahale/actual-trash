@@ -11,6 +11,7 @@ mod batch;
 mod access;
 mod publisher;
 mod record;
+use super::sql::{Database, Write};
 use super::{Owned, Reader, Role, Snapshot, Store, events, snapshot};
 use crate::{Error, Result};
 pub use access::{GroupStats, Limits, router, router_with_grouping};
@@ -24,7 +25,6 @@ use axum::body::Bytes;
 use batch::Batch;
 pub use publisher::Publisher;
 use record::{Head, Proposal};
-use redb::{ReadableDatabase, WriteTransaction};
 use std::{
     collections::BTreeSet,
     io,
@@ -68,6 +68,9 @@ impl Config {
         }
         let store = Store::create(&self.db, Role::Log, self.pins()?)?;
         let tx = store.owned.write()?;
+        anchor::init(&tx)?;
+        record::init(&tx)?;
+        access::init(&tx)?;
         let head = Head {
             admitted: Frontier::default(),
             published: None,
@@ -85,29 +88,26 @@ impl Config {
         let pins = self.pins()?;
         let path = self.db.canonicalize()?;
         let _lock = crate::Ownership::acquire(&path)?;
-        let inspect = |db: redb::ReadTransaction| {
-            super::check_binding(&db, &super::binding(Role::Log, &pins))?;
-            let head = Head::recover(&db, &pins, retained)?;
-            Anchor::audit(&self.independent, &pins, &db, head.digest())?;
-            Ok(Report {
-                admitted: head.admitted.size(),
-                published: head.published.as_ref().map(|p| p.body.tree_size()),
-                pending: head.pending.as_ref().map(|p| p.body.tree_size()),
-            })
-        };
-        let builder = super::database_builder();
-        match builder.open_read_only(&path) {
-            Ok(db) => inspect(db.begin_read()?),
-            Err(redb::DatabaseError::RepairAborted) => {
-                // redb needs a writable file to complete crash recovery.
-                // Keep the original evidence intact even if recovery fails.
-                let mut copy = tempfile::tempfile()?;
-                io::copy(&mut std::fs::File::open(path)?, &mut copy)?;
-                let db = builder.create_with_backend(redb::backends::FileBackend::new(copy))?;
-                inspect(db.begin_read()?)
-            }
-            Err(error) => Err(error.into()),
+        // Never let SQLite open the original files during an offline audit.
+        // The WAL can hold committed log state. Rebuild its shared memory
+        // index in scratch while holding exclusive ownership of the source.
+        let scratch = tempfile::tempdir()?;
+        let copy = scratch.path().join("log");
+        std::fs::copy(&path, &copy)?;
+        let wal = super::sidecar(&path, "-wal");
+        if wal.try_exists()? {
+            std::fs::copy(wal, super::sidecar(&copy, "-wal"))?;
         }
+        let database = Database::open(&copy)?;
+        let db = database.begin_read()?;
+        super::check_binding(&db, &super::binding(Role::Log, &pins))?;
+        let head = Head::recover(&db, &pins, retained)?;
+        Anchor::audit(&self.independent, &pins, &db, head.digest())?;
+        Ok(Report {
+            admitted: head.admitted.size(),
+            published: head.published.as_ref().map(|p| p.body.tree_size()),
+            pending: head.pending.as_ref().map(|p| p.body.tree_size()),
+        })
     }
 }
 
@@ -117,7 +117,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn commit(&mut self, tx: WriteTransaction, next: Head) -> Result<()> {
+    fn commit(&mut self, tx: Write<'_>, next: Head) -> Result<()> {
         let digest = next.save(&tx)?;
         self.anchor.commit(tx, digest)?;
         self.head = next;
@@ -252,16 +252,12 @@ impl Log {
     fn admit_group(&self, requests: &[Admission]) -> Result<Vec<Result<u64>>> {
         let mut writer = self.lock()?;
         let mut next = writer.head.clone();
-        let db = self.owned.db.begin_read()?;
         let tx = self.owned.write()?;
-        let mut staged = std::collections::HashMap::new();
         let mut results = Vec::with_capacity(requests.len());
         for request in requests {
             let raw = &request.raw;
             let index = next.admitted.size();
-            if let Some(&prior) = staged.get(raw) {
-                results.push(Ok(prior));
-            } else if let Some(prior) = events::find(&db, writer.head.admitted.size(), raw)? {
+            if let Some(prior) = events::find(&tx, index, raw)? {
                 results.push(Ok(prior));
             } else if index == u64::MAX {
                 results.push(Err(Error::Exhausted));
@@ -272,14 +268,12 @@ impl Log {
                     Err(e) => return Err(e),
                     Ok(()) => {
                         events::append(&tx, &mut next.admitted, raw)?;
-                        staged.insert(raw, index);
                         results.push(Ok(index));
                     }
                 }
             }
         }
-        drop(db);
-        if !staged.is_empty() {
+        if next.admitted.size() != writer.head.admitted.size() {
             writer.commit(tx, next)?;
         }
         Ok(results)
@@ -314,6 +308,7 @@ impl Log {
             drop(writer);
             let (base, _) = snapshot::current(&db)?.ok_or(Error::Corrupt)?;
             let batch = Batch::select(&db, &base, size, &self.pins(), self.max_batch_bytes)?;
+            drop(db);
             writer = self.lock()?;
             if writer.head.pending.is_none() {
                 if writer.head.published.as_ref().map(|p| &p.body) != Some(&base.body) {
@@ -448,8 +443,7 @@ impl Log {
         target.replies.insert(id, Bytes::copy_from_slice(bytes));
         let tx = self.owned.write()?;
         if !pending || target.replies.len() >= pins.threshold() {
-            let db = self.owned.db.begin_read()?;
-            next.publish(&db, &tx, &pins)?;
+            next.publish(&tx, &tx, &pins)?;
         }
         writer.commit(tx, next)?;
         Ok(true)
@@ -462,7 +456,7 @@ pub(crate) fn fixture(dir: &std::path::Path) -> (Config, SigningKey87, SigningKe
     let witness = SigningKey87::from_seed(&[5; 32]).unwrap();
     (
         Config {
-            db: dir.join("log.redb"),
+            db: dir.join("log.sqlite"),
             independent: dir.join("log.guard"),
             log: log.verifying_key().clone(),
             witnesses: vec![witness.verifying_key().clone()],

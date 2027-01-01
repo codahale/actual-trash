@@ -40,144 +40,139 @@ fn certificate(body: &Body) -> Vec<u8> {
     pins().assemble(body, &signature, &[pair].into()).unwrap()
 }
 
-fn database() -> Result<(Database, tempfile::TempDir)> {
-    let dir = tempfile::tempdir()?;
-    let db = Database::create(dir.path().join("source"))?;
-    let tx = db.begin_write()?;
-    map::init(&tx)?;
-    events::init(&tx)?;
-    tx.commit()?;
-    Ok((db, dir))
+fn database() -> Result<Connection> {
+    let db = Connection::open_in_memory()?;
+    map::init(&db)?;
+    events::init(&db)?;
+    Ok(db)
 }
 
 #[test]
 fn historical_certificate_and_unpublished_suffix() -> Result<()> {
-    let (db, _dir) = database()?;
+    let mut db = database()?;
     let mut state = State::genesis(&pins());
     let mut admitted = Frontier::default();
     let genesis = certificate(&state.body);
     let mut archived = Vec::new();
-    replay(&db.begin_read()?, &pins(), &admitted, None, None)?;
-    assert!(replay(&db.begin_read()?, &pins(), &admitted, None, Some(&genesis)).is_err());
+    replay(&db, &pins(), &admitted, None, None)?;
+    assert!(replay(&db, &pins(), &admitted, None, Some(&genesis)).is_err());
     // Replay must not depend on these exact publication boundaries.
     for raw in [
         vec![signed(1, true)],
         vec![signed(1, true), signed(2, false)],
         vec![signed(1, false), signed(3, false)],
     ] {
-        let tx = db.begin_write()?;
+        let tx = db.transaction()?;
         for bytes in &raw {
             events::append(&tx, &mut admitted, bytes)?;
         }
         let batch = raw.iter().map(|r| Event::parse(r).unwrap()).collect();
-        state = reduce(&db.begin_read()?, &tx, &state, admitted.clone(), batch)?;
+        state = reduce(&tx, &tx, &state, admitted.clone(), batch)?;
         if admitted.size() == 1 {
             archived = certificate(&state.body);
         }
         tx.commit()?;
     }
-    let tx = db.begin_write()?;
+    let tx = db.transaction()?;
     map::prune(&tx, 3)?;
     events::append(&tx, &mut admitted, &signed(4, false))?;
     tx.commit()?;
-    let read = db.begin_read()?;
+
     for known in [&genesis, &archived, &certificate(&state.body)] {
-        replay(&read, &pins(), &admitted, Some(&state), Some(known))?;
+        replay(&db, &pins(), &admitted, Some(&state), Some(known))?;
     }
     let mut different = pins().verify(&archived)?.body().encode();
     different[72] ^= 1;
     let fork = certificate(&Body::parse(&different)?);
     assert!(
-        matches!(replay(&read, &pins(), &admitted, Some(&state), Some(&fork)), Err(Error::Audit(s)) if s.contains("retained"))
+        matches!(replay(&db, &pins(), &admitted, Some(&state), Some(&fork)), Err(Error::Audit(s)) if s.contains("retained"))
     );
     archived.pop();
-    assert!(replay(&read, &pins(), &admitted, Some(&state), Some(&archived)).is_err());
-    let tx = db.begin_write()?;
+    assert!(replay(&db, &pins(), &admitted, Some(&state), Some(&archived)).is_err());
+    let tx = db.transaction()?;
     let mut invalid = signed(5, false);
     *invalid.last_mut().unwrap() ^= 1;
     events::append(&tx, &mut admitted, &invalid)?;
     tx.commit()?;
     assert!(
-        matches!(replay(&db.begin_read()?, &pins(), &admitted, Some(&state), None), Err(Error::Audit(s)) if s.contains("event 6"))
+        matches!(replay(&db, &pins(), &admitted, Some(&state), None), Err(Error::Audit(s)) if s.contains("event 6"))
     );
     Ok(())
 }
 
 #[test]
 fn detect_inconsistent_derived_indexes() -> Result<()> {
-    let (db, _dir) = database()?;
+    let mut db = database()?;
     let mut admitted = Frontier::default();
     let raw = [signed(1, true), signed(2, false)];
-    let tx = db.begin_write()?;
+    let tx = db.transaction()?;
     for bytes in &raw {
         events::append(&tx, &mut admitted, bytes)?;
     }
     let batch = raw.iter().map(|r| Event::parse(r).unwrap()).collect();
-    let state = reduce(
-        &db.begin_read()?,
-        &tx,
-        &State::genesis(&pins()),
-        admitted.clone(),
-        batch,
-    )?;
+    let state = reduce(&tx, &tx, &State::genesis(&pins()), admitted.clone(), batch)?;
     tx.commit()?;
-    let audit = || replay(&db.begin_read()?, &pins(), &admitted, Some(&state), None);
+    let audit = || replay(&db, &pins(), &admitted, Some(&state), None);
     audit()?;
 
-    let tx = db.begin_write()?;
-    tx.open_table(events::OWNERS)?.insert(1, &[1; 64])?;
-    tx.commit()?;
+    db.execute(
+        "UPDATE history SET owner = ? WHERE idx = ?",
+        rusqlite::params![[1u8; 64], key(1)],
+    )?;
     assert!(matches!(audit(), Err(Error::Audit(s)) if s.contains("owner history")));
-    let tx = db.begin_write()?;
     let id = Event::parse(&raw[1]).unwrap().identity();
-    tx.open_table(events::OWNERS)?.insert(1, id.as_bytes())?;
-    let rank = tx.open_table(map::RANKS)?.remove(2)?.unwrap().value();
-    tx.commit()?;
+    db.execute(
+        "UPDATE history SET owner = ? WHERE idx = ?",
+        rusqlite::params![id.as_bytes(), key(1)],
+    )?;
+    let rank: (i64, i64) = db.query_row(
+        "DELETE FROM map_ranks WHERE modified = ? RETURNING left_rank, right_rank",
+        [key(2)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     assert!(matches!(audit(), Err(Error::Audit(s)) if s.contains("paths")));
-    let tx = db.begin_write()?;
-    tx.open_table(map::RANKS)?.insert(2, rank)?;
-    tx.open_table(events::SUBTREES)?.insert((1, 1), &[0; 64])?;
-    tx.commit()?;
+    db.execute(
+        "INSERT INTO map_ranks(modified, left_rank, right_rank) VALUES(?, ?, ?)",
+        [key(2), rank.0, rank.1],
+    )?;
+    db.execute(
+        "UPDATE subtrees SET hash = zeroblob(64) WHERE idx = ? AND height = 1",
+        [key(1)],
+    )?;
     assert!(matches!(audit(), Err(Error::Audit(s)) if s.contains("subtree")));
-    let tx = db.begin_write()?;
-    tx.open_table(events::SUBTREES)?
-        .insert((1, 1), &admitted.root())?;
-    tx.open_table(events::EVENT_HASHES)?
-        .remove((&leaf_hash(&raw[0]), 0))?;
-    tx.open_table(events::EVENT_HASHES)?
-        .insert((&[0; 64], 0), ())?;
-    tx.commit()?;
+    db.execute(
+        "UPDATE subtrees SET hash = ? WHERE idx = ? AND height = 1",
+        rusqlite::params![admitted.root(), key(1)],
+    )?;
+    db.execute(
+        "UPDATE events SET hash = zeroblob(64) WHERE idx = ?",
+        [key(0)],
+    )?;
     assert!(matches!(audit(), Err(Error::Audit(s)) if s.contains("deduplication")));
     Ok(())
 }
 
 #[test]
 fn replay_crosses_scratch_batch_without_reusing_versions() -> Result<()> {
-    let (db, _dir) = database()?;
+    let mut db = database()?;
     let mut admitted = Frontier::default();
     // A single publication spans two audit batches. The second batch
     // changes a path that was already present at the first boundary.
     let mut raw = (0..=255).map(|i| signed(i, false)).collect::<Vec<_>>();
     raw.push(signed(0, true));
-    let tx = db.begin_write()?;
+    let tx = db.transaction()?;
     for bytes in &raw {
         events::append(&tx, &mut admitted, bytes)?;
     }
     let batch = raw.iter().map(|r| Event::parse(r).unwrap()).collect();
-    let state = reduce(
-        &db.begin_read()?,
-        &tx,
-        &State::genesis(&pins()),
-        admitted.clone(),
-        batch,
-    )?;
+    let state = reduce(&tx, &tx, &State::genesis(&pins()), admitted.clone(), batch)?;
     tx.commit()?;
-    replay(&db.begin_read()?, &pins(), &admitted, Some(&state), None)?;
-    let tx = db.begin_write()?;
+    replay(&db, &pins(), &admitted, Some(&state), None)?;
+    let tx = db.transaction()?;
     events::append(&tx, &mut admitted, &raw[0])?;
     tx.commit()?;
     assert!(matches!(
-        replay(&db.begin_read()?, &pins(), &admitted, Some(&state), None),
+        replay(&db, &pins(), &admitted, Some(&state), None),
         Err(Error::Audit(s)) if s.contains("deduplication")
     ));
     Ok(())

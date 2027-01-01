@@ -1,8 +1,5 @@
 use super::*;
-use crate::storage::{
-    PROGRESS,
-    tests::{certificate, pins, publication, replay, suffix},
-};
+use crate::storage::tests::{certificate, pins, publication, replay, suffix};
 use std::path::Path;
 
 fn interrupt(
@@ -13,10 +10,25 @@ fn interrupt(
     remaining: &[Hash],
 ) -> Result<()> {
     let tx = store.owned.write()?;
-    tx.open_table(INPUT)?
-        .insert(0, (cert, start, raw, remaining.as_flattened()))?;
+    tx.execute(
+        "INSERT INTO authenticated_batch(id, certificate, start, events, roots) VALUES(0, ?, ?, ?, ?)",
+        params![cert, key(start), raw, remaining.as_flattened()],
+    )?;
     tx.commit()?;
     Ok(())
+}
+
+fn assert_input(db: &Connection, cert: &[u8], start: u64, raw: &[u8]) -> Result<()> {
+    let saved = evidence(db)?.unwrap();
+    assert_eq!(saved.certificate, cert);
+    assert_eq!(saved.start, start);
+    assert_eq!(saved.events, raw);
+    assert!(saved.roots.is_empty());
+    Ok(())
+}
+
+fn has_progress(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM private)", [], |row| row.get(0))?)
 }
 
 fn stage(path: &Path, all: &[&[u8]]) -> Result<Store<'static>> {
@@ -40,16 +52,12 @@ fn stage_from(path: &Path, all: &[&[u8]], size: usize) -> Result<Store<'static>>
 fn lose_cursor(store: &Store<'_>, missing: bool) -> Result<()> {
     let tx = store.owned.write()?;
     if missing {
-        tx.open_table(PROGRESS)?.remove(0)?.unwrap();
+        assert_eq!(tx.execute("DELETE FROM private", [])?, 1);
     } else {
         // A canonical leaf pointer to a nonexistent key.
         let mut wrong = [0; 66];
         wrong[..2].copy_from_slice(&512u16.to_be_bytes());
-        let db = store.owned.db.begin_read()?;
-        let row = db.open_table(PROGRESS)?.get_owned(0)?.unwrap();
-        let ((body, roots, _, cert), origin) = row.value();
-        tx.open_table(PROGRESS)?
-            .insert(0, ((body, roots, Some(&wrong), cert), origin))?;
+        assert_eq!(tx.execute("UPDATE private SET first = ?", [wrong])?, 1);
     }
     tx.commit()?;
     Ok(())
@@ -69,7 +77,12 @@ fn restart_bad_cursor(missing: bool) -> Result<()> {
     assert_eq!(store.reader().current()?.unwrap().certificate(), serving);
     assert!(store.pending()?.is_none());
     let db = store.owned.db.begin_read()?;
-    assert_eq!(db.open_table(events::EVENTS)?.last()?.unwrap().0.value(), 0);
+    assert_eq!(
+        db.query_row("SELECT max(idx) FROM events", [], |row| row
+            .get::<_, i64>(0))?,
+        key(0)
+    );
+    drop(db);
     store.replay(&cert, 1, &all[1..256], &suffix(&all, 256), 3)?;
     store.replay(&cert, 256, &all[256..], &[], 4)?;
     assert_eq!(store.reader().current()?.unwrap().certificate(), cert);
@@ -95,9 +108,11 @@ fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()
     let path = dir.path().join("directory");
     let raw = publication(14, None);
     let id = Event::parse(&raw).unwrap().identity();
-    let key = SigningKey87::from_seed(&[13; 32]).unwrap();
-    let revoke = SigningRequest::revoke(key.verifying_key());
-    let signature = key.sign(revoke.message(), revoke.context()).unwrap();
+    let signing_key = SigningKey87::from_seed(&[13; 32]).unwrap();
+    let revoke = SigningRequest::revoke(signing_key.verifying_key());
+    let signature = signing_key
+        .sign(revoke.message(), revoke.context())
+        .unwrap();
     let revoke = revoke.finish(&signature).unwrap();
     let mut all = [raw.as_slice(); 258];
     all[15] = &revoke;
@@ -109,82 +124,71 @@ fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()
     enum Damage {
         MissingEvent(u64),
         MissingSubtree,
-        MissingOwner,
+        WrongOwner,
         MissingHistory,
-        MissingHead,
+        WrongHead,
         ExtraHistory,
-        ExtraHead,
+        RepeatedRevoke,
         BeyondCursor,
     }
     for damage in [
         Damage::MissingEvent(3),
         Damage::MissingEvent(255),
         Damage::MissingSubtree,
-        Damage::MissingOwner,
+        Damage::WrongOwner,
         Damage::MissingHistory,
-        Damage::MissingHead,
+        Damage::WrongHead,
         Damage::ExtraHistory,
-        Damage::ExtraHead,
+        Damage::RepeatedRevoke,
         Damage::BeyondCursor,
     ] {
         let tx = store.owned.write()?;
-        match damage {
-            Damage::MissingEvent(index) => {
-                tx.open_table(events::EVENTS)?.remove(index)?.unwrap();
-            }
-            Damage::MissingSubtree => {
-                tx.open_table(events::SUBTREES)?.remove((3, 1))?.unwrap();
-            }
-            Damage::MissingOwner => {
-                tx.open_table(events::OWNERS)?.remove(3)?.unwrap();
-            }
-            Damage::MissingHistory => {
-                tx.open_table(events::HISTORY)?
-                    .remove((id.as_bytes(), 3))?
-                    .unwrap();
-            }
-            Damage::MissingHead => {
-                let head = *tx
-                    .open_table(events::HISTORY)?
-                    .get((id.as_bytes(), 3))?
-                    .unwrap()
-                    .value();
-                tx.open_table(events::HEADS)?
-                    .remove((id.as_bytes(), &head))?
-                    .unwrap();
-            }
-            // Event 15 belongs to a different identity. Keep all of its
-            // legitimate rows intact while adding a spurious reference.
-            Damage::ExtraHistory => {
-                assert!(
-                    tx.open_table(events::HISTORY)?
-                        .insert((id.as_bytes(), 15), &[7; 64])?
-                        .is_none()
-                );
-            }
-            Damage::ExtraHead => {
-                assert!(
-                    tx.open_table(events::HEADS)?
-                        .insert((id.as_bytes(), &[7; 64]), 15)?
-                        .is_none()
-                );
-            }
-            Damage::BeyondCursor => {
-                tx.open_table(events::OWNERS)?.insert(256, id.as_bytes())?;
-                tx.open_table(events::HISTORY)?
-                    .insert((id.as_bytes(), 256), &[7; 64])?;
-                tx.open_table(events::HEADS)?
-                    .insert((id.as_bytes(), &[7; 64]), 256)?;
-            }
-        }
+        // SQLite's row and unique keys prevent a second owner or a
+        // duplicate (owner, head) from appearing as stray index entries.
+        assert!(
+            tx.execute(
+                "INSERT INTO history(idx, owner, head) VALUES(?, ?, ?)",
+                params![key(15), id.as_bytes(), [7u8; 64]],
+            )
+            .is_err()
+        );
+        assert!(tx.execute(
+            "INSERT INTO history(idx, owner, head) SELECT ?, owner, head FROM history WHERE idx = ?",
+            [key(16), key(3)],
+        ).is_err());
+        let changed = match damage {
+            Damage::MissingEvent(index) => tx.execute("DELETE FROM events WHERE idx = ?", [key(index)])?,
+            Damage::MissingSubtree => tx.execute("DELETE FROM subtrees WHERE idx = ? AND height = 1", [key(3)])?,
+            Damage::WrongOwner => tx.execute("UPDATE history SET owner = zeroblob(64) WHERE idx = ?", [key(3)])?,
+            Damage::MissingHistory => tx.execute("DELETE FROM history WHERE idx = ?", [key(3)])?,
+            Damage::WrongHead => tx.execute("UPDATE history SET head = zeroblob(64) WHERE idx = ?", [key(255)])?,
+            Damage::ExtraHistory => tx.execute(
+                "INSERT INTO history(idx, owner, head) VALUES(?, ?, ?)",
+                params![key(16), id.as_bytes(), [7u8; 64]],
+            )?,
+            Damage::RepeatedRevoke => tx.execute(
+                "INSERT INTO history(idx, owner, head) SELECT ?, owner, zeroblob(64) FROM history WHERE idx = ?",
+                [key(16), key(15)],
+            )?,
+            Damage::BeyondCursor => tx.execute(
+                "INSERT INTO history(idx, owner, head) VALUES(?, ?, ?)",
+                params![key(256), id.as_bytes(), [7u8; 64]],
+            )?,
+        };
+        assert_eq!(changed, 1);
         tx.commit()?;
         drop(store);
         store = Store::open(&path, Role::Directory, pins())?;
         assert_eq!(store.reader().current()?.unwrap().certificate(), serving);
         assert!(store.pending()?.is_none(), "{damage:?}");
         let db = store.owned.db.begin_read()?;
-        assert_eq!(db.open_table(events::EVENT_HASHES)?.len()?, 1);
+        assert_eq!(
+            db.query_row("SELECT count(hash) FROM events", [], |row| row
+                .get::<_, u64>(0))?,
+            1
+        );
         assert_eq!(events::find(&db, 1, &raw)?, Some(0));
+        drop(db);
         store.replay(&cert, 1, &all[1..256], &suffix(&all, 256), 3)?;
     }
     drop(store);
@@ -221,22 +225,22 @@ fn wrong_private_subtree_cannot_promote_an_interrupted_final_batch() -> Result<(
     let last = all[256..].concat();
     interrupt(&store, &cert, 256, &last, &[])?;
     let tx = store.owned.write()?;
-    tx.open_table(events::SUBTREES)?
-        .insert((3, 1), &[0; 64])?
-        .unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE subtrees SET hash = zeroblob(64) WHERE idx = ? AND height = 1",
+            [key(3)]
+        )?,
+        1
+    );
     tx.commit()?;
     drop(store);
     assert!(matches!(
         Store::open(&path, Role::Directory, pins()),
         Err(Error::Corrupt)
     ));
-    let db = redb::Database::open(&path)?;
-    let read = db.begin_read()?;
-    assert_eq!(
-        read.open_table(INPUT)?.get(0)?.unwrap().value(),
-        (cert.as_slice(), 256, last.as_slice(), &[][..])
-    );
-    assert!(read.open_table(PROGRESS)?.get(0)?.is_some());
+    let db = Connection::open(&path)?;
+    assert_input(&db, &cert, 256, &last)?;
+    assert!(has_progress(&db)?);
     Ok(())
 }
 
@@ -250,15 +254,15 @@ fn damaged_serving_prefix_cannot_trigger_a_private_reset() -> Result<()> {
     let store = stage_from(&path, &[raw.as_slice(); 258], 2)?;
     lose_cursor(&store, false)?;
     let tx = store.owned.write()?;
-    tx.open_table(events::EVENTS)?.remove(0)?.unwrap();
+    assert_eq!(tx.execute("DELETE FROM events WHERE idx = ?", [key(0)])?, 1);
     tx.commit()?;
     drop(store);
     assert!(matches!(
         Store::open(&path, Role::Directory, pins()),
         Err(Error::Corrupt)
     ));
-    let db = redb::Database::open(path)?;
-    assert!(db.begin_read()?.open_table(PROGRESS)?.get(0)?.is_some());
+    let db = Connection::open(path)?;
+    assert!(has_progress(&db)?);
     Ok(())
 }
 
@@ -279,26 +283,23 @@ fn inconsistent_progress_cannot_erase_an_interrupted_check_or_halt() -> Result<(
         Err(Error::Corrupt)
     ));
     {
-        let db = redb::Database::open(&path)?;
-        let read = db.begin_read()?;
-        assert_eq!(
-            read.open_table(INPUT)?.get(0)?.unwrap().value(),
-            (cert.as_slice(), 256, last.as_slice(), &[][..])
-        );
-        assert!(read.open_table(events::EVENTS)?.get(255)?.is_some());
-        let tx = db.begin_write()?;
-        tx.open_table(HALT)?.insert(0, WRONG_MAP)?;
-        tx.commit()?;
+        let db = Connection::open(&path)?;
+        assert_input(&db, &cert, 256, &last)?;
+        assert_eq!(events::event(&db, 256, 255)?, raw);
+        db.execute(
+            "INSERT INTO replay_halt(id, reason) VALUES(0, ?)",
+            [WRONG_MAP],
+        )?;
     }
     let mut store = Store::open(&path, Role::Directory, pins())?;
     assert!(matches!(store.discard_progress(), Err(Error::ReplayHalted)));
     assert_eq!(store.failure()?.unwrap().2, cert);
     let db = store.owned.db.begin_read()?;
-    assert_eq!(db.open_table(INPUT)?.get(0)?.unwrap().value().2, last);
-    assert!(db.open_table(events::EVENTS)?.get(255)?.is_some());
+    assert_input(&db, &cert, 256, &last)?;
+    assert_eq!(events::event(&db, 256, 255)?, raw);
     drop(db);
     let tx = store.owned.write()?;
-    tx.open_table(INPUT)?.remove(0)?.unwrap();
+    assert_eq!(tx.execute("DELETE FROM authenticated_batch", [])?, 1);
     tx.commit()?;
     drop(store);
     assert!(matches!(
@@ -353,11 +354,8 @@ fn wrong_target_population_preserves_cursor_and_halts_at_completion() -> Result<
     assert_eq!(store.failure()?, Some((target.clone(), 256, cert.clone())));
     assert_eq!(store.pending()?, Some(cursor));
     let db = store.owned.db.begin_read()?;
-    assert_eq!(db.open_table(HALT)?.get(0)?.unwrap().value(), WRONG_MAP);
-    assert_eq!(
-        db.open_table(INPUT)?.get(0)?.unwrap().value(),
-        (cert.as_slice(), 256, all[256], &[][..])
-    );
+    assert_eq!(halt_reason(&db)?, Some(WRONG_MAP));
+    assert_input(&db, &cert, 256, all[256])?;
     drop(db);
     let mut later = all.to_vec();
     later.push(&b);
@@ -419,16 +417,9 @@ fn wrong_split_position_halts_only_at_final_replay() -> Result<()> {
     assert_eq!(store.pending()?, Some(cursor));
     assert_eq!(store.reader().current()?.unwrap().certificate(), genesis);
     let db = store.owned.db.begin_read()?;
-    assert_eq!(db.open_table(HALT)?.get(0)?.unwrap().value(), WRONG_MAP);
-    assert_eq!(
-        db.open_table(INPUT)?.get(0)?.unwrap().value(),
-        (
-            cert.as_slice(),
-            768,
-            all[768..].concat().as_slice(),
-            &[][..]
-        )
-    );
+    assert_eq!(halt_reason(&db)?, Some(WRONG_MAP));
+    assert_input(&db, &cert, 768, &all[768..].concat())?;
+    drop(db);
     assert!(matches!(
         store.replay(&certificate(&actual, 4), 768, &all[768..], &[], 4),
         Err(Error::ReplayHalted)
@@ -479,8 +470,8 @@ fn lost_halt_write_preserves_previous_progress_and_evidence() -> Result<()> {
         );
         assert!(matches!(store.discard_progress(), Err(Error::ReplayHalted)));
         let db = store.owned.db.begin_read()?;
-        let evidence = db.open_table(INPUT)?.get_owned(0)?.unwrap();
-        assert_eq!(evidence.value().2, damaged);
+        assert_input(&db, &cert, 256, &damaged)?;
+        drop(db);
         let wrong = Batch {
             certificate: &genesis,
             start: 0,
@@ -571,17 +562,7 @@ fn interrupted_valid_check_is_completed_offline_and_bad_cursor_discarded() -> Re
         2,
     )?;
     let tx = store.owned.write()?;
-    {
-        let mut table = tx.open_table(PROGRESS)?;
-        let entry = store
-            .owned
-            .db
-            .begin_read()?
-            .open_table(PROGRESS)?
-            .get_owned(0)?
-            .unwrap();
-        table.insert(0, (entry.value().0, 0))?;
-    }
+    assert_eq!(tx.execute("UPDATE private SET origin = ?", [key(0)])?, 1);
     tx.commit()?;
     drop(store);
     let store = Store::open(&path, Role::Directory, pins())?;

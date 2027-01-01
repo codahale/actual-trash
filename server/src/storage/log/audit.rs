@@ -3,17 +3,20 @@
 
 use crate::{
     Error, Result,
-    storage::{State, events, map, reduce},
+    storage::{
+        State, events, map, reduce,
+        sql::{key, number},
+    },
 };
 use actual_trash_keys::{
     Event,
     certificate::Pins,
     tlog::{Frontier, REPLAY_WIDTH, leaf_hash},
 };
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata};
+use rusqlite::Connection;
 
 pub(super) fn replay(
-    db: &ReadTransaction,
+    db: &Connection,
     pins: &Pins<'_>,
     admitted: &Frontier,
     published: Option<&State>,
@@ -22,8 +25,7 @@ pub(super) fn replay(
     let size = admitted.size();
     let end = published.map_or(0, |s| s.body.tree_size());
     if end > size
-        || db.open_table(events::EVENTS)?.len()? != size
-        || db.open_table(events::EVENT_HASHES)?.len()? != size
+        || db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, u64>(0))? != size
     {
         return Err(Error::Audit("admission count".into()));
     }
@@ -34,19 +36,18 @@ pub(super) fn replay(
     }
 
     let dir = tempfile::tempdir()?;
-    let scratch = Database::builder()
-        .set_cache_size(8 * 1024 * 1024)
-        .create(dir.path().join("replay"))?;
-    let tx = scratch.begin_write()?;
+    let mut scratch = Connection::open(dir.path().join("replay"))?;
+    let tx = scratch.transaction()?;
     map::init(&tx)?;
     events::init(&tx)?;
     tx.commit()?;
 
     let mut state = State::genesis(pins);
     let mut frontier = Frontier::default();
-    let mut tails = 0;
-    let subtrees = db.open_table(events::SUBTREES)?;
-    let mut roots = subtrees.iter()?;
+    let mut source = db.prepare("SELECT idx, raw, hash FROM events ORDER BY idx")?;
+    let mut occurrences = source.query([])?;
+    let mut subtrees = db.prepare("SELECT idx, height, hash FROM subtrees ORDER BY idx, height")?;
+    let mut roots = subtrees.query([])?;
     while frontier.size() < size {
         let start = frontier.size();
         let mut stop = start.saturating_add(REPLAY_WIDTH).min(size);
@@ -61,16 +62,23 @@ pub(super) fn replay(
         }
         let mut raw = Vec::with_capacity((stop - start) as usize);
         for i in start..stop {
-            let bytes =
-                events::event(db, size, i).map_err(|e| Error::Audit(format!("event {i}: {e}")))?;
-            if events::find(db, size, &bytes)? != Some(i) {
+            let row = occurrences.next()?.ok_or(Error::Corrupt)?;
+            let bytes = row.get_ref(1)?.as_blob().map_err(|_| Error::Corrupt)?;
+            if row.get::<_, i64>(0)? != key(i) || !Event::SIZES.contains(&bytes.len()) {
+                return Err(Error::Audit(format!("event {i}")));
+            }
+            // A lookup by the recomputed hash must find these bytes first at i.
+            let digest = leaf_hash(bytes);
+            if row.get::<_, [u8; 64]>(2)? != digest || events::find(db, size, bytes)? != Some(i) {
                 return Err(Error::Audit(format!("deduplication index at event {i}")));
             }
-            tails += u64::from(bytes.len() == Event::MAX_SIZE);
-            frontier.append_indexed(leaf_hash(&bytes), |_, height, hash| -> Result<()> {
+            frontier.append_indexed(digest, |_, height, hash| -> Result<()> {
                 if height != 0 {
-                    let (key, value) = roots.next().ok_or(Error::Corrupt)??;
-                    if key.value() != (i, height) || *value.value() != hash {
+                    let root = roots.next()?.ok_or(Error::Corrupt)?;
+                    if root.get::<_, i64>(0)? != key(i)
+                        || root.get::<_, u32>(1)? != height
+                        || root.get::<_, [u8; 64]>(2)? != hash
+                    {
                         return Err(Error::Audit(format!(
                             "subtree ending at event {i}, height {height}"
                         )));
@@ -78,7 +86,7 @@ pub(super) fn replay(
                 }
                 Ok(())
             })?;
-            raw.push(bytes);
+            raw.push(bytes.to_vec());
         }
         let events = raw
             .iter()
@@ -96,15 +104,9 @@ pub(super) fn replay(
             current
                 .paths(db, &ids)
                 .map_err(|e| Error::Audit(format!("published paths for [{start}, {stop}): {e}")))?;
-            let tx = scratch.begin_write()?;
-            state = reduce(
-                &scratch.begin_read()?,
-                &tx,
-                &state,
-                frontier.clone(),
-                events,
-            )
-            .map_err(|e| Error::Audit(format!("replaying [{start}, {stop}): {e}")))?;
+            let tx = scratch.transaction()?;
+            state = reduce(&tx, &tx, &state, frontier.clone(), events)
+                .map_err(|e| Error::Audit(format!("replaying [{start}, {stop}): {e}")))?;
             map::prune(&tx, stop)?;
             tx.commit()?;
             if let Some(cert) = &retained
@@ -122,10 +124,7 @@ pub(super) fn replay(
             }
         }
     }
-    if roots.next().transpose()?.is_some()
-        || db.open_table(events::TAILS)?.len()? != tails
-        || frontier != *admitted
-    {
+    if roots.next()?.is_some() || frontier != *admitted {
         return Err(Error::Audit("admitted frontier or event indexes".into()));
     }
     if let Some(current) = published
@@ -136,20 +135,25 @@ pub(super) fn replay(
         return Err(Error::Audit(format!("published checkpoint at size {end}")));
     }
     check_map(db, &state)?;
-    check_histories(db, &scratch.begin_read()?)
+    check_histories(db, &scratch)
 }
 
-fn check_map(db: &ReadTransaction, state: &State) -> Result<()> {
+fn check_map(db: &Connection, state: &State) -> Result<()> {
     let size = state.body.tree_size();
-    let changes = db.open_table(map::CHANGES)?;
+    let mut rows = db.prepare(
+        "SELECT n.path, n.version, c.previous
+         FROM map_nodes AS n LEFT JOIN map_changes AS c USING(path, version)
+         ORDER BY n.path, n.version",
+    )?;
+    let mut nodes = rows.query([])?;
     let mut count = 0u128;
-    let mut links = 0;
+    let mut links = 0u64;
     let mut last = None;
-    for row in db.open_table(map::NODES)?.iter()? {
-        let (key, _) = row?;
-        let (path, version) = key.value();
+    while let Some(row) = nodes.next()? {
+        let path: [u8; 66] = row.get(0)?;
+        let version = number(row.get(1)?);
         let previous = match last {
-            Some((p, v)) if p == *path => v,
+            Some((p, v)) if p == path => v,
             _ => {
                 count += 1;
                 0
@@ -159,49 +163,51 @@ fn check_map(db: &ReadTransaction, state: &State) -> Result<()> {
             return Err(Error::Audit("map node version".into()));
         }
         // A pruned first version has no predecessor entry.
-        match changes.get((version, path))? {
-            Some(record) if record.value() == previous => links += 1,
+        match row.get::<_, Option<i64>>(2)? {
+            Some(record) if record == key(previous) => links += 1,
             None if previous == 0 => (),
             _ => return Err(Error::Audit("map node predecessor".into())),
         }
-        last = Some((*path, version));
+        last = Some((path, version));
     }
     // A compressed binary tree has one fewer fork than leaves.
     let leaves = u128::from(state.body.population().count());
     if count != (2 * leaves).saturating_sub(1)
-        || changes.len()? != links
-        || db
-            .open_table(map::RANKS)?
-            .last()?
-            .is_some_and(|(k, _)| k.value() > size)
+        || db.query_row("SELECT count(*) FROM map_changes", [], |r| {
+            r.get::<_, u64>(0)
+        })? != links
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM map_ranks WHERE modified > ?)",
+            [key(size)],
+            |r| r.get::<_, bool>(0),
+        )?
     {
         return Err(Error::Audit("published map indexes".into()));
     }
     Ok(())
 }
 
-fn check_histories(db: &ReadTransaction, scratch: &ReadTransaction) -> Result<()> {
-    let expected = scratch.open_table(events::HISTORY)?;
-    let history = db.open_table(events::HISTORY)?;
-    let heads = db.open_table(events::HEADS)?;
-    let owners = db.open_table(events::OWNERS)?;
-    let count = expected.len()?;
-    if history.len()? != count || heads.len()? != count || owners.len()? != count {
-        return Err(Error::Audit("owner history count".into()));
-    }
-    for row in expected.iter()? {
-        let (key, head) = row?;
-        let (owner, i) = key.value();
-        if history
-            .get((owner, i))?
-            .is_none_or(|h| h.value() != head.value())
-            || heads
-                .get((owner, head.value()))?
-                .is_none_or(|k| k.value() != i)
-            || owners.get(i)?.is_none_or(|id| id.value() != owner)
+fn check_histories(db: &Connection, scratch: &Connection) -> Result<()> {
+    // The owner, reverse lookup head and position now share a single row.
+    const ROWS: &str = "SELECT idx, owner, head FROM history ORDER BY idx";
+    let mut source = db.prepare(ROWS)?;
+    let mut replay = scratch.prepare(ROWS)?;
+    let mut actual = source.query([])?;
+    let mut expected = replay.query([])?;
+    while let Some(row) = expected.next()? {
+        let Some(stored) = actual.next()? else {
+            return Err(Error::Audit("owner history count".into()));
+        };
+        let index = number(row.get(0)?);
+        if stored.get::<_, i64>(0)? != key(index)
+            || stored.get_ref(1)? != row.get_ref(1)?
+            || stored.get_ref(2)? != row.get_ref(2)?
         {
-            return Err(Error::Audit(format!("owner history at event {i}")));
+            return Err(Error::Audit(format!("owner history at event {index}")));
         }
+    }
+    if actual.next()?.is_some() {
+        return Err(Error::Audit("owner history count".into()));
     }
     Ok(())
 }

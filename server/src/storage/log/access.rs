@@ -3,9 +3,10 @@
 mod queue;
 
 use super::{Admission, Log};
+use crate::storage::sql::{key, number};
 use crate::{Error, Result};
 use actual_trash_https::{BINARY, SubmissionToken, binary};
-use actual_trash_keys::{Event, tlog::Hash};
+use actual_trash_keys::Event;
 use axum::{
     Router,
     body::{Bytes, to_bytes},
@@ -20,7 +21,7 @@ use axum::{
 };
 pub use queue::GroupStats;
 use queue::Queue;
-use redb::{ReadableTable, TableDefinition, WriteTransaction};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
@@ -72,46 +73,63 @@ fn increment(used: u32, cap: Option<NonZeroU32>, through: u64, now: u64) -> Resu
     Ok(used.saturating_add(1))
 }
 
-const WINDOWS: TableDefinition<u8, (u64, u32)> = TableDefinition::new("admission_windows");
-const PUBLISHERS: TableDefinition<&Hash, u32> = TableDefinition::new("publishers");
-const REVOKERS: TableDefinition<&Hash, u32> = TableDefinition::new("revokers");
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE admission_windows(
+        lane INTEGER PRIMARY KEY, through INTEGER NOT NULL, total INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE quotas(
+        lane INTEGER NOT NULL, identity BLOB NOT NULL, used INTEGER NOT NULL,
+        PRIMARY KEY(lane,identity)
+    ) STRICT, WITHOUT ROWID;",
+    )?;
+    Ok(())
+}
 
-/// Called only after standalone verification and exact deduplication. The
-/// accepted counters and the append must commit in the same transaction.
-pub(super) fn charge(
-    tx: &WriteTransaction,
-    limits: Limits,
-    event: Event<'_>,
-    now: u64,
-) -> Result<()> {
-    let (cap, identities) = if event.is_revoke() {
-        (limits.revocations, REVOKERS)
+/// Check both limits before changing either counter. Rejections can share
+/// a transaction with accepted events on either side of a window boundary.
+pub(super) fn charge(db: &Connection, limits: Limits, event: Event<'_>, now: u64) -> Result<()> {
+    let lane = u8::from(event.is_revoke());
+    let cap = if event.is_revoke() {
+        limits.revocations
     } else {
-        (limits.publications, PUBLISHERS)
+        limits.publications
     };
     if cap.is_none() && limits.per_identity.is_none() {
         return Ok(());
     }
-    let lane = u8::from(event.is_revoke());
-    let mut windows = tx.open_table(WINDOWS)?;
-    let (through, total) = match windows.get(lane)?.map(|row| row.value()) {
-        Some((end, count)) if now <= end => (end, count),
-        _ => {
-            tx.delete_table(identities)?;
-            (limits.through(now), 0)
-        }
-    };
+    let window = db
+        .prepare_cached("SELECT through,total FROM admission_windows WHERE lane=?")?
+        .query_row([lane], |r| Ok((number(r.get(0)?), r.get::<_, u32>(1)?)))
+        .optional()?
+        .filter(|(end, _)| now <= *end);
+    let (through, total) = window.unwrap_or_else(|| (limits.through(now), 0));
     let total = increment(total, cap, through, now)?;
-    if limits.per_identity.is_some() {
-        let mut table = tx.open_table(identities)?;
-        let id = event.identity();
-        let used = table.get(id.as_bytes())?.map_or(0, |row| row.value());
-        table.insert(
-            id.as_bytes(),
-            increment(used, limits.per_identity, through, now)?,
-        )?;
+    let id = event.identity();
+    let used = if let Some(limit) = limits.per_identity {
+        let used = if window.is_some() {
+            db.prepare_cached("SELECT used FROM quotas WHERE lane=? AND identity=?")?
+                .query_row(params![lane, id.as_bytes()], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Some(increment(used, Some(limit), through, now)?)
+    } else {
+        None
+    };
+    if window.is_none() {
+        db.execute("DELETE FROM quotas WHERE lane=?", [lane])?;
     }
-    windows.insert(lane, (through, total))?;
+    if let Some(used) = used {
+        db.prepare_cached("INSERT OR REPLACE INTO quotas(lane,identity,used) VALUES(?,?,?)")?
+            .execute(params![lane, id.as_bytes(), used])?;
+    }
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO admission_windows(lane,through,total) VALUES(?,?,?)",
+    )?
+    .execute(params![lane, key(through), total])?;
     Ok(())
 }
 
@@ -266,7 +284,7 @@ fn respond(result: Result<Response>) -> Http<Response> {
     }
 }
 
-fn number(raw: &str) -> Http<u64> {
+fn decimal(raw: &str) -> Http<u64> {
     if (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(BAD);
     }
@@ -295,7 +313,7 @@ async fn read(State(access): State<Arc<Access>>, req: Request) -> Http<Response>
                 .strip_prefix("/events/")
                 .and_then(|s| s.split_once('/'))
                 .ok_or(BAD)?;
-            let (start, end) = (number(start)?, number(end)?);
+            let (start, end) = (decimal(start)?, decimal(end)?);
             if start >= end {
                 return Err(BAD);
             }

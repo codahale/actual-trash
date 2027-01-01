@@ -1,29 +1,38 @@
 //! Versioned leaves and compressed forks. Every write runs inside the
 //! transaction that advances the replay frontier and its root pointer.
 
+use super::sql::{key, number};
 use crate::{Error, Result};
 use actual_trash_keys::{
     Identity,
     certificate::Body,
     directory::{Fork, Leaf, PathSource, PathView, Prefix, Summary},
 };
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
-use std::ops::Bound::{Excluded, Unbounded};
-
-type NodeKey = (&'static [u8; 66], u64);
-pub(super) const NODES: TableDefinition<NodeKey, &[u8]> = TableDefinition::new("map_nodes");
-pub(super) const RANKS: TableDefinition<u64, [u64; 2]> = TableDefinition::new("map_ranks");
+use rusqlite::{CachedStatement, Connection, OptionalExtension, params};
 
 // Each change names the version it superseded, or zero for a new path.
 // Index by version so both pruning and abandoning a private suffix visit
 // only affected rows. Discard this index through the oldest retained size.
-pub(super) const CHANGES: TableDefinition<(u64, &[u8; 66]), u64> =
-    TableDefinition::new("map_changes");
-
-pub(super) fn init(db: &WriteTransaction) -> Result<()> {
-    db.open_table(NODES)?;
-    db.open_table(RANKS)?;
-    db.open_table(CHANGES)?;
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE map_nodes (
+            path BLOB NOT NULL CHECK(length(path) = 66),
+            version INTEGER NOT NULL,
+            data BLOB NOT NULL,
+            PRIMARY KEY(path, version)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE map_changes (
+            version INTEGER NOT NULL,
+            path BLOB NOT NULL CHECK(length(path) = 66),
+            previous INTEGER NOT NULL CHECK(previous < version),
+            PRIMARY KEY(version, path)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE map_ranks (
+            modified INTEGER PRIMARY KEY,
+            left_rank INTEGER NOT NULL,
+            right_rank INTEGER NOT NULL
+        ) STRICT;",
+    )?;
     Ok(())
 }
 
@@ -44,30 +53,36 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Prefix> {
     Ok(path)
 }
 
-struct Source {
-    nodes: ReadOnlyTable<NodeKey, &'static [u8]>,
-    ranks: ReadOnlyTable<u64, [u64; 2]>,
+struct Source<'a> {
+    nodes: CachedStatement<'a>,
+    ranks: CachedStatement<'a>,
     size: u64,
 }
 
-impl Source {
-    fn new(db: &ReadTransaction, size: u64) -> Result<Self> {
+impl<'a> Source<'a> {
+    fn new(db: &'a Connection, size: u64) -> Result<Self> {
         Ok(Self {
-            nodes: db.open_table(NODES)?,
-            ranks: db.open_table(RANKS)?,
+            nodes: db.prepare_cached(
+                "SELECT version, data FROM map_nodes
+                 WHERE path = ? AND version <= ? ORDER BY version DESC LIMIT 1",
+            )?,
+            ranks: db
+                .prepare_cached("SELECT left_rank, right_rank FROM map_ranks WHERE modified = ?")?,
             size,
         })
     }
 
-    fn read<T>(&self, path: Prefix, parse: impl FnOnce(u64, &[u8]) -> Result<T>) -> Result<T> {
-        let key = encode(path);
-        let mut rows = self.nodes.range((&key, 0)..=(&key, self.size))?;
-        let (version, data) = rows.next_back().ok_or(Error::Corrupt)??;
-        parse(version.value().1, data.value())
+    fn read<T>(&mut self, path: Prefix, parse: impl FnOnce(u64, &[u8]) -> Result<T>) -> Result<T> {
+        let mut rows = self.nodes.query(params![encode(path), key(self.size)])?;
+        let row = rows.next()?.ok_or(Error::Corrupt)?;
+        parse(
+            number(row.get(0)?),
+            row.get_ref(1)?.as_blob().map_err(|_| Error::Corrupt)?,
+        )
     }
 }
 
-impl PathSource for Source {
+impl PathSource for Source<'_> {
     type Error = Error;
 
     fn leaf(&mut self, id: Identity) -> Result<Leaf> {
@@ -102,12 +117,17 @@ impl PathSource for Source {
         if modified == 0 || modified > self.size {
             return Err(Error::Corrupt);
         }
-        Ok(self.ranks.get(modified)?.ok_or(Error::Corrupt)?.value())
+        self.ranks
+            .query_row([key(modified)], |r| {
+                Ok([number(r.get(0)?), number(r.get(1)?)])
+            })
+            .optional()?
+            .ok_or(Error::Corrupt)
     }
 }
 
 pub(super) fn load(
-    db: &ReadTransaction,
+    db: &Connection,
     body: &Body,
     first: Option<Prefix>,
     ids: &[Identity],
@@ -123,21 +143,22 @@ pub(super) fn load(
     )
 }
 
-pub(super) fn save(db: &WriteTransaction, view: &PathView) -> Result<()> {
-    let version = view.size();
-    let mut nodes = db.open_table(NODES)?;
-    let mut changes = db.open_table(CHANGES)?;
+pub(super) fn save(db: &Connection, view: &PathView) -> Result<()> {
+    let version = key(view.size());
+    let mut change = db.prepare_cached(
+        "INSERT OR IGNORE INTO map_changes(version, path, previous)
+         VALUES (?1, ?2, coalesce((SELECT max(version) FROM map_nodes WHERE path = ?2), ?3))",
+    )?;
+    let mut node =
+        db.prepare_cached("INSERT INTO map_nodes(path, version, data) VALUES (?, ?, ?)")?;
     let mut save_node = |path, data: &[u8]| -> Result<()> {
-        let key = encode(path);
-        let previous = nodes
-            .range((&key, 0)..=(&key, u64::MAX))?
-            .next_back()
-            .transpose()?
-            .map_or(0, |(k, _)| k.value().1);
-        if previous >= version || changes.insert((version, &key), previous)?.is_some() {
+        let path = encode(path);
+        // The predecessor constraint also rejects a second write at the
+        // same size or a stale write below the latest version.
+        if change.execute(params![version, path, key(0)])? != 1 {
             return Err(Error::Corrupt);
         }
-        nodes.insert((&key, version), data)?;
+        node.execute(params![path, version, data])?;
         Ok(())
     };
     let mut data = Vec::with_capacity(217);
@@ -154,9 +175,11 @@ pub(super) fn save(db: &WriteTransaction, view: &PathView) -> Result<()> {
         }
         save_node(path, &data)?;
     }
-    let mut ranks = db.open_table(RANKS)?;
-    for (modified, pair) in view.changed_ranks() {
-        if ranks.insert(modified, pair)?.is_some() {
+    let mut ranks = db.prepare_cached(
+        "INSERT OR IGNORE INTO map_ranks(modified, left_rank, right_rank) VALUES (?, ?, ?)",
+    )?;
+    for (modified, [left, right]) in view.changed_ranks() {
+        if ranks.execute([key(modified), key(left), key(right)])? != 1 {
             return Err(Error::Corrupt);
         }
     }
@@ -164,43 +187,44 @@ pub(super) fn save(db: &WriteTransaction, view: &PathView) -> Result<()> {
 }
 
 /// Keep the version visible at the oldest retained size and all successors.
-pub(super) fn prune(db: &WriteTransaction, through: u64) -> Result<()> {
-    let mut changes = db.open_table(CHANGES)?;
-    let mut nodes = db.open_table(NODES)?;
-    for change in changes.extract_if(..=(through, &[0xff; 66]), |_, _| true)? {
-        let (key, previous) = change?;
-        let version = previous.value();
-        if version != 0 && nodes.remove((key.value().1, version))?.is_none() {
-            return Err(Error::Corrupt);
-        }
-    }
+pub(super) fn prune(db: &Connection, through: u64) -> Result<()> {
+    let through = key(through);
+    let mut changes = db.prepare_cached(
+        "SELECT path, previous FROM map_changes WHERE version <= ? AND previous != ?",
+    )?;
+    remove_nodes(db, changes.query([through, key(0)])?)?;
+    db.execute("DELETE FROM map_changes WHERE version <= ?", [through])?;
     Ok(())
 }
 
 /// Reset to the serving size after abandoning private replay.
-pub(super) fn discard_after(db: &WriteTransaction, size: u64) -> Result<()> {
-    let mut changes = db.open_table(CHANGES)?;
-    let mut nodes = db.open_table(NODES)?;
-    let suffix = (Excluded((size, &[0xff; 66])), Unbounded);
-    for change in changes.extract_if(suffix, |_, _| true)? {
-        let (key, _) = change?;
-        let (version, path) = key.value();
-        if nodes.remove((path, version))?.is_none() {
+pub(super) fn discard_after(db: &Connection, size: u64) -> Result<()> {
+    let size = key(size);
+    let mut changes =
+        db.prepare_cached("SELECT path, version FROM map_changes WHERE version > ?")?;
+    remove_nodes(db, changes.query([size])?)?;
+    db.execute("DELETE FROM map_changes WHERE version > ?", [size])?;
+    db.execute("DELETE FROM map_ranks WHERE modified > ?", [size])?;
+    Ok(())
+}
+
+fn remove_nodes(db: &Connection, mut changes: rusqlite::Rows<'_>) -> Result<()> {
+    let mut delete = db.prepare_cached("DELETE FROM map_nodes WHERE path = ? AND version = ?")?;
+    while let Some(row) = changes.next()? {
+        if delete.execute([row.get_ref(0)?, row.get_ref(1)?])? != 1 {
             return Err(Error::Corrupt);
         }
     }
-    db.open_table(RANKS)?
-        .retain_in((Excluded(size), Unbounded), |_, _| false)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::sql::Database;
     use super::*;
     use actual_trash_keys::{
         Event, SigningRequest, directory::Directory, leaf_hash, tlog::Frontier,
     };
-    use redb::{Database, ReadableDatabase};
     use verified_garbage::mldsa87::SigningKey87;
 
     #[test]
@@ -222,7 +246,9 @@ mod tests {
     #[test]
     fn retained_predecessors_and_private_rollback() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::create(dir.path().join("map.redb")).unwrap();
+        let path = dir.path().join("map.sqlite");
+        std::fs::File::create_new(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         let tx = db.begin_write().unwrap();
         init(&tx).unwrap();
         tx.commit().unwrap();
@@ -266,7 +292,7 @@ mod tests {
             snapshots.push((body.clone(), first, tree.witness_proof(&ids).unwrap()));
         }
 
-        let check = |db: &ReadTransaction, i: usize| {
+        let check = |db: &Connection, i: usize| {
             let (body, first, proof) = &snapshots[i];
             let view = load(db, body, *first, &ids).unwrap();
             assert_eq!(&view.witness_proof(&ids).unwrap(), proof);
@@ -287,6 +313,7 @@ mod tests {
         check(&read, 2);
         check(&read, 3);
         assert!(Source::new(&read, 2).unwrap().leaf(alice).is_err());
+        drop(read);
 
         let tx = db.begin_write().unwrap();
         discard_after(&tx, 3).unwrap();
@@ -298,13 +325,19 @@ mod tests {
         assert_eq!(source.leaf(bob).unwrap().modified, 2);
         assert!(source.ranks(4).is_err());
         assert!(load(&read, &body, first, &ids).is_err());
+        drop(source);
+        drop(read);
 
         let tx = db.begin_write().unwrap();
         let path = encode(Prefix::new(alice, 512).unwrap());
-        tx.open_table(NODES)
-            .unwrap()
-            .insert((&path, 3), &[0][..])
-            .unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE map_nodes SET data = x'00' WHERE path = ? AND version = ?",
+                params![path, key(3)],
+            )
+            .unwrap(),
+            1
+        );
         tx.commit().unwrap();
         assert!(
             load(
