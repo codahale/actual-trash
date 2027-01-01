@@ -193,7 +193,7 @@ impl Log {
 
     /// Maximum cosign request size for new reservations by default.
     pub const DEFAULT_BATCH_BYTES: usize = 4 * 1024 * 1024;
-    // Even the largest policy needs at most 1,251,261 bytes for one event
+    // Even the largest policy needs at most 1,252,222 bytes for one event
     // with its validation data, maximum header and full catch-up reserve (§10.2).
     const MIN_BATCH_BYTES: usize = 2 * 1024 * 1024;
 

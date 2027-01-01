@@ -169,7 +169,7 @@ pub fn check_records(input: &[u8]) {
         9 => f.payload[FLAGS] = 0b101,
         10 => f.payload[FLAGS] = 0b010,
         11 => {
-            f.intent.push(3);
+            f.intent.push(0xff); // unknown recovery intent
             f.intent.extend(data);
         }
         12 | 13 => {

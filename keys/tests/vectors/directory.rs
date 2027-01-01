@@ -95,8 +95,17 @@ fn invalid_prior_leaves_and_order() {
 
 use crate::support::CLIENT;
 use actual_trash_keys::directory::{Directory, Population, Prefix, Summary, verify_group};
+use verified_garbage::hashes::sha512::Sha512;
 
 const MAP: Vector = Vector(include_str!("../../../vectors/directory.txt"));
+
+fn root(key: &str) -> Summary {
+    let bytes = MAP.bytes::<72>(key);
+    Summary {
+        modified: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
+        digest: bytes[8..].try_into().unwrap(),
+    }
+}
 
 fn check_root(key: &str, root: Summary) {
     let mut out = Vec::new();
@@ -161,6 +170,33 @@ fn commitments_and_openings() {
     }
     assert_eq!(client.newest_remaining(), 0);
     assert!(directory.next_opening(&mut server).unwrap().is_none());
+    // Owner and peer occupy opposite halves. A search in the owner's
+    // half ends at the singleton, even for several targets at once.
+    let mut neighbor = *owner.as_bytes();
+    neighbor[63] ^= 1;
+    let missing = Identity::from_bytes(neighbor);
+    let mut ids = [peer, owner, missing];
+    ids.sort();
+    for (name, targets) in [("displaced", &[missing][..]), ("multi", &ids[..])] {
+        let wire = MAP.bytes_vec(name);
+        assert_eq!(directory.witness_proof(targets).unwrap(), wire);
+        let opened = Directory::open(
+            directory.size(),
+            directory.root(),
+            directory.population().clone(),
+            targets,
+            &wire,
+        )
+        .unwrap();
+        assert_eq!(opened.leaf(missing), Ok(Leaf::empty(missing)));
+        for id in [peer, owner] {
+            if targets.contains(&id) {
+                assert_eq!(opened.leaf(id), directory.leaf(id));
+            } else {
+                assert_eq!(opened.leaf(id), Err(Error::InvalidProof));
+            }
+        }
+    }
     let prior = directory.witness_proof(&[owner]).unwrap();
     assert_eq!(prior, MAP.bytes_vec("witness"));
     let mut partial = Directory::open(
@@ -180,18 +216,71 @@ fn commitments_and_openings() {
 }
 
 #[test]
+fn singleton_above_the_split_and_expansion() {
+    // The first history is alone in the left half. Every subsequent
+    // history is on the right, including the one that triggers split 2.
+    let root = root("split_root");
+    let population = Population::new(1600, vec![800, 1600], 1600).unwrap();
+    let zero = Identity::from_bytes([0; 64]);
+    let group = Prefix::new(zero, 0).unwrap();
+    let buckets = verify_group(
+        1600,
+        root,
+        &population,
+        group,
+        &MAP.bytes_vec("split_group"),
+    )
+    .unwrap();
+    assert_eq!(buckets.len(), 4);
+    assert_eq!(buckets[0].positions(), [1, 0, 0]);
+    assert_eq!(buckets[1].positions(), [0; 3]);
+    // The right half's historical rank belongs to neither child.
+    assert_eq!(buckets[2].positions(), [1599, 0, 0]);
+    assert_eq!(buckets[3].positions(), [1600, 0, 0]);
+    let history = |id: Identity, position: u64| Leaf {
+        modified: position,
+        head: Sha512::digest(&position.to_be_bytes()),
+        ..Leaf::empty(id)
+    };
+    let mut openings = buckets[0].openings();
+    let wire = MAP.bytes_vec("split_first");
+    assert_eq!(wire, 2u16.to_be_bytes());
+    let mut input = wire.as_slice();
+    openings.verify(&history(zero, 1), &mut input).unwrap();
+    assert!(input.is_empty());
+    assert_eq!(openings.newest_remaining(), 0);
+
+    let peer = Identity::from_bytes(CLIENT.bytes("peer_id"));
+    let mut last = Sha512::digest(&1600u64.to_be_bytes());
+    last[0] |= 0x80;
+    let last = Identity::from_bytes(last);
+    let mut tree = Directory::open(
+        1600,
+        root,
+        population,
+        &[peer, last],
+        &MAP.bytes_vec("split_witness"),
+    )
+    .unwrap();
+    assert_eq!(tree.leaf(peer), Ok(Leaf::empty(peer)));
+    assert_eq!(tree.leaf(last), Ok(history(last, 1600)));
+    assert_eq!(tree.leaf(zero), Err(Error::InvalidProof));
+    let raw = CLIENT.bytes_vec("peer_publish");
+    tree.append(&Event::parse(&raw).unwrap().verify().unwrap())
+        .unwrap();
+    check_root("split_after_peer", tree.root());
+}
+
+#[test]
 fn reject_malformed_or_inconsistent_proofs() {
     let owner = Identity::from_bytes(KEYS.bytes("id"));
     let prefix = Prefix::new(owner, 0).unwrap();
-    let root = Summary {
-        modified: 12,
-        digest: MAP.bytes_vec("root_peer")[8..].try_into().unwrap(),
-    };
+    let root = root("root_peer");
     let pop = Population::new(2, vec![], 12).unwrap();
     let group = MAP.bytes_vec("group");
     let check = |wire: &[u8]| verify_group(12, root, &pop, prefix, wire);
     for n in 0..group.len() {
-        assert!(check(&group[..n]).is_err());
+        assert_eq!(check(&group[..n]).unwrap_err(), Error::Malformed);
     }
     for i in 0..group.len() {
         let mut bad = group.clone();
@@ -200,13 +289,26 @@ fn reject_malformed_or_inconsistent_proofs() {
     }
     let witness = MAP.bytes_vec("witness");
     let open = |wire: &[u8]| Directory::open(12, root, pop.clone(), &[owner], wire);
-    for i in [0, 8, 153, 217, witness.len() - 1] {
+    for i in 0..witness.len() {
         let mut bad = witness.clone();
         bad[i] ^= 1;
         assert!(open(&bad).is_err());
-        assert!(open(&witness[..i]).is_err());
+        assert_eq!(open(&witness[..i]).err(), Some(Error::Malformed));
     }
-    assert!(open(&[witness.as_slice(), &[0]].concat()).is_err());
+    assert_eq!(
+        open(&[witness.as_slice(), &[0]].concat()).err(),
+        Some(Error::Malformed)
+    );
+    let mut bad = witness;
+    // The owner's revoked prior is 153 bytes, followed by the root tag.
+    bad[153] = 0xff;
+    assert_eq!(open(&bad).err(), Some(Error::Malformed));
+    // This proves the absence of the owner's neighbor. The same wire and
+    // root cannot prove the absence of the displaced identity itself.
+    assert_eq!(
+        open(&MAP.bytes_vec("displaced")).err(),
+        Some(Error::InvalidProof)
+    );
 }
 
 #[test]

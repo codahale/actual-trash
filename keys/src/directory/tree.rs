@@ -1,5 +1,5 @@
-//! Sparse directory commitments. Store only terminal subtrees, forks and
-//! ranked positions, with one intermediate digest per long unary path.
+//! Adaptive directory commitments. Keep full leaf identities and store
+//! only terminal subtrees, forks and ranked positions.
 
 use super::{Effect, Error, Hash, Identity, Leaf, VerifiedEvent, number, take};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -8,10 +8,6 @@ use verified_garbage::hashes::sha512::Sha512;
 pub const MAX_PREFIX_BITS: u16 = 55;
 const SPLIT_THRESHOLD: u64 = 800;
 pub(super) const BITS: u16 = 512;
-
-// Below every possible rank pair. A split cannot change the digest at
-// this depth. Only an update inside that prefix can change it.
-pub(super) const LIFT_DEPTH: u16 = MAX_PREFIX_BITS + 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Population {
@@ -66,6 +62,11 @@ impl Population {
         } else {
             self.splits[usize::from(depth) - 1]
         }
+    }
+
+    // A split at the modification position takes effect after that event.
+    pub(super) fn rank_depth(&self, position: u64) -> u16 {
+        self.splits.partition_point(|&s| s < position) as u16
     }
 
     pub(super) fn ranked(&self, depth: u16, position: u64) -> bool {
@@ -228,10 +229,14 @@ impl Summary {
         Self::hash_node(depth, children)
     }
 
-    fn lift(mut self, first: Prefix, depth: u16) -> Self {
-        for d in (depth..first.depth).rev() {
-            self = self.parent(first.key, d);
-        }
+    // The outer binding lets a verifier authenticate a displaced identity
+    // from the raw leaf summary without its directory value or history head.
+    pub(super) fn singleton(mut self, id: Identity) -> Self {
+        let mut h = Sha512::default();
+        h.update(b"actual-trash-v1 hash:dir:singleton");
+        h.update(id.as_bytes());
+        h.update(&self.digest);
+        self.digest = h.finalize();
         self
     }
 
@@ -245,22 +250,6 @@ impl Summary {
         self.digest = h.finalize();
         self
     }
-}
-
-// Each compressed edge consists entirely of unranked unary nodes
-// between its endpoint and this depth, independent of the upper tree.
-pub(super) fn lift_tails(edges: &mut [(Prefix, Summary)]) {
-    let lift = |(path, node): &mut (Prefix, Summary)| {
-        *node = node.lift(*path, LIFT_DEPTH);
-        *path = Prefix::new(path.key, LIFT_DEPTH).unwrap();
-    };
-    #[cfg(feature = "parallel")]
-    if edges.len() >= 8 && rayon::current_num_threads() > 1 {
-        use rayon::prelude::*;
-        edges.par_iter_mut().for_each(lift);
-        return;
-    }
-    edges.iter_mut().for_each(lift);
 }
 
 impl Leaf {
@@ -294,8 +283,6 @@ pub struct Directory {
     // A terminal is a populated leaf or an opaque, nonempty proof sibling.
     pub(super) terminals: BTreeMap<Identity, (u16, Summary)>,
     pub(super) forks: BTreeMap<Prefix, Summary>,
-    // At most one shortcut per terminal, even with many query paths.
-    pub(super) lifted: BTreeMap<Prefix, Summary>,
     pub(super) positions: BTreeMap<u64, Identity>,
     pub(super) ranks: BTreeMap<Prefix, [u64; 3]>,
 }
@@ -310,7 +297,6 @@ impl Default for Directory {
             partial: false,
             terminals: BTreeMap::new(),
             forks: BTreeMap::new(),
-            lifted: BTreeMap::new(),
             ranks: BTreeMap::new(),
             positions: BTreeMap::new(),
         }
@@ -343,9 +329,6 @@ impl Directory {
     }
 
     pub(super) fn remember(&mut self, path: Prefix, children: [Summary; 2], summary: Summary) {
-        if path.depth == LIFT_DEPTH && summary.modified != 0 {
-            self.lifted.insert(path, summary);
-        }
         if children.iter().all(|s| s.modified != 0) {
             self.forks.insert(path, summary);
         }
@@ -380,21 +363,24 @@ impl Directory {
         }
     }
 
-    // Lift a cached digest through the intervening unary path.
+    // Stop below the rank in force when this history last changed. A
+    // split at exactly that position leaves the commitment unchanged.
+    pub(super) fn singleton_depth(&self, node: Summary) -> u16 {
+        self.population.rank_depth(node.modified) + 1
+    }
+
     pub(super) fn summary(&self, path: Prefix) -> Summary {
         let Some((first, mut node)) = self.first(path) else {
             return Summary::empty(path.depth);
         };
-        let mut depth = first.depth;
-        if path.depth <= LIFT_DEPTH
-            && depth > LIFT_DEPTH
-            && let Some(&cached) = self
-                .lifted
-                .get(&Prefix::new(first.key, LIFT_DEPTH).unwrap())
-        {
-            node = cached;
-            depth = LIFT_DEPTH;
-        }
+        // A caller inside the singleton's unranked tail gets the bound
+        // leaf directly. An internal endpoint retains all unary parents.
+        let depth = if first.depth == BITS {
+            node = node.singleton(first.key);
+            self.singleton_depth(node)
+        } else {
+            first.depth
+        };
         for d in (path.depth..depth).rev() {
             node = node.parent(first.key, d);
             if self.population.ranked(d, node.modified) {
@@ -474,29 +460,11 @@ impl Directory {
     // self.size still denotes the authenticated base. Only the last change
     // per owner contributes a leaf digest to the new root.
     fn reconstruct(&mut self, latest: BTreeMap<Identity, Leaf>) {
-        let mut tails = Vec::with_capacity(latest.len());
         for leaf in latest.into_values() {
             if leaf.modified > self.size {
-                let path = Prefix::new(leaf.id, BITS).unwrap();
-                let node = leaf.summary();
-                self.terminal(path, node);
-                tails.push((path, node));
+                self.terminal(Prefix::new(leaf.id, BITS).unwrap(), leaf.summary());
             }
         }
-        // Check against the final terminal set. A newly shared prefix
-        // invalidates the shortcut for the old singleton as well.
-        tails.retain(|(path, _)| {
-            if self.sibling_depth(path.key) > LIFT_DEPTH {
-                self.lifted
-                    .remove(&Prefix::new(path.key, LIFT_DEPTH).unwrap());
-                false
-            } else {
-                true
-            }
-        });
-        lift_tails(&mut tails);
-        self.lifted.extend(tails);
-
         for path in self.changed_forks() {
             let children = [false, true].map(|right| self.summary(path.child(right)));
             let mut node = Summary::node(path.depth, children);
@@ -551,18 +519,10 @@ impl Directory {
     fn install(&mut self, leaf: Leaf) {
         let (b, pair) = self.record(leaf);
         let id = leaf.id;
-        let mut node = leaf.summary();
-        let terminal = Prefix::new(id, BITS).unwrap();
-        self.terminal(terminal, node);
+        let raw = leaf.summary();
+        self.terminal(Prefix::new(id, BITS).unwrap(), raw);
+        let mut node = raw.singleton(id);
         let depth = self.sibling_depth(id).max(b + 1);
-        if depth <= LIFT_DEPTH {
-            let path = Prefix::new(id, LIFT_DEPTH).unwrap();
-            let tail = node.lift(terminal, LIFT_DEPTH);
-            self.lifted.insert(path, tail);
-            node = tail.lift(path, depth);
-        } else {
-            node = node.lift(terminal, depth);
-        }
         for d in (0..depth).rev() {
             let path = Prefix::new(id, d).unwrap();
             let right = bit(id, d);

@@ -15,7 +15,7 @@ use actual_trash_keys::{
 };
 use actual_trash_server::{
     https::Listener,
-    storage::{Role, Store, directory},
+    storage::{RETENTION, Role, Store, directory},
 };
 use axum::{Router, body::Body as HttpBody, extract::Request};
 use http_body_util::BodyExt;
@@ -47,7 +47,7 @@ fn signed(key: &SigningKey87, req: SigningRequest<'_>) -> Vec<u8> {
 }
 
 // Concentrate every direct revocation in the left bucket after the split.
-fn revocations() -> Vec<Vec<u8>> {
+fn revocations(count: usize) -> Vec<Vec<u8>> {
     (0u64..)
         .filter_map(|n| {
             let key = signing_key(n);
@@ -56,7 +56,7 @@ fn revocations() -> Vec<Vec<u8>> {
             }
             Some(signed(&key, SigningRequest::revoke(key.verifying_key())))
         })
-        .take(1200)
+        .take(count)
         .collect()
 }
 
@@ -146,8 +146,61 @@ fn active_split_survives_revocation_and_competing_publications() {
         assert_eq!(leaf.value.index(), Some(if size == 803 { 802 } else { 0 }));
     }
 
+    check_histories(&store, &tree, &events, histories);
+}
+
+#[test]
+#[ignore = "1,601 signed revocations and full bucket replay across two splits"]
+fn skipped_history_preserves_split_positions_across_pruning_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("directory");
+    let mut store = Store::create(&path, Role::Directory, pins()).unwrap();
+    let mut events = revocations(1601);
+    // Each repetition advances the log without changing a leaf or rank.
+    events.splice(800..800, vec![events[0].clone(); 3]);
+    let mut tree = Directory::default();
+    let mut frontier = Frontier::default();
+    let mut histories = BTreeMap::new();
+    for size in [800, 1602, 1603, 1604] {
+        let prior = tree.size() as usize;
+        for (index, raw) in events.iter().enumerate().take(size).skip(prior) {
+            let event = Event::parse(raw).unwrap().verify().unwrap();
+            let effect = tree.append(&event).unwrap();
+            frontier.append(leaf_hash(raw)).unwrap();
+            if (800..803).contains(&index) {
+                assert_eq!(effect, Effect::RepeatedRevoke);
+            } else {
+                assert_eq!(effect, Effect::Effective);
+                histories.insert(event.event().identity(), vec![index]);
+            }
+        }
+        let body = Body::from_replay(Identity::from(&*LOG), &frontier, &tree).unwrap();
+        let splits: &[u64] = if size < 1603 { &[800] } else { &[800, 1603] };
+        assert_eq!(body.population().splits(), splits);
+        install(
+            &mut store,
+            &audit::certificate(&body),
+            prior,
+            &events[..size],
+        );
+        check_histories(&store, &tree, &events, histories.clone());
+        if size == 1603 {
+            store.prune(1 + RETENTION).unwrap();
+            drop(store);
+            store = Store::open(&path, Role::Directory, pins()).unwrap();
+            check_histories(&store, &tree, &events, histories.clone());
+        }
+    }
+}
+
+fn check_histories(
+    store: &Store<'_>,
+    tree: &Directory,
+    events: &[Vec<u8>],
+    mut histories: BTreeMap<Identity, Vec<usize>>,
+) {
     let snapshot = store.reader().current().unwrap().unwrap();
-    let group = Prefix::new(owner, 0).unwrap();
+    let group = Prefix::new([0; 64].into(), 0).unwrap();
     let proof = snapshot.group_proof(group).unwrap();
     assert_eq!(proof, tree.group_proof(group).unwrap());
     for bucket in verify_group(tree.size(), tree.root(), tree.population(), group, &proof).unwrap()
@@ -305,7 +358,7 @@ async fn cold_and_incremental_coverage_match_replay() {
         directories: vec![&url],
     };
     let network = Network::new(&deployment, &[]).unwrap();
-    let events = revocations();
+    let events = revocations(1200);
     let make_client = |name: &str| {
         let mut client = ClientStore::create(dir.path().join(name), deployment.clone()).unwrap();
         for &size in &SIZES[1..] {

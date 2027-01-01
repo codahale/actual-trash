@@ -210,6 +210,22 @@ async fn catch_up_commits_before_a_failed_direct_advance() {
         );
     }
     let mut advance = [retry.as_slice(), &tail].concat();
+    // The sole owner's proof ends in BRANCH, MATCH and EMPTY (in bit
+    // order), then the root's rank pair. A rejected advance is retryable.
+    let root = advance.len() - 16 - 3;
+    let tags = &advance[root..root + 3];
+    assert!(matches!(tags, [2, 0, 3] | [2, 3, 0]));
+    let matched = root + if tags[1] == 3 { 1 } else { 2 };
+    for (offset, tag, status) in [
+        (root, 0xff, 400), // unknown
+        (root, 1, 400),    // OPAQUE on a target path
+        (root, 3, 422),    // MATCH above the singleton cut
+        (matched, 0, 422), // EMPTY contradicts the present prior
+    ] {
+        let mut invalid = advance.clone();
+        invalid[offset] = tag;
+        post(&app, invalid, status).await;
+    }
     *advance.last_mut().unwrap() ^= 1;
     post(&app, advance.clone(), 422).await;
     *advance.last_mut().unwrap() ^= 1;

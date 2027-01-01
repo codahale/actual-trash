@@ -299,7 +299,13 @@ async fn complete_http_framing_and_request_cap() {
     let mut first = header(100, &target, 1);
     first.extend_from_slice(&proof(&body(100, 18), 90, 0xe0));
     let block = Bytes::from_static(&[42; 65536]);
-    for (extra, declared) in [(0, None), (1, None), (0, Some(cap))] {
+    for (extra, declared, mode) in [
+        (0, None, Tail::Duplicate),
+        (1, None, Tail::Duplicate),
+        (0, Some(cap), Tail::Duplicate),
+        (0, None, Tail::Direct),
+        (1, None, Tail::Direct),
+    ] {
         let mut chunks = VecDeque::from([Bytes::copy_from_slice(&first), Bytes::new()]);
         let mut left = MAX_BATCH_BYTES - first.len() + extra;
         while left > 0 {
@@ -319,8 +325,12 @@ async fn complete_http_framing_and_request_cap() {
         h.verify(&pins).unwrap();
         let old = reader.old(h.base).await.unwrap();
         reader.proof(&h, &target, &pins, old, false).await.unwrap();
-        let result = reader.finish(Tail::Duplicate).await;
-        assert_eq!(result, if extra == 0 { Ok(vec![]) } else { Err(LARGE) });
+        let expected = match mode {
+            Tail::Direct => MAX_BATCH_BYTES - first.len(),
+            _ => 0,
+        };
+        let result = reader.finish(mode).await.map(|bytes| bytes.len());
+        assert_eq!(result, if extra == 0 { Ok(expected) } else { Err(LARGE) });
     }
     for declared in [0, 2] {
         let reader = Reader::new(HttpBody::from(vec![1]), Some(declared)).unwrap();

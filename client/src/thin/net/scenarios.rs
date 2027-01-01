@@ -1,11 +1,11 @@
 //! Deterministic, socket-free HTTP transcripts shared by proptest and cargo-fuzz.
 
 use super::*;
-use crate::thin::{Evidence, Freshness, Profile, Status, vector::Vector};
+use crate::thin::{Evidence, Freshness, Profile, Status, bucket::read_opening, vector::Vector};
 use actual_trash_keys::{
     Event, Identity, VerifyingKey87,
     certificate::{Body, Certificate},
-    directory::{Leaf, Prefix, verify_group},
+    directory::{Leaf, Prefix, group_proof_limit, verify_group},
     tlog::{Frontier, leaf_hash},
 };
 use hyper::body::{Body as HttpBody, Frame};
@@ -152,7 +152,8 @@ pub fn check_sync(input: [u8; 9]) {
             return Err(Error::InvalidResponse);
         }
         let frontier = body.extend(&Body::genesis(pins.log()), &Frontier::default(), roots)?;
-        let group = read(2, CLIENT.bytes_vec(&format!("group_{n}")), 88).await?;
+        let limit = group_proof_limit(body.population().depth())?;
+        let group = read(2, CLIENT.bytes_vec(&format!("group_{n}")), limit).await?;
         let prefix = Prefix::new(Identity::from([0; 64]), 0)?;
         verify_group(
             body.tree_size(),
@@ -259,7 +260,7 @@ pub fn check_freshening(input: [u8; 6]) {
 
 // Exercise immediate protections independently of completed coverage.
 // The last bucket contains exactly one Revoke, its index, count, head and
-// a 64-byte opening with no siblings. A later failure cannot retract it.
+// a ranked root opening with no siblings. A later failure cannot retract it.
 pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
     use actual_trash_keys::directory::Value;
     static RECORD: LazyLock<Vec<u8>> = LazyLock::new(|| CLIENT.bytes_vec("bucket_4"));
@@ -299,7 +300,7 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
         let index = u64::from_be_bytes(input.take(8).await?.try_into().unwrap());
         let count = u64::from_be_bytes(input.take(8).await?.try_into().unwrap());
         let head = input.take(64).await?.try_into().unwrap();
-        let proof = input.take(64).await?;
+        let proof = read_opening(&mut input, 0).await?;
         let body = TARGET.body();
         let group = verify_group(
             body.tree_size(),

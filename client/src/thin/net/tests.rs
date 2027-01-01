@@ -1,5 +1,11 @@
 use super::*;
-use crate::thin::proptest_config as config;
+use crate::thin::{proptest_config as config, vector::Vector};
+use actual_trash_keys::{
+    Identity,
+    certificate::{Body, CosignResponse},
+    directory::{Population, Summary},
+    tlog::Frontier,
+};
 use futures_util::stream::{self, StreamExt};
 use http_body_util::{Full, StreamBody};
 use hyper::{
@@ -36,6 +42,45 @@ pub(in crate::thin) fn deployment<'a>(log: &'a str, directory: &'a str) -> Deplo
         faults: 0,
         directories: vec![directory],
     }
+}
+
+pub(in crate::thin) fn sign_checkpoint(body: &Body) -> Result<Vec<u8>> {
+    let signature = LOG.sign(&body.encode(), Body::LOG_CONTEXT).unwrap();
+    let mut reply = 1u64.to_be_bytes().to_vec();
+    reply.extend(
+        WITNESS
+            .sign(&body.timestamped(1), Body::WITNESS_CONTEXT)
+            .unwrap(),
+    );
+    let id = Identity::from(WITNESS.verifying_key());
+    Ok(deployment("http://log.test", "http://dir.test")
+        .pins()?
+        .assemble(
+            body,
+            &signature,
+            &[(id, CosignResponse::parse(&reply)?)].into(),
+        )?)
+}
+
+pub(in crate::thin) const MAP: Vector = Vector(include_str!("../../../../vectors/directory.txt"));
+
+pub(in crate::thin) fn split_checkpoint(name: &str, depth: u16) -> Result<(Vec<u8>, Frontier)> {
+    // Pin an independent directory at a split with a synthetic log frontier.
+    let root = MAP.bytes::<72>(name);
+    let splits: Vec<_> = (0..depth).map(|d| 800u64 << d).collect();
+    let size = *splits.last().unwrap();
+    let frontier = Frontier::restore(size, &[[1; 64], [2; 64], [3; 64]])?;
+    let body = Body::from_parts(
+        Identity::from(LOG.verifying_key()),
+        frontier.size(),
+        frontier.root(),
+        Summary {
+            modified: u64::from_be_bytes(root[..8].try_into().unwrap()),
+            digest: root[8..].try_into().unwrap(),
+        },
+        Population::new(size, splits, size)?,
+    )?;
+    Ok((sign_checkpoint(&body)?, frontier))
 }
 
 #[test]
@@ -134,6 +179,68 @@ async fn declared_lengths_and_incremental_eof() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn group_response_limits() -> Result<()> {
+    use actual_trash_keys::directory::group_proof_limit;
+    for (depth, size) in [
+        (0, 88),
+        (1, 177),
+        (5, 2_847),
+        (6, 2_921),
+        (14, 3_513),
+        (18, 3_809),
+        (55, 6_547),
+    ] {
+        let limit = group_proof_limit(depth)?;
+        let exact = Input::new(binary_response(vec![0; size]), true)?;
+        assert_eq!(exact.bounded(limit).await?.len(), size);
+        let extra = Input::new(binary_response(vec![0; size + 1]), true)?;
+        assert!(matches!(
+            extra.bounded(limit).await,
+            Err(Error::InvalidResponse)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opening_framing_preserves_record_boundaries() -> Result<()> {
+    use crate::thin::bucket::read_opening;
+
+    // Empty bitmap at depth 512, then a maximal opening and the next tag.
+    let mut full = vec![2, 0];
+    full.extend([0xff; 64]);
+    full.resize(36_930, 42);
+    let bytes = [&[2, 0][..], &full, &[1]].concat();
+    let mut input = Input::new(binary_response(bytes), true)?;
+    assert_eq!(read_opening(&mut input, 512).await?, [2, 0]);
+    assert_eq!(read_opening(&mut input, 0).await?, full);
+    assert_eq!(input.take(1).await?, [1]);
+    assert!(input.eof().await?);
+
+    for len in [0, 1, 2, 65, 66, full.len() - 1] {
+        let mut input = Input::new(binary_response(full[..len].to_vec()), true)?;
+        assert!(matches!(
+            read_opening(&mut input, 0).await,
+            Err(Error::InvalidResponse)
+        ));
+    }
+    // Reject bad depths before the bitmap and bad padding before any siblings.
+    for (start, bytes) in [
+        (2, vec![0, 1, 42]),
+        (0, vec![2, 1, 42]),
+        (0, vec![0, 1, 0x81, 42]),
+    ] {
+        let mut input = Input::new(binary_response(bytes), true)?;
+        assert!(matches!(
+            read_opening(&mut input, start).await,
+            Err(Error::InvalidProof)
+        ));
+        assert_eq!(input.take(1).await?, [42]);
+    }
+    Ok(())
 }
 
 type Exchange = (Request<Bytes>, oneshot::Sender<Response<Incoming>>);
@@ -385,7 +492,7 @@ fn sync_failure_boundaries() {
     }
     let len = actual_trash_keys::Event::SIZES[0];
     for mode in 0..8 {
-        for position in [len - 1, len, len + 80] {
+        for position in [len - 1, len, len + 80, len + 81, len + 82] {
             check_damage(24 | mode, position, 3, 33);
         }
     }
@@ -461,7 +568,7 @@ async fn cancellation_keeps_authorization_and_stale_retries_never_send() -> Resu
     Ok(())
 }
 
-// The independent vectors have a single bucket with one 64-byte opening.
+// The independent vectors have a single bucket with one ranked root opening.
 async fn directory_transcript(
     origin: &mut Origin,
     store: &mut crate::thin::ClientStore<'_>,
@@ -484,11 +591,8 @@ async fn directory_transcript(
     let group = CLIENT.bytes_vec(&format!("group_{n}"));
     let bucket = format!("/bucket/-/{}/1", Identity::from(root.digest));
     let record = CLIENT.bytes_vec(&format!("bucket_{n}"));
-    let head = Identity::from_bytes(
-        record[record.len() - 128..record.len() - 64]
-            .try_into()
-            .unwrap(),
-    );
+    let leaf = record.strip_suffix(&[0, 1, 0]).unwrap();
+    let head = Identity::from_bytes(*leaf.last_chunk().unwrap());
     let previous = store.owners()[&id]
         .audit
         .entry
@@ -540,6 +644,159 @@ async fn directory_transcript(
     .unwrap();
     assert!(origin.requests.is_empty());
     result
+}
+
+#[tokio::test]
+async fn empty_group_still_authenticates_an_outside_owner() -> Result<()> {
+    use crate::thin::{ClientStore, Selection};
+
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let config = deployment("http://log.test", &url);
+    let network = Network::new(&config, &[])?;
+    let (checkpoint, frontier) = split_checkpoint("owners_root", 7)?;
+    let digest = Identity::from(
+        config
+            .pins()?
+            .verify(&checkpoint)?
+            .body()
+            .directory_root()
+            .digest,
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("client");
+    let mut client = ClientStore::create(&path, config.clone())?;
+    let owner = Identity::from_bytes([0; 64]);
+    let contact = Identity::from_bytes([0x40; 64]);
+    client.register_own(owner)?;
+    client.pin_contact("other", contact)?;
+    client.restore_pin(&checkpoint, Some(frontier))?;
+    let refresh = client.refresh(&network, 0, Selection::Contacts, || Some(1), |_| {});
+    let serve = async {
+        origin
+            .respond("/checkpoint", binary_response(checkpoint))
+            .await;
+        origin
+            .respond(
+                &format!("/proof/{digest}/01"),
+                binary_response(MAP.bytes_vec("owners_outside")),
+            )
+            .await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(refresh, serve)
+    })
+    .await
+    .unwrap();
+    result?;
+    assert!(origin.requests.is_empty());
+    let saved = ClientStore::open(&path, config)?;
+    assert_eq!(saved.owners()[&owner].pending, 1);
+    assert_eq!(saved.owners()[&owner].audit.size, None);
+    assert_eq!(saved.contact(contact).unwrap().size, Some(51_200));
+    Ok(())
+}
+
+#[tokio::test]
+async fn projected_singleton_preserves_requests_and_owner_evidence() -> Result<()> {
+    use crate::thin::{ClientStore, Selection};
+    use actual_trash_keys::directory::{Prefix, verify_group};
+    use verified_garbage::hashes::sha512::Sha512;
+
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let config = deployment("http://log.test", &url);
+    let network = Network::new(&config, &[])?;
+    let (checkpoint, frontier) = split_checkpoint("split_root", 2)?;
+    let certificate = config.pins()?.verify(&checkpoint)?;
+    let body = certificate.body();
+    let root = body.directory_root();
+    let group = MAP.bytes_vec("split_group");
+    // The singleton at 0 projects into 00. Bucket 01 is empty.
+    let owner = Identity::from_bytes([0; 64]);
+    let neighbor = Identity::from_bytes([1; 64]);
+    let other = Identity::from_bytes([0x40; 64]);
+    let buckets = verify_group(
+        body.tree_size(),
+        root,
+        body.population(),
+        Prefix::new(owner, 0)?,
+        &group,
+    )?;
+    let proof = format!("/proof/{}/-", Identity::from(root.digest));
+    let bucket = format!(
+        "/bucket/00/{}/1",
+        Identity::from(buckets[0].summary().digest)
+    );
+    let mut record = vec![0];
+    record.extend(owner.as_bytes());
+    record.extend(Sha512::digest(&1u64.to_be_bytes()));
+    record.extend(MAP.bytes_vec("split_first"));
+
+    for (selected, missing) in [
+        (owner, false),
+        (neighbor, false),
+        (other, false),
+        (neighbor, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("client");
+        let mut client = ClientStore::create(&path, config.clone())?;
+        client.register_own(owner)?;
+        client.pin_contact("owner", owner)?;
+        client.pin_contact("neighbor", neighbor)?;
+        client.pin_contact("other", other)?;
+        client.restore_pin(&checkpoint, Some(frontier.clone()))?;
+        let serve = async {
+            origin
+                .respond("/checkpoint", binary_response(checkpoint.clone()))
+                .await;
+            origin.respond(&proof, binary_response(group.clone())).await;
+            if missing {
+                // The group alone has already authenticated (owner, 1).
+                // Check durable state before sending any bucket bytes.
+                let (request, reply) = origin.requests.recv().await.unwrap();
+                assert_eq!(request.uri().path(), bucket);
+                let saved = ClientStore::open(&path, config.clone()).unwrap();
+                assert_eq!(saved.owners()[&owner].pending, 1);
+                reply.send(binary_response("")).unwrap();
+            } else if selected != other {
+                origin
+                    .respond(&bucket, binary_response(record.clone()))
+                    .await;
+            }
+        };
+        let refresh = client.refresh(
+            &network,
+            0,
+            Selection::Contact(selected),
+            || Some(1),
+            |_| {},
+        );
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(refresh, serve)
+        })
+        .await
+        .unwrap();
+        assert!(origin.requests.is_empty());
+        if missing {
+            assert!(matches!(result, Err(Error::InvalidResponse)));
+        } else {
+            result?;
+        }
+        let saved = ClientStore::open(&path, config.clone())?;
+        assert_eq!(saved.owners()[&owner].pending, 1, "selected {selected}");
+        assert_eq!(saved.owners()[&owner].audit.size, None);
+        let covered = (!missing && selected != other).then_some(1600);
+        for id in [owner, neighbor] {
+            assert_eq!(saved.contact(id).unwrap().size, covered);
+        }
+        assert_eq!(
+            saved.contact(other).unwrap().size,
+            (selected == other).then_some(1600)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

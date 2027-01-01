@@ -78,9 +78,33 @@ effective at index 5. `signing` starts with a signing-only identity and
 
 `directory.txt` gives the genesis and empty leaf summaries, then the
 root after each occurrence in `competing`. After a peer publication,
-`root_peer` commits to both identities. The remaining fields give the
-group proof, the owner's prior leaf and witness proof, and the two
-progressive openings in descending modification order.
+`root_peer` commits to both identities. `group` proves the root bucket.
+`witness` opens the owner, `displaced` queries the owner's ID with its low
+bit flipped, and `multi` queries both IDs and the peer. Each includes the
+prior leaves in target order. `first` and `second` are the progressive
+openings in descending modification order.
+
+The `deep_*` fields use five history-only leaves with heads
+`SHA-512(u64(i))` at positions 1 through 5. Their IDs start with hex
+`20`, `e0`, `80`, `a0`, `a0` respectively. The remaining bits are zero
+except for the final bit of the fourth ID. Opening the fifth ID visits
+nonempty siblings at depths 1, 3, 512 and 2 in that order. At depth 512
+`deep_witness` carries the fourth ID's raw leaf summary and `deep_opening`
+carries its bound singleton summary.
+
+The `split_*` fields use 1,600 history-only leaves and splits at positions
+800 and 1,600. At position `i` the head is `SHA-512(u64(i))`. The first ID
+is all zeros and the others are their heads with the high bit set.
+`split_root` and `split_group` authenticate all four buckets, projecting
+the first singleton from depth one. `split_first` opens it from depth two.
+`split_witness` targets the peer and the last ID. `split_after_peer` is
+the root after appending `peer_publish` at index 1,600.
+
+`owners_root` uses 51,200 history-only leaves and seven splits. The first
+three fingerprints repeat the bytes `00`, `80` and `a0` respectively.
+All later fingerprints are their heads with the top two bits set.
+`owners_outside` proves group `01` and discloses the first owner outside
+that group. `owners_group` proves group `10` and discloses both other owners.
 
 ## Transparency log
 
@@ -116,10 +140,12 @@ The two equal timestamps at 100 and the later timestamps at 200 and 460
 exercise freshness independently of certificate validity.
 
 `group_checkpoint` is a synthetic depth-six checkpoint with two groups.
-`group_left` authenticates one opaque ranked bucket (digest `group_bucket`)
-and 31 empty buckets. `group_right` authenticates 32 empty buckets. The
-log and bucket contents are opaque so clients can test independent progress
-after a damaged group proof or interrupted bucket read without a large log.
+`group_left` authenticates one ranked bucket (digest `group_bucket`) with
+25,600 history-only leaves and 31 empty buckets. `group_right` authenticates
+32 empty buckets with a single EMPTY tag and the left sibling. The generator
+rebuilds the directory from the leaves and split history. The log root is
+opaque so clients can test independent progress after a damaged group proof
+or interrupted bucket read without a large log.
 
 ## Log admission
 

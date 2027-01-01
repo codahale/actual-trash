@@ -3,9 +3,7 @@
 
 use super::{
     Directory, Effect, Error, Identity, Leaf, Openings, Population, Prefix, Summary, VerifiedEvent,
-    group_targets,
-    proof::root_path,
-    tree::{BITS, LIFT_DEPTH, lift_tails},
+    group_targets, proof::root_path, tree::BITS,
 };
 
 /// A real fork and its two nonempty child subtrees in left-to-right order.
@@ -169,7 +167,6 @@ impl Directory {
         first: Prefix,
         ids: &[Identity],
     ) -> Result<(), S::Error> {
-        let mut edges = Vec::new();
         let mut stack = vec![(first, 0)];
         while let Some((path, start)) = stack.pop() {
             let i = ids.partition_point(|&id| id < path.key);
@@ -203,26 +200,17 @@ impl Directory {
             if node.modified == 0 || node.modified > self.size {
                 return Err(Error::InvalidProof.into());
             }
-            if start <= LIFT_DEPTH && path.depth > LIFT_DEPTH {
-                edges.push((path, node));
-            }
             if path.depth == BITS || !selected {
                 self.terminal(path, node);
             }
             // The maximum is constant along a unary path. Load at most
             // one rank pair, omitting an opaque endpoint's own pair.
-            let d = self
-                .population
-                .splits()
-                .partition_point(|&s| s < node.modified) as u16;
+            let d = self.population.rank_depth(node.modified);
             if d >= start && (d < path.depth || (selected && d == path.depth)) {
                 let pair = source.ranks(node.modified)?;
                 self.record_ranks(Prefix::new(path.key, d)?, node.modified, pair)?;
             }
         }
-        lift_tails(&mut edges);
-        self.lifted.extend(edges);
-
         // Prefix ordering visits deeper forks first in reverse. Check
         // every opened fork before relying on it to validate its parent.
         for (&path, &expected) in self.forks.iter().rev() {

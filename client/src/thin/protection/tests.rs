@@ -3,12 +3,11 @@ use crate::{
     Messages, Mode,
     thin::{
         Deployment, Network, Publication, Selection, Status, StoredSigner,
-        net::tests::{Origin, binary_response, deployment},
+        net::tests::{MAP, Origin, binary_response, deployment, sign_checkpoint, split_checkpoint},
         storage::fault::{self, Point},
     },
 };
 use actual_trash_keys::{
-    certificate::{Body, CosignResponse},
     directory::{Directory, Prefix, verify_group},
     tlog::{Frontier, leaf_hash},
 };
@@ -22,26 +21,11 @@ fn config() -> Deployment<'static> {
 }
 
 fn certificate(tree: &Directory, frontier: &Frontier) -> Result<Vec<u8>> {
-    let log = SigningKey87::from_seed(&[1; 32]).unwrap();
-    let witness = SigningKey87::from_seed(&[2; 32]).unwrap();
-    let body = Body::from_replay(Identity::from(log.verifying_key()), frontier, tree)?;
-    let sig = log.sign(&body.encode(), Body::LOG_CONTEXT).unwrap();
-    let mut reply = 1u64.to_be_bytes().to_vec();
-    reply.extend(
-        witness
-            .sign(&body.timestamped(1), Body::WITNESS_CONTEXT)
-            .unwrap(),
-    );
-    let cert = config().pins()?.assemble(
-        &body,
-        &sig,
-        &[(
-            Identity::from(witness.verifying_key()),
-            CosignResponse::parse(&reply)?,
-        )]
-        .into(),
-    )?;
-    Ok(cert)
+    sign_checkpoint(&Body::from_replay(
+        Identity::from(config().log.0),
+        frontier,
+        tree,
+    )?)
 }
 
 fn opening(
@@ -137,7 +121,94 @@ fn crash_immediately_after_verification() -> Result<()> {
 }
 
 #[test]
+fn recover_all_group_positions_after_crash_and_pin_loss() -> Result<()> {
+    const CHILD: &str = "ACTUAL_TRASH_INTERRUPT_GROUP";
+    let ids = [0x80, 0xa0].map(|byte| Identity::from_bytes([byte; 64]));
+    let group = Prefix::new(ids[0], 2)?;
+    let proof = MAP.bytes_vec("owners_group");
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut store = ClientStore::open(Path::new(&path), config())?;
+        let cert = config().pins()?.verify(store.checkpoint().unwrap())?;
+        let body = cert.body().clone();
+        CRASH.set(true);
+        store.open_group(&body, group, &proof)?;
+        panic!("group verification was not interrupted");
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let mut store = ClientStore::create(&path, config())?;
+    for id in ids {
+        store.register_own(id)?;
+    }
+    let (cert, frontier) = split_checkpoint("owners_root", 7)?;
+    store.restore_pin(&cert, Some(frontier))?;
+    let body = config().pins()?.verify(&cert)?.body().clone();
+    // A delayed group check must use each owner's current audit and
+    // preserve a higher position observed in the meantime.
+    let mut newer = store.profile.clone();
+    newer.owners.get_mut(&ids[0]).unwrap().audit.size = Some(2);
+    newer.owners.get_mut(&ids[1]).unwrap().pending = 4;
+    let evidence = Evidence::Group(Box::new((body.clone(), group, proof.clone())));
+    assert!(evidence.apply(&mut newer));
+    assert_eq!(newer.owners[&ids[0]].pending, 0);
+    assert_eq!(newer.owners[&ids[1]].pending, 4);
+    // Both terminals parse before the final proof byte. Neither may
+    // trigger a position check if the complete group fails to verify.
+    let mut damaged = proof;
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        store.open_group(&body, group, &damaged),
+        Err(Error::InvalidProof)
+    ));
+    for id in ids {
+        assert_eq!(store.owners()[&id].pending, 0);
+    }
+    let child = Command::new(std::env::current_exe()?)
+        .env(CHILD, &path)
+        .args([
+            "--exact",
+            "thin::protection::tests::recover_all_group_positions_after_crash_and_pin_loss",
+        ])
+        .status()?;
+    assert_eq!(child.code(), Some(73));
+    assert!(matches!(store.check(), Err(Error::Stale)));
+
+    // Tear the separately stored certificate and frontier. Recovery
+    // must need only the durable intent and the existing owner state.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("profile"))?;
+    file.set_len(file.metadata()?.len() - (cert.len() + 3 * 64) as u64)?;
+    drop(file);
+    fault::arm(Point::BeforePersist, 0);
+    assert!(matches!(
+        ClientStore::open(&path, config()),
+        Err(Error::Io(_))
+    ));
+    fault::arm(Point::AfterPersist, 0);
+    assert!(matches!(
+        ClientStore::open(&path, config()),
+        Err(Error::CommitUnknown(_))
+    ));
+    for _ in 0..2 {
+        let recovered = ClientStore::open(&path, config())?;
+        assert!(recovered.checkpoint().is_none());
+        for (id, position) in ids.into_iter().zip([2, 3]) {
+            let owner = &recovered.owners()[&id];
+            assert_eq!(owner.pending, position);
+            assert_eq!(owner.audit, store.owners()[&id].audit);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_evidence_installs_no_protection() -> Result<()> {
+    assert!(matches!(
+        Evidence::decode(&[3, 0xaa, 0x55]),
+        Err(Error::Corrupt)
+    ));
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store");
     let mut store = ClientStore::create(&path, config())?;
@@ -287,7 +358,7 @@ async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()>
         opening.extend(1u64.to_be_bytes());
     }
     opening.extend(tree.leaf(id)?.head);
-    opening.extend([0; 64]); // no siblings in a single-leaf directory
+    opening.extend([0, 1, 0]); // one ranked step and no siblings
 
     let serve = async {
         origin

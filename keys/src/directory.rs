@@ -10,7 +10,10 @@ mod paths;
 mod proof;
 mod tree;
 pub use paths::{Fork, PathSource, PathView};
-pub use proof::{Bucket, OpeningCheck, Openings, group_targets, verify_group};
+pub use proof::{
+    Bucket, OpeningCheck, Openings, group_proof_limit, group_targets, opening_bitmap_len,
+    opening_sibling_count, verify_group, verify_group_with,
+};
 pub use tree::{Directory, MAX_PREFIX_BITS, Population, Prefix, Summary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -306,39 +306,98 @@ for d in reversed(range(512)):
     DIRECTORY_EMPTY[d] = directory_parent(d, DIRECTORY_EMPTY[d + 1], DIRECTORY_EMPTY[d + 1])
 
 
-def build_directory(leaves):
-    # Rebuild all levels from signed leaf material. These small histories
-    # stay at bucket depth zero, so only the root is ranked.
-    nodes = {}
-    for identity, prior in leaves.items():
-        key = int.from_bytes(identity, "big")
-        digest = h(LABEL + b"hash:dir:leaf" + identity + prior[8:])
-        nodes[512, key] = prior[:8] + digest
-    keys = [key for depth, key in nodes]
-    for d in reversed(range(512)):
-        keys = {key >> 1 for key in keys}
-        for key in keys:
-            left, right = (nodes.get((d+1, key*2+i), DIRECTORY_EMPTY[d+1]) for i in range(2))
-            nodes[d, key] = directory_parent(d, left, right)
-    content = nodes[0, 0]
-    positions = sorted((p[:8] for p in leaves.values()), reverse=True)
-    ranks = b"".join(positions[1:3]).ljust(16, b"\0")
-    root = content[:8] + h(LABEL + b"hash:dir:ranked" + content[8:] + ranks)
-    return nodes, root, content, ranks
-
-
-def opening(nodes, identity, start):
-    # Left siblings precede the target in ascending depth, right
-    # siblings follow it in descending depth.
-    key = int.from_bytes(identity, "big")
+def children(ids, depth):
     left, right = [], []
-    for d in range(start+1, 513):
-        prefix = key >> (512-d)
-        (left if prefix & 1 else right).append(nodes.get((d, prefix ^ 1)))
-    order = left + right[::-1]
-    bits = "".join("1" if node else "0" for node in order)
-    bitmap = int(bits.ljust((len(bits)+7)//8*8, "0") or "0", 2)
-    return bitmap.to_bytes((len(bits)+7)//8, "big") + b"".join(filter(None, order))
+    for key in ids:
+        (right if key[depth // 8] & (128 >> (depth % 8)) else left).append(key)
+    return left, right
+
+
+class Directory:
+    # Repartition the complete set of histories for every snapshot. Determine
+    # ranks by sorting actual positions, independently of incremental replay.
+    def __init__(self, leaves, splits=()):
+        self.leaves = leaves.copy()
+        self.depth = len(splits)
+        self.nodes = {}
+        self.singletons = {}
+        self.ranks = {}
+
+        def build(d, prefix, ids):
+            if not ids:
+                return DIRECTORY_EMPTY[d]
+            path = d, prefix
+            positions = sorted((leaves[key][:8] for key in ids), reverse=True)
+            rank_depth = sum(u64(s) < positions[0] for s in splits)
+            if len(ids) == 1 and d > rank_depth:
+                key = self.singletons[path] = ids[0]
+                node = positions[0] + h(LABEL + b"hash:dir:singleton" + key + self.raw(key)[8:])
+            else:
+                left, right = children(ids, d)
+                node = directory_parent(d, build(d + 1, 2 * prefix, left),
+                                        build(d + 1, 2 * prefix + 1, right))
+                if d == rank_depth:
+                    lower = u64(splits[d - 1] if d else 0)
+                    pair = b"".join(p for p in positions[1:3] if p > lower).ljust(16, b"\0")
+                    self.ranks[path] = node, pair
+                    node = node[:8] + h(LABEL + b"hash:dir:ranked" + node[8:] + pair)
+            self.nodes[path] = node
+            return node
+
+        self.root = build(0, 0, list(leaves))
+
+    def raw(self, key):
+        prior = self.leaves[key]
+        return prior[:8] + h(LABEL + b"hash:dir:leaf" + key + prior[8:])
+
+    def proof(self, targets, depth):
+        def visit(d, prefix, ids):
+            path = d, prefix
+            node = self.nodes.get(path)
+            if not ids:
+                if not node:
+                    return u8(0)
+                return u8(1) + (self.raw(self.singletons[path]) if d == 512 else node)
+            content, pair = self.ranks.get(path, (node, b""))
+            if d == depth and depth != 512:
+                return (content or DIRECTORY_EMPTY[d]) + pair
+            if not node:
+                return u8(0)
+            if path in self.singletons:
+                key = self.singletons[path]
+                if depth == 512 and key in ids:
+                    return u8(3)
+                return u8(4) + key + self.raw(key)
+            left, right = children(ids, d)
+            return (u8(2) + visit(d + 1, 2 * prefix, left)
+                    + visit(d + 1, 2 * prefix + 1, right) + pair)
+
+        return visit(0, 0, targets)
+
+    def witness(self, *targets):
+        ids = sorted(targets)
+        priors = b"".join(self.leaves.get(key, u64(0)) for key in ids)
+        return priors + self.proof(ids, 512)
+
+    def group(self, prefix=0):
+        width = 1 << min(self.depth, 5)
+        targets = [(i << (512 - self.depth)).to_bytes(64, "big")
+                   for i in range(prefix * width, (prefix + 1) * width)]
+        return self.proof(targets, self.depth)
+
+    def opening(self, identity, start):
+        # A group cut can place the authenticated start below the singleton.
+        end = max(start, next(d for (d, _), key in self.singletons.items() if key == identity))
+        key = int.from_bytes(identity, "big")
+        left, right = [], []
+        for d in range(start + 1, end + 1):
+            prefix = key >> (512 - d)
+            (left if prefix & 1 else right).append(self.nodes.get((d, prefix ^ 1)))
+        order = left + right[::-1]
+        bits = "".join("1" if node else "0" for node in order)
+        size = (len(bits) + 7) // 8
+        bitmap = int(bits.ljust(size * 8, "0") or "0", 2)
+        return u16(end) + bitmap.to_bytes(size, "big") + b"".join(filter(None, order))
 
 
 def directory_vectors(material, client, reduction):
@@ -347,18 +406,64 @@ def directory_vectors(material, client, reduction):
     leaves = {}
     for j, _ in enumerate(reduction["competing"].split()):
         leaves[owner] = reduction[f"competing_{j}"]
-        _, fields[f"root_{j}"], _, _ = build_directory(leaves)
-    raw = client["peer_publish"]
-    leaf = h(LABEL + b"hash:tlog:leaf" + raw)
-    head = h(LABEL + b"hash:audit:start" + peer)
-    head = h(LABEL + b"hash:audit:step" + head + u64(j+1) + leaf)
-    leaves[peer] = u64(j+2) + u8(2) + u64(j+1) + u64(0) + leaf + pkh_kem(raw[2666:4234]) + head
-    nodes, fields["root_peer"], content, ranks = build_directory(leaves)
-    fields["group"] = content + ranks
-    fields["witness"] = leaves[owner] + opening(nodes, owner, 0) + ranks
-    fields["first"] = opening(nodes, peer, 0)
+        fields[f"root_{j}"] = Directory(leaves).root
+
+    def peer_prior(index):
+        raw = client["peer_publish"]
+        leaf = h(LABEL + b"hash:tlog:leaf" + raw)
+        start = h(LABEL + b"hash:audit:start" + peer)
+        head = h(LABEL + b"hash:audit:step" + start + u64(index) + leaf)
+        return u64(index + 1) + u8(2) + u64(index) + u64(0) + leaf + pkh_kem(raw[2666:4234]) + head
+
+    leaves[peer] = peer_prior(j + 1)
+    tree = Directory(leaves)
+    fields["root_peer"] = tree.root
+    fields["group"] = tree.group()
+    fields["witness"] = tree.witness(owner)
+    missing = owner[:-1] + u8(owner[-1] ^ 1)
+    fields["displaced"] = tree.witness(missing)
+    fields["multi"] = tree.witness(owner, peer, missing)
+    fields["first"] = tree.opening(peer, 0)
     divergence = (int.from_bytes(owner, "big") ^ int.from_bytes(peer, "big")).bit_length()
-    fields["second"] = opening(nodes, owner, 513 - divergence)
+    fields["second"] = tree.opening(owner, 513 - divergence)
+
+    # The newest ID has left siblings at depths 1 and 3, and right
+    # siblings at 512 and 2. Only the witness sends the last-bit leaf raw.
+    target = u8(0xa0) + bytes(63)
+    ids = [u8(x) + bytes(63) for x in (0x20, 0xe0, 0x80)]
+    ids.extend((target[:-1] + u8(1), target))
+    tree = Directory({key: u64(i) + u8(0) + h(u64(i)) for i, key in enumerate(ids, 1)})
+    fields["deep_root"] = tree.root
+    fields["deep_witness"] = tree.witness(target)
+    fields["deep_opening"] = tree.opening(target, 0)
+
+    # Two splits leave a lone old history in the left half. The right half
+    # retains its depth-one rank until the next update on that side.
+    leaves = {bytes(64): u64(1) + u8(0) + h(u64(1))}
+    for i in range(2, 1601):
+        head = h(u64(i))
+        key = u8(head[0] | 128) + head[1:]
+        leaves[key] = u64(i) + u8(0) + head
+    tree = Directory(leaves, (800, 1600))
+    fields["split_root"] = tree.root
+    fields["split_group"] = tree.group()
+    fields["split_witness"] = tree.witness(peer, key)
+    fields["split_first"] = tree.opening(bytes(64), 2)
+    leaves[peer] = peer_prior(1600)
+    fields["split_after_peer"] = Directory(leaves, (800, 1600)).root
+
+    # At depth seven, group 01 discloses a lone history in 00, while
+    # group 10 contains two displaced owners. All other histories are in 11.
+    owners = [bytes(64), bytes([0x80]) * 64, bytes([0xa0]) * 64]
+    leaves = {}
+    for i in range(1, 51201):
+        head = h(u64(i))
+        key = owners[i - 1] if i <= 3 else u8(head[0] | 192) + head[1:]
+        leaves[key] = u64(i) + u8(0) + head
+    tree = Directory(leaves, [800 << d for d in range(7)])
+    fields["owners_root"] = tree.root
+    fields["owners_outside"] = tree.group(1)
+    fields["owners_group"] = tree.group(2)
     return fields
 
 
@@ -791,20 +896,21 @@ def certificate_vectors(events, client, reduction, directory, operators):
         fields[f"quorum_{n}"] = signed + u8(0xe0) + b"".join(replies[:3])
         fields[f"all_{n}"] = signed + u8(0xf0) + b"".join(replies)
 
-    # Two independent proof groups with one opaque, ranked bucket. Only
-    # group authentication is exercised, so no bucket opening is supplied.
-    size = u64(32768)
-    digest = h(b"opaque bucket content")
-    ranks = u64(30000) + u64(29000)
-    node = size + h(LABEL + b"hash:dir:ranked" + digest + ranks)
-    fields["group_bucket"] = node[8:]
-    for depth in reversed(range(1, 6)):
-        node = directory_parent(depth, node, DIRECTORY_EMPTY[depth + 1])
-    root = directory_parent(0, node, DIRECTORY_EMPTY[1])
-    fields["group_left"] = size + digest + DIRECTORY_EMPTY[6]*31 + b"\x00" + ranks
-    fields["group_right"] = DIRECTORY_EMPTY[6]*32 + b"\x80" + node
-    body = log_id + size + h(b"opaque log subtree") + root + u64(25600)
-    body += b"".join(u64(800 << i) for i in range(6))
+    # Synthetic histories all occupy bucket 000000. The left group has
+    # one ranked bucket, while the right group can terminate at EMPTY.
+    positions = [*range(1, 25598), 29000, 30000, 32768]
+    histories = {}
+    for i in positions:
+        head = h(u64(i))
+        key = u8(head[0] & 3) + head[1:]
+        histories[key] = u64(i) + u8(0) + head
+    splits = [800 << i for i in range(6)]
+    tree = Directory(histories, splits)
+    fields["group_bucket"] = tree.nodes[6, 0][8:]
+    fields["group_left"] = tree.group(0)
+    fields["group_right"] = tree.group(1)
+    body = log_id + u64(32768) + h(b"opaque log subtree") + tree.root + u64(len(histories))
+    body += b"".join(u64(s) for s in splits)
     signed, replies = certify(operators, body, (100, 100, 200, 460))
     fields["group_checkpoint"] = signed + u8(0xe0) + b"".join(replies[:3])
     return fields
@@ -914,7 +1020,7 @@ def authorization_vectors(material, events, log_id):
 
 def local_vectors(material, events, client, operators):
     # One owner, one effective event per step. Build every read response
-    # directly from the history and complete sparse tree for that prefix.
+    # directly from the history and adaptive tree for that prefix.
     owner = material["id"]
     log_id = operators[0][0]
     fields = dict(owner=owner, nickname="Joël".encode(), contact=client["peer_id"])
@@ -935,12 +1041,12 @@ def local_vectors(material, events, client, operators):
             if tag == 2:
                 value += material[f"pkh_kem_{j}"]
             record = raw + u64(j)
-        nodes, root, content, ranks = build_directory({owner: u64(n) + value + head})
-        body = log_id + u64(n) + log_root(leaves) + root + u64(1)
+        tree = Directory({owner: u64(n) + value + head})
+        body = log_id + u64(n) + log_root(leaves) + tree.root + u64(1)
         signed, replies = certify(operators, body, (100,) * 4)
         fields[f"checkpoint_{n}"] = signed + u8(0xf0) + b"".join(replies)
-        fields[f"group_{n}"] = content + ranks
-        fields[f"bucket_{n}"] = record + head + opening(nodes, owner, 0)
+        fields[f"group_{n}"] = tree.group()
+        fields[f"bucket_{n}"] = record + head + tree.opening(owner, 0)
         fields[f"extension_{n}"] = leaf
         fields[f"audit_{n}"] = u32(8 + len(raw)) + u64(j) + raw
         audit += fields[f"audit_{n}"]

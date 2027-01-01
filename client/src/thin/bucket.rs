@@ -9,7 +9,7 @@ use actual_trash_https::Session;
 use actual_trash_identity::pkh_kem;
 use actual_trash_keys::{
     Event, Identity, VerifyingKey87,
-    directory::{Bucket, Leaf, Openings, Prefix, Value},
+    directory::{Bucket, Leaf, Openings, Prefix, Value, opening_bitmap_len, opening_sibling_count},
     tlog::{Hash, leaf_hash},
 };
 use std::collections::BTreeMap;
@@ -93,6 +93,17 @@ async fn field<const N: usize>(input: &mut Input) -> Result<[u8; N]> {
         .map_err(|_| Error::InvalidResponse)
 }
 
+pub(super) async fn read_opening(input: &mut Input, start: u16) -> Result<Vec<u8>> {
+    let end = u16::from_be_bytes(field(input).await?);
+    let bitmap = input.take(opening_bitmap_len(start, end)?).await?;
+    let siblings = opening_sibling_count(start, end, &bitmap)?;
+    let mut proof = Vec::with_capacity(2 + bitmap.len() + siblings * 72);
+    proof.extend_from_slice(&end.to_be_bytes());
+    proof.extend_from_slice(&bitmap);
+    proof.extend_from_slice(&input.take(siblings * 72).await?);
+    Ok(proof)
+}
+
 async fn record(
     store: &mut ClientStore<'_>,
     input: &mut Input,
@@ -150,11 +161,7 @@ async fn record(
         modified: openings.newest_remaining(),
         head: field(input).await?,
     };
-    let mut proof = input
-        .take(usize::from(512 - path.depth()).div_ceil(8))
-        .await?;
-    let siblings: usize = proof.iter().map(|v| v.count_ones() as usize).sum();
-    proof.extend_from_slice(&input.take(siblings * 72).await?);
+    let proof = read_opening(input, path.depth()).await?;
     store.open_leaf(openings, &leaf, &proof)?;
     Ok((Entry { leaf, key }, predecessor))
 }

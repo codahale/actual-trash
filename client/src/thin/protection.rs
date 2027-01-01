@@ -4,12 +4,26 @@
 #[cfg(feature = "sync")]
 use super::{ClientStore, Openings, VerifiedEvent};
 use super::{Error, Identity, Leaf, Profile, Result};
-use actual_trash_keys::Event;
-use actual_trash_keys::directory::OpeningCheck;
+#[cfg(feature = "sync")]
+use actual_trash_keys::directory::{Bucket, verify_group};
+use actual_trash_keys::{
+    Event,
+    certificate::Body,
+    directory::{OpeningCheck, Prefix, verify_group_with},
+};
 
 pub(super) enum Evidence {
     Revocation(Vec<u8>),
     Owner(Box<(OpeningCheck, Leaf, Vec<u8>)>),
+    Group(Box<(Body, Prefix, Vec<u8>)>),
+}
+
+fn check_position(profile: &mut Profile, id: Identity, modified: u64) {
+    if let Some(owner) = profile.owners.get_mut(&id)
+        && modified > owner.audit.size.unwrap_or(0)
+    {
+        owner.pending = owner.pending.max(modified);
+    }
 }
 
 impl Evidence {
@@ -31,6 +45,15 @@ impl Evidence {
                 out.extend_from_slice(proof);
                 out
             }
+            Self::Group(input) => {
+                // The pin can be lost independently of the recovery intent.
+                let (body, group, proof) = input.as_ref();
+                let mut out = vec![3];
+                out.extend(body.encode());
+                out.extend(group.key().as_bytes());
+                out.extend_from_slice(proof);
+                out
+            }
         }
     }
 
@@ -44,6 +67,20 @@ impl Evidence {
                 let (id, mut proof) = rest.split_first_chunk().ok_or(Error::Corrupt)?;
                 let leaf = Leaf::decode_prior(Identity::from_bytes(*id), u64::MAX, &mut proof)?;
                 Ok(Self::Owner(Box::new((check, leaf, proof.to_vec()))))
+            }
+            [3, rest @ ..] => {
+                let len = Body::framed_len(rest).map_err(|_| Error::Corrupt)?;
+                let (encoded, rest) = rest.split_at_checked(len).ok_or(Error::Corrupt)?;
+                let body = Body::parse(encoded).map_err(|_| Error::Corrupt)?;
+                let (key, proof) = rest.split_first_chunk().ok_or(Error::Corrupt)?;
+                let group = Prefix::new(
+                    Identity::from_bytes(*key),
+                    body.population().depth().saturating_sub(5),
+                )?;
+                if group.key().as_bytes() != key {
+                    return Err(Error::Corrupt);
+                }
+                Ok(Self::Group(Box::new((body, group, proof.to_vec()))))
             }
             _ => Err(Error::Corrupt),
         }
@@ -71,11 +108,19 @@ impl Evidence {
                 if check.verify(leaf, proof).is_err() {
                     return false;
                 }
-                if let Some(owner) = profile.owners.get_mut(&leaf.id)
-                    && leaf.modified > owner.audit.size.unwrap_or(0)
-                {
-                    owner.pending = owner.pending.max(leaf.modified);
-                }
+                check_position(profile, leaf.id, leaf.modified);
+            }
+            Self::Group(input) => {
+                let (body, group, proof) = input.as_ref();
+                return verify_group_with(
+                    body.tree_size(),
+                    body.directory_root(),
+                    body.population(),
+                    *group,
+                    proof,
+                    |id, modified| check_position(profile, id, modified),
+                )
+                .is_ok();
             }
         }
         true
@@ -118,6 +163,41 @@ impl ClientStore<'_> {
             }
         }
         Ok(event.verify()?)
+    }
+
+    pub(super) fn open_group(
+        &mut self,
+        body: &Body,
+        group: Prefix,
+        proof: &[u8],
+    ) -> Result<Vec<Bucket>> {
+        // DISPLACED always carries the full fingerprint verbatim. Only
+        // skip the durable intent when no local owner can be exposed.
+        // A byte match alone never establishes an owner's position.
+        let _guard;
+        if body.population().depth() >= 2
+            && !self.profile.owners.is_empty()
+            && proof
+                .array_windows::<64>()
+                .any(|id| self.profile.owners.contains_key(&Identity::from_bytes(*id)))
+        {
+            if !self.protect(Evidence::Group(Box::new((
+                body.clone(),
+                group,
+                proof.to_vec(),
+            ))))? {
+                return Err(Error::InvalidProof);
+            }
+        } else {
+            _guard = self.storage.serial()?;
+        }
+        Ok(verify_group(
+            body.tree_size(),
+            body.directory_root(),
+            body.population(),
+            group,
+            proof,
+        )?)
     }
 
     pub(super) fn open_leaf(

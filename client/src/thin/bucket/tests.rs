@@ -277,7 +277,7 @@ async fn require_complete_rounded_response_past_cutoff() -> Result<()> {
         dir.path().join("profile"),
         deployment("http://log.test", &url),
     )?;
-    let raw = [6, 7, 8, 9].map(|seed| event(seed, false, false));
+    let raw = [6, 8, 7, 9].map(|seed| event(seed, false, false));
     let (bucket, batches) = responses(&raw)?;
     let id = Identity::from_bytes([11; 64]);
     store.pin_contact("absent", id)?;
@@ -301,6 +301,9 @@ async fn require_complete_rounded_response_past_cutoff() -> Result<()> {
         .windows(raw[0].len())
         .position(|window| window == raw[0])
         .unwrap();
+    // Rank 3 opens an ordinary singleton. Its two-byte depth field ends
+    // exactly where the next event starts, with no intervening bitmap.
+    assert_eq!(pos, raw[1].len() + 8 + 64 + 2);
     short[2].truncate(pos);
     assert!(fetch(&mut origin, &mut store, bucket, short).await.is_err());
     let mut invalid = batches.clone();

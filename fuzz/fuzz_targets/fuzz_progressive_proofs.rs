@@ -8,21 +8,24 @@ use actual_trash_fuzz::{
     mutate_template,
 };
 use actual_trash_keys::{
-    Event,
-    certificate::Body,
-    directory::{Leaf, Prefix, verify_group},
+    Event, Identity,
+    directory::{Leaf, Population, Prefix, Summary, verify_group},
 };
 use libfuzzer_sys::fuzz_target;
 use std::{collections::BTreeMap, sync::LazyLock};
+use verified_garbage::hashes::sha512::Sha512;
+
+const MAP: Vector = Vector(include_str!("../../vectors/directory.txt"));
 
 struct Fixture {
-    body: Body,
+    size: u64,
+    root: Summary,
+    population: Population,
     group: Vec<u8>,
     openings: Vec<(Leaf, Vec<u8>)>,
 }
 
 static DATA: LazyLock<Fixture> = LazyLock::new(|| {
-    let vectors = Vector(include_str!("../../vectors/directory.txt"));
     let mut leaves = BTreeMap::new();
     for (index, raw) in history().iter().enumerate() {
         let event = Event::parse(raw).unwrap();
@@ -38,42 +41,67 @@ static DATA: LazyLock<Fixture> = LazyLock::new(|| {
     leaves.sort_by_key(|leaf| std::cmp::Reverse(leaf.modified));
     let openings = leaves
         .into_iter()
-        .zip(["first", "second"].map(|name| vectors.bytes_vec(name)))
+        .zip(["first", "second"].map(|name| MAP.bytes_vec(name)))
         .collect();
+    let body = expected(12);
     Fixture {
-        body: expected(12),
-        group: vectors.bytes_vec("group"),
+        size: body.tree_size(),
+        root: body.directory_root(),
+        population: body.population().clone(),
+        group: MAP.bytes_vec("group"),
         openings,
+    }
+});
+
+// Two splits put the first history above the bucket cut. Its group proof
+// carries a displaced singleton and its opening has no bitmap bytes.
+static SPLIT: LazyLock<Fixture> = LazyLock::new(|| {
+    let root = MAP.bytes::<72>("split_root");
+    let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
+    leaf.modified = 1;
+    leaf.head = Sha512::digest(&leaf.modified.to_be_bytes());
+    Fixture {
+        size: 1600,
+        root: Summary {
+            modified: u64::from_be_bytes(root[..8].try_into().unwrap()),
+            digest: root[8..].try_into().unwrap(),
+        },
+        population: Population::new(1600, vec![800, 1600], 1600).unwrap(),
+        group: MAP.bytes_vec("split_group"),
+        openings: vec![(leaf, MAP.bytes_vec("split_first"))],
     }
 });
 
 fn check(data: &[u8]) {
     let mut input = Cursor::new(data);
-    let selected = usize::from(input.bool());
-    let mode = input.u8() % 5;
+    let (fixture, selected) = match input.u8() % 3 {
+        0 => (&DATA, 0),
+        1 => (&DATA, 1),
+        _ => (&SPLIT, 0),
+    };
+    let mode = input.u8() % 6;
     let op = input.u8();
     let pos = input.u32();
     let aux = input.u16();
     let raw = input.rest();
     let mutate = |template: &[u8]| mutate_template(template, op, pos, aux, raw);
     let group = if mode == 0 {
-        mutate(&DATA.group)
+        mutate(&fixture.group)
     } else {
-        DATA.group.clone()
+        fixture.group.clone()
     };
-    let body = &DATA.body;
-    let prefix = Prefix::new(body.log_id(), 0).unwrap();
+    let prefix = Prefix::new(fixture.openings[0].0.id, 0).unwrap();
     let result = verify_group(
-        body.tree_size(),
-        body.directory_root(),
-        body.population(),
+        fixture.size,
+        fixture.root,
+        &fixture.population,
         prefix,
         &group,
     );
-    assert_eq!(result.is_ok(), group == DATA.group);
+    assert_eq!(result.is_ok(), group == fixture.group);
     let Ok(buckets) = result else { return };
     let mut state = buckets[0].openings();
-    for (i, (original, proof)) in DATA.openings.iter().enumerate() {
+    for (i, (original, proof)) in fixture.openings.iter().enumerate() {
         assert_eq!(state.newest_remaining(), original.modified);
         let mut leaf = *original;
         let mut wire = proof.clone();
@@ -86,7 +114,7 @@ fn check(data: &[u8]) {
                     original.encode_prior(&mut prior);
                     let changed = mutate(&prior);
                     let mut tail = changed.as_slice();
-                    let Ok(decoded) = Leaf::decode_prior(original.id, body.tree_size(), &mut tail)
+                    let Ok(decoded) = Leaf::decode_prior(original.id, fixture.size, &mut tail)
                     else {
                         return;
                     };
@@ -96,6 +124,7 @@ fn check(data: &[u8]) {
                     leaf = decoded;
                 }
                 4 => leaf = DATA.openings[1 - selected].0,
+                5 => wire[..2].copy_from_slice(&aux.to_be_bytes()),
                 _ => {}
             }
         }
@@ -120,6 +149,9 @@ fn check(data: &[u8]) {
 }
 
 fuzz_target!(
-    init: { LazyLock::force(&DATA); },
+    init: {
+        LazyLock::force(&DATA);
+        LazyLock::force(&SPLIT);
+    },
     |data: &[u8]| check(data)
 );

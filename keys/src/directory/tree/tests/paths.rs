@@ -130,6 +130,7 @@ impl Rows {
         }
         assert_eq!(view.append_batch(&verified).unwrap(), history);
         assert_eq!(witness.append_batch(&verified).unwrap(), history);
+        assert_eq!(tree.root, rebuild(tree));
         assert_eq!(view.root(), tree.root);
         assert_eq!(witness.root(), tree.root);
         assert_eq!(view.size(), tree.size);
@@ -295,19 +296,24 @@ fn corrupted_paths_cannot_be_used_for_replay() {
 }
 
 #[test]
-fn split_and_replace_a_compressed_edge_at_the_cache_boundary() {
+fn expand_a_singleton_at_the_first_differing_bit() {
     let events = owner_events();
-    let owner = Event::parse(&events[1]).unwrap().identity();
+    let batch = [1, 2, 2].map(|i| Event::parse(&events[i]).unwrap());
+    let owner = batch[0].identity();
     let neighbor = |depth: u16| {
         let mut bytes = *owner.as_bytes();
         bytes[usize::from(depth / 8)] ^= 0x80 >> (depth % 8);
         Identity::from_bytes(bytes)
     };
     let opposite = neighbor(0);
-    for depth in [LIFT_DEPTH - 1, LIFT_DEPTH, BITS - 1] {
+    for depth in [0, 55, 56, 128, 256, BITS - 1] {
         let mut tree = Directory::default();
-        update(&mut tree, opposite);
+        if depth != 0 {
+            update(&mut tree, opposite);
+        }
         update(&mut tree, neighbor(depth));
+        let mut batched = tree.clone();
+        Rows::from_tree(&tree).check_batch(&mut batched, &[owner], &batch);
         let mut rows = Rows::from_tree(&tree);
         let mut view = rows.load(&tree, &[owner]).unwrap();
         let proof = view.witness_proof(&[owner]).unwrap();
@@ -319,21 +325,17 @@ fn split_and_replace_a_compressed_edge_at_the_cache_boundary() {
             &proof,
         )
         .unwrap();
-        for raw in [&events[1], &events[2], &events[2]] {
-            let event = Event::parse(raw).unwrap().verify().unwrap();
+        for event in batch {
+            let event = event.verify().unwrap();
             let effect = tree.append(&event).unwrap();
             assert_eq!(view.append(&event).unwrap(), effect);
             assert_eq!(partial.append(&event).unwrap(), effect);
             assert_eq!(tree.root, rebuild(&tree));
             assert_eq!(view.root(), tree.root);
             assert_eq!(partial.root(), tree.root);
-            assert!(tree.lifted.len() <= tree.terminals.len());
-            let mut reference = tree.clone();
-            reference.lifted.clear();
-            for id in [owner, opposite] {
-                assert_eq!(tree.witness_proof(&[id]), reference.witness_proof(&[id]));
-            }
+            assert_eq!(tree.witness_proof(&[owner]), view.witness_proof(&[owner]));
         }
+        assert_eq!(tree.root, batched.root);
         // The split is now an unopened fork in the sibling subtree.
         rows.persist(&view);
         let restored = rows.load(&tree, &[opposite]).unwrap();
@@ -341,6 +343,25 @@ fn split_and_replace_a_compressed_edge_at_the_cache_boundary() {
             restored.witness_proof(&[opposite]),
             tree.witness_proof(&[opposite])
         );
+    }
+}
+
+#[test]
+fn batches_ending_at_and_just_after_a_split() {
+    let raw = owner_events();
+    let batch = [0, 1].map(|i| Event::parse(&raw[i]).unwrap());
+    let owner = batch[0].identity();
+    for split in [800, 1600] {
+        let mut tree = Directory::default();
+        for n in 0..split - 1 {
+            update(&mut tree, id(n));
+        }
+        for count in [1, 2] {
+            let mut after = tree.clone();
+            Rows::from_tree(&tree).check_batch(&mut after, &[owner], &batch[..count]);
+            assert_eq!(after.population.splits().last(), Some(&split));
+            assert_eq!(after.size, split - 1 + count as u64);
+        }
     }
 }
 
@@ -398,7 +419,7 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
     for i in 0..798 {
         update(&mut tree, id(i));
     }
-    // One target must use the deep sibling, even during parallel replay.
+    // One target shares 511 bits with a displaced singleton.
     let mut near = *events[0].identity().as_bytes();
     near[63] ^= 1;
     update(&mut tree, Identity::from_bytes(near));
@@ -411,9 +432,7 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
 
     assert_eq!(rows.check_batch(&mut tree, &ids, &events), raw.len() - 1);
     assert_eq!(tree.population.splits(), [800]);
-    assert_eq!(tree.root, rebuild(&tree));
-    // The opaque child is below the lift cache. Its parent still has to
-    // be checked even if higher forks reproduce the authenticated root.
+    // Check the deepest fork even when higher forks match the root.
     rows.leaves
         .get_mut(&Identity::from_bytes(near))
         .unwrap()

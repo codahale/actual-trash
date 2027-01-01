@@ -200,6 +200,17 @@ fn successor_and_extension_are_independent() {
 
 #[test]
 fn policy_bounds_and_maximum_certificate() {
+    // KEYS.md §10.2 allows a full path for each distinct target. A
+    // displaced singleton has a longer terminal but only an 8-byte prior.
+    let present = 217 + 512 * (1 + 1 + 72) + 1 + 16;
+    let displaced = 8 + 511 * (1 + 1 + 72) + 1 + 136 + 16;
+    assert_eq!((present, displaced), (38_122, 37_975));
+    let allowance = Event::MAX_SIZE + present.max(displaced);
+    assert_eq!(allowance, 46_983);
+    let check_capacity = |budget: usize, count: usize, spare: usize| {
+        assert_eq!(budget, count * allowance + spare);
+        assert!((count + 1) * allowance > budget);
+    };
     for (k, f) in [(0, 0), (2, 0), (3, 2), (5, 0), (4, 4)] {
         assert!(Pins::new(&LOG, &*KEYS, k, f).is_err());
     }
@@ -210,6 +221,7 @@ fn policy_bounds_and_maximum_certificate() {
     assert_eq!(largest.encoded_len(), 656);
     assert_eq!(largest.timestamped(0).len(), 664);
     assert_eq!(pins().validation_budget(&largest), 67_071_676);
+    check_capacity(pins().validation_budget(&largest), 1_427, 26_935);
     let log = SigningKey87::from_seed(&[4; 32]).unwrap();
     let body = Body::from_parts(
         Identity::from(log.verifying_key()),
@@ -243,6 +255,8 @@ fn policy_bounds_and_maximum_certificate() {
     }
     let pins = Pins::new(log.verifying_key(), keys, 256, 0).unwrap();
     assert_eq!(pins.validation_budget(&body), 65_903_625);
+    assert_eq!(pins.max_catchup_len(), 1_199_947);
+    check_capacity(pins.validation_budget(&body), 1_402, 33_459);
     let message = body.timestamped(300);
     let signed: Vec<_> = witnesses
         .iter()
@@ -341,6 +355,14 @@ fn reject_bad_batches_in_verification_order() {
     let first = expected(1);
     let mut wire = validation_data(&tree, &events[..1]);
     let n = events[0].len();
+    // The genesis witness is an absent prior followed by EMPTY. An
+    // unknown tag is malformed, while MATCH contradicts the prior.
+    assert_eq!(wire[n..], [0; 9]);
+    wire[n + 8] = 0xff;
+    assert_eq!(validate(&first, &wire), Err(Error::Malformed));
+    wire[n + 8] = 3;
+    assert_eq!(validate(&first, &wire), Err(Error::InvalidProof));
+    wire[n + 8] = 0;
     for len in [0, n - 1, n, n + 7, wire.len() - 1] {
         assert_eq!(validate(&first, &wire[..len]), Err(Error::Malformed));
     }
