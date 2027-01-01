@@ -102,6 +102,7 @@ fn load_version(row: &rusqlite::Row<'_>) -> Result<(State, Vec<u8>)> {
     ))
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct State {
     body: Body,
     frontier: Frontier,

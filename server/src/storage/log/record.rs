@@ -31,19 +31,27 @@ pub(super) struct Proposal {
     pub body: Body,
     pub signature: Option<Arc<Signature>>,
     pub replies: BTreeMap<Identity, Bytes>,
-    pub validation: Bytes,
+    // Shared across head clones on admission. Rebuilt from the exact
+    // reserved prefix on restart and dropped at publication.
+    pub batch: Option<Arc<Batch>>,
     recovered: bool,
 }
 
 impl Proposal {
-    pub fn reserve(body: Body, validation: Bytes) -> Self {
+    pub fn reserve(body: Body) -> Self {
         Self {
             body,
             signature: None,
             replies: BTreeMap::new(),
-            validation,
+            batch: None,
             recovered: false,
         }
+    }
+
+    pub fn advance(batch: Batch) -> Self {
+        let mut proposal = Self::reserve(batch.body.clone());
+        proposal.batch = Some(Arc::new(batch));
+        proposal
     }
 
     pub fn round(&self, base: u64, renewal: bool) -> Round {
@@ -70,7 +78,7 @@ impl Proposal {
     fn decode(mut bytes: &[u8], pins: &Pins<'_>) -> Result<Self> {
         let len = Body::framed_len(bytes)?;
         let body = Body::parse(bytes.split_off(..len).ok_or(Error::Corrupt)?)?;
-        let mut proposal = Self::reserve(body, Bytes::new());
+        let mut proposal = Self::reserve(body);
         if !bytes.is_empty() {
             let sig: &Signature = bytes
                 .split_off(..size_of::<Signature>())
@@ -191,7 +199,7 @@ impl Head {
             (Some(base), Some(p))
                 if p.body.tree_size() <= size && p.body.tree_size() > base.body.tree_size() =>
             {
-                p.validation = Batch::recover(db, base, &p.body, pins)?.data;
+                p.batch = Some(Arc::new(Batch::recover(db, base, &p.body, pins)?));
             }
             (Some(_), None) => (),
             _ => return Err(Error::Corrupt),
@@ -207,7 +215,7 @@ impl Head {
             if *checked.body() != state.body {
                 return Err(Error::Corrupt);
             }
-            let mut p = Proposal::reserve(state.body, Bytes::new());
+            let mut p = Proposal::reserve(state.body);
             p.signature = Some(Arc::new(*checked.signature()));
             p.replies = checked
                 .replies()
@@ -230,11 +238,11 @@ impl Head {
             .is_some_and(|p| p.replies.len() >= pins.threshold());
         let state = if advance {
             let mut p = self.pending.take().unwrap();
-            let batch = Batch {
-                body: p.body.clone(),
-                data: std::mem::take(&mut p.validation),
-            };
             let state = if let Some(base) = current {
+                let batch = p.batch.take().ok_or(Error::Corrupt)?;
+                if batch.body != p.body {
+                    return Err(Error::Corrupt);
+                }
                 let state = batch.install(tx, &base)?;
                 if tx.execute(
                     "DELETE FROM serving WHERE size = ?1",

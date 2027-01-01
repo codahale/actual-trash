@@ -3,12 +3,13 @@
 
 use crate::{
     Error, Result,
-    storage::{State, events, reduce},
+    storage::{State, events, map},
 };
 use actual_trash_keys::{
     Event,
     certificate::{Body, MAX_BATCH_BYTES, Pins, validate_batch},
-    tlog::leaf_hash,
+    directory::{Effect, Fork, Leaf, Prefix},
+    tlog::{Frontier, leaf_hash},
 };
 use axum::body::Bytes;
 use rusqlite::Connection;
@@ -16,6 +17,14 @@ use rusqlite::Connection;
 pub(super) struct Batch {
     pub(super) body: Body,
     pub(super) data: Bytes,
+    raw_len: usize,
+    base: State,
+    frontier: Frontier,
+    first: Option<Prefix>,
+    leaves: Vec<Leaf>,
+    forks: Vec<(Prefix, Fork)>,
+    ranks: Vec<(u64, [u64; 2])>,
+    history: Vec<Leaf>,
 }
 
 impl Batch {
@@ -93,11 +102,16 @@ impl Batch {
             let mut available = upper;
             if total <= upper {
                 let mut frontier = base.frontier.clone();
+                let mut history = Vec::with_capacity(selected.len());
                 timed!(
                     "reduce",
                     for event in &selected {
                         frontier.append(leaf_hash(event.as_bytes()))?;
-                        view.append(&event.verify().map_err(|_| Error::Corrupt)?)?;
+                        let verified = event.verify().map_err(|_| Error::Corrupt)?;
+                        if view.append(&verified)? != Effect::RepeatedRevoke {
+                            // A later event for the same identity can overwrite this leaf.
+                            history.push(view.leaf(event.identity())?);
+                        }
                     }
                 );
                 let body = Body::from_parts(
@@ -109,6 +123,12 @@ impl Batch {
                 )?;
                 available = budget(&body);
                 if total <= available {
+                    // Release the full path view before independently validating
+                    // the wire proof. Only the publication delta survives.
+                    let first = view.first();
+                    let leaves = view.changed_leaves().collect();
+                    let forks = view.changed_forks().collect();
+                    let ranks = view.changed_ranks().collect();
                     drop(view);
                     drop(selected);
                     data.truncate(raw_len);
@@ -125,6 +145,14 @@ impl Batch {
                     return Ok(Self {
                         body,
                         data: data.into(),
+                        raw_len,
+                        base: base.clone(),
+                        frontier,
+                        first,
+                        leaves,
+                        forks,
+                        ranks,
+                        history,
                     });
                 }
             }
@@ -142,31 +170,37 @@ impl Batch {
         Err(Error::Corrupt)
     }
 
-    /// Materialize the reserved prefix in the publication transaction.
-    /// Recheck it against the snapshot, independently of the proof bytes.
+    /// The log may have admitted a suffix while witnesses validated the batch.
+    /// Bind the staged changes to the exact base and recheck the reserved
+    /// bytes against the live transaction before installing any rows.
     pub(super) fn install(&self, tx: &Connection, base: &State) -> Result<State> {
-        let start = base.body.tree_size();
-        let end = self.body.tree_size();
-        if start >= end {
+        if &self.base != base {
+            return Err(Error::Stale);
+        }
+        let size = self.body.tree_size();
+        let mut data = self.data.get(..self.raw_len).ok_or(Error::Corrupt)?;
+        events::scan(tx, base.body.tree_size(), size, |raw| {
+            data = data.strip_prefix(raw).ok_or(Error::Corrupt)?;
+            Ok(())
+        })?;
+        if !data.is_empty() {
             return Err(Error::Corrupt);
         }
-        let mut data = self.data.as_ref();
-        let mut frontier = base.frontier.clone();
-        let mut parsed = Vec::new();
-        for index in start..end {
-            let raw = events::event(tx, end, index)?;
-            let bytes = data.split_off(..raw.len()).ok_or(Error::Corrupt)?;
-            if bytes != raw {
-                return Err(Error::Corrupt);
-            }
-            frontier.append(leaf_hash(bytes))?;
-            parsed.push(Event::parse(bytes).map_err(|_| Error::Corrupt)?);
+        for leaf in &self.history {
+            events::record(tx, leaf)?;
         }
-        let state = reduce(tx, base, frontier, parsed)?;
-        if state.body != self.body {
-            return Err(Error::Corrupt);
-        }
-        Ok(state)
+        map::save_rows(
+            tx,
+            size,
+            self.leaves.iter().copied(),
+            self.forks.iter().copied(),
+            self.ranks.iter().copied(),
+        )?;
+        Ok(State {
+            body: self.body.clone(),
+            frontier: self.frontier.clone(),
+            first: self.first,
+        })
     }
 }
 

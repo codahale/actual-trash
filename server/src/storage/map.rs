@@ -144,7 +144,25 @@ pub(super) fn load(
 }
 
 pub(super) fn save(db: &Connection, view: &PathView) -> Result<()> {
-    let version = key(view.size());
+    save_rows(
+        db,
+        view.size(),
+        view.changed_leaves(),
+        view.changed_forks(),
+        view.changed_ranks(),
+    )
+}
+
+/// Directory replay streams these rows from a live view. A log advance
+/// saves just the changed rows until quorum and drops the view immediately.
+pub(super) fn save_rows(
+    db: &Connection,
+    size: u64,
+    leaves: impl Iterator<Item = Leaf>,
+    forks: impl Iterator<Item = (Prefix, Fork)>,
+    ranks: impl Iterator<Item = (u64, [u64; 2])>,
+) -> Result<()> {
+    let version = key(size);
     let mut change = db.prepare_cached(
         "INSERT OR IGNORE INTO map_changes(version, path, previous)
          VALUES (?1, ?2, coalesce((SELECT max(version) FROM map_nodes WHERE path = ?2), ?3))",
@@ -162,12 +180,12 @@ pub(super) fn save(db: &Connection, view: &PathView) -> Result<()> {
         Ok(())
     };
     let mut data = Vec::with_capacity(217);
-    for leaf in view.changed_leaves() {
+    for leaf in leaves {
         data.clear();
         leaf.encode_prior(&mut data);
         save_node(Prefix::new(leaf.id, 512)?, &data)?;
     }
-    for (path, fork) in view.changed_forks() {
+    for (path, fork) in forks {
         data.clear();
         fork.summary.encode(&mut data);
         for child in fork.children {
@@ -175,11 +193,11 @@ pub(super) fn save(db: &Connection, view: &PathView) -> Result<()> {
         }
         save_node(path, &data)?;
     }
-    let mut ranks = db.prepare_cached(
+    let mut rank = db.prepare_cached(
         "INSERT OR IGNORE INTO map_ranks(modified, left_rank, right_rank) VALUES (?, ?, ?)",
     )?;
-    for (modified, [left, right]) in view.changed_ranks() {
-        if ranks.execute([key(modified), key(left), key(right)])? != 1 {
+    for (modified, [left, right]) in ranks {
+        if rank.execute([key(modified), key(left), key(right)])? != 1 {
             return Err(Error::Corrupt);
         }
     }

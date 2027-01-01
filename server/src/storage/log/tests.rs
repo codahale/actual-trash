@@ -268,9 +268,10 @@ fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
         let (base, _) = snapshot::current(&db)?.unwrap();
         let batch = Batch::select(&db, &base, 1, &config.pins()?, log.max_batch_bytes)?;
         let mut next = writer.head.clone();
-        next.pending = Some(Proposal::reserve(batch.body.clone(), batch.data));
+        let target = batch.body.clone();
+        next.pending = Some(Proposal::advance(batch));
         writer.commit(log.owned.write()?, next)?;
-        batch.body
+        target
     };
     assert_eq!(admit(&log, &suffix), 1);
     drop(log);
@@ -470,5 +471,42 @@ fn last_snapshot_keeps_exclusive_ownership_through_wal_close() -> Result<()> {
     assert_eq!(snapshot.body(), &genesis.body);
     drop(snapshot);
     assert_eq!(config.audit(None)?.published, Some(0));
+    Ok(())
+}
+
+#[test]
+fn queued_upload_keeps_bytes_without_retaining_staged_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize()?;
+    let log = Log::open(config)?;
+    let genesis = log.prepare(&key, false)?.unwrap();
+    confirm(&log, &genesis, &witness, 1);
+    admit(&log, &published(&witness));
+    let (round, initial) = log.prepare_round(&key, false, true)?.unwrap();
+    let initial = initial.unwrap();
+    let request = log.request(&round, None, false)?.unwrap();
+    let staged = {
+        let writer = log.lock()?;
+        Arc::downgrade(
+            writer
+                .head
+                .pending
+                .as_ref()
+                .unwrap()
+                .batch
+                .as_ref()
+                .unwrap(),
+        )
+    };
+    admit(&log, &published(&key));
+    assert!(staged.upgrade().is_some());
+    confirm(&log, &round, &witness, 2);
+    assert!(staged.upgrade().is_none());
+    assert_eq!(
+        log.build_request(&round, None, false, Some(&initial))?
+            .unwrap(),
+        request
+    );
     Ok(())
 }

@@ -93,7 +93,7 @@ impl Config {
             admitted: Frontier::default(),
             published: None,
             certificate: Bytes::new(),
-            pending: Some(Proposal::reserve(Body::genesis(&self.log), Bytes::new())),
+            pending: Some(Proposal::reserve(Body::genesis(&self.log))),
         };
         let digest = head.save(&tx)?;
         Anchor::create(&self.independent, &store.pins, tx, digest)?;
@@ -204,7 +204,13 @@ impl Payload {
     fn new(target: &Proposal, certificate: &Bytes) -> Result<Self> {
         Ok(Self {
             signature: target.signature.clone().ok_or(Error::Signing)?,
-            validation: target.validation.clone(),
+            // Late first uploads retain the wire bytes only, never the staged rows.
+            validation: target
+                .batch
+                .as_ref()
+                .map(|batch| batch.data.clone())
+                .unwrap_or_default(),
+
             certificate: certificate.clone(),
         })
     }
@@ -380,7 +386,7 @@ impl Log {
                     return Ok(None);
                 }
                 let mut next = writer.head.clone();
-                next.pending = Some(Proposal::reserve(batch.body, batch.data));
+                next.pending = Some(Proposal::advance(batch));
                 timed!("reserve", writer.commit(self.owned.write()?, next))?;
             }
         }
