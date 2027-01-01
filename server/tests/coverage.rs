@@ -268,11 +268,13 @@ async fn refresh(
     if size > prior {
         assert_eq!(read.next().unwrap().0, format!("/extension/{prior}/{size}"));
     }
-    let root = Identity::from(tree.root().digest);
-    let (path, proof) = read.next().unwrap();
-    assert_eq!(path, format!("/proof/{root}/-"));
-    let group = Prefix::new([0; 64].into(), 0).unwrap();
-    assert_eq!(proof, tree.group_proof(group).unwrap());
+    if size >= 800 {
+        let root = Identity::from(tree.root().digest);
+        let (path, proof) = read.next().unwrap();
+        assert_eq!(path, format!("/proof/{root}/-"));
+        let group = Prefix::new([0; 64].into(), 0).unwrap();
+        assert_eq!(proof, tree.group_proof(group).unwrap());
+    }
     let changed = size - prior;
     let batches = if changed == 0 {
         0

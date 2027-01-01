@@ -38,7 +38,6 @@ static ROUTES: LazyLock<BTreeMap<String, Bytes>> = LazyLock::new(|| {
         let mut route = |url, key: String| {
             routes.insert(url, Bytes::from(LOCAL.bytes_vec(&key)));
         };
-        route(format!("/proof/{digest}/-"), format!("group_{size}"));
         route(format!("/bucket/-/{digest}/1"), format!("bucket_{size}"));
         route(
             format!("/extension/{index}/{size}"),

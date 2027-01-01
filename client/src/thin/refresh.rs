@@ -5,7 +5,7 @@ use super::{
     AuditReport, ClientStore, Entry, Error, Hash, Identity, Network, Result, Status, audit, bucket,
     net, pin,
 };
-use actual_trash_keys::directory::{Prefix, group_proof_limit};
+use actual_trash_keys::directory::{Bucket, Prefix, group_proof_limit};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug)]
@@ -158,17 +158,20 @@ impl ClientStore<'_> {
             contacts: BTreeMap::new(),
             audits: vec![],
         };
-        let digest = Identity::from_bytes(body.directory_root().digest);
         let mut failures = Failures {
             first: None,
             notify,
         };
-        let limit = group_proof_limit(depth)?;
         for (group, paths) in groups {
-            let url = format!("/proof/{digest}/{}", bucket::prefix(group));
-            let verification = net::get(session, &url, limit)
-                .await
-                .and_then(|data| self.open_group(body, group, &data));
+            let verification = if let Some(root) = Bucket::from_root(body) {
+                Ok(vec![root])
+            } else {
+                let digest = Identity::from_bytes(body.directory_root().digest);
+                let url = format!("/proof/{digest}/{}", bucket::prefix(group));
+                net::get(session, &url, group_proof_limit(depth)?)
+                    .await
+                    .and_then(|data| self.open_group(body, group, &data))
+            };
             let Some(buckets) = failures.check(verification)? else {
                 continue;
             };

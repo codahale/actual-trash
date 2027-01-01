@@ -188,8 +188,9 @@ UTF-8 nickname identify the peer. For each size N the fixture includes
 
 - `checkpoint_N`, signed by the log and all four witnesses in
   `certificates.txt` at witness time 100.
-- `group_N` and `bucket_N`, the group proof and the newest bucket
-  record with its progressive opening at the zero-bit prefix.
+- `group_N`, the root summary for testing the group proof codec. The
+  client takes this summary directly from the checkpoint at depth zero.
+- `bucket_N`, the newest record with its progressive opening at the zero-bit prefix.
 - `extension_N` and `audit_N`, the compact extension and owner history
   interval from the immediately preceding size. Each audit record is a
   big-endian 64-bit index followed by the raw event.

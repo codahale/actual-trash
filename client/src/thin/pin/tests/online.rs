@@ -238,7 +238,6 @@ async fn check_reset(recover_owner: bool) -> Result<()> {
 #[tokio::test]
 async fn concurrent_observation_restarts_the_bucket_clock() -> Result<()> {
     use crate::thin::{Selection, Status};
-    use actual_trash_keys::directory::{Directory, Prefix};
     use std::cell::Cell;
     let mut origin = Origin::new().await;
     let url = origin.url.clone();
@@ -249,9 +248,6 @@ async fn concurrent_observation_restarts_the_bucket_clock() -> Result<()> {
     let mut store = ClientStore::create(&path, cfg.clone())?;
     let id = Identity::from([9; 64]);
     store.pin_contact("contact", id)?;
-    let tree = Directory::default();
-    let group = tree.group_proof(Prefix::new(id, 0)?)?;
-    let route = format!("/proof/{}/-", Identity::from(tree.root().digest));
     let steps = Cell::new(0);
     let sample = || {
         let step = steps.get();
@@ -278,11 +274,9 @@ async fn concurrent_observation_restarts_the_bucket_clock() -> Result<()> {
         origin
             .respond("/checkpoint", binary_response(signed(0, [860; 4])))
             .await;
-        origin.respond(&route, binary_response(group.clone())).await;
         origin
             .respond("/checkpoint", binary_response(signed(0, [970; 4])))
             .await;
-        origin.respond(&route, binary_response(group)).await;
         Ok::<(), Error>(())
     };
     let (result, served) = timeout(Duration::from_secs(10), async {

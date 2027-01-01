@@ -244,18 +244,21 @@ impl Query {
                 Ok(Some(Selected::Proof(group)))
             }
             Self::Bucket(prefix, root, end) if prefix.depth() == depth => {
-                let group = Prefix::new(prefix.key(), group_depth)?;
-                let buckets = verify_group(
-                    body.tree_size(),
-                    body.directory_root(),
-                    body.population(),
-                    group,
-                    &snapshot.group_proof(group)?,
-                )?;
-                let bucket = buckets
+                let bucket = if let Some(bucket) = Bucket::from_root(body) {
+                    bucket
+                } else {
+                    let group = Prefix::new(prefix.key(), group_depth)?;
+                    verify_group(
+                        body.tree_size(),
+                        body.directory_root(),
+                        body.population(),
+                        group,
+                        &snapshot.group_proof(group)?,
+                    )?
                     .into_iter()
                     .find(|b| b.prefix() == prefix)
-                    .ok_or(Error::Corrupt)?;
+                    .ok_or(Error::Corrupt)?
+                };
                 Ok((bucket.summary().digest == root).then_some(Selected::Bucket(bucket, end)))
             }
             _ => Ok(None),

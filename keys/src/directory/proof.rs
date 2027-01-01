@@ -338,6 +338,15 @@ pub struct Bucket {
 }
 
 impl Bucket {
+    /// Before the first split, the checkpoint directly authenticates the only bucket.
+    pub fn from_root(body: &crate::certificate::Body) -> Option<Self> {
+        (body.population().depth() == 0).then(|| Self {
+            prefix: root_path(),
+            summary: body.directory_root(),
+            size: body.tree_size(),
+        })
+    }
+
     pub fn prefix(&self) -> Prefix {
         self.prefix
     }

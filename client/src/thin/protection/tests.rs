@@ -299,16 +299,13 @@ async fn observe_genesis(
 ) -> Result<()> {
     let tree = Directory::default();
     let cert = certificate(&tree, &Frontier::default())?;
-    let proof = tree.group_proof(Prefix::new(id, 0)?)?;
-    let route = format!("/proof/{}/-", Identity::from(tree.root().digest));
-    let (result, ()) = tokio::join!(
-        store.refresh(network, 0, Selection::All, || Some(1), |_| {}),
-        async {
-            origin.respond("/checkpoint", binary_response(cert)).await;
-            origin.respond(&route, binary_response(proof)).await;
-        }
-    );
-    let report = result?;
+    let report = origin
+        .exchange(
+            "/checkpoint",
+            binary_response(cert),
+            store.refresh(network, 0, Selection::All, || Some(1), |_| {}),
+        )
+        .await?;
     assert_eq!(report.contacts[&id], Status::Verified);
     assert_eq!(report.audits[0].status, Status::Verified);
     Ok(())
@@ -354,7 +351,6 @@ async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()>
     frontier.append(root)?;
     let cert = certificate(&tree, &frontier)?;
     let digest = Identity::from(tree.root().digest);
-    let proof = tree.group_proof(Prefix::new(id, 0)?)?;
     let mut opening = event.clone();
     opening.extend(0u64.to_be_bytes());
     if revoke {
@@ -371,9 +367,6 @@ async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()>
             .respond("/extension/0/1", binary_response(root.to_vec()))
             .await;
         if write != Write::Pin {
-            origin
-                .respond(&format!("/proof/{digest}/-"), binary_response(proof))
-                .await;
             origin
                 .respond(&format!("/bucket/-/{digest}/1"), binary_response(opening))
                 .await;

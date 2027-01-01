@@ -302,6 +302,7 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
     {
         let requests = std::mem::take(&mut *paths.lock().unwrap());
         assert_eq!(&requests[..2], ["/checkpoint", "/extension/0/1"]);
+        assert!(requests.iter().all(|path| !path.starts_with("/proof/")));
         assert!(requests.iter().any(|path| path.starts_with("/bucket/")));
         assert!(requests.iter().all(|path| !path.starts_with("/audit/")));
     }

@@ -627,8 +627,6 @@ async fn directory_transcript(
         .verify(&certificate)?
         .body()
         .directory_root();
-    let proof = format!("/proof/{}/-", Identity::from(root.digest));
-    let group = CLIENT.bytes_vec(&format!("group_{n}"));
     let bucket = format!("/bucket/-/{}/1", Identity::from(root.digest));
     let record = CLIENT.bytes_vec(&format!("bucket_{n}"));
     let audit = format!("/audit/{start}/{n}");
@@ -650,7 +648,6 @@ async fn directory_transcript(
                 )
                 .await;
         }
-        origin.respond(&proof, binary_response(group)).await;
         if let Some(invalid) = invalid_bucket {
             origin.respond(&bucket, binary_response(invalid)).await;
             return;
@@ -878,12 +875,6 @@ async fn contact_selection_preserves_bucket_checks_and_independent_clocks() -> R
             let serve = async {
                 origin
                     .respond("/checkpoint", binary_response(checkpoint.clone()))
-                    .await;
-                origin
-                    .respond(
-                        &format!("/proof/{digest}/-"),
-                        binary_response(CLIENT.bytes_vec("group_1")),
-                    )
                     .await;
                 origin
                     .respond(&format!("/bucket/-/{digest}/1"), binary_response(record))
