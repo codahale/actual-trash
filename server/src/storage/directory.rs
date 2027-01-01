@@ -81,7 +81,6 @@ impl Replica {
     fn store(&self) -> Result<Store<'_>> {
         Ok(Store {
             owned: self.owned.clone(),
-            role: Role::Directory,
             pins: self.config.pins()?,
         })
     }

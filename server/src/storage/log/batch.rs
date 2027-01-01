@@ -137,7 +137,7 @@ impl Batch {
 
     /// Materialize the reserved prefix in the publication transaction.
     /// Recheck it against the snapshot, independently of the proof bytes.
-    pub(super) fn install(&self, db: &Connection, tx: &Connection, base: &State) -> Result<State> {
+    pub(super) fn install(&self, tx: &Connection, base: &State) -> Result<State> {
         let start = base.body.tree_size();
         let end = self.body.tree_size();
         if start >= end {
@@ -147,7 +147,7 @@ impl Batch {
         let mut frontier = base.frontier.clone();
         let mut parsed = Vec::new();
         for index in start..end {
-            let raw = events::event(db, end, index)?;
+            let raw = events::event(tx, end, index)?;
             let bytes = data.split_off(..raw.len()).ok_or(Error::Corrupt)?;
             if bytes != raw {
                 return Err(Error::Corrupt);
@@ -155,7 +155,7 @@ impl Batch {
             frontier.append(leaf_hash(bytes))?;
             parsed.push(Event::parse(bytes).map_err(|_| Error::Corrupt)?);
         }
-        let state = reduce(db, tx, base, frontier, parsed)?;
+        let state = reduce(tx, base, frontier, parsed)?;
         if state.body != self.body {
             return Err(Error::Corrupt);
         }

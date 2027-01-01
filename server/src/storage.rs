@@ -193,7 +193,6 @@ fn recover_progress(db: &Connection, pins: &Pins<'_>, base: &Body) -> Result<Opt
 /// Single writer. Readers can finish an existing lookup during a commit.
 pub struct Store<'a> {
     owned: Arc<Owned>,
-    role: Role,
     pins: Pins<'a>,
 }
 
@@ -223,11 +222,30 @@ impl<'a> Store<'a> {
         let config = binding(role, &pins);
         if create {
             let tx = owned.write()?;
-            tx.execute_batch("CREATE TABLE deployment(id INTEGER PRIMARY KEY CHECK(id=0),binding BLOB NOT NULL) STRICT;
-                CREATE TABLE serving(size INTEGER PRIMARY KEY,body BLOB NOT NULL,frontier BLOB NOT NULL,
-                    first BLOB,certificate BLOB NOT NULL,retired INTEGER,expired INTEGER NOT NULL DEFAULT 0) STRICT;
-                CREATE TABLE private(id INTEGER PRIMARY KEY CHECK(id=0),size INTEGER NOT NULL,body BLOB NOT NULL,
-                    frontier BLOB NOT NULL,first BLOB,certificate BLOB NOT NULL,origin INTEGER NOT NULL) STRICT;")?;
+            tx.execute_batch(
+                "CREATE TABLE deployment(
+                    id INTEGER PRIMARY KEY CHECK(id=0),
+                    binding BLOB NOT NULL
+                ) STRICT;
+                CREATE TABLE serving(
+                    size INTEGER PRIMARY KEY,
+                    body BLOB NOT NULL,
+                    frontier BLOB NOT NULL,
+                    first BLOB,
+                    certificate BLOB NOT NULL,
+                    retired INTEGER,
+                    expired INTEGER NOT NULL DEFAULT 0
+                ) STRICT;
+                CREATE TABLE private(
+                    id INTEGER PRIMARY KEY CHECK(id=0),
+                    size INTEGER NOT NULL,
+                    body BLOB NOT NULL,
+                    frontier BLOB NOT NULL,
+                    first BLOB,
+                    certificate BLOB NOT NULL,
+                    origin INTEGER NOT NULL
+                ) STRICT;",
+            )?;
             tx.execute("INSERT INTO deployment VALUES(0,?)", [&config])?;
             if role == Role::Directory {
                 replay::init(&tx)?;
@@ -237,7 +255,7 @@ impl<'a> Store<'a> {
             tx.commit()?;
             sync_parent(path.parent().ok_or(Error::Configuration)?)?;
         }
-        let mut store = Self { owned, role, pins };
+        let mut store = Self { owned, pins };
         let db = store.owned.db.begin_read()?;
         check_binding(&db, &config)?;
         let state = store.base(&db)?;
@@ -283,7 +301,7 @@ impl<'a> Store<'a> {
 
     /// Discard private directory indexes together with their occurrences.
     pub fn discard_progress(&mut self) -> Result<()> {
-        if self.role != Role::Directory {
+        if self.owned.role != Role::Directory {
             return Err(Error::Configuration);
         }
         if replay::outstanding(&*self.owned.db.begin_read()?)? {
@@ -293,11 +311,11 @@ impl<'a> Store<'a> {
     }
 
     fn reset_private(&mut self) -> Result<()> {
-        if self.role != Role::Directory {
+        if self.owned.role != Role::Directory {
             return Err(Error::Configuration);
         }
-        let size = self.base(&*self.owned.db.begin_read()?)?.body.tree_size();
         let tx = self.owned.write()?;
+        let size = self.base(&tx)?.body.tree_size();
         map::discard_after(&tx, size)?;
         events::discard_after(&tx, size)?;
         tx.execute("DELETE FROM private", [])?;
@@ -336,7 +354,6 @@ impl<'a> Store<'a> {
 
 // All index updates here are private to the caller's transaction.
 fn reduce(
-    db: &Connection,
     tx: &Connection,
     state: &State,
     frontier: Frontier,
@@ -351,7 +368,7 @@ fn reduce(
     }
     ids.sort_unstable();
     ids.dedup();
-    let mut view = state.paths(db, &ids)?;
+    let mut view = state.paths(tx, &ids)?;
     for event in &verified {
         if view.append(event)? != Effect::RepeatedRevoke {
             events::record(tx, &view.leaf(event.event().identity())?)?;

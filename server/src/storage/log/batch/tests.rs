@@ -41,7 +41,7 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
     let db = store.owned.db.begin_read()?;
     let first = Batch::select(&db, &genesis, 2, pins, MAX_BATCH_BYTES)?;
     let tx = store.owned.write()?;
-    let base = first.install(&db, &tx, &genesis)?;
+    let base = first.install(&tx, &genesis)?;
     drop(db);
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
@@ -66,7 +66,7 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
     let recovered = Batch::recover(&db, &base, &shorter.body, pins)?;
     assert_eq!(recovered.data, shorter.data);
     let tx = store.owned.write()?;
-    let installed = recovered.install(&db, &tx, &base)?;
+    let installed = recovered.install(&tx, &base)?;
     drop(db);
     tx.commit()?;
     let db = store.owned.db.begin_read()?;
@@ -102,6 +102,6 @@ fn refuse_corrupt_reservations_and_changed_bytes() -> Result<()> {
     assert!(Batch::recover(&db, &base, &Body::parse(&wrong)?, pins).is_err());
     batch.data = raw.into();
     let tx = store.owned.write()?;
-    assert!(batch.install(&db, &tx, &base).is_err());
+    assert!(batch.install(&tx, &base).is_err());
     Ok(())
 }

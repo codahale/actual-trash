@@ -90,6 +90,32 @@ proof, first opening with event and history were respectively 33.33,
 SQLite. The harness checks proofs, event bytes and history against the
 fixture. The small probe counts mainly detect large regressions.
 
+## Final verification after cleanup
+
+One additional release run per workload used the production defaults.
+Queue time measures enqueue to selection for commit, excluding coalesced
+retries. It includes time behind an earlier group. Scheduling and lock
+contention can also extend the observed wait beyond the 1 ms fill delay.
+
+| Callers | Unique/s | Entries/group | Mean queue, ms | Ack p99, ms | Inclusion p99, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, paced | 48 | 1.00 | 1.50 | 24 | 183 |
+| 32, burst | 1433 | 15.48 | 10.04 | 80 | 580 |
+| 128, sustained | 4271 | 63.25 | 10.64 | 246 | 26587 |
+
+The serial run reached 112.41 admissions/s, reopened in 3.01 s and
+audited in 3.10 s. Replay and pruning took 1,578 events/s with a
+12.9 MB WAL peak on that fixture. On the 8,192-event fixture they
+reached 1,469/s with a 29.7 MB WAL peak and 1,477/s with a 32.8 MB
+WAL peak while holding the midpoint snapshot. Total sampled directory
+space peaked at 131 and 134 MB respectively.
+
+The final configuration allows 32 concurrent read transactions and
+retains up to four idle connections per database. Page cache targets
+are 4 MiB per reader and 8 MiB per writer or checkpoint connection.
+These are budgets for the tested configuration. The measurements do
+not establish optimal pool or cache sizes.
+
 ## Reproduction
 
 Apple M4 Pro, 14 cores, 48 GiB, macOS 27.3.1, local APFS SSD, stable

@@ -83,7 +83,7 @@ impl Config {
     }
 
     /// Replay admissions and check certificates without changing either source.
-    /// An unclean shutdown may require space for a temporary database copy.
+    /// Allow scratch space for the database, its WAL and the replay indexes.
     pub fn audit(&self, retained: Option<&[u8]>) -> Result<Report> {
         let pins = self.pins()?;
         let path = self.db.canonicalize()?;
@@ -177,6 +177,10 @@ impl Payload {
 }
 
 impl Log {
+    /// Admission flush limits for the HTTP router.
+    pub const DEFAULT_GROUP_SIZE: usize = 128;
+    pub const DEFAULT_GROUP_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+
     /// Maximum cosign request size for new reservations by default.
     pub const DEFAULT_BATCH_BYTES: usize = 4 * 1024 * 1024;
     // Even the largest policy needs at most 1,251,261 bytes for one event
@@ -201,6 +205,7 @@ impl Log {
         let db = store.owned.db.begin_read()?;
         let head = Head::recover(&db, &store.pins, None)?;
         let anchor = Anchor::open(&config.independent, &store.pins, &db, head.digest())?;
+        drop(db);
         let owned = store.owned;
         let mut writer = Writer { anchor, head };
         if writer
@@ -211,7 +216,7 @@ impl Log {
         {
             let tx = owned.write()?;
             let mut next = writer.head.clone();
-            next.publish(&db, &tx, &store.pins)?;
+            next.publish(&tx, &store.pins)?;
             writer.commit(tx, next)?;
         }
         Ok(Self {
@@ -443,7 +448,7 @@ impl Log {
         target.replies.insert(id, Bytes::copy_from_slice(bytes));
         let tx = self.owned.write()?;
         if !pending || target.replies.len() >= pins.threshold() {
-            next.publish(&tx, &tx, &pins)?;
+            next.publish(&tx, &pins)?;
         }
         writer.commit(tx, next)?;
         Ok(true)

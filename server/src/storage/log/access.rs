@@ -189,7 +189,12 @@ struct Access {
 }
 
 impl Access {
-    fn new(log: Arc<Log>, token: Option<SubmissionToken>, limits: Limits) -> Self {
+    fn new(
+        log: Arc<Log>,
+        token: Option<SubmissionToken>,
+        limits: Limits,
+        queue: Arc<Queue>,
+    ) -> Self {
         Self {
             log,
             token,
@@ -197,7 +202,7 @@ impl Access {
             readers: Arc::new(Semaphore::new(16)),
             publish: Lane::new(16),
             revoke: Lane::new(2),
-            queue: Queue::new(128, Duration::from_millis(1)).unwrap(),
+            queue,
         }
     }
 
@@ -222,7 +227,15 @@ impl Access {
 }
 
 pub fn router(log: Arc<Log>, token: Option<SubmissionToken>, limits: Limits) -> Router {
-    Arc::new(Access::new(log, token, limits)).router()
+    router_with_grouping(
+        log,
+        token,
+        limits,
+        Log::DEFAULT_GROUP_SIZE,
+        Log::DEFAULT_GROUP_DELAY,
+    )
+    .unwrap()
+    .0
 }
 
 /// Configure the maximum entries per group (1–256) and delay from the
@@ -234,8 +247,7 @@ pub fn router_with_grouping(
     max_events: usize,
     delay: Duration,
 ) -> Result<(Router, Arc<GroupStats>)> {
-    let mut access = Access::new(log, token, limits);
-    access.queue = Queue::new(max_events, delay)?;
+    let access = Access::new(log, token, limits, Queue::new(max_events, delay)?);
     let stats = access.queue.stats.clone();
     Ok((Arc::new(access).router(), stats))
 }

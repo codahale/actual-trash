@@ -8,9 +8,9 @@ Build the experimental services with
 
 | Service | Network interface | Durable state |
 | --- | --- | --- |
-| `actual-trash-log` | Accepts `POST /submit/event`. Serves `GET /checkpoint` and `GET /events/{start}/{end}`. Calls witnesses. | Private redb database and independent rollback record |
+| `actual-trash-log` | Accepts `POST /submit/event`. Serves `GET /checkpoint` and `GET /events/{start}/{end}`. Calls witnesses. | Private SQLite database and independent rollback record |
 | `actual-trash-witness` | Accepts `POST /cosign`. Initiates no protocol requests. | A primary file and independent signing record for each log |
-| `actual-trash-directory` | Polls the log. Serves checkpoint, extension, proof, bucket and audit reads. | Its own redb database with serving snapshots and private replay progress |
+| `actual-trash-directory` | Polls the log. Serves checkpoint, extension, proof, bucket and audit reads. | Its own SQLite database with serving snapshots and private replay progress |
 
 [Clients](../cli/README.md) submit signed events to the log and read
 exclusively from their configured directories. A directory can start with
@@ -115,6 +115,13 @@ Connection setup has a 10 second deadline. During a transfer, each 64 KiB
 of body data renews the 30 second timeout. Allow for both transfer time and
 witness validation when sizing batches.
 
+The log groups up to 128 verified submissions for a single database
+commit and one sync of the independent record. It waits up to 1 ms from
+the first queued entry to fill a group. A preceding commit can delay
+the next group further. Publications and revocations have separate
+verification and queue capacity. A full queue returns 503. Admission
+does not wait for a witness or the next checkpoint.
+
 A successful submission is an empty HTTP 200 after durable admission or
 recognition of the same bytes. After a lost response, retry the exact
 event at the same log. A competing or ineffective publication can enter
@@ -189,10 +196,22 @@ canonical paths. Leave adjacent `.lock` files in place and avoid hard
 links. Use storage that honors flushes. Stop the service before copying its
 data. Preserve the original pins and protect each seed separately.
 
-The log and directory each use a private redb database. The log's
-`--independent` file tracks the committed generation and digest, including
-admissions beyond the published prefix, the publication and any pending
-reservation. Keep it current **outside the log database's backup and
+The log and directory each use a private SQLite database in WAL mode
+with full synchronous commits. Use a local filesystem. After stopping the
+service, copy the database **together with its adjacent `-wal` file if
+present**. The WAL can contain acknowledged writes. Restore the pair into
+a clean directory under matching names. SQLite rebuilds the `-shm` index.
+Never mix files from different snapshots or delete an outstanding WAL.
+
+The server checkpoints the WAL in the background and after directory
+replay batches. Monitor disk usage, checkpoint failures, admission
+latency and publication backlog. Slow directory readers retain the map
+versions they need while allowing WAL space to be reused. See the
+[storage benchmarks](benches/storage/RESULTS.md).
+
+The log's `--independent` file tracks the committed generation and digest,
+including admissions beyond the published prefix, the publication and any
+pending reservation. Keep it current **outside the log database's backup and
 restore domain**. A saved public checkpoint alone cannot detect loss of an
 unpublished admission or reservation.
 
@@ -218,7 +237,7 @@ an independently retained binary checkpoint. Do not supply a signing seed
 or witness URLs.
 
 ```sh
-actual-trash-log --db log.redb --independent records/log \
+actual-trash-log --db log.sqlite --independent records/log \
     --signing-vk log.vk --threshold 2 --faults 0 \
     --witness w0.vk --witness w1.vk --witness w2.vk \
     audit --checkpoint retained.checkpoint
@@ -227,10 +246,10 @@ actual-trash-log --db log.redb --independent records/log \
 Audit checks every admission, the event and subtree indexes, replay of the
 published map and histories, saved signatures, reservations and agreement
 with the independent record. It verifies a retained checkpoint against its
-prefix regardless of age. Allow space for a temporary replay database.
-After an unclean shutdown, redb may also need space for a full temporary
-copy of the log database to recover it. Audit leaves the original database
-and independent record unchanged and makes no network requests.
+prefix regardless of age. Audit copies the stopped database and any
+WAL into a temporary directory for recovery. Allow space for that copy and
+a separate replay database. Audit leaves the source files and independent
+record unchanged and makes no network requests.
 The output reports the number `admitted` and the `published` and `pending`
 sizes, with `none` for an absent checkpoint.
 
@@ -259,8 +278,9 @@ A new directory can initialize against an existing log at any time.
 - **Directory.** Network outages and bad proofs trigger retries. Invalid
   authenticated events or disagreement with the signed map halt replay
   while the last verified snapshot remains available. Stop the process,
-  preserve the database and run `status` with the same pins. Investigate
-  the reported target and batch start. Use `recover --log-url URL --ca FILE`
+  [preserve the database and WAL](#storage-and-backups), then run
+  `status` with the same pins. Investigate the reported target and batch
+  start. Use `recover --log-url URL --ca FILE`
   to replay that exact target from the last serving checkpoint. Only a
   successful installation clears the halt.
 

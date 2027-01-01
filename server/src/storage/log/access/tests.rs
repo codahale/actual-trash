@@ -119,7 +119,12 @@ async fn direct_revocation_has_separate_capacity_and_budget() -> Result<()> {
         per_ip: NonZeroU32::new(1),
         ..Limits::default()
     };
-    let access = Arc::new(Access::new(log.clone(), Some(token()), limits));
+    let access = Arc::new(Access::new(
+        log.clone(),
+        Some(token()),
+        limits,
+        Queue::new(Log::DEFAULT_GROUP_SIZE, Log::DEFAULT_GROUP_DELAY)?,
+    ));
     let app = access.clone().router();
     let publication = signed(7, false);
     let response = send(&app, submission(&publication), 401).await;
@@ -311,7 +316,12 @@ async fn buffered_responses_hold_reader_capacity_until_the_last_slice_drops() ->
     let (config, key, witness) = fixture(dir.path());
     config.initialize()?;
     let log = Arc::new(Log::open(config)?);
-    let mut access = Access::new(log.clone(), None, Limits::default());
+    let mut access = Access::new(
+        log.clone(),
+        None,
+        Limits::default(),
+        Queue::new(Log::DEFAULT_GROUP_SIZE, Log::DEFAULT_GROUP_DELAY)?,
+    );
     access.readers = Arc::new(Semaphore::new(1));
     let app = Arc::new(access).router();
     accepted(&app, &signed(8, false)).await;
@@ -483,7 +493,8 @@ async fn queued_retries_are_bounded_and_leave_room_for_revocations() -> Result<(
         .unwrap()
         .unwrap()?;
     direct.await.unwrap()?;
-    assert_eq!(queue.stats.counts(), (1, 2));
+    let (groups, entries, _) = queue.stats.totals();
+    assert_eq!((groups, entries), (1, 2));
     drop(log);
     assert_eq!(config.audit(None)?.admitted, 2);
     Ok(())
@@ -520,7 +531,8 @@ async fn grouped_retries_preserve_each_window_and_retry_after() -> Result<()> {
     }
     assert!(matches!(later.await.unwrap(), Err(Error::RateLimited(9))));
     new_window.await.unwrap()?;
-    assert_eq!(queue.stats.counts(), (1, 4));
+    let (groups, entries, _) = queue.stats.totals();
+    assert_eq!((groups, entries), (1, 4));
     drop(log);
     assert_eq!(config.audit(None)?.admitted, 2);
     Ok(())

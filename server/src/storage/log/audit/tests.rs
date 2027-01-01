@@ -67,7 +67,7 @@ fn historical_certificate_and_unpublished_suffix() -> Result<()> {
             events::append(&tx, &mut admitted, bytes)?;
         }
         let batch = raw.iter().map(|r| Event::parse(r).unwrap()).collect();
-        state = reduce(&tx, &tx, &state, admitted.clone(), batch)?;
+        state = reduce(&tx, &state, admitted.clone(), batch)?;
         if admitted.size() == 1 {
             archived = certificate(&state.body);
         }
@@ -110,7 +110,7 @@ fn detect_inconsistent_derived_indexes() -> Result<()> {
         events::append(&tx, &mut admitted, bytes)?;
     }
     let batch = raw.iter().map(|r| Event::parse(r).unwrap()).collect();
-    let state = reduce(&tx, &tx, &State::genesis(&pins()), admitted.clone(), batch)?;
+    let state = reduce(&tx, &State::genesis(&pins()), admitted.clone(), batch)?;
     tx.commit()?;
     let audit = || replay(&db, &pins(), &admitted, Some(&state), None);
     audit()?;
@@ -165,7 +165,7 @@ fn replay_crosses_scratch_batch_without_reusing_versions() -> Result<()> {
         events::append(&tx, &mut admitted, bytes)?;
     }
     let batch = raw.iter().map(|r| Event::parse(r).unwrap()).collect();
-    let state = reduce(&tx, &tx, &State::genesis(&pins()), admitted.clone(), batch)?;
+    let state = reduce(&tx, &State::genesis(&pins()), admitted.clone(), batch)?;
     tx.commit()?;
     replay(&db, &pins(), &admitted, Some(&state), None)?;
     let tx = db.transaction()?;

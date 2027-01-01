@@ -196,7 +196,7 @@ impl Store<'_> {
         now: u64,
         mode: Mode,
     ) -> Result<Option<Frontier>> {
-        if self.role != Role::Directory {
+        if self.owned.role != Role::Directory {
             return Err(Error::Configuration);
         }
         let Batch {
@@ -285,7 +285,7 @@ impl Store<'_> {
         for &bytes in raw {
             events::append(&tx, &mut indexed, bytes)?;
         }
-        let next = match reduce(&tx, &tx, &state, indexed, parsed) {
+        let next = match reduce(&tx, &state, indexed, parsed) {
             Err(Error::Verification(Verification::InvalidEvent)) => {
                 tx.abort()?;
                 self.halt(mode, BAD_EVENT)?;

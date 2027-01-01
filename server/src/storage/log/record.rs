@@ -222,8 +222,8 @@ impl Head {
 
     /// Publish on quorum, or refresh a certified base even while the next
     /// body is pending. Existing database readers keep their old snapshots.
-    pub fn publish(&mut self, db: &Connection, tx: &Connection, pins: &Pins<'_>) -> Result<()> {
-        let current = snapshot::current(db)?.map(|(state, _)| state);
+    pub fn publish(&mut self, tx: &Connection, pins: &Pins<'_>) -> Result<()> {
+        let current = snapshot::current(tx)?.map(|(state, _)| state);
         let advance = self
             .pending
             .as_ref()
@@ -235,7 +235,7 @@ impl Head {
                 data: std::mem::take(&mut p.validation),
             };
             let state = if let Some(base) = current {
-                let state = batch.install(db, tx, &base)?;
+                let state = batch.install(tx, &base)?;
                 if tx.execute(
                     "DELETE FROM serving WHERE size = ?1",
                     [key(base.body.tree_size())],

@@ -105,7 +105,7 @@ pub(super) fn replay(
                 .paths(db, &ids)
                 .map_err(|e| Error::Audit(format!("published paths for [{start}, {stop}): {e}")))?;
             let tx = scratch.transaction()?;
-            state = reduce(&tx, &tx, &state, frontier.clone(), events)
+            state = reduce(&tx, &state, frontier.clone(), events)
                 .map_err(|e| Error::Audit(format!("replaying [{start}, {stop}): {e}")))?;
             map::prune(&tx, stop)?;
             tx.commit()?;

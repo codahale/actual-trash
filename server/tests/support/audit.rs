@@ -74,7 +74,7 @@ pub fn advance(log: &Log, size: usize, replies: usize) {
 }
 
 // Build each state once. Test cases copy only closed databases and never
-// depend on filesystem timing or the physical placement of redb pages.
+// depend on filesystem timing or the physical placement of SQLite pages.
 struct Image {
     database: Vec<u8>,
     record: Vec<u8>,

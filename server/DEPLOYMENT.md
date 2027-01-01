@@ -60,7 +60,7 @@ role, including each witness.
 
 Use these small launch scripts to keep the pins and paths consistent.
 Each witness owns a separate primary file and an independent record
-named for the log fingerprint. The log and directory own separate redb
+named for the log fingerprint. The log and directory own separate SQLite
 databases. The log's independent record is the file `records/log`.
 
 ```sh
@@ -74,7 +74,7 @@ exec actual-trash-witness --signing-seed "$name.seed" --signing-vk "$name.vk" \
 EOF
 
 cat > log.sh <<'EOF'
-exec actual-trash-log --db log.redb --independent records/log \
+exec actual-trash-log --db log.sqlite --independent records/log \
     --signing-seed log.seed --signing-vk log.vk --threshold 2 --faults 0 \
     --witness w0.vk=https://127.0.0.1:9444 \
     --witness w1.vk=https://127.0.0.1:9445 \
@@ -82,7 +82,7 @@ exec actual-trash-log --db log.redb --independent records/log \
 EOF
 
 cat > directory.sh <<'EOF'
-exec actual-trash-directory --db directory.redb --log-key log.vk \
+exec actual-trash-directory --db directory.sqlite --log-key log.vk \
     --witness w0.vk --witness w1.vk --witness w2.vk --threshold 2 --faults 0 "$@"
 EOF
 
@@ -223,7 +223,7 @@ curl --fail --silent --show-error --cacert roots.pem \
     https://127.0.0.1:9447/checkpoint -o retained.checkpoint
 stop_services
 sh directory.sh status
-actual-trash-log --db log.redb --independent records/log \
+actual-trash-log --db log.sqlite --independent records/log \
     --signing-vk log.vk --threshold 2 --faults 0 \
     --witness w0.vk --witness w1.vk --witness w2.vk \
     audit --checkpoint retained.checkpoint

@@ -13,11 +13,12 @@ const MAX_GROUP: usize = 256;
 pub(super) const PER_LANE: usize = 2 * MAX_GROUP;
 
 #[derive(Default)]
-pub struct GroupStats(Mutex<(u64, u64)>);
+pub struct GroupStats(Mutex<(u64, u64, Duration)>);
 
 impl GroupStats {
-    /// Completed groups and their total entries, excluding coalesced retries.
-    pub fn counts(&self) -> (u64, u64) {
+    /// Completed groups, entries and cumulative time from enqueue to
+    /// selection for commit. Coalesced retries do not add entries.
+    pub fn totals(&self) -> (u64, u64, Duration) {
         *self.0.lock().unwrap()
     }
 }
@@ -95,6 +96,7 @@ impl Queue {
             let result = tokio::task::spawn_blocking(move || {
                 // Wait on the writer thread so the HTTP runtime needs no timer
                 // driver. Arrivals can fill the next group during the commit.
+                let mut waiting = Duration::ZERO;
                 let batch: Vec<_> = {
                     let pending = queue.pending.lock().unwrap();
                     let delay = queue.delay.saturating_sub(pending.next[0].0.elapsed());
@@ -103,18 +105,24 @@ impl Queue {
                         .wait_timeout_while(pending, delay, |p| p.next.len() < queue.cap)
                         .unwrap();
                     let n = queue.cap.min(pending.next.len());
+                    let selected = Instant::now();
                     pending
                         .next
                         .drain(..n)
-                        .map(|(_, request)| request)
+                        .map(|(queued, request)| {
+                            waiting += selected.duration_since(queued);
+                            request
+                        })
                         .collect()
                 };
-                writer.admit_group(&batch).map(|results| (batch, results))
+                writer
+                    .admit_group(&batch)
+                    .map(|results| (batch, results, waiting))
             })
             .await
             .unwrap_or_else(|error| Err(std::io::Error::other(error).into()));
             let mut pending = self.pending.lock().unwrap();
-            let (batch, results) = match result {
+            let (batch, results, waiting) = match result {
                 Ok(group) => group,
                 // Closing every channel fails both groups with HTTP 503.
                 Err(error) => {
@@ -128,6 +136,7 @@ impl Queue {
                 let mut stats = self.stats.0.lock().unwrap();
                 stats.0 += 1;
                 stats.1 += batch.len() as u64;
+                stats.2 += waiting;
             }
             if pending.next.is_empty() {
                 // The last response can be followed by an immediate reopen.

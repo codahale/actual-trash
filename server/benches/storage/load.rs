@@ -40,11 +40,12 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
     let log = Arc::new(Log::open(config.clone()).unwrap());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let cap = std::env::var("GROUP_CAP").map_or(128, |s| s.parse().unwrap());
-        let delay = std::env::var("GROUP_US").map_or(1000, |s| s.parse().unwrap());
-        let (app, stats) =
-            router_with_grouping(log.clone(), None, limits, cap, Duration::from_micros(delay))
-                .unwrap();
+        let cap =
+            std::env::var("GROUP_CAP").map_or(Log::DEFAULT_GROUP_SIZE, |s| s.parse().unwrap());
+        let delay = std::env::var("GROUP_US").map_or(Log::DEFAULT_GROUP_DELAY, |s| {
+            Duration::from_micros(s.parse().unwrap())
+        });
+        let (app, stats) = router_with_grouping(log.clone(), None, limits, cap, delay).unwrap();
         let (stop, done) = mpsc::channel::<()>();
         let writer = log.clone();
         let publisher = tokio::task::spawn_blocking(move || {
@@ -105,10 +106,12 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
         let elapsed = start.elapsed().as_secs_f64();
         stop.send(()).unwrap();
         let rounds = publisher.await.unwrap();
-        let (groups, entries) = stats.counts();
+        let (groups, entries, waiting) = stats.totals();
         println!(
-            "cap={cap} delay_us={delay} groups={groups} mean_entries={:.2}",
-            entries as f64 / groups as f64
+            "cap={cap} delay_us={} groups={groups} mean_entries={:.2} mean_queue_ms={:.3}",
+            delay.as_micros(),
+            entries as f64 / groups as f64,
+            waiting.as_secs_f64() * 1000.0 / entries as f64
         );
         let size = raw.len() - 1;
         let busy: u64 = completed.iter().map(|r| r.3).sum();

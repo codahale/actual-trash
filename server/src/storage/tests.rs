@@ -240,8 +240,7 @@ fn process_exit_during_replay() {
         let raw = publication(22, None);
         events::append(&tx, &mut frontier, &raw).unwrap();
         let base = State::genesis(&pins());
-        let db = store.owned.db.begin_read().unwrap();
-        let state = reduce(&db, &tx, &base, frontier, vec![Event::parse(&raw).unwrap()]).unwrap();
+        let state = reduce(&tx, &base, frontier, vec![Event::parse(&raw).unwrap()]).unwrap();
         state.install(&tx, &certificate(&state.body, 6), 6).unwrap();
         std::process::exit(71);
     }
@@ -421,7 +420,7 @@ fn admitted_suffix_and_independent_replica() -> Result<()> {
         parsed.push(Event::parse(bytes).unwrap());
     }
     let tx = log.owned.write()?;
-    let updated = reduce(&db, &tx, &log.base(&db)?, f, parsed)?;
+    let updated = reduce(&tx, &log.base(&db)?, f, parsed)?;
     let cert = certificate(&updated.body, 1);
     updated.install(&tx, &cert, 1)?;
     tx.commit()?;

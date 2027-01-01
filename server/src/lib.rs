@@ -28,7 +28,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
-    Database(redb::Error),
     Sqlite(rusqlite::Error),
     /// An I/O or consistency failure disabled this witness store.
     WitnessStopped,
@@ -54,7 +53,6 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Io(e) => return e.fmt(f),
             Self::Sqlite(e) => return write!(f, "SQLite error ({e})"),
-            Self::Database(e) => return write!(f, "database error ({e})"),
             Self::WitnessStopped => "witness signing halted",
             Self::Schema => "unsupported storage format",
             Self::Configuration => "store belongs to a different role, key or witness policy",
@@ -77,7 +75,6 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::Database(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Verification(e) => Some(e),
             _ => None,
@@ -96,22 +93,6 @@ impl From<rusqlite::Error> for Error {
         Self::Sqlite(e)
     }
 }
-
-macro_rules! database_error {
-    ($($kind:ty),+) => {
-        $(impl From<$kind> for Error {
-            fn from(e: $kind) -> Self { Self::Database(e.into()) }
-        })+
-    };
-}
-
-database_error!(
-    redb::DatabaseError,
-    redb::TableError,
-    redb::StorageError,
-    redb::TransactionError,
-    redb::CommitError
-);
 
 impl From<actual_trash_keys::directory::Error> for Error {
     fn from(_: actual_trash_keys::directory::Error) -> Self {
