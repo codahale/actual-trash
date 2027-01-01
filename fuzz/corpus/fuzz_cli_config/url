@@ -1,9 +1,0 @@
-store='client.store'
-ca='ca.pem'
-threshold=1
-witnesses=['w0']
-stale_after_seconds=3600
-directories=['https://dir.test']
-[log]
-url='https://[::1]:8443/keys'
-key='log.vk'

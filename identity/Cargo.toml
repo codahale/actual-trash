@@ -10,3 +10,6 @@ getrandom = ["verified-garbage/getrandom"]
 
 [dependencies]
 verified-garbage.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

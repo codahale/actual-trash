@@ -32,35 +32,20 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-stable-
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --locked --workspace --exclude actual-trash-fuzz --all-targets -- -D warnings
-      - run: cargo +stable check --locked -p actual-trash-keys --lib
-      - run: cargo +stable check --locked -p actual-trash-client --lib
-      - run: cargo +stable check --locked -p actual-trash-client --features sync --lib
-      - name: Test client recovery and local key management without HTTPS
-        run: cargo +stable test --locked -p actual-trash-client --test recovery --test local
-      - name: Build the operator key generator, log, witnesses and directory
-        run: cargo +stable build --locked -p actual-trash-server --bins
-      - name: Build the standalone client CLI
-        run: cargo +stable build --locked -p actual-trash-cli --bin actual-trash
       - name: Test the YubiKey provider against simulated USB PIV responses
         if: matrix.runner == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libpcsclite-dev
-          cargo +stable clippy --locked -p actual-trash-cli --features yubikey --all-targets -- -D warnings
-          cargo +stable test --locked -p actual-trash-cli --features yubikey
-      - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --features actual-trash-client/sync --lib --no-deps
+          cargo +stable clippy --locked -p actual-trash-hardware --features yubikey --all-targets -- -D warnings
+          cargo +stable test --locked -p actual-trash-hardware --features yubikey
+      - run: cargo +stable doc --locked --workspace --exclude actual-trash-fuzz --lib --no-deps
         env:
           RUSTDOCFLAGS: '-D warnings'
-      - name: Test workspace including HTTPS sync, process restarts and offline messages
+      - name: Test workspace
         run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz
         env:
           RAYON_NUM_THREADS: '1'
-      - name: Exercise HTTPS provisioning, authenticated admission, restart, emergency revocation and offline audit
-        if: runner.os == 'Linux'
-        run: python3 -B cli/tests/live.py
-      - name: Exercise the manual QA launcher and client helpers
-        if: runner.os == 'Linux'
-        run: python3 -B qa/test.py
       - if: matrix.runner == 'ubuntu-24.04'
         run: cargo +stable test --locked --workspace --exclude actual-trash-fuzz --release
         env:

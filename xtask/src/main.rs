@@ -50,7 +50,7 @@ enum Task {
         #[arg(long, value_name = "PATH")]
         lcov: Option<PathBuf>,
     },
-    /// Check formatting, Clippy, docs, weekly-fuzz tests, debug/release tests, live provisioning and QA.
+    /// Check formatting, Clippy, docs, weekly-fuzz tests and debug/release tests.
     Ci,
 }
 
@@ -152,12 +152,7 @@ fn cov_command(html: bool, lcov: Option<&Path>) -> Command {
 
 fn doc() -> io::Result<()> {
     run(workspace(&["doc"])
-        .args([
-            "--features",
-            "actual-trash-client/sync",
-            "--lib",
-            "--no-deps",
-        ])
+        .args(["--lib", "--no-deps"])
         .env("RUSTDOCFLAGS", "-D warnings"))
 }
 
@@ -186,9 +181,6 @@ fn execute(task: Task) -> io::Result<()> {
             run(&mut weekly_fuzz_tests())?;
             run(tests(false).env("RAYON_NUM_THREADS", "1"))?;
             run(tests(true).env("RAYON_NUM_THREADS", "4"))?;
-            run(Command::new("python3").args(["-B", "cli/tests/live.py"]))?;
-            #[cfg(unix)]
-            run(Command::new("python3").args(["-B", "qa/test.py"]))?;
             Ok(())
         }
     }

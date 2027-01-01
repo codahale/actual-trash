@@ -7,9 +7,9 @@ Its SHA-256 digest is
 The crate is licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
 
 The [workspace manifest](../../Cargo.toml) selects this copy with
-`[patch.crates-io]`. The client pins the matching version as an optional
+`[patch.crates-io]`. The hardware crate pins the matching version as an optional
 macOS dependency. Keep both in sync when updating the crate. A different
-workspace using the client with Secure Enclave support must also select
+workspace using the hardware crate with Secure Enclave support must also select
 this binding in its root manifest.
 
 ## Local changes
@@ -46,5 +46,5 @@ xcrun swiftc -warnings-as-errors \
 target/check-cryptokit
 ```
 
-The [manual Secure Enclave walkthrough](../../qa/SECURE-ENCLAVE.md)
-checks the actual system dialogs and the CLI.
+The [Secure Enclave example](../../hardware/examples/secure-enclave-qa.rs)
+checks a freshly enrolled key on an unlocked Mac.

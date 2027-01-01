@@ -1,36 +1,19 @@
-#[path = "../../server/tests/support/admission.rs"]
-pub mod admission;
-#[path = "../../server/tests/support/audit.rs"]
-pub mod audit;
 #[path = "../../test-support/fail_read_after.rs"]
 pub mod fail_read_after;
 #[path = "../../messages/tests/support/fault.rs"]
 pub mod fault;
 #[path = "../../messages/tests/support/fixtures.rs"]
 pub mod fixtures;
-#[path = "../../server/tests/support/http.rs"]
-pub mod http;
-#[path = "../../keys/tests/support/mod.rs"]
-pub mod key_events;
 #[path = "../../messages/tests/support/keys.rs"]
 pub mod keys;
 #[path = "../../messages/tests/support/layout.rs"]
 pub mod layout;
-#[path = "../../client/tests/support/local.rs"]
-pub mod local;
 #[path = "../../messages/tests/support/messages.rs"]
 pub mod messages;
-pub use actual_trash_client::thin::{offline, scenarios as sync};
-#[path = "../../server/tests/support/provision.rs"]
-pub mod provision;
 #[path = "../../messages/tests/support/scheduled.rs"]
 pub mod scheduled;
 #[path = "../../messages/tests/support/signatures.rs"]
 pub mod signatures;
-#[path = "../../server/tests/support/storage.rs"]
-pub mod storage;
-#[path = "../../client/tests/support/store.rs"]
-pub mod store;
 /// Zero-defaulting byte reader so libFuzzer exercises every input length
 /// starting from 0 bytes instead of rejecting short inputs.
 pub struct Cursor<'a>(&'a [u8]);

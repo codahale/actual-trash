@@ -1,4 +1,4 @@
-//! Identities, public key hashes and signers shared by Actual Trash Messages and Keys.
+//! Identities, public key hashes and signers for Actual Trash.
 //!
 //! The `getrandom` feature implements [Signer] for [SigningKey87] using
 //! operating system randomness. The Messages crate enables it.
@@ -93,7 +93,7 @@ impl fmt::Display for Identity {
     }
 }
 
-/// The input was not exactly 128 lowercase hexadecimal characters (KEYS.md §4.3).
+/// The input was not exactly 128 lowercase hexadecimal characters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidIdentity;
 
