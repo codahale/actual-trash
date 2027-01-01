@@ -5,6 +5,7 @@ use super::{Deployment, Error, Hash, Result};
 use actual_trash_https::{
     BINARY, Endpoint, Incoming, Session, SubmissionToken, TlsConnector, Transfer, binary, connector,
 };
+use actual_trash_keys::Event;
 use http_body_util::BodyExt;
 use hyper::{
     Request, Response, StatusCode,
@@ -168,6 +169,26 @@ impl Input {
             out.extend_from_slice(&self.chunk.split_to(len));
         }
         Ok(out)
+    }
+
+    pub(super) async fn field<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)
+            .await?
+            .try_into()
+            .map_err(|_| Error::InvalidResponse)
+    }
+
+    pub(super) async fn peek(&mut self) -> Result<u8> {
+        if self.eof().await? {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(self.chunk[0])
+    }
+
+    /// Read exactly one event so a revocation can take effect before any further read.
+    pub(super) async fn event(&mut self) -> Result<Vec<u8>> {
+        let len = Event::size_for_tag(self.peek().await?)?;
+        self.take(len).await
     }
 
     async fn bounded(mut self, limit: usize) -> Result<Vec<u8>> {

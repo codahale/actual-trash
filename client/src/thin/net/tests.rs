@@ -476,7 +476,7 @@ async fn complete_evidence_is_available_before_a_trailing_error() {
     let result = origin
         .exchange("/directory/bucket", response, async {
             stream(start(&session, "/bucket").await?, async |input| {
-                let bytes = input.take(raw.len()).await?;
+                let bytes = input.event().await?;
                 let event = actual_trash_keys::Event::parse(&bytes)?.verify()?;
                 verified = event.event().is_revoke();
                 gate.notify_one();

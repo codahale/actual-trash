@@ -289,14 +289,14 @@ async fn maximum_interval_and_final_event() {
         directory::{Population, Summary},
         tlog::Error,
     };
-    const LIMIT: usize = 2_275_968;
+    const LIMIT: usize = 2_275_712;
     const PATH: &str = "/events/0/18446744073709551615";
     let key = DecapsulationKey1024::from_seed(&[91; 64]).unwrap();
     let mut bytes = Vec::with_capacity(LIMIT + 1);
     let mut prior = Frontier::default();
     for i in 0..256 {
         let event = publication(i, Some(&key));
-        assert_eq!(event.len(), 8861);
+        assert_eq!(event.len(), 8860);
         prior.append(leaf_hash(&event)).unwrap();
         bytes.extend(event);
     }
@@ -352,7 +352,7 @@ async fn maximum_interval_and_final_event() {
             .await
             .unwrap();
         assert_eq!(batch.raw.len(), 256);
-        for (event, expected) in batch.raw.iter().zip(bytes[..offset].as_chunks::<8861>().0) {
+        for (event, expected) in batch.raw.iter().zip(bytes[..offset].as_chunks::<8860>().0) {
             assert_eq!(event.as_ref(), expected);
         }
         assert_eq!(batch.remaining, proof);
@@ -462,9 +462,9 @@ async fn revalidation_preserves_cursor_and_checks_all_authenticated_bytes() {
     assert_eq!(f, frontier(512));
     assert_eq!(cached, roots(512, 1024));
 
-    let mut bad_flag = publication(1, None);
-    bad_flag[Event::SIZES[1] - size_of::<actual_trash_keys::certificate::Signature>() - 1] = 2;
-    for malformed in [bad_flag, EVENT[..100].to_vec()] {
+    let mut wrong_tag = publication(1, None);
+    wrong_tag[0] = 3;
+    for malformed in [wrong_tag, EVENT[..100].to_vec()] {
         let invalid = single(&malformed);
         let rejected = origin
             .exchange(

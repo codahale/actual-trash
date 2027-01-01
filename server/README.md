@@ -193,7 +193,8 @@ schedule. Keep replication independent of request processing.
 The log and its caches see replication progress, timing and volume.
 Submissions reveal the submitted key to the log. Directory operators and
 their intermediaries can see requested prefixes and timing. Owner audit
-paths expose the **complete fingerprint and both history heads**. Keep
+paths carry positions that reveal the **complete fingerprint and both
+history heads** through the public log. Keep
 access logs, telemetry and caches within the same trust boundary. To keep
 lookups local, run a directory locally and configure only local directories
 on the client. See [KEYS.md §10.5](../KEYS.md#105-deployment-timing-and-network-privacy-hygiene).

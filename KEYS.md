@@ -175,16 +175,16 @@ Appendix B explains how the protocol meets these targets under the threat model 
 
 **Replication and lookup costs**
 
-- **Directory replication.** Each directory server downloads the whole history and replays it once for all its clients. Running one locally incurs the same cost. At four rotations per year each encryption-enabled identity adds `4 × 8,861 = 35,444` event bytes per year. The estimates below count rotations alone, excluding initial publications, checkpoints, proofs and retries.
+- **Directory replication.** Each directory server downloads the whole history and replays it once for all its clients. Running one locally incurs the same cost. At four rotations per year each encryption-enabled identity adds `4 × 8,860 = 35,440` event bytes per year. The estimates below count rotations alone, excluding initial publications, checkpoints, proofs and retries.
 
   | Active identities | Average per directory server per day | Per directory server per year | Bootstrap after three years |
   |---:|---:|---:|---:|
-  | 1,000 | 97 KB | 35.44 MB | 106.33 MB |
-  | 10,000 | 971 KB | 354.44 MB | 1.06 GB |
-  | 10,000,000 | 971 MB | 354.44 GB | 1.06 TB |
+  | 1,000 | 97 KB | 35.44 MB | 106.32 MB |
+  | 10,000 | 971 KB | 354.40 MB | 1.06 GB |
+  | 10,000,000 | 971 MB | 354.40 GB | 1.06 TB |
 
 - **Incremental replay.** A directory fetches only new events. An advance of up to 256 events takes one event request with no proof. For larger advances, compact extensions authenticate each batch against the same target (§6.4). Retrying an interrupted batch requires at most 256 events. For a bootstrap of 120 million events without retries, proofs add about 30 MB if the directory retains the outstanding roots between batches and about 511 MB if it discards them after every batch (§10.3).
-- **Bucket costs.** With uniformly distributed fingerprints, 10 million active encryption keys, 100 million revoked identities and no other histories give `b = 18` and about 420 records per bucket. Under the recommended schedule (§10.3), a cold read of 38 keys and 382 revocations without retries takes at most 3,191,806 bytes including progressive proofs, about 319 MB for 100 such buckets. A separate group proof can expose a lone history’s fingerprint and position (§2.3). It covers 32 buckets in at most 4,017 bytes at this depth. Quarterly rotations alone average 0.42 changes per bucket per day. The split rule bounds the mean population below 800 leaves (§4.2). Individual buckets can be much larger, increasing the cost of both contact and owner refreshes.
+- **Bucket costs.** With uniformly distributed fingerprints, 10 million active encryption keys, 100 million revoked identities and no other histories give `b = 18` and about 420 records per bucket. Under the recommended schedule (§10.3), a cold read of 38 keys and 382 revocations without retries takes at most 3,191,768 bytes including progressive proofs, about 319 MB for 100 such buckets. A separate group proof can expose a lone history’s fingerprint and position (§2.3). It covers 32 buckets in at most 4,017 bytes at this depth. Quarterly rotations alone average 0.42 changes per bucket per day. The split rule bounds the mean population below 800 leaves (§4.2). Individual buckets can be much larger, increasing the cost of both contact and owner refreshes.
 
 **Availability and monitoring**
 
@@ -259,7 +259,7 @@ Notation follows [MESSAGES.md](MESSAGES.md) §§3.1, 4.1.
 
 - `|x|` counts bytes in a byte string or elements in a set. Indices and offsets start at zero. `x[a..b]` and `[a, b)` exclude `b`. `x[a..]` runs to the end. `a..=b` includes `b`.
 - A log index `j` identifies the event at **position** `j + 1`, the first log size that includes it. A position of zero denotes no event. A change at position `M` is covered by a checkpoint of size `s` exactly when `M ≤ s` on the same history.
-- `u8`, `u16`, `u32` and `u64` are big-endian unsigned integers. `‖` denotes concatenation.
+- `u8`, `u16` and `u64` are big-endian unsigned integers. `‖` denotes concatenation.
 - `popcount(x)` is the number of `1` bits in the unsigned integer or byte string `x` (`0 ≤ popcount(x) ≤ 64` for `u64`).
 - `0^n` denotes `n` zero bytes.
 - Length calculations use exact integers. Implementations MUST check bounds and prevent overflow and underflow before using lengths for allocation, indexing, or I/O.
@@ -278,7 +278,7 @@ In the checkpoint and witness sizes below, `B` is the signer bitmap length, `s` 
 | ML-KEM-1024 `ek` | 1,568 |
 | SHA-512 digests (`id`, `pkh_mldsa`, `pkh_kem`, tree hashes) | 64 each |
 | **Key events (§4.1)** | |
-| `Publish` (tag `1`, `has_ek = 0` / `has_ek = 1`) | 7,293 / 8,861 (`1 + 2,592 + 8 + 64 + 1 + [1,568] + 4,627`) |
+| `Publish` (tags `1` / `3`) | 7,292 / 8,860 (`1 + 2,592 + 8 + 64 + [1,568] + 4,627`) |
 | `Revoke` (tag `2`) | 7,220 (`1 + 2,592 + 4,627`) |
 | **Tlog, checkpoints, and witnesses (§§5–7)** | |
 | `checkpoint_body` | 232 |
@@ -293,10 +293,10 @@ In the checkpoint and witness sizes below, `B` is the signer bitmap length, `s` 
 | Directory value `V` (absent / signing only / encryption enabled / revoked) | 1 / 81 / 145 / 81 |
 | Prior leaf for a witness (empty / history only / signing only / encryption enabled / revoked) | 8 / 73 / 153 / 217 / 153 |
 | Witness multiproof including prior leaves (§5.3) | At most 46,298 per distinct target |
-| Owner history record including length and index (§7.5) | 7,305 or 8,873 for `Publish`, 7,232 for `Revoke` |
-| Bucket record before proof (history only / signing only / encryption enabled / revoked) | 129 / 7,365 / 8,933 / 7,300 |
+| Owner history record including index (§7.5) | 7,300 or 8,868 for `Publish`, 7,228 for `Revoke` |
+| Bucket record before proof (history only / signing only / encryption enabled / revoked) | 129 / 7,364 / 8,932 / 7,300 |
 | Progressive proof from depth `h` to `e` (§5.3) | `2 + ceil((e − h) / 8)` plus 88 per nonempty sibling, at most 45,122 |
-| Event response (§7.2) | `m` raw events and `64·r` proof bytes, at most 2,275,968 (`256·8,861 + 118·64`) |
+| Event response (§7.2) | `m` raw events and `64·r` proof bytes, at most 2,275,712 (`256·8,860 + 118·64`) |
 
 ## 4. Key events and state machine
 
@@ -310,32 +310,31 @@ event_id(ev) = pkh_mldsa(ev[1..2593])
 
 A **standalone-valid** event passes the format and cryptographic checks below, independently of log state. Whether it changes the directory entry depends on §4.2.
 
-**Event boundaries.** A tag of `2` selects a 7,220-byte `Revoke`. For tag `1`, read `has_ek` at offset 2,665. Values `0` and `1` select a 7,293-byte or 8,861-byte `Publish`, respectively. Reject any other tag or flag. In a stream of raw events, consume exactly that many bytes per event. For a single event or a length-delimited frame, implementations MUST reject truncation and trailing bytes.
+**Event boundaries.** The first byte determines the entire event length. Tag `1` selects a 7,292-byte signing-only publication, tag `2` a 7,220-byte revocation and tag `3` an 8,860-byte publication with an encryption key. Reject any other tag. In a stream of raw events consume exactly that many bytes per event. For a single event reject truncation and trailing bytes.
 
-#### Tag `1`: `Publish` (`7,293` or `8,861` bytes)
+#### Tags `1` and `3` for `Publish` (`7,292` or `8,860` bytes)
 
 A `Publish` proposes a change at sequence number `seq`. An effective publication with `has_ek = 1` sets the identity’s active encapsulation key to `ek`. An effective publication with `has_ek = 0` registers a signing-only identity or retires encryption without revoking the identity.
 
 ```
-Publish (has_ek = 0, 7293 B) = u8(1) ‖ vk(2592) ‖ u64(seq) ‖ prev_hash(64) ‖ u8(0) ‖ σ(4627)
-Publish (has_ek = 1, 8861 B) = u8(1) ‖ vk(2592) ‖ u64(seq) ‖ prev_hash(64) ‖ u8(1) ‖ ek(1568) ‖ σ(4627)
+Publish (7292 B) = u8(1) ‖ vk(2592) ‖ u64(seq) ‖ prev_hash(64) ‖ σ(4627)
+Publish (8860 B) = u8(3) ‖ vk(2592) ‖ u64(seq) ‖ prev_hash(64) ‖ ek(1568) ‖ σ(4627)
 ```
 
 | Offset | Bytes | Field |
 |---:|---:|---|
-| 0 | 1 | Tag `1` |
+| 0 | 1 | Tag `1` or `3` |
 | 1 | 2592 | Identity verification key `vk` |
 | 2593 | 8 | Proposed sequence number `u64(seq)` |
 | 2601 | 64 | `prev_hash`, zero at sequence zero, otherwise the claimed hash of the preceding effective `Publish` for this identity |
-| 2665 | 1 | Encapsulation-key presence flag `u8(has_ek)` (`0` = `None`, `1` = `Some(ek)`) |
-| 2666 | 0 or 1568 | Encapsulation key `ek` (present iff `has_ek = 1`) |
-| 2666 or 4234 | 4627 | Signature `σ` |
+| 2665 | 0 or 1568 | Encapsulation key `ek` (tag `3` only) |
+| 2665 or 4233 | 4627 | Signature `σ` |
 
 **Standalone verification**
 
-1. Require tag `1`, a valid `has_ek` and the exact event length for that flag.
+1. Require the exact event length for the tag. In the signing transcript use `has_ek = 0` for tag `1` and `has_ek = 1` for tag `3`.
 2. If `seq = 0`, require `prev_hash = 0^64`.
-3. If `has_ek = 1`, require `ek` (`ev[2666..4234]`) to pass the FIPS 203 §7.2 encapsulation-key check ([MESSAGES.md](MESSAGES.md) §4.1) and set `ek_hash = pkh_kem(ek)`. Otherwise set `ek_hash = 0^64`.
+3. If `has_ek = 1`, require `ek` (`ev[2665..4233]`) to pass the FIPS 203 §7.2 encapsulation-key check ([MESSAGES.md](MESSAGES.md) §4.1) and set `ek_hash = pkh_kem(ek)`. Otherwise set `ek_hash = 0^64`.
 4. Compute `id = pkh_mldsa(vk)` and require `ML-DSA-87.Verify(vk, id ‖ u64(seq) ‖ prev_hash ‖ u8(has_ek) ‖ ek_hash, σ, ctx=Label("sig:key:publish"))`.
 
 The fixed 201-byte signing transcript includes the encapsulation key hash so hardware tokens can sign it without processing the full event. Replay checks the predecessor against the preceding effective publication (§4.2).
@@ -666,7 +665,7 @@ q × prior_leaf                        ; one per distinct identity
 map_multiproof                        ; tagged traversal (§5.3)
 ```
 
-1. Read exactly `n` raw events without length prefixes, using the tag and flag rules in §4.1 to find their boundaries. Append each `TLogLeaf(ev_j)` at height zero to a copy of the frontier with `FrontierAppend`. Require the target log root before checking any event signature or encapsulation key.
+1. Read exactly `n` raw events without length prefixes, using the tag rules in §4.1 to find their boundaries. Append each `TLogLeaf(ev_j)` at height zero to a copy of the frontier with `FrontierAppend`. Require the target log root before checking any event signature or encapsulation key.
 2. Verify every event under §4.1. Derive the `q` distinct fingerprints from those events alone. In increasing fingerprint order, read `u64(M)` per prior leaf. For zero use the empty leaf with no further fields. Otherwise read `V ‖ head` (§§5.1–5.2), checking `M ≤ base` and all value bounds. Authenticate the leaves together with one §5.3 multiproof against the durable base. Reject unconsumed bytes.
 3. Replay the events at their actual indices in order. For each identity start from the authenticated state or its latest update in this batch. Apply §4.2 and §§5.1–5.2, including history appends with unchanged `V`. Only authenticated targets may change. Preserve unopened sibling summaries and retain displaced singletons for expansion without changing their raw summaries. Recompute the affected summaries from the updated leaves and preserved subtrees.
 4. Require the resulting body to match `target` exactly, including the log root, complete map summary and `N`. Commit the target body, its log signature and the new frontier before signing.
@@ -829,9 +828,9 @@ q = p + m
 response = ev_p ‖ … ‖ ev_{q−1} ‖ roots[q,e)
 ```
 
-Read exactly `m` raw events using the tag and flag rules of §4.1, without length prefixes. Then read one 64-byte root for each subtree of the §5 cover of `[q, e)` in order. The path determines the number `r` of roots. When `q = e` the response ends immediately after the last event. Reject invalid tags or flags, missing data and trailing bytes.
+Read exactly `m` raw events using the tag rules of §4.1, without length prefixes. Then read one 64-byte root for each subtree of the §5 cover of `[q, e)` in order. The path determines the number `r` of roots. When `q = e` the response ends immediately after the last event. Reject invalid tags, missing data and trailing bytes.
 
-Require `200` and enforce the upper bound `m · 8,861 + 64 · r` on both declared and received bytes while streaming. A nonempty proof starts at a multiple of 256. In the §5 bound the left suffix then uses at most 55 roots (heights 8 through 62) and the right prefix at most 63. The cover of `[256, 2^64 − 1)` attains 118 roots. This bounds both the proof and the directory’s cached roots at 7,552 bytes.
+Require `200` and enforce the upper bound `m · 8,860 + 64 · r` on both declared and received bytes while streaming. A nonempty proof starts at a multiple of 256. In the §5 bound the left suffix then uses at most 55 roots (heights 8 through 62) and the right prefix at most 63. The cover of `[256, 2^64 − 1)` attains 118 roots. This bounds both the proof and the directory’s cached roots at 7,552 bytes.
 
 **Retries.** After a malformed event response or failed log root check, the directory MUST send `Cache-Control: no-cache` on retry to request revalidation of a possibly corrupt immutable response ([RFC 8246 §3](https://www.rfc-editor.org/rfc/rfc8246.html#section-3), [RFC 9111 §5.2.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.1)). This directive is advisory. Send no validators, require a complete `200` and repeat all checks. Back off on repeated failures.
 
@@ -884,7 +883,7 @@ roots         = r × 64-byte subtree root
 | Status | Meaning |
 |---|---|
 | `200` | Exactly one `CosignResponse` (4,635 bytes) for the requested body. |
-| `400` | Malformed framing or encoding, including truncation, unexpected trailing bytes, unknown or out-of-context tags (including BRANCH at depth 512), invalid flags, nonzero bitmap padding or OPAQUE with zero maximum. Also `base > end`, `old ≥ base` or an invalid log signature on `target`. |
+| `400` | Malformed framing or encoding, including truncation, unexpected trailing bytes, unknown or out-of-context tags (including BRANCH at depth 512), an invalid catch-up flag, nonzero bitmap padding or OPAQUE with zero maximum. Also `base > end`, `old ≥ base` or an invalid log signature on `target`. |
 | `404` | Unknown log. |
 | `409` | Base mismatch (§6.2). Return exactly `u64(d)` for the durable size, including any committed catch-up. |
 | `413` | Request exceeds the byte limit or cannot fit by the checks above. |
@@ -918,10 +917,10 @@ revoked      = Revoke ‖ u64(i) ‖ u64(c) ‖ head ‖ proof
 ```
 
 - For tag 0, read the 64-byte fingerprint and set `V = Absent`. This leaf has a history. A fingerprint with no history has no record.
-- For tags 1 and 2, the tag begins the raw effective event. Parse and verify the event under §4.1, derive `id` from the event and hash only the raw event with `TLogLeaf`. Apply the immediate revocation rule (§8.2) even if no further bytes arrive. Read the effective index `i`. For `Publish` derive `c = seq + 1`. For `Revoke` read `c` and require the exact first effective certificate committed by the leaf. Reconstruct `V` and check §5.1 with the selected maximum `M`. Do not infer `i` from `M`.
-- In all cases read the 64-byte `head` and the §5.3 progressive proof for that rank. Check `e` before subtracting `h` or reading the bitmap. Count only meaningful bits to derive the summary length. Reject other tags and invalid flags. Require exactly the requested records unless the verified set of unopened subtrees becomes empty. A premature end, an extra record or a proof from the wrong traversal fails the batch.
+- For tags 1, 2 and 3, the tag begins the raw effective event. Parse and verify the event under §4.1, derive `id` from the event and hash only the raw event with `TLogLeaf`. Apply the immediate revocation rule (§8.2) even if no further bytes arrive. Read the effective index `i`. For `Publish` derive `c = seq + 1`. For `Revoke` read `c` and require the exact first effective certificate committed by the leaf. Reconstruct `V` and check §5.1 with the selected maximum `M`. Do not infer `i` from `M`.
+- In all cases read the 64-byte `head` and the §5.3 progressive proof for that rank. Check `e` before subtracting `h` or reading the bitmap. Count only meaningful bits to derive the summary length. Reject other tags. Require exactly the requested records unless the verified set of unopened subtrees becomes empty. A premature end, an extra record or a proof from the wrong traversal fails the batch.
 
-**History intervals.** Require `old_M < new_M` or return `400`. Use the history append at index `new_M − 1` to identify the owner. Zero for `old_M` denotes the start of that history. Otherwise require an append for the same owner at index `old_M − 1`. Return `404` if either required append is missing from the serving state or the owners differ. Return all that owner’s history appends with indices in `[old_M, new_M)` in increasing order (§5.2). Concatenate `u32(8 + |ev|) ‖ u64(j) ‖ ev` for each included event at index `j` without a header or trailer. Require a length of 7,228, 7,301 or 8,869, then verify the event format and exact length. Only a completed audit under §8.2.2 advances the saved head.
+**History intervals.** Require `old_M < new_M` or return `400`. Use the history append at index `new_M − 1` to identify the owner. Zero for `old_M` denotes the start of that history. Otherwise require an append for the same owner at index `old_M − 1`. Return `404` if either required append is missing from the serving state or the owners differ. Return all that owner’s history appends with indices in `[old_M, new_M)` in increasing order (§5.2). Concatenate `u64(j) ‖ ev` for each included event at index `j` without a length prefix, header or trailer. Use §4.1 to determine each event boundary. Only a completed audit under §8.2.2 advances the saved head.
 
 **Retention.** Directory servers SHOULD retain superseded representations for at least ten minutes after a newer checkpoint replaces them. Keep data still referenced by a live state. Serve extensions and histories from local replay. Return `404` for an unavailable version, including an expired one. A cache TTL imposes no origin retention requirement.
 
@@ -1176,16 +1175,16 @@ The log server validates every admitted event, even one that makes no directory 
 - **Witness backups.** To detect rollback on restore, compare the restored state with an independent durable record kept current across advances and renewals (§6.2). If the operator cannot identify which logs lost state, retire the witness key for all logs.
 - **Witness policy.** Verify that every client and server has the same pins, threshold and fault bound, including witnesses joining an existing log. Replacing a key changes the policy even if the operator stays the same. This protocol does not specify policy transitions. Checking overlap between two sets alone cannot establish which policies validators relied on for earlier catch-ups.
 
-**Witness capacity model.** At 10 million active identities with four encryption-key rotations per year, one advance per minute gives `q = 40,000,000 / 525,600 ≈ 76` distinct updates per batch on average. With 100 million additional revoked identities the depth is 18 (§2.5). For illustration, assume existing owners, 22 branches and 16.5 opaque siblings per identity after path sharing. A direct request takes about `4,868 + 2 × 22 × 76 + 1 + 76 × (8,861 + 217 + 16.5 × 88) = 808,493` bytes (§5.3). That is about 108 kbps inbound and 425 GB per year per witness, excluding retries and transport. One 4,635-byte response per minute costs about 200 MB per 30 days outbound.
+**Witness capacity model.** At 10 million active identities with four encryption-key rotations per year, one advance per minute gives `q = 40,000,000 / 525,600 ≈ 76` distinct updates per batch on average. With 100 million additional revoked identities the depth is 18 (§2.5). For illustration, assume existing owners, 22 branches and 16.5 opaque siblings per identity after path sharing. A direct request takes about `4,868 + 2 × 22 × 76 + 1 + 76 × (8,860 + 217 + 16.5 × 88) = 808,417` bytes (§5.3). That is about 108 kbps inbound and 425 GB per year per witness, excluding retries and transport. One 4,635-byte response per minute costs about 200 MB per 30 days outbound.
 
-**Batch sizing.** Allow `8,861 + 46,298 = 55,159` bytes per event including its prior leaf and share of the multiproof (§5.3). After reserving the header and catch-up proof, at least `floor((MAX_BATCH_BYTES − 4,868 − P_max) / 55,159)` events fit (§6.3).
+**Batch sizing.** Allow `8,860 + 46,298 = 55,158` bytes per event including its prior leaf and share of the multiproof (§5.3). After reserving the header and catch-up proof, at least `floor((MAX_BATCH_BYTES − 4,868 − P_max) / 55,158)` events fit (§6.3).
 
 | Pinned keys | Maximum proof (bytes) | Minimum available validation data (bytes) | Events guaranteed to fit | Spare bytes at that count |
 |---:|---:|---:|---:|---:|
-| 4 | 31,472 | 67,072,524 | 1,215 | 54,339 |
-| 256 | 1,199,523 | 65,904,473 | 1,194 | 44,627 |
+| 4 | 31,472 | 67,072,524 | 1,216 | 396 |
+| 256 | 1,199,523 | 65,904,473 | 1,194 | 45,821 |
 
-The `3`-of-`4` policy allows 1,215 events even if the fourth signature arrives after reservation. A batch of 1,194 fits across all policies. Larger batches are valid whenever the actual validation data fits with the reserve. Publish smaller batches promptly, especially for revocations. Bursts can require several sequential quorum rounds. Monitor queue depth and time to publication.
+The `3`-of-`4` policy allows 1,216 events even if the fourth signature arrives after reservation. A batch of 1,194 fits across all policies. Larger batches are valid whenever the actual validation data fits with the reserve. Publish smaller batches promptly, especially for revocations. Bursts can require several sequential quorum rounds. Monitor queue depth and time to publication.
 
 **Witness catch-up.** A known starting size can save a round trip and a second transmission of the batch. Without a hint a lagging witness can respond after the header, though the log may already have sent the entire request. In the §6.3 example the proof adds 19,285 bytes to an advance. An idle renewal with the same proof takes 24,153 bytes. Recovering a lost reply takes just 4,868 request bytes if the witness already installed the target. Otherwise the extra round trip precedes the full advance.
 
@@ -1197,7 +1196,7 @@ The `3`-of-`4` policy allows 1,215 events even if the fourth signature arrives a
 - **Directory planning.** A directory operator could use 32 MiB as a planning target for a cold read of one bucket. Monitor the combined size of its numbered batches, including progressive proofs, and investigate unusually large buckets. The target is internal to the directory. It requires no signaling, client accounting or change to the split rule. Budget separately for directory replication, including proofs, prefetches, failures and retries.
 - **Directory operation.** Monitor directory replay lag independently of checkpoint publication. Retaining superseded representations for ten minutes gives two witness freshness windows. Share group proofs across lookups for the same map digest and numbered responses across checkpoints for unchanged buckets. Every history append changes the map digest and the affected bucket, even with no key change.
 
-**Directory replication.** In the three-year model in §2.5, a bootstrap from zero transfers 120,000,000 events in 468,750 event requests. If the directory retains the outstanding roots, each request after the first consumes one previously supplied root in this aligned example. None remain at completion. The 468,749 roots add 29,999,936 bytes to 1,063,320,000,000 raw event bytes (0.00282%). Losing the cached cover adds at most 7,552 proof bytes to the next batch without an extra request.
+**Directory replication.** In the three-year model in §2.5, a bootstrap from zero transfers 120,000,000 events in 468,750 event requests. If the directory retains the outstanding roots, each request after the first consumes one previously supplied root in this aligned example. None remain at completion. The 468,749 roots add 29,999,936 bytes to 1,063,200,000,000 raw event bytes (0.00282%). Losing the cached cover adds at most 7,552 proof bytes to the next batch without an extra request.
 
 Budget storage for private replay and its durable writes alongside the serving state. Separate the replication cache from downstream caches. A directory retaining the cover can derive the request sequence from the starting and target sizes alone. Bound any prefetching and verify and commit in order. The initial URL depends on the target size. Later requests for aligned subtrees can be shared across targets.
 
@@ -1218,11 +1217,11 @@ After each verified round, stop if `newest_remaining ≤ covered_size`. Otherwis
 
 **Scheduling example.** At cutoff 10,000, positions `(10,220, 10,140, 10,001)` justify requesting `/1`, `/2` and `/4` together. If ranks three and four have positions 10,001 and 9,980 and the remaining maximum is 9,820, verify both records and stop. The schedule is the same even if the bucket split at 10,080, since the summary includes positions from before the split.
 
-**Refresh costs.** The following estimates assume the recommended schedule at a fixed bucket version with no retries or cached responses. For `m > 0` distinct histories above the cutoff, a successful read takes `1 + ceil(log₂ m)` batch requests and returns fewer than `2m` records. For `m = 0` the group proof suffices. For a bucket with `n > 0` leaves, a cold read transfers exactly `n` records and `n − 1` nonempty sibling summaries. Each opening consumes one subtree and adds its nonempty siblings, starting with one subtree and ending with none. The terminal depth and bitmap together cost at most `2 + ceil((512 − b) / 8)` bytes per record. One encryption key change with nine nonempty siblings at depth 18 costs at most `8,933 + 9 × 88 + 2 + 62 = 9,789` bytes. A corresponding owner audit adds an 8,873-byte history record.
+**Refresh costs.** The following estimates assume the recommended schedule at a fixed bucket version with no retries or cached responses. For `m > 0` distinct histories above the cutoff, a successful read takes `1 + ceil(log₂ m)` batch requests and returns fewer than `2m` records. For `m = 0` the group proof suffices. For a bucket with `n > 0` leaves, a cold read transfers exactly `n` records and `n − 1` nonempty sibling summaries. Each opening consumes one subtree and adds its nonempty siblings, starting with one subtree and ending with none. The terminal depth and bitmap together cost at most `2 + ceil((512 − b) / 8)` bytes per record. One encryption key change with nine nonempty siblings at depth 18 costs at most `8,932 + 9 × 88 + 2 + 62 = 9,788` bytes. A corresponding owner audit adds an 8,868-byte history record.
 
 Assume uniform fingerprints, 10 million active encryption keys, four rotations per identity per year and daily checks. Model distinct changes per day as Poisson with mean `40,000,000 / (365 · 2^b)`. Ignore registrations and other history appends. The estimates include rounded batches and progressive proofs. They exclude checkpoints, extensions, group proofs, transport, owner histories and retries.
 
-- **Daily bytes** average over all days. For a simple approximation, charge each returned record 8,933 bytes plus two bytes for the terminal depth and the maximum bitmap length. Allow nine nonempty siblings for the first opening and seven more per subsequent opening to account for shared paths. Actual costs depend on the path lengths and types of records returned by rounding.
+- **Daily bytes** average over all days. For a simple approximation, charge each returned record 8,932 bytes plus two bytes for the terminal depth and the maximum bitmap length. Allow nine nonempty siblings for the first opening and seven more per subsequent opening to account for shared paths. Actual costs depend on the path lengths and types of records returned by rounding.
 - **Data rounds** count sequential rounds of batch requests on days when the bucket changes. The first round fetches up to four records. Each subsequent round doubles the endpoint.
 - **Cold reads** use the stated population, one record per identity and the proof bounds above.
 
@@ -1273,9 +1272,9 @@ Test vector suites for this specification SHOULD cover the following cases. For 
 
 ### A.1 Events and admission (§§4, 7.1, 7.3)
 
-- Valid `Publish` (both `has_ek = 0` at `7,293` B and `has_ek = 1` at `8,861` B, at `seq = 0` with `prev_hash = 0^64` and `seq = 1` with `prev_hash = TLogLeaf(ev_0)`) and `Revoke` encodings with deterministic `ML-DSA-87` seeds `ξ` and hedged signing randomness `rnd`. For sidewalk revocation, construct `Revoke` from `ξ`, encode the certificate as `9,627` characters of unpadded URL-safe Base64, and decode it back to the original bytes (§4.3).
+- Valid `Publish` (both `has_ek = 0` at `7,292` B and `has_ek = 1` at `8,860` B, at `seq = 0` with `prev_hash = 0^64` and `seq = 1` with `prev_hash = TLogLeaf(ev_0)`) and `Revoke` encodings with deterministic `ML-DSA-87` seeds `ξ` and hedged signing randomness `rnd`. For sidewalk revocation, construct `Revoke` from `ξ`, encode the certificate as `9,627` characters of unpadded URL-safe Base64, and decode it back to the original bytes (§4.3).
 - Reject padding, noncanonical trailing bits and characters outside the URL-safe alphabet in a revocation certificate. Round-trip an identity as 128 lowercase hex digits. Reject uppercase, whitespace, wrong lengths and non-hex digits.
-- Reject invalid `has_ek` (`2`), `has_ek = 0` with `8,861` B length, `has_ek = 1` with `7,293` B length, malformed `ek` (coefficient `≥ 3329`), non-zero `prev_hash` at `seq = 0`, cross-context signature replay (a `Revoke` signature under `sig:key:publish`), invalid event tag (`0`, `3`), wrong length, and trailing bytes.
+- Reject tag `1` with `8,860` B length, tag `3` with `7,292` B length, malformed `ek` (coefficient `≥ 3329`), non-zero `prev_hash` at `seq = 0`, cross-context signature replay (a `Revoke` signature under `sig:key:publish`), invalid event tag (`0`, `4`), wrong length, and trailing bytes.
 - Exercise `Absent → Active(0, Some(ek_0), h_0) → Active(1, Some(ek_1), h_1) → Active(2, None, h_2) → Revoked`, `Absent → Active(0, None, h_0) → Active(1, Some(ek_1), h_1) → Revoked` and direct `Absent → Revoked`. In each lifecycle, `h_s` is the `TLogLeaf` hash of the effective `Publish` at sequence `s` (§5.1).
 - Append a rotation at sequence 1 before the initial publication it names. Append that initial publication and check that only it has taken effect. In a faulty log, repeat the exact rotation bytes at a later index and require that occurrence to take effect. Check all three history steps and a lifetime count of two.
 - Exercise competing signatures, skipped and repeated sequences, a wrong predecessor, unchanged optional keys, nonconsecutive key reuse, publications after revocation and duplicate revocations. Check `V`, `i`, `c`, `M` and the history head after every occurrence. Only the first revocation enters the history. Reject arithmetic overflow.
@@ -1289,8 +1288,8 @@ Test vector suites for this specification SHOULD cover the following cases. For 
 - Check the empty genesis frontier and `TLogEmpty`. Extend from zero and from size 13 to 24. For the latter, consume roots of widths 1, 2 and 8 in order and require final frontier widths 16 and 8. Leave the input frontier unchanged, including on failure.
 - Check `FrontierAppend` and `FrontierRoot` across `tree_size = 0, 1, 2, 3, 255, 256, 257, 513` with all three raw event lengths. Compare compact extensions from directory reads, witness proofs and log event responses with appending every event at height zero and with independently constructed roots. Check every frontier entry and the final root. Cover 255 to 257, 256 to 512 and 65,535 to 65,537. Reject missing, reordered, extra and corrupt roots.
 - At published size 255 serve `/events/0/255` and return `404` for `/events/0/256` even if event 255 has been admitted. After publication through 513 serve both and check the first response is unchanged. Include intervals whose endpoints were never certified. Reject malformed, empty and reversed intervals with `400`.
-- Check `/events/255/257`, `/events/255/511` and `/events/255/513` for two events, 256 events and one event plus two roots respectively. Reject length prefixes, invalid tags or flags, truncation in an event or a root and extra bytes. Check declared and streamed bounds, including with no `Content-Length`.
-- For `/events/0/18446744073709551615` use 256 encryption-enabled publications and 118 synthetic roots. Require 2,275,968 bytes. Check the last one-event interval ending at that size and reject overflow.
+- Check `/events/255/257`, `/events/255/511` and `/events/255/513` for two events, 256 events and one event plus two roots respectively. Reject length prefixes, invalid tags, truncation in an event or a root and extra bytes. Check declared and streamed bounds, including with no `Content-Length`.
+- For `/events/0/18446744073709551615` use 256 encryption-enabled publications and 118 synthetic roots. Require 2,275,712 bytes. Check the last one-event interval ending at that size and reject overflow.
 - Use synthetic subtree roots to test height 63 and `tree_size = 2^64 − 1`. For the extension from size 1 to `2^64 − 1`, check that the directory serves exactly 126 roots in 8,064 bytes. Reject misaligned appends, size overflow and a retained frontier with the wrong length or root. An unchanged body must require no extension request.
 
 ### A.3 Directory commitments and proofs (§§5.1–5.3)
@@ -1325,9 +1324,9 @@ Test vector suites for this specification SHOULD cover the following cases. For 
 - Check exact lengths for the body (232 bytes), witness transcript (240 bytes) and header (4,868 bytes). Exercise different base and target depths and both flag values. For a known log require `400` for an invalid flag, `base > end` or a bad target signature and `422` for invalid target bounds. Check that a header error takes precedence over a durable halt or conflict.
 - With `base = 100` and `end = 120`, test durable sizes `d = 90` and `d = 110`. Without a proof both return `409` immediately after the header with exactly `u64(d)`. At 110 return the same response even if a declared proof is missing. At 90 with a proof, return `400` for truncated `old` or `old ≥ 100`, `409` for `old = 89` without reading the certificate and proceed to certificate verification for `old = 90`. Unread bytes cannot change an early response or the durable state.
 - At the durable base or exact target, send a redundant proof. Require `400` for invalid `old`, nonzero bitmap padding or a short proof. Derive the skip length from the fixed body length, pinned bitmap width, set bits and transmitted interval `[old, base)`. Accept correctly framed redundant proofs with invalid signatures, insufficient quorum or corrupt roots. When needed, the same decoded proofs must fail with `422`.
-- Mix all three event lengths on a direct advance. Require `400` for unknown or misplaced tags, invalid flags, unexpected length prefixes that break framing, OPAQUE siblings with zero maximum, truncation or trailing bytes. Require `422` for inconsistent priors, invalid singleton data, an empty BRANCH, invalid positions or a decoded event with a bad signature or encapsulation key under a matching log root. On genesis or renewal reject any validation tail. On a duplicate advance accept an empty or arbitrary opaque tail within the limit. Require complete HTTP framing before returning even a cached signature.
+- Mix all three event lengths on a direct advance. Require `400` for unknown or misplaced tags, an invalid catch-up flag, unexpected length prefixes that break framing, OPAQUE siblings with zero maximum, truncation or trailing bytes. Require `422` for inconsistent priors, invalid singleton data, an empty BRANCH, invalid positions or a decoded event with a bad signature or encapsulation key under a matching log root. On genesis or renewal reject any validation tail. On a duplicate advance accept an empty or arbitrary opaque tail within the limit. Require complete HTTP framing before returning even a cached signature.
 - Check the 64 MiB limit exactly and one byte over, including with no declared length, a skipped proof and discarded duplicate data. Require `413` for excess. Before consulting durable state, accept 9,294 events at the first size check and reject 9,295. With the 4,868-byte header and 19,285-byte proof sizes from §6.3, require 9,291 events to pass the second size check and 9,292 to fail before reading replies or roots. Repeat both preliminary checks on a duplicate advance with an empty tail. Passing either check alone cannot establish that a batch fits.
-- Accept a valid batch above 4,096 events when it fits. With four pinned keys, reserve 31,472 bytes even when only three witnesses have signed. Add the fourth reply after reservation and require the retry to fit. With the 4,868-byte header, check the remaining validation budgets of 67,072,524 bytes for four keys and 65,904,473 bytes for 256 keys (§10.2). Check that 1,215 and 1,194 allowances of 55,159 bytes fit respectively, with less than one allowance left. At each boundary accept an exact fit and shorten the prefix before reservation for one byte over. Recompute the multiproof for the shorter prefix. Check the bitmap width change from eight to nine pinned keys.
+- Accept a valid batch above 4,096 events when it fits. With four pinned keys, reserve 31,472 bytes even when only three witnesses have signed. Add the fourth reply after reservation and require the retry to fit. With the 4,868-byte header, check the remaining validation budgets of 67,072,524 bytes for four keys and 65,904,473 bytes for 256 keys (§10.2). Check that 1,216 and 1,194 allowances of 55,158 bytes fit respectively, with less than one allowance left. At each boundary accept an exact fit and shorten the prefix before reservation for one byte over. Recompute the multiproof for the shorter prefix. Check the bitmap width change from eight to nine pinned keys.
 - For a direct advance, exercise target and base substitutions, signatures for a different body, tampered prior entries, altered sibling digests or positions in the map multiproof and omitted or reordered events. Reject a bad target log signature before buffering the tail and a wrong log root before checking any event signature or encapsulation key. Use successive publications for one identity to detect replay in the wrong order. Corrupt a multiproof on a duplicate advance and require the same signing and caching behavior without replay.
 - Advance from size 100 to 120, lose the response while the body is pending and send a 4,868-byte renewal with `base = end = 120`, the saved target and signature, no proof and no validation data. Require `200` with the same cosignature within the renewal interval. At 60 seconds require a renewal. In both cases leave the body and frontier unchanged. Repeat with the original full advance to check duplicate handling. In a separate run, install the certified body at 120 during renewal, crash before signing and send the same advance. Require a new signature for the installed body without replay. For a conflicting signed body at 120 or a target below 120, require `422` even when the base differs.
 - Sign one body, then advance within the renewal interval and crash before signing the new body. Recover the new body, log signature and frontier, the previous `last_signed_at` and no `witness_sig`. Reject clock rollback with `503`. When the clock reaches the prior signing time, send a renewal with only the header and require immediate signing of the installed body. Never renew the old body. Crash after persisting the signature but before replying and require the exact cached response on retry within the renewal interval.
@@ -1415,9 +1414,9 @@ Test vector suites for this specification SHOULD cover the following cases. For 
 - Audit a first ineffective publication, competing publications, a temporary unauthorized rotation followed by restoration, an exact authorized replay and a publication after revocation. Compare every publication by exact hash. Record each unknown `(id_self, j, leaf_hash)` separately, including repeated occurrences of identical bytes at different indices. Preserve unresolved occurrences across later audits and restart.
 - At a successful audit commit set `Included` for each audited publication hash and `Effective` for each hash with at least one effective occurrence. Test both `Verified` and `NotFresh` commits. Check that an ineffective replay, supersession, retirement, revocation and restart never clear a set flag. A failed or deferred audit changes neither flag.
 - Distinguish admission, inclusion, effectiveness and confirmation as `Current`. Require a `Verified` audit at the requested checkpoint with that exact active hash and no blocking condition. Cover a retirement, an equal key under a different signature and an effective but superseded publication. A clear historical flag cannot establish nonoccurrence.
-- Audit a signing-only and an encryption-enabled `Publish` from `start(id)` in one 16,178-byte `200` response. Restart, append a `Revoke` and request the interval between the saved and new history positions. Require only the 7,232-byte revocation record. Check the same URL after unrelated advances. Require `Cache-Control: private, no-store` and no range or conditional requests.
+- Audit a signing-only and an encryption-enabled `Publish` from `start(id)` in one 16,168-byte `200` response. Restart, append a `Revoke` and request the interval between the saved and new history positions. Require only the 7,228-byte revocation record. Check the same URL after unrelated advances. Require `Cache-Control: private, no-store` and no range or conditional requests.
 - Advance the checkpoint without changing an owner’s history. On the next append, request the interval starting at the saved history position. Test zero, equal, reversed and unavailable positions, endpoints belonging to different owners and a repeated revocation with no history append.
-- Reject an empty, missing, repeated, reordered or altered suffix, an index outside `[s, cp.tree_size)`, a second revocation, a wrong identity, head, last position or reduced state, invalid lengths and truncation even at a record boundary. Interrupt a history transfer after a verified revocation. Preserve the revocation, pending position and completed audit. Retry from the completed head even if the global pin has advanced.
+- Reject an empty, missing, repeated, reordered or altered suffix, an index outside `[s, cp.tree_size)`, a second revocation, a wrong identity, head, last position or reduced state, length prefixes and truncation even at a record boundary. Interrupt a history transfer after a verified revocation. Preserve the revocation, pending position and completed audit. Retry from the completed head even if the global pin has advanced.
 - Time out submitting one rotation and authorize another from the same audit. Require durable authorization and any new `dk` before each release, including across crashes. Check both log orders. When both events appear, only the first takes effect and both hashes remain authorized. Also test exact retries, late responses and an audit that sees neither event. Cover signing-only publication and retirement.
 - Fail the pre-release write and race it with a changed predecessor, revocation or key deletion. Release no bytes on failure. After a successful release decrypt with the new `dk` before confirmation. On retry require the exact authorized event and current eligibility. Refuse an unauthorized new signature, a stale predecessor or an encryption key without its matching `dk`. A late acknowledgement changes neither binding nor keyring.
 - Delete a compromised `dk` before the publication appears. Require immediate removal, no retry and no restoration on audit. If that event becomes current, warn and allow a replacement against its exact hash. Check self-addressing, older retained keys and a lost keyring.

@@ -8,7 +8,7 @@ use super::{
 use actual_trash_https::Session;
 use actual_trash_identity::pkh_kem;
 use actual_trash_keys::{
-    Event, Identity, VerifyingKey87,
+    Event, Identity,
     directory::{
         Bucket, Leaf, Openings, Prefix, Summary, Value, opening_bitmap_len, opening_sibling_count,
     },
@@ -88,16 +88,8 @@ fn continuity(prior: &Coverage, next: &Entry, predecessor: Option<Hash>) -> Resu
     Ok(())
 }
 
-async fn field<const N: usize>(input: &mut Input) -> Result<[u8; N]> {
-    input
-        .take(N)
-        .await?
-        .try_into()
-        .map_err(|_| Error::InvalidResponse)
-}
-
 pub(super) async fn read_opening(input: &mut Input, start: u16) -> Result<Vec<u8>> {
-    let end = u16::from_be_bytes(field(input).await?);
+    let end = u16::from_be_bytes(input.field().await?);
     let bitmap = input.take(opening_bitmap_len(start, end)?).await?;
     let sibling_bytes = opening_sibling_count(start, end, &bitmap)? * Summary::SIZE;
     let mut proof = Vec::with_capacity(2 + bitmap.len() + sibling_bytes);
@@ -113,56 +105,41 @@ async fn record(
     openings: &mut Openings,
 ) -> Result<(Entry, Option<Hash>)> {
     let path = openings.next_prefix().ok_or(Error::InvalidProof)?;
-    let [tag] = field(input).await?;
-    let (id, value, key, predecessor) = match tag {
-        0 => (
-            Identity::from_bytes(field(input).await?),
+    let (id, value, key, predecessor) = if input.peek().await? == 0 {
+        input.take(1).await?;
+        (
+            Identity::from_bytes(input.field().await?),
             Value::Absent,
             None,
             None,
-        ),
-        1 | 2 => {
-            let mut raw = Vec::with_capacity(Event::MAX_SIZE);
-            raw.push(tag);
-            let len = if tag == 1 {
-                let header = Event::SIZES[1] - VerifyingKey87::SIGNATURE_SIZE;
-                raw.extend_from_slice(&input.take(header - 1).await?);
-                match raw[header - 1] {
-                    0 => Event::SIZES[1],
-                    1 => Event::SIZES[2],
-                    _ => return Err(Error::InvalidEvent),
-                }
-            } else {
-                Event::SIZES[0]
+        )
+    } else {
+        let raw = input.event().await?;
+        // No read, even of the index, may delay a verified revocation.
+        let event = Event::parse(&raw)?;
+        let verified = store.verify_event(event)?;
+        let index = u64::from_be_bytes(input.field().await?);
+        let id = event.identity();
+        let hash = leaf_hash(&raw);
+        if let Some((seq, previous)) = event.publication() {
+            let key = verified.encapsulation_key();
+            let value = Value::Active {
+                index,
+                seq,
+                hash,
+                ek_hash: key.map(pkh_kem),
             };
-            raw.extend_from_slice(&input.take(len - raw.len()).await?);
-            // No read, even of the index, may delay a verified revocation.
-            let event = Event::parse(&raw)?;
-            let verified = store.verify_event(event)?;
-            let index = u64::from_be_bytes(field(input).await?);
-            let id = event.identity();
-            let hash = leaf_hash(&raw);
-            if let Some((seq, previous)) = event.publication() {
-                let key = verified.encapsulation_key();
-                let value = Value::Active {
-                    index,
-                    seq,
-                    hash,
-                    ek_hash: key.map(pkh_kem),
-                };
-                (id, value, key.cloned().map(Box::new), Some(*previous))
-            } else {
-                let count = u64::from_be_bytes(field(input).await?);
-                (id, Value::Revoked { index, count, hash }, None, None)
-            }
+            (id, value, key.cloned().map(Box::new), Some(*previous))
+        } else {
+            let count = u64::from_be_bytes(input.field().await?);
+            (id, Value::Revoked { index, count, hash }, None, None)
         }
-        _ => return Err(Error::InvalidResponse),
     };
     let leaf = Leaf {
         id,
         value,
         modified: openings.newest_remaining(),
-        head: field(input).await?,
+        head: input.field().await?,
     };
     let proof = read_opening(input, path.depth()).await?;
     store.open_leaf(openings, &leaf, &proof)?;

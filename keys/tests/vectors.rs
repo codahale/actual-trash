@@ -46,7 +46,8 @@ fn published_histories() {
         let request = SigningRequest::publish(sk.verifying_key(), previous, dk).unwrap();
         assert_eq!(request.context(), b"actual-trash-v1 sig:key:publish");
         let bytes = check_request(name, &sk, request);
-        assert_eq!(bytes.len(), if dk.is_some() { 8861 } else { 7293 });
+        assert_eq!(bytes[0], if dk.is_some() { 3 } else { 1 });
+        assert_eq!(bytes.len(), if dk.is_some() { 8860 } else { 7292 });
         let event = Event::parse(&bytes).unwrap();
         assert!(!event.is_revoke());
         event.precheck(previous).unwrap();
@@ -75,6 +76,7 @@ fn sidewalk_revoke_from_seed() {
     let request = SigningRequest::revoke(sk.verifying_key());
     assert_eq!(request.context(), b"actual-trash-v1 sig:key:revoke");
     let bytes = check_request("revoke", &sk, request);
+    assert_eq!(bytes[0], 2);
     assert_eq!(bytes.len(), 7220);
     let text = EVENTS.field("revoke_text");
     assert_eq!(text.len(), 9627);
@@ -131,26 +133,21 @@ fn standalone_rejections() {
 fn exact_framing() {
     for name in ["initial", "register", "revoke"] {
         let mut bytes = EVENTS.bytes_vec(name);
+        let original = bytes[0];
+        assert_eq!(Event::size_for_tag(original), Ok(bytes.len()));
         for end in 0..bytes.len() {
             assert!(Event::parse(&bytes[..end]).is_err());
         }
         bytes.push(0);
         assert!(Event::parse(&bytes).is_err());
         bytes.pop();
-        for tag in [0, 3, 255] {
+        for tag in 0..=u8::MAX {
+            if tag == original {
+                continue;
+            }
             bytes[0] = tag;
             assert!(Event::parse(&bytes).is_err());
         }
-    }
-    for (name, bad_flag) in [
-        ("initial", 0),
-        ("register", 1),
-        ("initial", 2),
-        ("register", 255),
-    ] {
-        let mut bytes = EVENTS.bytes_vec(name);
-        bytes[2665] = bad_flag;
-        assert!(Event::parse(&bytes).is_err());
     }
 }
 

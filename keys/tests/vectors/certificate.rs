@@ -214,7 +214,7 @@ fn policy_bounds_and_maximum_certificate() {
     let displaced = 8 + 511 * (1 + 1 + 88) + 1 + 152;
     assert_eq!((present, displaced), (46_298, 46_151));
     let allowance = Event::MAX_SIZE + present.max(displaced);
-    assert_eq!(allowance, 55_159);
+    assert_eq!(allowance, 55_158);
     let check_capacity = |budget: usize, count: usize, spare: usize| {
         assert_eq!(budget, count * allowance + spare);
         assert!((count + 1) * allowance > budget);
@@ -228,7 +228,7 @@ fn policy_bounds_and_maximum_certificate() {
     assert_eq!(largest.encode().len(), 232);
     assert_eq!(largest.timestamped(0).len(), 240);
     assert_eq!(pins().validation_budget(), 67_072_524);
-    check_capacity(pins().validation_budget(), 1_215, 54_339);
+    check_capacity(pins().validation_budget(), 1_216, 396);
     let log = SigningKey87::from_seed(&[4; 32]).unwrap();
     let body = Body::from_parts(
         Identity::from(log.verifying_key()),
@@ -263,7 +263,7 @@ fn policy_bounds_and_maximum_certificate() {
     let pins = Pins::new(log.verifying_key(), keys, 256, 0).unwrap();
     assert_eq!(pins.validation_budget(), 65_904_473);
     assert_eq!(pins.max_catchup_len(), 1_199_523);
-    check_capacity(pins.validation_budget(), 1_194, 44_627);
+    check_capacity(pins.validation_budget(), 1_194, 45_821);
     let message = body.timestamped(300);
     let signed: Vec<_> = witnesses
         .iter()

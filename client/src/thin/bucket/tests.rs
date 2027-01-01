@@ -257,10 +257,10 @@ async fn progressive_reads_and_immediate_protection() -> Result<()> {
     }
     assert_eq!(store.revocation(contact), Some(revoked.as_slice()));
     assert_eq!(store.owners()[&owner].pending, 0);
-    let mut flag = batches[..2].to_vec();
-    flag[1][Event::SIZES[1] - VerifyingKey87::SIGNATURE_SIZE - 1] = 2;
+    let mut invalid_tag = batches[..2].to_vec();
+    invalid_tag[1][0] = 4;
     assert!(matches!(
-        fetch(&mut origin, &mut store, bucket, flag).await,
+        fetch(&mut origin, &mut store, bucket, invalid_tag).await,
         Err(Error::InvalidEvent)
     ));
     assert_eq!(store.owners()[&owner].pending, 0);

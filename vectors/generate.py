@@ -231,9 +231,10 @@ def key_events(material, private):
         return leaf
 
     def publish(name, seq, previous, ek):
-        metadata = u64(seq) + previous + u8(int(ek is not None))
-        prefix = u8(1) + vk + metadata + (ek or b"")
-        message = identity + metadata + (pkh_kem(ek) if ek is not None else bytes(64))
+        metadata = u64(seq) + previous
+        prefix = u8(3 if ek is not None else 1) + vk + metadata + (ek or b"")
+        message = identity + metadata + u8(int(ek is not None))
+        message += pkh_kem(ek) if ek is not None else bytes(64)
         assert len(message) == 201
         return signed(name, prefix, message, publish_ctx)
 
@@ -403,7 +404,7 @@ def directory_vectors(material, client, reduction):
         leaf = h(LABEL + b"hash:tlog:leaf" + raw)
         start = h(LABEL + b"hash:audit:start" + peer)
         head = h(LABEL + b"hash:audit:step" + start + u64(index) + leaf)
-        return u64(index + 1) + u8(2) + u64(index) + u64(0) + leaf + pkh_kem(raw[2666:4234]) + head
+        return u64(index + 1) + u8(2) + u64(index) + u64(0) + leaf + pkh_kem(raw[2665:4233]) + head
 
     leaves[peer] = peer_prior(j + 1)
     tree = Directory(leaves)
@@ -908,9 +909,9 @@ def client_vectors():
     vk, private = mldsa_keypair(h(b"client peer")[:32])
     identity = pkh_mldsa(vk)
     ek, _ = kem_keypair(h(b"client peer kem"))
-    metadata = u64(0) + bytes(64) + u8(1)
-    publish = u8(1) + vk + metadata + ek + sign(
-        private, LABEL + b"sig:key:publish", identity + metadata + pkh_kem(ek),
+    metadata = u64(0) + bytes(64)
+    publish = u8(3) + vk + metadata + ek + sign(
+        private, LABEL + b"sig:key:publish", identity + metadata + u8(1) + pkh_kem(ek),
         h(b"peer publish")[:32],
     )
     revoke = u8(2) + vk + sign(
@@ -1035,7 +1036,7 @@ def local_vectors(material, events, client, operators):
         fields[f"group_{n}"] = tree.group()
         fields[f"bucket_{n}"] = record + head + tree.opening(owner, 0)
         fields[f"extension_{n}"] = leaf
-        fields[f"audit_{n}"] = u32(8 + len(raw)) + u64(j) + raw
+        fields[f"audit_{n}"] = u64(j) + raw
         audit += fields[f"audit_{n}"]
         if n > 1:
             fields[f"extension_0_{n}"] = b"".join(

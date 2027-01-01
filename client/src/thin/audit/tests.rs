@@ -103,7 +103,6 @@ fn stage(store: &mut ClientStore<'_>, raw: &[&[u8]]) -> Result<(Entry, String, V
             key = event.encapsulation_key().cloned().map(Box::new);
         }
         if effect != Effect::RepeatedRevoke && i as u64 >= prior.size.unwrap_or(0) {
-            history.extend_from_slice(&(bytes.len() as u32 + 8).to_be_bytes());
             history.extend_from_slice(&(i as u64).to_be_bytes());
             history.extend_from_slice(bytes);
         }
@@ -285,7 +284,7 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
     let revoke = signed(SigningRequest::revoke(vk));
     let later = signed(SigningRequest::publish(vk, None, None)?);
     let (initial, path, wire) = stage(&mut store, &[&first, &second])?;
-    assert_eq!(wire.len(), 16_178);
+    assert_eq!(wire.len(), 16_168);
     origin
         .exchange(
             &path,
@@ -303,27 +302,29 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
     let old = store.owners()[&id].audit.clone();
     let (target, path, wire) = stage(&mut store, &[&first, &second, &revoke, &later])?;
     assert!(Replay::new(&store.owners()[&id], id, &initial, 4).is_err());
-    let first_record = revoke.len() + 12;
-    assert_eq!(first_record, 7_232);
-    let mut misframed = wire[..first_record].to_vec();
-    misframed[..4].copy_from_slice(&(8 + Event::MAX_SIZE as u32).to_be_bytes());
+    let first_record = revoke.len() + 8;
+    assert_eq!(first_record, 7_228);
+    let mut misframed = (first_record as u32).to_be_bytes().to_vec();
+    misframed.extend_from_slice(&wire);
     let alter = |index, value| {
         let mut out = wire.clone();
         out[index] = value;
         out
     };
     for bad in [
+        wire[..first_record].to_vec(),
         misframed,
         Vec::new(),
         alter(0, 1),
-        alter(11, 1),
-        alter(11, 4),
-        wire[..first_record].to_vec(),
+        alter(7, 1),
+        alter(7, 4),
+        alter(8, 0),
+        alter(8, 4),
         wire[..wire.len() - 1].to_vec(),
         [wire.as_slice(), &[0]].concat(),
         [
             wire[..first_record].to_vec(),
-            alter(11, 3)[..first_record].to_vec(),
+            alter(7, 3)[..first_record].to_vec(),
         ]
         .concat(),
     ] {
@@ -359,7 +360,7 @@ async fn partial_or_substituted_history_cannot_advance_audit() -> Result<()> {
     let signature = other.sign(request.message(), request.context()).unwrap();
     let unrelated = request.finish(&signature)?;
     let mut wrong = wire.clone();
-    wrong[12..first_record].copy_from_slice(&unrelated);
+    wrong[8..first_record].copy_from_slice(&unrelated);
     assert!(
         origin
             .exchange(

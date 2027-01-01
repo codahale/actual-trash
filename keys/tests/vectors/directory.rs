@@ -21,8 +21,10 @@ fn raw_event_stream() {
     }
     assert_eq!(rest, &[0xff; 64]);
     assert!(Event::decode(rest).is_err());
-    input[2665] = 2;
-    assert!(Event::decode(&input[..2666]).is_err());
+    for tag in [0, 4, 255] {
+        assert!(Event::size_for_tag(tag).is_err());
+        assert!(Event::decode(&[tag]).is_err());
+    }
 }
 
 #[test]

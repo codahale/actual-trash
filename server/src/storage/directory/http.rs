@@ -168,8 +168,7 @@ impl Query {
             }
             Self::Audit(old, new) => {
                 if !current.history(old, new, |index, raw| {
-                    let mut record = Vec::with_capacity(12 + raw.len());
-                    record.extend((8 + raw.len() as u32).to_be_bytes());
+                    let mut record = Vec::with_capacity(8 + raw.len());
                     record.extend(index.to_be_bytes());
                     record.extend_from_slice(raw);
                     out.send(record)

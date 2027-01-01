@@ -11,14 +11,15 @@ use crate::{
 
 const PUBLISH: u8 = 1;
 const REVOKE: u8 = 2;
+const PUBLISH_WITH_KEY: u8 = 3;
 const PUBLISH_CONTEXT: &[u8] = b"actual-trash-v1 sig:key:publish";
 const REVOKE_CONTEXT: &[u8] = b"actual-trash-v1 sig:key:revoke";
 
 const VK_END: usize = 1 + VerifyingKey87::SIZE;
-const FLAG: usize = VK_END + 8 + 64;
+const PREV_END: usize = VK_END + 8 + 64;
 const SIG_SIZE: usize = VerifyingKey87::SIGNATURE_SIZE;
 const REVOKE_SIZE: usize = VK_END + SIG_SIZE;
-const PUBLISH_SIZE: usize = FLAG + 1 + SIG_SIZE;
+const PUBLISH_SIZE: usize = PREV_END + SIG_SIZE;
 const WITH_KEY_SIZE: usize = PUBLISH_SIZE + EncapsulationKey1024::SIZE;
 
 fn publish_message(
@@ -56,16 +57,16 @@ impl<'a> SigningRequest<'a> {
     ) -> Result<Self, Error> {
         let ek = dk.map(DecapsulationKey1024::encapsulation_key);
         let (seq, prev_hash) = next_publish(previous, ek.map(EncapsulationKey1024::as_bytes))?;
-        let mut bytes = Vec::with_capacity(if ek.is_some() {
-            WITH_KEY_SIZE
+        let (tag, size) = if ek.is_some() {
+            (PUBLISH_WITH_KEY, WITH_KEY_SIZE)
         } else {
-            PUBLISH_SIZE
-        });
-        bytes.push(PUBLISH);
+            (PUBLISH, PUBLISH_SIZE)
+        };
+        let mut bytes = Vec::with_capacity(size);
+        bytes.push(tag);
         bytes.extend_from_slice(vk.as_bytes());
         bytes.extend_from_slice(&seq.to_be_bytes());
         bytes.extend_from_slice(&prev_hash);
-        bytes.push(u8::from(ek.is_some()));
         if let Some(ek) = ek {
             bytes.extend_from_slice(ek.as_bytes());
         }
@@ -143,28 +144,32 @@ impl<'a> Event<'a> {
     pub const SIZES: [usize; 3] = [REVOKE_SIZE, PUBLISH_SIZE, WITH_KEY_SIZE];
     pub const MAX_SIZE: usize = WITH_KEY_SIZE;
 
+    /// Exact wire length selected by the first byte of an event (§4.1).
+    pub fn size_for_tag(tag: u8) -> Result<usize, Error> {
+        match tag {
+            PUBLISH => Ok(PUBLISH_SIZE),
+            REVOKE => Ok(REVOKE_SIZE),
+            PUBLISH_WITH_KEY => Ok(WITH_KEY_SIZE),
+            _ => Err(Error::Malformed),
+        }
+    }
+
     /// Split the first complete raw event from a stream (§4.1). Retain the
     /// input on `None` and retry with more bytes. At EOF, `None` is truncation
     /// if an event was expected. The remainder can start with proof bytes.
     pub fn decode(input: &'a [u8]) -> Result<Option<(Self, &'a [u8])>, Error> {
-        let len = match input.first() {
-            None => return Ok(None),
-            Some(&REVOKE) => REVOKE_SIZE,
-            Some(&PUBLISH) => match input.get(FLAG) {
-                None => return Ok(None),
-                Some(0) => PUBLISH_SIZE,
-                Some(1) => WITH_KEY_SIZE,
-                _ => return Err(Error::Malformed),
-            },
-            _ => return Err(Error::Malformed),
+        let Some(&tag) = input.first() else {
+            return Ok(None);
         };
+        let len = Self::size_for_tag(tag)?;
         let Some((bytes, rest)) = input.split_at_checked(len) else {
             return Ok(None);
         };
-        let publish = (bytes[0] == PUBLISH).then(|| Publish {
+        let publish = (tag != REVOKE).then(|| Publish {
             seq: u64::from_be_bytes(bytes[VK_END..VK_END + 8].try_into().unwrap()),
-            prev_hash: bytes[VK_END + 8..FLAG].try_into().unwrap(),
-            ek: (len == WITH_KEY_SIZE).then(|| bytes[FLAG + 1..len - SIG_SIZE].try_into().unwrap()),
+            prev_hash: bytes[VK_END + 8..PREV_END].try_into().unwrap(),
+            ek: (tag == PUBLISH_WITH_KEY)
+                .then(|| bytes[PREV_END..len - SIG_SIZE].try_into().unwrap()),
         });
         let id = Identity::from_bytes(pkh_mldsa_bytes(bytes[1..VK_END].try_into().unwrap()));
         Ok(Some((Self { bytes, id, publish }, rest)))

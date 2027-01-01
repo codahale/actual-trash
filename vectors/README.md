@@ -51,6 +51,9 @@ holds the complete frame, including header, body, padding, and trailer.
 ## Key events
 
 `key-events.txt` uses the identity and both encapsulation keys from `keys.txt`.
+The first byte selects a signing-only publication (1), revocation (2) or
+encryption-enabled publication (3). The publication transcript includes
+the key presence byte derived from this tag.
 Each event has its signing randomness (`_rnd`), pure ML-DSA signing transcript
 (`_message`), full wire bytes, and raw event leaf hash (`_leaf`). The two
 histories start with `register` (signing only) and `initial` (encryption
@@ -187,8 +190,9 @@ UTF-8 nickname identify the peer. For each size N the fixture includes
   `certificates.txt` at witness time 100.
 - `group_N` and `bucket_N`, the group proof and the newest bucket
   record with its progressive opening at the zero-bit prefix.
-- `extension_N` and `audit_N`, the compact extension and framed owner
-  history interval from the immediately preceding size.
+- `extension_N` and `audit_N`, the compact extension and owner history
+  interval from the immediately preceding size. Each audit record is a
+  big-endian 64-bit index followed by the raw event.
 - `extension_0_N` and `audit_0_N`, the corresponding responses starting
   at genesis for N greater than 1.
 

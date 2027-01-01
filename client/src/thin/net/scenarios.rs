@@ -291,15 +291,15 @@ pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
     let len = Event::SIZES[0];
     let result = run(async {
         let mut input = Input::new(response, true)?;
-        let raw = input.take(len).await?;
+        let raw = input.event().await?;
         let hash = leaf_hash(&raw);
         let revoke = Evidence::Revocation(raw);
         if !Evidence::decode(&revoke.encode())?.apply(&mut profile) {
             return Err(Error::InvalidEvent);
         }
-        let index = u64::from_be_bytes(input.take(8).await?.try_into().unwrap());
-        let count = u64::from_be_bytes(input.take(8).await?.try_into().unwrap());
-        let head = input.take(64).await?.try_into().unwrap();
+        let index = u64::from_be_bytes(input.field().await?);
+        let count = u64::from_be_bytes(input.field().await?);
+        let head = input.field().await?;
         let proof = read_opening(&mut input, 0).await?;
         let body = TARGET.body();
         let group = verify_group(

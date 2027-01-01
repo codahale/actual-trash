@@ -361,8 +361,7 @@ async fn replicate_and_restart_offline() {
         replica.get(&format!("/bucket/-/{digest}/1"), 200).await,
         record
     );
-    let mut history = ((8 + raw.len()) as u32).to_be_bytes().to_vec();
-    history.extend(0u64.to_be_bytes());
+    let mut history = 0u64.to_be_bytes().to_vec();
     history.extend(raw);
     assert_eq!(replica.get("/audit/0/1", 200).await, history);
 }

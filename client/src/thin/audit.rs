@@ -91,27 +91,9 @@ pub(super) async fn audit(
         let path = format!("/audit/{}/{}", replay.entry.leaf.modified, replay.end);
         net::stream(net::start(session, &path).await?, async |input| {
             while !input.eof().await? {
-                let header = input.take(12).await?;
-                let length = u32::from_be_bytes(*header.first_chunk().unwrap()) as usize;
-                let len = length
-                    .checked_sub(8)
-                    .filter(|n| Event::SIZES.contains(n))
-                    .ok_or(Error::InvalidResponse)?;
-                let index = u64::from_be_bytes(*header.last_chunk().unwrap());
-                // A valid Revoke is complete at the shortest length, even
-                // if a larger declared length would stall the stream.
-                let mut bytes = input.take(Event::SIZES[0]).await?;
-                let event = match Event::decode(&bytes)? {
-                    Some((event, _)) => event,
-                    None => {
-                        bytes.extend(input.take(len - bytes.len()).await?);
-                        Event::parse(&bytes)?
-                    }
-                };
-                let verified = store.verify_event(event)?;
-                if event.as_bytes().len() != len {
-                    return Err(Error::InvalidResponse);
-                }
+                let index = u64::from_be_bytes(input.field().await?);
+                let bytes = input.event().await?;
+                let verified = store.verify_event(Event::parse(&bytes)?)?;
                 replay.append(&store.profile.owners[&id], index, &verified)?;
             }
             Ok(())

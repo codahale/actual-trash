@@ -220,8 +220,7 @@ async fn private_prefix_cannot_raise_the_serving_limit() -> Result<()> {
 }
 
 fn history_record(i: u64, raw: &[u8]) -> Vec<u8> {
-    let mut bytes = (8 + raw.len() as u32).to_be_bytes().to_vec();
-    bytes.extend(i.to_be_bytes());
+    let mut bytes = i.to_be_bytes().to_vec();
     bytes.extend(raw);
     bytes
 }
@@ -308,6 +307,7 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
     assert_eq!(old.leaf(owner)?.modified, 1);
     assert_eq!(new.leaf(owner)?.modified, 8);
     let expected = [0, 4, 5, 7].map(|i| history_record(i as u64, events[i]));
+    assert_eq!(expected.each_ref().map(Vec::len), [8868, 8868, 7228, 7300]);
     assert_eq!(
         fetch(&api, "/audit/0/8", 200, PRIVATE).await,
         expected.concat()
