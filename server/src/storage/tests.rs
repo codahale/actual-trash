@@ -1,3 +1,4 @@
+mod directory_wal;
 use super::*;
 use actual_trash_keys::{
     DecapsulationKey1024, SigningRequest,

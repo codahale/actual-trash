@@ -1,3 +1,4 @@
+pub(super) mod group_crash;
 use super::*;
 use actual_trash_keys::{Event, SigningRequest, directory::Leaf};
 

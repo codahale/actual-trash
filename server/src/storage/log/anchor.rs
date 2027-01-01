@@ -195,7 +195,11 @@ impl Anchor {
         if updated != 1 {
             return Err(Error::Rollback);
         }
+        #[cfg(test)]
+        super::tests::group_crash::interrupt("before");
         tx.commit()?;
+        #[cfg(test)]
+        super::tests::group_crash::interrupt("after");
         self.slots.write(file, generation, payload.as_flattened())?;
         self.failed = false;
         Ok(())
