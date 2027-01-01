@@ -408,18 +408,17 @@ impl Directory {
     /// Replay the next global event. Rank changes precede population splits.
     pub fn append(&mut self, event: &VerifiedEvent<'_>) -> Result<Effect, Error> {
         let mut leaf = self.leaf(event.event().identity())?;
-        let old = leaf.modified;
         let effect = leaf.apply(self.size, event)?;
         self.size += 1;
         if effect != Effect::RepeatedRevoke {
-            self.install(leaf, old);
+            self.install(leaf);
         }
         Ok(effect)
     }
 
     // Both PathView and Directory::open explicitly load absent target leaves.
-    // Apply each owner's changes in order before hashing independent leaf
-    // paths. Never materialize an ID outside the authenticated target set.
+    // Stage all transitions before changing the authenticated view. A late
+    // invalid event or unopened target must leave the entire view intact.
     pub(crate) fn append_batch(
         &mut self,
         events: &[VerifiedEvent<'_>],
@@ -437,20 +436,102 @@ impl Directory {
             }
             size += 1;
         }
-        drop(latest);
-
-        // Only the unranked tails are independent. Forks, ranks and
-        // population splits must observe all earlier history entries.
-        let mut tails: Vec<_> = history
-            .iter()
-            .map(|leaf| (Prefix::new(leaf.id, BITS).unwrap(), leaf.summary()))
-            .collect();
-        lift_tails(&mut tails);
-        for (&leaf, (_, tail)) in history.iter().zip(tails) {
-            self.install_with_tail(leaf, self.leaves[&leaf.id].modified, Some(tail));
+        for &leaf in &history {
+            self.record(leaf);
+        }
+        if !history.is_empty() {
+            self.reconstruct(latest);
         }
         self.size = size;
         Ok(history)
+    }
+
+    // Every history entry affects ranks at the pre-split depth, even when
+    // another event in this batch will overwrite the same leaf.
+    fn record(&mut self, leaf: Leaf) -> (u16, [u64; 2]) {
+        let old = self.leaves.insert(leaf.id, leaf).map_or(0, |l| l.modified);
+        if !self.partial {
+            self.positions.remove(&old);
+            self.positions.insert(leaf.modified, leaf.id);
+        }
+        let b = self.population.depth();
+        let bucket = Prefix::new(leaf.id, b).unwrap();
+        let mut pair = [0; 2];
+        if let Some(positions) = self.ranks.get(&bucket) {
+            let mut kept = positions.iter().copied().filter(|&p| p != old);
+            pair = [kept.next().unwrap_or(0), kept.next().unwrap_or(0)];
+        }
+        self.ranks.insert(bucket, [leaf.modified, pair[0], pair[1]]);
+        for d in 0..b {
+            self.ranks.remove(&Prefix::new(leaf.id, d).unwrap());
+        }
+        if old == 0 {
+            self.population.add(leaf.modified);
+        }
+        (b, pair)
+    }
+
+    // self.size still denotes the authenticated base. Only the last change
+    // per owner contributes a leaf digest to the new root.
+    fn reconstruct(&mut self, latest: BTreeMap<Identity, Leaf>) {
+        let mut tails = Vec::with_capacity(latest.len());
+        for leaf in latest.into_values() {
+            if leaf.modified > self.size {
+                let path = Prefix::new(leaf.id, BITS).unwrap();
+                let node = leaf.summary();
+                self.terminal(path, node);
+                tails.push((path, node));
+            }
+        }
+        // Check against the final terminal set. A newly shared prefix
+        // invalidates the shortcut for the old singleton as well.
+        tails.retain(|(path, _)| {
+            if self.sibling_depth(path.key) > LIFT_DEPTH {
+                self.lifted
+                    .remove(&Prefix::new(path.key, LIFT_DEPTH).unwrap());
+                false
+            } else {
+                true
+            }
+        });
+        lift_tails(&mut tails);
+        self.lifted.extend(tails);
+
+        for path in self.changed_forks() {
+            let children = [false, true].map(|right| self.summary(path.child(right)));
+            let mut node = Summary::node(path.depth, children);
+            if let Some(&[_, second, third]) = self.ranks.get(&path) {
+                node = node.ranked([second, third]);
+            }
+            self.remember(path, children, node);
+        }
+        self.root = self.summary(super::proof::root_path());
+    }
+
+    // Adjacent terminals meet at exactly one fork. Save its left side
+    // until the right side ends, emitting changed forks children first.
+    fn changed_forks(&self) -> Vec<Prefix> {
+        let mut forks = Vec::new();
+        let mut pending: Vec<(Prefix, bool)> = Vec::new();
+        let mut terminals = self.terminals.iter().peekable();
+        while let Some((&key, &(_, node))) = terminals.next() {
+            let next = terminals.peek().map(|&(&id, _)| common(key, id));
+            let mut changed = node.modified > self.size;
+            while let Some(&(path, left_changed)) = pending.last() {
+                if next.is_some_and(|depth| depth > path.depth) {
+                    break;
+                }
+                pending.pop();
+                changed |= left_changed;
+                if changed {
+                    forks.push(path);
+                }
+            }
+            if let Some(depth) = next {
+                pending.push((Prefix::new(key, depth).unwrap(), changed));
+            }
+        }
+        forks
     }
 
     // In sorted order a closest prefix match must be an immediate
@@ -467,27 +548,16 @@ impl Directory {
             .unwrap_or(0)
     }
 
-    fn install(&mut self, leaf: Leaf, old: u64) {
-        self.install_with_tail(leaf, old, None);
-    }
-
-    fn install_with_tail(&mut self, leaf: Leaf, old: u64, tail: Option<Summary>) {
+    fn install(&mut self, leaf: Leaf) {
+        let (b, pair) = self.record(leaf);
         let id = leaf.id;
         let mut node = leaf.summary();
-        if !self.partial {
-            self.positions.remove(&old);
-            self.positions.insert(leaf.modified, id);
-        }
-        self.leaves.insert(id, leaf);
         let terminal = Prefix::new(id, BITS).unwrap();
         self.terminal(terminal, node);
-        let b = self.population.depth();
         let depth = self.sibling_depth(id).max(b + 1);
-        // Check against the live tree here. Even a new sibling from
-        // this batch can force the path to fork below the cache depth.
         if depth <= LIFT_DEPTH {
             let path = Prefix::new(id, LIFT_DEPTH).unwrap();
-            let tail = tail.unwrap_or_else(|| node.lift(terminal, LIFT_DEPTH));
+            let tail = node.lift(terminal, LIFT_DEPTH);
             self.lifted.insert(path, tail);
             node = tail.lift(path, depth);
         } else {
@@ -501,22 +571,11 @@ impl Directory {
             children[usize::from(right)] = node;
             node = Summary::node(d, children);
             if d == b {
-                let mut pair = [0; 2];
-                if let Some(positions) = self.ranks.get(&path) {
-                    let mut kept = positions.iter().copied().filter(|&p| p != old);
-                    pair = [kept.next().unwrap_or(0), kept.next().unwrap_or(0)];
-                }
-                self.ranks.insert(path, [node.modified, pair[0], pair[1]]);
                 node = node.ranked(pair);
-            } else if d < b {
-                self.ranks.remove(&path);
             }
             self.remember(path, children, node);
         }
         self.root = node;
-        if old == 0 {
-            self.population.add(leaf.modified);
-        }
     }
 }
 

@@ -17,7 +17,7 @@ use crate::{Error, Result, sync_parent};
 use actual_trash_keys::{
     Event, Identity,
     certificate::{Body, Error as Verification, Pins},
-    directory::{Effect, PathView, Prefix},
+    directory::{PathView, Prefix},
     tlog::{Frontier, REPLAY_WIDTH},
 };
 use rusqlite::{Connection, params};
@@ -370,10 +370,8 @@ fn reduce(
     ids.sort_unstable();
     ids.dedup();
     let mut view = state.paths(tx, &ids)?;
-    for event in &verified {
-        if view.append(event)? != Effect::RepeatedRevoke {
-            events::record(tx, &view.leaf(event.event().identity())?)?;
-        }
+    for leaf in view.append_batch(&verified)? {
+        events::record(tx, &leaf)?;
     }
     if frontier.size() != view.size() {
         return Err(Error::Corrupt);

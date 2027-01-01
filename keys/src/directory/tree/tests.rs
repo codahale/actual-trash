@@ -67,11 +67,10 @@ fn rebuild(tree: &Directory) -> Summary {
 // and arbitrary shared paths without generating thousands of key pairs.
 fn update(tree: &mut Directory, key: Identity) {
     let mut leaf = tree.leaf(key).unwrap();
-    let old = leaf.modified;
     tree.size += 1;
     leaf.modified = tree.size;
     leaf.head = Sha512::digest(&tree.size.to_be_bytes());
-    tree.install(leaf, old);
+    tree.install(leaf);
 }
 
 fn verify_buckets(tree: &Directory) {

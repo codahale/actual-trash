@@ -68,6 +68,91 @@ impl Rows {
             assert!(self.ranks.insert(position, pair).is_none());
         }
     }
+
+    fn check_proofs(&mut self, tree: &Directory, ids: &[Identity]) {
+        let expected = Rows::from_tree(tree);
+        assert_eq!(self.first, expected.first);
+        assert_eq!(self.leaves, expected.leaves);
+        assert_eq!(self.forks, expected.forks);
+        // Older snapshots may still reference superseded rank rows.
+        for (position, pair) in expected.ranks {
+            assert_eq!(self.ranks[&position], pair);
+        }
+        let restored = self.load(tree, ids).unwrap();
+        assert_eq!(
+            restored.witness_proof(ids).unwrap(),
+            tree.witness_proof(ids).unwrap()
+        );
+        let targets = group_targets(root_path(), tree.population.depth()).unwrap();
+        let group = self
+            .load(tree, &targets)
+            .unwrap()
+            .group_proof(root_path())
+            .unwrap();
+        assert_eq!(group, tree.group_proof(root_path()).unwrap());
+        let buckets =
+            verify_group(tree.size, tree.root, &tree.population, root_path(), &group).unwrap();
+        for bucket in buckets {
+            let mut state = bucket.openings();
+            let mut reference = state.clone();
+            for _ in 0..4 {
+                let Some(&id) = tree.positions.get(&state.newest_remaining()) else {
+                    break;
+                };
+                let path = self.load(tree, &[id]).unwrap();
+                assert_eq!(
+                    path.next_opening(&mut state).unwrap(),
+                    tree.next_opening(&mut reference).unwrap()
+                );
+                assert_eq!(state.newest_remaining(), reference.newest_remaining());
+            }
+        }
+    }
+
+    fn check_batch(
+        &mut self,
+        tree: &mut Directory,
+        ids: &[Identity],
+        events: &[Event<'_>],
+    ) -> usize {
+        let verified = crate::certificate::verify_events(events).unwrap();
+        let mut view = self.load(tree, ids).unwrap();
+        let proof = view.witness_proof(ids).unwrap();
+        assert_eq!(proof, tree.witness_proof(ids).unwrap());
+        let mut witness =
+            Directory::open(tree.size, tree.root, tree.population.clone(), ids, &proof).unwrap();
+
+        let mut history = Vec::new();
+        for event in events {
+            if tree.append(&event.verify().unwrap()).unwrap() != Effect::RepeatedRevoke {
+                history.push(tree.leaf(event.identity()).unwrap());
+            }
+        }
+        assert_eq!(view.append_batch(&verified).unwrap(), history);
+        assert_eq!(witness.append_batch(&verified).unwrap(), history);
+        assert_eq!(view.root(), tree.root);
+        assert_eq!(witness.root(), tree.root);
+        assert_eq!(view.size(), tree.size);
+        assert_eq!(witness.size(), tree.size);
+        assert_eq!(view.population(), &tree.population);
+        assert_eq!(witness.population(), &tree.population);
+        for &key in ids {
+            assert_eq!(view.leaf(key), tree.leaf(key));
+            assert_eq!(witness.leaf(key), tree.leaf(key));
+        }
+        if history.is_empty() {
+            assert_eq!(view.changed_leaves().count(), 0);
+            assert_eq!(view.changed_forks().count(), 0);
+            assert_eq!(view.changed_ranks().count(), 0);
+        }
+        assert_eq!(
+            view.witness_proof(ids).unwrap(),
+            tree.witness_proof(ids).unwrap()
+        );
+        self.persist(&view);
+        self.check_proofs(tree, ids);
+        history.len()
+    }
 }
 
 #[test]
@@ -96,37 +181,9 @@ fn reload_changed_rows_and_generate_identical_proofs() {
                 assert_eq!(view.population(), &tree.population);
             }
             rows.persist(&view);
-            assert_eq!(rows.first, tree.first(root_path()).map(|(p, _)| p));
-            assert_eq!(rows.leaves, tree.leaves);
-            assert_eq!(rows.forks, Rows::from_tree(&tree).forks);
-
             let mut ids = [owner, id(0), id(4), id(2000)];
             ids.sort();
-            let restored = rows.load(&tree, &ids).unwrap();
-            assert_eq!(restored.witness_proof(&ids), tree.witness_proof(&ids));
-            let targets = group_targets(root_path(), tree.population.depth()).unwrap();
-            let group = rows
-                .load(&tree, &targets)
-                .unwrap()
-                .group_proof(root_path())
-                .unwrap();
-            assert_eq!(group, tree.group_proof(root_path()).unwrap());
-            let buckets =
-                verify_group(tree.size, tree.root, &tree.population, root_path(), &group).unwrap();
-            for bucket in buckets {
-                let mut state = bucket.openings();
-                let mut reference = state.clone();
-                for _ in 0..4 {
-                    let Some(&id) = tree.positions.get(&state.newest_remaining()) else {
-                        break;
-                    };
-                    let path = rows.load(&tree, &[id]).unwrap();
-                    assert_eq!(
-                        path.next_opening(&mut state).unwrap(),
-                        tree.next_opening(&mut reference).unwrap()
-                    );
-                }
-            }
+            rows.check_proofs(&tree, &ids);
         }
     }
 }
@@ -305,20 +362,22 @@ fn absent_targets_share_a_long_empty_path() {
     }
 }
 
-#[test]
-fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
-    use crate::{SigningRequest, certificate::verify_events};
+fn publication(seed: u8) -> Vec<u8> {
     use verified_garbage::mldsa87::SigningKey87;
 
-    let mut raw = Vec::new();
-    for seed in 0..12 {
-        let key = SigningKey87::from_seed(&[seed; 32]).unwrap();
-        let request = SigningRequest::publish(key.verifying_key(), None, None).unwrap();
-        let signature = key
-            .sign_deterministic(request.message(), request.context())
-            .unwrap();
-        raw.push(request.finish(&signature).unwrap());
-    }
+    let key = SigningKey87::from_seed(&[seed; 32]).unwrap();
+    let request = crate::SigningRequest::publish(key.verifying_key(), None, None).unwrap();
+    let signature = key
+        .sign_deterministic(request.message(), request.context())
+        .unwrap();
+    request.finish(&signature).unwrap()
+}
+
+#[test]
+fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
+    use crate::certificate::verify_events;
+
+    let mut raw: Vec<_> = (0..12).map(publication).collect();
     let owner = owner_events();
     raw.extend([
         owner[1].clone(),
@@ -334,6 +393,8 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
     ids.dedup();
 
     let mut tree = Directory::default();
+    let mut empty = Rows::default();
+    assert_eq!(empty.check_batch(&mut tree, &ids, &[]), 0);
     for i in 0..798 {
         update(&mut tree, id(i));
     }
@@ -348,30 +409,9 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
     assert_eq!(partial.size(), tree.size());
     assert_eq!(partial.root(), tree.root());
 
-    let mut view = rows.load(&tree, &ids).unwrap();
-    let proof = view.witness_proof(&ids).unwrap();
-    let mut witness =
-        Directory::open(tree.size, tree.root, tree.population.clone(), &ids, &proof).unwrap();
-    let mut history = Vec::new();
-    for event in events {
-        if tree.append(&event.verify().unwrap()).unwrap() != Effect::RepeatedRevoke {
-            history.push(tree.leaf(event.identity()).unwrap());
-        }
-    }
-    assert_eq!(history.len(), raw.len() - 1);
+    assert_eq!(rows.check_batch(&mut tree, &ids, &events), raw.len() - 1);
     assert_eq!(tree.population.splits(), [800]);
-    assert_eq!(view.append_batch(&verified).unwrap(), history);
-    assert_eq!(witness.append_batch(&verified).unwrap(), history);
     assert_eq!(tree.root, rebuild(&tree));
-    assert_eq!(view.root(), tree.root);
-    assert_eq!(witness.root(), tree.root);
-    assert_eq!(view.size(), tree.size);
-    assert_eq!(witness.size(), tree.size);
-    assert_eq!(view.witness_proof(&ids), tree.witness_proof(&ids));
-    rows.persist(&view);
-    assert_eq!(rows.leaves, tree.leaves);
-    assert_eq!(rows.forks, Rows::from_tree(&tree).forks);
-    rows.load(&tree, &ids).unwrap();
     // The opaque child is below the lift cache. Its parent still has to
     // be checked even if higher forks reproduce the authenticated root.
     rows.leaves
@@ -388,4 +428,45 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
         verify_events(&batch),
         Err(crate::certificate::Error::InvalidEvent)
     ));
+}
+
+#[test]
+fn batch_preserves_then_replaces_a_historical_rank() {
+    let signed = owner_events();
+    let [rotate, initial, revoke] = signed.each_ref().map(|raw| Event::parse(raw).unwrap());
+    let half = Prefix::new(initial.identity(), 1).unwrap();
+    let raw: Vec<_> = (20..32).map(publication).collect();
+    let (same, other): (Vec<_>, Vec<_>) = raw
+        .iter()
+        .map(|r| Event::parse(r).unwrap())
+        .partition(|e| half.contains(e.identity()));
+    let mut ids = [initial, same[0], same[1], other[0]].map(|e| e.identity());
+    ids.sort();
+
+    let mut tree = Directory::default();
+    for n in 0..1593 {
+        update(&mut tree, id(n));
+    }
+    for depth in [56, 128, 256, 511] {
+        let mut key = *same[0].identity().as_bytes();
+        key[depth / 8] ^= 0x80 >> (depth % 8);
+        update(&mut tree, Identity::from_bytes(key));
+    }
+    tree.append(&initial.verify().unwrap()).unwrap();
+    let mut rows = Rows::from_tree(&tree);
+
+    // A repeated revocation consumes a log position before the split.
+    // The last update touches only the opposite half.
+    let first = [rotate, revoke, revoke, same[0], same[1], other[0]];
+    assert_eq!(rows.check_batch(&mut tree, &ids, &first), 5);
+    assert_eq!(tree.population.splits(), [800, 1603]);
+    assert_eq!(tree.ranks[&half], [1603, 1602, 1600]);
+
+    let second = [same[0], initial, other[0], same[1], same[0]];
+    assert_eq!(rows.check_batch(&mut tree, &ids, &second), second.len());
+    assert!(!tree.ranks.contains_key(&half));
+
+    let before = tree.root;
+    assert_eq!(rows.check_batch(&mut tree, &ids, &[revoke, revoke]), 0);
+    assert_eq!(tree.root, before);
 }
