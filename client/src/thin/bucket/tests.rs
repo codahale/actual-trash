@@ -306,7 +306,7 @@ async fn require_complete_rounded_response_past_cutoff() -> Result<()> {
         let found = fetch(&mut origin, &mut store, bucket, batches[..n].to_vec()).await?;
         assert!(found.is_empty());
     }
-    // /4 must supply both ranks 3 and 4, even though rank 3 alone gets
+    // /2 must supply both ranks 3 and 4, even though rank 3 alone gets
     // the next maximum down to the contact's committed size.
     store.profile.contacts.get_mut(&id).unwrap().size = Some(1);
     let mut short = batches.clone();
@@ -328,6 +328,11 @@ async fn require_complete_rounded_response_past_cutoff() -> Result<()> {
     let found = fetch(&mut origin, &mut store, bucket, batches).await?;
     assert_eq!(found[&id], Entry::empty(id));
     Ok(())
+}
+
+#[test]
+fn offsets_stop_after_the_last_batch() {
+    assert!(offsets().eq(std::iter::once(0).chain((0..64).map(|i| 1u64 << i))));
 }
 
 #[tokio::test]
@@ -372,7 +377,7 @@ async fn first_round_uses_shared_cutoff_then_doubles_serially() -> Result<()> {
         store.profile.owners.get_mut(&owner).unwrap().audit.size = Some(cutoff);
         let serve = async {
             let replies = origin.first_round(&base, first).await;
-            // No /8 or later request before the complete first round.
+            // No /4 or later request before the complete first round.
             origin.expect_idle().await;
             for (i, reply) in replies.into_iter().enumerate().rev() {
                 reply.send(binary_response(batches[i].clone())).unwrap();
@@ -381,7 +386,7 @@ async fn first_round_uses_shared_cutoff_then_doubles_serially() -> Result<()> {
             for (i, bytes) in batches.iter().enumerate().take(total).skip(first) {
                 origin
                     .respond(
-                        &format!("{base}/{}", 1 << i),
+                        &format!("{base}/{}", 1 << (i - 1)),
                         binary_response(bytes.clone()),
                     )
                     .await;

@@ -68,20 +68,20 @@ pub fn router(reader: Reader) -> Router {
 enum Selected {
     BadDepth,
     Proof(Prefix),
-    Bucket(Bucket, u128),
+    Bucket(Bucket, u64),
 }
 
 enum Query {
     Checkpoint,
     Extension(u64, u64),
     Proof(Hash, Prefix),
-    Bucket(Prefix, Hash, u128),
+    Bucket(Prefix, Hash, u64),
     Audit(u64, u64),
 }
 
 type Http<T> = std::result::Result<T, StatusCode>;
 
-fn number<T: std::str::FromStr>(s: &str) -> Http<T> {
+fn number(s: &str) -> Http<u64> {
     if s.len() > 1 && s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(BAD);
     }
@@ -128,15 +128,15 @@ impl Query {
             }
             "proof" => Self::Proof(digest(next()?)?, prefix(next()?, MAX_PREFIX_BITS - 5)?),
             "bucket" => {
-                let (prefix, root, end) = (
+                let (prefix, root, offset) = (
                     prefix(next()?, MAX_PREFIX_BITS)?,
                     digest(next()?)?,
-                    number::<u128>(next()?)?,
+                    number(next()?)?,
                 );
-                if !end.is_power_of_two() || end > 1u128 << 64 {
+                if offset != 0 && !offset.is_power_of_two() {
                     return Err(BAD);
                 }
-                Self::Bucket(prefix, root, end)
+                Self::Bucket(prefix, root, offset)
             }
             _ => return Err(MISSING),
         };
@@ -183,17 +183,17 @@ impl Query {
                 match selected {
                     Selected::BadDepth => return Ok(BAD),
                     Selected::Proof(group) => out.send(snapshot.group_proof(group)?)?,
-                    Selected::Bucket(bucket, end) => {
-                        if end / 2 < u128::from(snapshot.body().population().count()) {
+                    Selected::Bucket(bucket, offset) => {
+                        if offset < snapshot.body().population().count() {
                             let mut state = bucket.openings();
-                            for rank in 1..=end {
+                            for rank in 1..=last_rank(offset) {
                                 if out.0.is_closed() {
                                     break;
                                 }
                                 let Some((leaf, proof)) = snapshot.next_opening(&mut state)? else {
                                     break;
                                 };
-                                if rank > end / 2 {
+                                if rank > offset {
                                     out.send(record(&snapshot, leaf, &proof)?)?;
                                 }
                             }
@@ -243,7 +243,7 @@ impl Query {
                 }
                 Ok(Some(Selected::Proof(group)))
             }
-            Self::Bucket(prefix, root, end) if prefix.depth() == depth => {
+            Self::Bucket(prefix, root, offset) if prefix.depth() == depth => {
                 let bucket = if let Some(bucket) = Bucket::from_root(body) {
                     bucket
                 } else {
@@ -259,11 +259,16 @@ impl Query {
                     .find(|b| b.prefix() == prefix)
                     .ok_or(Error::Corrupt)?
                 };
-                Ok((bucket.summary().digest == root).then_some(Selected::Bucket(bucket, end)))
+                Ok((bucket.summary().digest == root).then_some(Selected::Bucket(bucket, offset)))
             }
             _ => Ok(None),
         }
     }
+}
+
+// Rank 2^64 cannot exist, even in the last batch of a full log.
+fn last_rank(offset: u64) -> u64 {
+    offset.saturating_add(offset.max(1))
 }
 
 fn record(snapshot: &Snapshot, leaf: Leaf, proof: &[u8]) -> Result<Vec<u8>> {

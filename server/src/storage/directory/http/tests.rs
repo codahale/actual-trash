@@ -113,7 +113,9 @@ async fn reject_noncanonical_paths_and_extra_input() -> Result<()> {
         format!("/proof/{}/-", digest.to_uppercase()),
         format!("/bucket//{digest}/1"),
         format!("/bucket/{}/{digest}/1", "0".repeat(56)),
-        format!("/bucket/-/{digest}/0"),
+        format!("/bucket/-/{digest}/00"),
+        format!("/bucket/-/{digest}/+1"),
+        format!("/bucket/-/{digest}/18446744073709551616"),
         format!("/bucket/-/{digest}/02"),
         format!("/bucket/-/{digest}/3"),
         format!("/bucket/-/{digest}/36893488147419103232"),
@@ -219,6 +221,15 @@ async fn private_prefix_cannot_raise_the_serving_limit() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn batches_cover_every_representable_rank() {
+    assert_eq!(last_rank(0), 1);
+    assert_eq!(last_rank(1), 2);
+    assert_eq!(last_rank(2), 4);
+    assert_eq!(last_rank(1 << 62), 1 << 63);
+    assert_eq!(last_rank(1 << 63), u64::MAX);
+}
+
 fn history_record(i: u64, raw: &[u8]) -> Vec<u8> {
     let mut bytes = i.to_be_bytes().to_vec();
     bytes.extend(raw);
@@ -266,16 +277,16 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
 
     assert_eq!(fetch(&api, &old_path, 200, IMMUTABLE).await, proof);
     error(&api, &format!("/proof/{old_digest}/0"), 400).await;
-    for (end, expected) in [
-        (1, ranks[0].clone()),
-        (2, ranks[1].clone()),
-        (4, ranks[2..].concat()),
-        (8, vec![]),
-        (1u128 << 63, vec![]),
-        (1u128 << 64, vec![]),
+    for (offset, expected) in [
+        (0, ranks[0].clone()),
+        (1, ranks[1].clone()),
+        (2, ranks[2..].concat()),
+        (4, vec![]),
+        (1u64 << 62, vec![]),
+        (1u64 << 63, vec![]),
     ] {
         assert_eq!(
-            fetch(&api, &format!("{old_bucket}/{end}"), 200, IMMUTABLE).await,
+            fetch(&api, &format!("{old_bucket}/{offset}"), 200, IMMUTABLE).await,
             expected
         );
     }
@@ -291,16 +302,16 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
     let mut openings = buckets[0].openings();
     // The last two modifications were ineffective publications. The
     // earlier effective events and indices remain in both records.
-    for (rank, index) in [(1, 1usize), (2, 5)] {
+    for (offset, index) in [(0, 1usize), (1, 5)] {
         let (leaf, path) = new.next_opening(&mut openings)?.unwrap();
         let mut expected = events[index].to_vec();
         expected.extend((index as u64).to_be_bytes());
-        if rank == 2 {
+        if offset == 1 {
             expected.extend(2u64.to_be_bytes());
         }
         expected.extend(leaf.head);
         expected.extend(path);
-        let url = format!("/bucket/-/{new_digest}/{rank}");
+        let url = format!("/bucket/-/{new_digest}/{offset}");
         assert_eq!(fetch(&api, &url, 200, IMMUTABLE).await, expected);
     }
 
@@ -332,7 +343,7 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
     store.prune(605)?;
     assert_eq!(retained.next().unwrap()?.body(), &first);
     error(&api, &old_path, 404).await;
-    error(&api, &format!("{old_bucket}/1"), 404).await;
+    error(&api, &format!("{old_bucket}/0"), 404).await;
     assert_eq!(fetch(&api, "/audit/0/1", 200, PRIVATE).await, expected[0]);
     Ok(())
 }

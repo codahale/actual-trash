@@ -787,7 +787,7 @@ async fn compare_schedules() {
                     "/checkpoint".to_owned(),
                     "/extension/0/1".to_owned(),
                     format!("/proof/{digest}/-"),
-                    format!("/bucket/-/{digest}/1"),
+                    format!("/bucket/-/{digest}/0"),
                     "/audit/0/1".to_owned(),
                     "/bad".to_owned(),
                 ] {

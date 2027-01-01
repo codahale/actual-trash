@@ -356,7 +356,7 @@ impl Origin {
             .into_iter()
             .enumerate()
             .map(|(i, (path, reply))| {
-                assert_eq!(path, format!("{base}/{}", 1 << i));
+                assert_eq!(path, format!("{base}/{i}"));
                 reply
             })
             .collect()
@@ -627,7 +627,7 @@ async fn directory_transcript(
         .verify(&certificate)?
         .body()
         .directory_root();
-    let bucket = format!("/bucket/-/{}/1", Identity::from(root.digest));
+    let bucket = format!("/bucket/-/{}/0", Identity::from(root.digest));
     let record = CLIENT.bytes_vec(&format!("bucket_{n}"));
     let audit = format!("/audit/{start}/{n}");
     let suffix = if start == 0 && n > 1 {
@@ -755,7 +755,7 @@ async fn projected_singleton_preserves_requests_and_owner_evidence() -> Result<(
     )?;
     let proof = format!("/proof/{}/-", Identity::from(root.digest));
     let bucket = format!(
-        "/bucket/00/{}/1",
+        "/bucket/00/{}/0",
         Identity::from(buckets[0].summary().digest)
     );
     let mut record = vec![0];
@@ -877,7 +877,7 @@ async fn contact_selection_preserves_bucket_checks_and_independent_clocks() -> R
                     .respond("/checkpoint", binary_response(checkpoint.clone()))
                     .await;
                 origin
-                    .respond(&format!("/bucket/-/{digest}/1"), binary_response(record))
+                    .respond(&format!("/bucket/-/{digest}/0"), binary_response(record))
                     .await;
             };
             let refresh = client.refresh(

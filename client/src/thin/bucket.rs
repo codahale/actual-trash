@@ -174,6 +174,11 @@ fn omissions(
     Ok(())
 }
 
+// Each batch starts after the preceding batch's last record.
+fn offsets() -> impl Iterator<Item = u64> {
+    std::iter::successors(Some(0u64), |&offset| offset.checked_add(offset.max(1)))
+}
+
 /// Return relevant openings and authenticated absences. On a partial
 /// traversal each omitted contact or owner retains its own prior coverage.
 pub(super) async fn lookup(
@@ -191,24 +196,22 @@ pub(super) async fn lookup(
     // justified by distinct histories above the shared cutoff. Stream
     // each body in rank order, even if a later response arrives first.
     let mut first = FuturesOrdered::new();
-    for (end, position) in [1, 2, 4].into_iter().zip(bucket.positions()) {
+    for (offset, position) in offsets().zip(bucket.positions()) {
         if position <= covered {
             break;
         }
-        let url = format!("{base}/{end}");
+        let url = format!("{base}/{offset}");
         first.push_back(async move { start(session, &url).await });
     }
-    let mut end = 1u128;
+    let mut offsets = offsets();
     while openings.newest_remaining() > covered {
-        if end > 1u128 << 64 {
-            return Err(Error::InvalidProof);
-        }
+        let offset = offsets.next().ok_or(Error::InvalidProof)?;
         let transfer = match first.next().await {
             Some(result) => result?,
-            None => start(session, &format!("{base}/{end}")).await?,
+            None => start(session, &format!("{base}/{offset}")).await?,
         };
         stream(transfer, async |input| {
-            for _ in end / 2..end {
+            for _ in 0..offset.max(1) {
                 if openings.newest_remaining() == 0 {
                     break;
                 }
@@ -224,7 +227,6 @@ pub(super) async fn lookup(
             Ok(())
         })
         .await?;
-        end *= 2;
     }
     omissions(
         &store.profile,

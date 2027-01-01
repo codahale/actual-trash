@@ -358,7 +358,7 @@ async fn replicate_and_restart_offline() {
     record.extend(leaf.head);
     record.extend(path);
     assert_eq!(
-        replica.get(&format!("/bucket/-/{digest}/1"), 200).await,
+        replica.get(&format!("/bucket/-/{digest}/0"), 200).await,
         record
     );
     let mut history = 0u64.to_be_bytes().to_vec();

@@ -368,7 +368,7 @@ async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()>
             .await;
         if write != Write::Pin {
             origin
-                .respond(&format!("/bucket/-/{digest}/1"), binary_response(opening))
+                .respond(&format!("/bucket/-/{digest}/0"), binary_response(opening))
                 .await;
         }
     };

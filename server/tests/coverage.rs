@@ -282,7 +282,7 @@ async fn refresh(
         1 + changed.next_power_of_two().ilog2() as usize
     };
     assert_eq!(read.len(), batches, "size {size}, cutoff {prior}");
-    // Only the initial /1, /2 and /4 requests may reach the server out of order.
+    // Only the initial /0, /1 and /2 requests may reach the server out of order.
     let mut read: Trace = read.collect();
     read[..batches.min(3)].sort_by(|a, b| a.0.cmp(&b.0));
     read
@@ -301,10 +301,11 @@ fn check_records(events: &[Vec<u8>], tree: &Directory, batches: &Trace) {
     let mut record_bytes = 0;
     for (i, (path, bytes)) in batches.iter().enumerate() {
         let end = 1usize << i;
-        assert_eq!(*path, format!("/bucket/{prefix}/{root}/{end}"));
+        let offset = end / 2;
+        assert_eq!(*path, format!("/bucket/{prefix}/{root}/{offset}"));
         let mut input = bytes.as_slice();
         let before = record_bytes;
-        for rank in end / 2 + 1..=end.min(events.len()) {
+        for rank in offset + 1..=end.min(events.len()) {
             let index = events.len() - rank;
             let raw = &events[index];
             let id = Event::parse(raw).unwrap().identity();
