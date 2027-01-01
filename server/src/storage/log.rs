@@ -4,6 +4,24 @@
 //! Never initialize a previously used key, even if both files are missing.
 //! A joint rollback requires independent operator reconciliation.
 
+// Temporary overlapping stage timings for the publication benchmark.
+macro_rules! timed {
+    ($name:literal, $op:expr) => {{
+        let start = crate::storage::log::timing().then(std::time::Instant::now);
+        let value = $op;
+        if let Some(start) = start {
+            eprintln!("stage {} {}", $name, start.elapsed().as_nanos());
+        }
+        value
+    }};
+}
+
+fn timing() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("PUBLICATION_TIMING").is_some());
+    *ENABLED
+}
+
 mod anchor;
 mod audit;
 mod batch;
@@ -120,6 +138,18 @@ impl Writer {
     fn commit(&mut self, tx: Write<'_>, next: Head) -> Result<()> {
         let digest = next.save(&tx)?;
         self.anchor.commit(tx, digest)?;
+        if timing() {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            eprintln!(
+                "progress {} {} {}",
+                START
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_nanos(),
+                next.admitted.size(),
+                next.published.as_ref().map_or(0, |p| p.body.tree_size())
+            );
+        }
         self.head = next;
         Ok(())
     }
@@ -147,6 +177,7 @@ pub struct Log {
     max_batch_bytes: usize,
     owned: Arc<Owned>,
     writer: Mutex<Writer>,
+    published: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -223,6 +254,13 @@ impl Log {
             config,
             max_batch_bytes,
             owned,
+            published: tokio::sync::watch::Sender::new(
+                writer
+                    .head
+                    .published
+                    .as_ref()
+                    .map_or(0, |p| p.body.tree_size()),
+            ),
             writer: Mutex::new(writer),
         })
     }
@@ -246,6 +284,12 @@ impl Log {
         Reader(self.owned.clone()).current()
     }
 
+    /// Observe the latest durably certified prefix. Intermediate advances
+    /// can be coalesced when the receiver falls behind.
+    pub fn published(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.published.subscribe()
+    }
+
     pub fn admit(&self, verified: &VerifiedEvent<'_>, limits: Limits, now: u64) -> Result<u64> {
         self.admit_group(&[Admission::new(verified, limits, now)])?
             .pop()
@@ -255,7 +299,7 @@ impl Log {
     // Invalidating a group must never release a success or advance a quota.
     // A policy rejection affects only that entry, in enqueue order.
     fn admit_group(&self, requests: &[Admission]) -> Result<Vec<Result<u64>>> {
-        let mut writer = self.lock()?;
+        let mut writer = timed!("admit_lock", self.lock())?;
         let mut next = writer.head.clone();
         let tx = self.owned.write()?;
         let mut results = Vec::with_capacity(requests.len());
@@ -312,7 +356,10 @@ impl Log {
             let db = self.owned.db.begin_read()?;
             drop(writer);
             let (base, _) = snapshot::current(&db)?.ok_or(Error::Corrupt)?;
-            let batch = Batch::select(&db, &base, size, &self.pins(), self.max_batch_bytes)?;
+            let batch = timed!(
+                "select",
+                Batch::select(&db, &base, size, &self.pins(), self.max_batch_bytes)
+            )?;
             drop(db);
             writer = self.lock()?;
             if writer.head.pending.is_none() {
@@ -321,18 +368,17 @@ impl Log {
                 }
                 let mut next = writer.head.clone();
                 next.pending = Some(Proposal::reserve(batch.body, batch.data));
-                writer.commit(self.owned.write()?, next)?;
+                timed!("reserve", writer.commit(self.owned.write()?, next))?;
             }
         }
         if writer.head.pending.as_ref().unwrap().signature.is_none() {
             let mut next = writer.head.clone();
             let target = next.pending.as_mut().unwrap();
-            let signature = key
-                .sign(&target.body.encode(), Body::LOG_CONTEXT)
+            let signature = timed!("sign", key.sign(&target.body.encode(), Body::LOG_CONTEXT))
                 .map_err(|_| Error::Signing)?;
             target.body.verify_log(&self.config.log, &signature)?;
             target.signature = Some(Arc::new(signature));
-            writer.commit(self.owned.write()?, next)?;
+            timed!("save_signature", writer.commit(self.owned.write()?, next))?;
         }
         let base = writer
             .head
@@ -448,9 +494,13 @@ impl Log {
         target.replies.insert(id, Bytes::copy_from_slice(bytes));
         let tx = self.owned.write()?;
         if !pending || target.replies.len() >= pins.threshold() {
-            next.publish(&tx, &pins)?;
+            timed!("install", next.publish(&tx, &pins))?;
         }
+        let advance = pending && next.pending.is_none();
         writer.commit(tx, next)?;
+        if advance {
+            self.published.send_replace(body.tree_size());
+        }
         Ok(true)
     }
 }

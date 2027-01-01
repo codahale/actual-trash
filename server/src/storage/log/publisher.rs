@@ -218,7 +218,10 @@ impl Peer {
             let request = Request::post("/cosign")
                 .header(CONTENT_TYPE, BINARY)
                 .body(wire)?;
-            let response = session.request(request, |r| read(r.map(Body::new))).await;
+            let response = timed!(
+                "witness",
+                session.request(request, |r| read(r.map(Body::new))).await
+            );
             drop(permit);
             let immediate = conflict.is_none();
             conflict = None;

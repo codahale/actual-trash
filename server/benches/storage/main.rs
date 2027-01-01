@@ -1,6 +1,9 @@
-//! Run with cargo bench -p actual-trash-server --bench storage -- <mode> [events].
+//! Run with `cargo bench -p actual-trash-server --bench storage -- <mode> [events]`.
+//! `load` and `drain` accept `[concurrency] [gap_us]`. The latter preloads
+//! all admissions. `live` accepts `[events_per_second] [interval_ms] [outage_ms]`.
 #![forbid(unsafe_code)]
 mod fixture;
+mod live;
 mod load;
 mod reads;
 
@@ -233,6 +236,15 @@ fn main() {
     assert!(n >= 512 && n.is_multiple_of(512));
     println!("mode={mode} events={n}");
     let raw = fixture::generate(n / 2);
+    if mode == "live" {
+        live::run(
+            &raw,
+            args.next().map_or(500, |x| x.parse().unwrap()),
+            args.next().map_or(50, |x| x.parse().unwrap()),
+            args.next().map_or(0, |x| x.parse().unwrap()),
+        );
+        return;
+    }
     if mode == "mixed" {
         let certs = reference(&raw);
         replay(&raw, &certs, false);
@@ -252,12 +264,13 @@ fn main() {
     publish(&Log::open(config.clone()).unwrap());
     match mode.as_str() {
         "serial" => replay(&raw, &serial(&config, &raw), false),
-        "load" => load::run(
+        "load" | "drain" => load::run(
             &config,
             &raw,
             args.next().map_or(32, |x| x.parse().unwrap()),
             args.next().map_or(0, |x| x.parse().unwrap()),
+            mode == "drain",
         ),
-        _ => panic!("expected serial, mixed or load"),
+        _ => panic!("expected serial, mixed, load, drain or live"),
     }
 }

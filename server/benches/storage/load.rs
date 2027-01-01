@@ -16,7 +16,7 @@ use std::{
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 
-async fn submit(app: &Router, raw: Bytes) -> StatusCode {
+pub(super) async fn submit(app: &Router, raw: Bytes) -> StatusCode {
     let request = Request::post("/submit/event")
         .header(CONTENT_TYPE, BINARY)
         .body(Body::from(raw))
@@ -24,7 +24,7 @@ async fn submit(app: &Router, raw: Bytes) -> StatusCode {
     app.clone().oneshot(request).await.unwrap().status()
 }
 
-pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
+pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64, drain: bool) {
     assert!(concurrency > 0);
     let is_revoke = |bytes: &[u8]| Event::parse(bytes).unwrap().is_revoke();
     let publications = raw.iter().filter(|bytes| !is_revoke(bytes)).count();
@@ -48,22 +48,31 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
         let (app, stats) = router_with_grouping(log.clone(), None, limits, cap, delay).unwrap();
         let (stop, done) = mpsc::channel::<()>();
         let writer = log.clone();
+        let directory = config.db.parent().unwrap().to_owned();
         let publisher = tokio::task::spawn_blocking(move || {
             let mut rounds = Vec::new();
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                done.recv_timeout(Duration::from_millis(50))
-            {
-                let end = crate::publish(&writer);
-                if end > 0 {
-                    rounds.push((end, Instant::now()));
+            let mut space = crate::Space::default();
+            if drain {
+                done.recv().unwrap();
+            } else {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    done.recv_timeout(Duration::from_millis(50))
+                {
+                    let end = crate::publish(&writer);
+                    if end > 0 {
+                        rounds.push((end, Instant::now()));
+                space.sample(&directory);
+                    }
                 }
             }
+            let drain_start = Instant::now();
             loop {
                 let end = crate::publish(&writer);
                 if end == 0 {
-                    return rounds;
+                    return (drain_start, rounds, space);
                 }
                 rounds.push((end, Instant::now()));
+                space.sample(&directory);
             }
         });
         let requests = raw
@@ -105,7 +114,8 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
         completed.extend(tasks.join_all().await);
         let elapsed = start.elapsed().as_secs_f64();
         stop.send(()).unwrap();
-        let rounds = publisher.await.unwrap();
+        let (drain_start, rounds, space) = publisher.await.unwrap();
+        println!("log peak_bytes={} peak_wal={}", space.bytes, space.wal);
         let (groups, entries, waiting) = stats.totals();
         println!(
             "cap={cap} delay_us={} groups={groups} mean_entries={:.2} mean_queue_ms={:.3}",
@@ -122,6 +132,21 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
             rounds.len(),
             size as f64 / elapsed
         );
+        let last_ack = completed.iter().map(|r| r.1 + r.2).max().unwrap();
+        let last_cert = rounds.last().unwrap().1;
+        let published_at_ack = rounds.iter().rev().find(|r| r.1 <= last_ack).map_or(0, |r| r.0 as usize);
+        let certified_s = (last_cert - start).as_secs_f64();
+        println!(
+            "publication certified_s={certified_s:.4} certified_per_s={:.2} backlog_at_ack={} tail_drain_s={:.4}",
+            size as f64 / certified_s,
+            size - published_at_ack,
+            last_cert.saturating_duration_since(last_ack).as_secs_f64()
+        );
+        if drain {
+            assert_eq!(published_at_ack, 0);
+            let seconds = (last_cert - drain_start).as_secs_f64();
+            println!("drain elapsed_s={seconds:.4} per_s={:.2}", size as f64 / seconds);
+        }
         assert_eq!(
             submit(&app, raw[withheld].clone().into()).await,
             StatusCode::TOO_MANY_REQUESTS
@@ -133,6 +158,8 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
         let mut ack = vec![];
         let mut revoke = vec![];
         let mut inclusion = vec![];
+        let mut lag = vec![];
+        let mut revoke_inclusion = vec![];
         completed.sort_unstable_by_key(|r| (r.0, r.1));
         let mut prior = None;
         for (i, sent, latency, _) in completed {
@@ -143,15 +170,20 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64) {
             prior = Some(i);
             let pos = snapshot.find(&raw[i]).unwrap().unwrap();
             let round = rounds.partition_point(|(end, _)| *end <= pos);
-            inclusion.push(rounds[round].1.duration_since(sent));
+            let at = rounds[round].1;
+            inclusion.push(at.duration_since(sent));
+            lag.push(at.saturating_duration_since(sent + latency));
             if is_revoke(&raw[i]) {
                 revoke.push(latency);
+                revoke_inclusion.push(at.duration_since(sent));
             }
         }
         crate::stats("http_ack", &mut ack);
         crate::stats("http_inclusion", &mut inclusion);
+        crate::stats("http_ack_inclusion", &mut lag);
         if !revoke.is_empty() {
             crate::stats("http_revoke_ack", &mut revoke);
+            crate::stats("http_revoke_inclusion", &mut revoke_inclusion);
         }
     });
 }

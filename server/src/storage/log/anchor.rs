@@ -197,10 +197,13 @@ impl Anchor {
         }
         #[cfg(test)]
         super::tests::group_crash::interrupt("before");
-        tx.commit()?;
+        timed!("sqlite", tx.commit())?;
         #[cfg(test)]
         super::tests::group_crash::interrupt("after");
-        self.slots.write(file, generation, payload.as_flattened())?;
+        timed!(
+            "anchor",
+            self.slots.write(file, generation, payload.as_flattened())
+        )?;
         self.failed = false;
         Ok(())
     }

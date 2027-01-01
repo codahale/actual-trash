@@ -87,16 +87,19 @@ impl Batch {
             let mut ids: Vec<_> = selected.iter().map(Event::identity).collect();
             ids.sort_unstable();
             ids.dedup();
-            let mut view = base.paths(db, &ids)?;
-            let proof = view.witness_proof(&ids)?;
+            let mut view = timed!("paths", base.paths(db, &ids))?;
+            let proof = timed!("proof", view.witness_proof(&ids))?;
             let total = raw_len + proof.len();
             let mut available = upper;
             if total <= upper {
                 let mut frontier = base.frontier.clone();
-                for event in &selected {
-                    frontier.append(leaf_hash(event.as_bytes()))?;
-                    view.append(&event.verify().map_err(|_| Error::Corrupt)?)?;
-                }
+                timed!(
+                    "reduce",
+                    for event in &selected {
+                        frontier.append(leaf_hash(event.as_bytes()))?;
+                        view.append(&event.verify().map_err(|_| Error::Corrupt)?)?;
+                    }
+                );
                 let body = Body::from_parts(
                     base.body.log_id(),
                     frontier.size(),
@@ -112,7 +115,11 @@ impl Batch {
                     data.reserve_exact(proof.len());
                     data.extend_from_slice(&proof);
                     drop(proof);
-                    if validate_batch(&base.body, &base.frontier, &body, &data)? != frontier {
+                    if timed!(
+                        "validate",
+                        validate_batch(&base.body, &base.frontier, &body, &data)
+                    )? != frontier
+                    {
                         return Err(Error::Corrupt);
                     }
                     return Ok(Self {
