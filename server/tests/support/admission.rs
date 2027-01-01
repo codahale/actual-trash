@@ -336,7 +336,7 @@ pub fn check_publication(ops: &[u8]) {
                     assert_eq!(&wire[8..], &request[8..wire.len()]);
                     assert_eq!(
                         wire.len(),
-                        8 + round.body.encoded_len() + VerifyingKey87::SIGNATURE_SIZE + 1
+                        8 + Body::SIZE + VerifyingKey87::SIGNATURE_SIZE + 1
                     );
                 } else {
                     assert_eq!(wire.unwrap(), request);

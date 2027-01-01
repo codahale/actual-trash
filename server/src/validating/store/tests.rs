@@ -22,18 +22,16 @@ fn open(dir: &Path, create: bool) -> Result<Store> {
 
 fn advance(prior: &Record, size: u64) -> Record {
     let frontier = Frontier::restore(size, &vec![[7; 64]; size.count_ones() as usize]).unwrap();
-    let splits = (0..Population::depth_for(size))
-        .map(|d| 800u64 << d)
-        .collect();
     let body = Body::from_parts(
         Identity::from(LOG.verifying_key()),
         size,
         frontier.root(),
         Summary {
             modified: size,
+            pair: [size.saturating_sub(1), size.saturating_sub(2)],
             digest: [13; 64],
         },
-        Population::new(size, splits, size).unwrap(),
+        Population::new(size, size).unwrap(),
     )
     .unwrap();
     let sig = LOG.sign(&body.encode(), Body::LOG_CONTEXT).unwrap();

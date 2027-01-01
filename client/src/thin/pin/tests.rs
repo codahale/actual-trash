@@ -40,9 +40,10 @@ fn signed(size: u64, times: [u64; 4]) -> Vec<u8> {
             replay(0, size).root(),
             Summary {
                 modified: size,
+                pair: [0; 2],
                 digest: [1; 64],
             },
-            Population::new(1, vec![], size).unwrap(),
+            Population::new(1, size).unwrap(),
         )
         .unwrap()
     };

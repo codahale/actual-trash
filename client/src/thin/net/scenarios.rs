@@ -260,7 +260,7 @@ pub fn check_freshening(input: [u8; 6]) {
 
 // Exercise immediate protections independently of completed coverage.
 // The last bucket contains exactly one Revoke, its index, count, head and
-// a ranked root opening with no siblings. A later failure cannot retract it.
+// a singleton root opening. A later failure cannot retract it.
 pub fn check_damage(mode: u8, position: usize, bit: u8, chunk: usize) {
     use actual_trash_keys::directory::Value;
     static RECORD: LazyLock<Vec<u8>> = LazyLock::new(|| CLIENT.bytes_vec("bucket_4"));

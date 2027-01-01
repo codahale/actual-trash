@@ -1,5 +1,4 @@
-//! Adaptive directory commitments. Keep full leaf identities and store
-//! only terminal subtrees, forks and ranked positions.
+//! Uniform subtree summaries (§5.1). Store only terminals and forks.
 
 use super::{Effect, Error, Hash, Identity, Leaf, VerifiedEvent, number, take};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -12,7 +11,6 @@ pub(super) const BITS: u16 = 512;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Population {
     count: u64,
-    splits: Vec<u64>,
 }
 
 impl Population {
@@ -21,68 +19,30 @@ impl Population {
         (64 - groups.leading_zeros()) as u16
     }
 
-    pub fn new(count: u64, splits: Vec<u64>, maximum: u64) -> Result<Self, Error> {
-        if count > maximum || splits.len() != usize::from(Self::depth_for(count)) {
+    pub fn new(count: u64, maximum: u64) -> Result<Self, Error> {
+        if count > maximum {
             return Err(Error::InvalidPopulation);
         }
-        let mut previous = 0;
-        for (i, &position) in splits.iter().enumerate() {
-            if position <= previous || position < SPLIT_THRESHOLD << i || position > maximum {
-                return Err(Error::InvalidPopulation);
-            }
-            previous = position;
-        }
-        Ok(Self { count, splits })
+        Ok(Self { count })
     }
 
     pub fn count(&self) -> u64 {
         self.count
     }
     pub fn depth(&self) -> u16 {
-        self.splits.len() as u16
-    }
-    pub fn splits(&self) -> &[u64] {
-        &self.splits
+        Self::depth_for(self.count)
     }
 
     pub(crate) fn check_root(&self, size: u64, root: Summary) -> Result<(), Error> {
         root.validate(0, size)?;
         if (self.count == 0) != (size == 0)
             || self.count > root.modified
-            || self.lower(self.depth()) > root.modified
+            || (self.count >= 2) != (root.pair[0] > 0)
+            || (self.count >= 3) != (root.pair[1] > 0)
         {
             return Err(Error::InvalidPopulation);
         }
         Ok(())
-    }
-
-    pub(super) fn lower(&self, depth: u16) -> u64 {
-        if depth == 0 {
-            0
-        } else {
-            self.splits[usize::from(depth) - 1]
-        }
-    }
-
-    // A split at the modification position takes effect after that event.
-    pub(super) fn rank_depth(&self, position: u64) -> u16 {
-        self.splits.partition_point(|&s| s < position) as u16
-    }
-
-    pub(super) fn ranked(&self, depth: u16, position: u64) -> bool {
-        depth <= self.depth()
-            && self.lower(depth) < position
-            && self
-                .splits
-                .get(usize::from(depth))
-                .is_none_or(|&upper| position <= upper)
-    }
-
-    fn add(&mut self, position: u64) {
-        self.count += 1;
-        if Self::depth_for(self.count) > self.depth() {
-            self.splits.push(position);
-        }
     }
 }
 
@@ -158,12 +118,15 @@ pub(super) fn common(a: Identity, b: Identity) -> u16 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
     pub modified: u64,
+    /// Second and third largest leaf positions, padded with zeroes.
+    pub pair: [u64; 2],
     pub digest: Hash,
 }
 
 static EMPTY: LazyLock<Vec<Summary>> = LazyLock::new(|| {
     let leaf = Summary {
         modified: 0,
+        pair: [0; 2],
         digest: Sha512::digest(b"actual-trash-v1 hash:dir:empty"),
     };
     let mut empty = vec![leaf; usize::from(BITS) + 1];
@@ -174,6 +137,9 @@ static EMPTY: LazyLock<Vec<Summary>> = LazyLock::new(|| {
 });
 
 impl Summary {
+    /// Three big-endian positions followed by a SHA-512 digest.
+    pub const SIZE: usize = 3 * 8 + 64;
+
     pub fn genesis() -> Self {
         Self::empty(0)
     }
@@ -184,24 +150,34 @@ impl Summary {
 
     pub fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.modified.to_be_bytes());
+        for pos in self.pair {
+            out.extend_from_slice(&pos.to_be_bytes());
+        }
         out.extend_from_slice(&self.digest);
     }
 
-    pub(super) fn decode(input: &mut &[u8]) -> Result<Self, Error> {
+    /// Decode one summary. Its depth and checkpoint bounds are checked
+    /// when verifying the containing tree, checkpoint or proof.
+    pub fn decode(input: &mut &[u8]) -> Result<Self, Error> {
         Ok(Self {
             modified: number(input)?,
+            pair: [number(input)?, number(input)?],
             digest: take(input)?,
         })
     }
 
     pub(super) fn validate(self, depth: u16, size: u64) -> Result<(), Error> {
-        if self.modified > size || (self.modified == 0 && self != Self::empty(depth)) {
+        let [second, third] = self.pair;
+        if self.modified > size
+            || (self.modified == 0 && self != Self::empty(depth))
+            || (second != 0 && (second >= self.modified || depth == BITS))
+            || (third != 0 && (third >= second || depth >= BITS - 1))
+        {
             return Err(Error::InvalidProof);
         }
         Ok(())
     }
 
-    /// Ordinary digest, before applying any rank pair.
     pub(super) fn node(depth: u16, children: [Self; 2]) -> Self {
         if children.iter().all(|s| s.modified == 0) {
             return Self::empty(depth);
@@ -215,10 +191,24 @@ impl Summary {
         h.update(&depth.to_be_bytes());
         for child in &children {
             h.update(&child.modified.to_be_bytes());
+            for pos in child.pair {
+                h.update(&pos.to_be_bytes());
+            }
             h.update(&child.digest);
         }
+        // The histories are disjoint. Anything below third place in a
+        // child is also below third place in the parent.
+        let [left, right] = children.map(|s| [s.modified, s.pair[0], s.pair[1]]);
+        let (mut i, mut j) = (0, 0);
+        let [modified, second, third] = std::array::from_fn(|_| {
+            let position = left[i].max(right[j]);
+            i += usize::from(left[i] == position);
+            j += usize::from(right[j] == position);
+            position
+        });
         Self {
-            modified: children[0].modified.max(children[1].modified),
+            modified,
+            pair: [second, third],
             digest: h.finalize(),
         }
     }
@@ -239,17 +229,6 @@ impl Summary {
         self.digest = h.finalize();
         self
     }
-
-    pub(super) fn ranked(mut self, pair: [u64; 2]) -> Self {
-        let mut h = Sha512::default();
-        h.update(b"actual-trash-v1 hash:dir:ranked");
-        h.update(&self.digest);
-        for p in pair {
-            h.update(&p.to_be_bytes());
-        }
-        self.digest = h.finalize();
-        self
-    }
 }
 
 impl Leaf {
@@ -266,6 +245,7 @@ impl Leaf {
         h.update(&self.head);
         Summary {
             modified: self.modified,
+            pair: [0; 2],
             digest: h.finalize(),
         }
     }
@@ -284,7 +264,6 @@ pub struct Directory {
     pub(super) terminals: BTreeMap<Identity, (u16, Summary)>,
     pub(super) forks: BTreeMap<Prefix, Summary>,
     pub(super) positions: BTreeMap<u64, Identity>,
-    pub(super) ranks: BTreeMap<Prefix, [u64; 3]>,
 }
 
 impl Default for Directory {
@@ -297,7 +276,6 @@ impl Default for Directory {
             partial: false,
             terminals: BTreeMap::new(),
             forks: BTreeMap::new(),
-            ranks: BTreeMap::new(),
             positions: BTreeMap::new(),
         }
     }
@@ -334,23 +312,6 @@ impl Directory {
         }
     }
 
-    pub(super) fn record_ranks(
-        &mut self,
-        path: Prefix,
-        maximum: u64,
-        pair: [u64; 2],
-    ) -> Result<(), Error> {
-        let mut previous = maximum;
-        for pos in pair {
-            if pos != 0 && (pos >= previous || pos <= self.population.lower(path.depth)) {
-                return Err(Error::InvalidProof);
-            }
-            previous = pos;
-        }
-        self.ranks.insert(path, [maximum, pair[0], pair[1]]);
-        Ok(())
-    }
-
     // First and last terminal determine the highest fork in the range.
     pub(super) fn first(&self, path: Prefix) -> Option<(Prefix, Summary)> {
         let mut range = self.terminals.range(path.key..=path.last());
@@ -363,35 +324,20 @@ impl Directory {
         }
     }
 
-    // Stop below the rank in force when this history last changed. A
-    // split at exactly that position leaves the commitment unchanged.
-    pub(super) fn singleton_depth(&self, node: Summary) -> u16 {
-        self.population.rank_depth(node.modified) + 1
-    }
-
     pub(super) fn summary(&self, path: Prefix) -> Summary {
         let Some((first, mut node)) = self.first(path) else {
             return Summary::empty(path.depth);
         };
-        // A caller inside the singleton's unranked tail gets the bound
-        // leaf directly. An internal endpoint retains all unary parents.
-        let depth = if first.depth == BITS {
-            node = node.singleton(first.key);
-            self.singleton_depth(node)
-        } else {
-            first.depth
-        };
-        for d in (path.depth..depth).rev() {
+        if first.depth == BITS {
+            return node.singleton(first.key);
+        }
+        for d in (path.depth..first.depth).rev() {
             node = node.parent(first.key, d);
-            if self.population.ranked(d, node.modified) {
-                let [_, second, third] = self.ranks[&Prefix::new(first.key, d).unwrap()];
-                node = node.ranked([second, third]);
-            }
         }
         node
     }
 
-    /// Replay the next global event. Rank changes precede population splits.
+    /// Replay the next global event.
     pub fn append(&mut self, event: &VerifiedEvent<'_>) -> Result<Effect, Error> {
         let mut leaf = self.leaf(event.event().identity())?;
         let effect = leaf.apply(self.size, event)?;
@@ -422,9 +368,6 @@ impl Directory {
             }
             size += 1;
         }
-        for &leaf in &history {
-            self.record(leaf);
-        }
         if !history.is_empty() {
             self.reconstruct(latest);
         }
@@ -432,29 +375,15 @@ impl Directory {
         Ok(history)
     }
 
-    // Every history entry affects ranks at the pre-split depth, even when
-    // another event in this batch will overwrite the same leaf.
-    fn record(&mut self, leaf: Leaf) -> (u16, [u64; 2]) {
+    fn record(&mut self, leaf: Leaf) {
         let old = self.leaves.insert(leaf.id, leaf).map_or(0, |l| l.modified);
         if !self.partial {
             self.positions.remove(&old);
             self.positions.insert(leaf.modified, leaf.id);
         }
-        let b = self.population.depth();
-        let bucket = Prefix::new(leaf.id, b).unwrap();
-        let mut pair = [0; 2];
-        if let Some(positions) = self.ranks.get(&bucket) {
-            let mut kept = positions.iter().copied().filter(|&p| p != old);
-            pair = [kept.next().unwrap_or(0), kept.next().unwrap_or(0)];
-        }
-        self.ranks.insert(bucket, [leaf.modified, pair[0], pair[1]]);
-        for d in 0..b {
-            self.ranks.remove(&Prefix::new(leaf.id, d).unwrap());
-        }
         if old == 0 {
-            self.population.add(leaf.modified);
+            self.population.count += 1;
         }
-        (b, pair)
     }
 
     // self.size still denotes the authenticated base. Only the last change
@@ -462,15 +391,13 @@ impl Directory {
     fn reconstruct(&mut self, latest: BTreeMap<Identity, Leaf>) {
         for leaf in latest.into_values() {
             if leaf.modified > self.size {
+                self.record(leaf);
                 self.terminal(Prefix::new(leaf.id, BITS).unwrap(), leaf.summary());
             }
         }
         for path in self.changed_forks() {
             let children = [false, true].map(|right| self.summary(path.child(right)));
-            let mut node = Summary::node(path.depth, children);
-            if let Some(&[_, second, third]) = self.ranks.get(&path) {
-                node = node.ranked([second, third]);
-            }
+            let node = Summary::node(path.depth, children);
             self.remember(path, children, node);
         }
         self.root = self.summary(super::proof::root_path());
@@ -517,12 +444,12 @@ impl Directory {
     }
 
     fn install(&mut self, leaf: Leaf) {
-        let (b, pair) = self.record(leaf);
+        self.record(leaf);
         let id = leaf.id;
         let raw = leaf.summary();
         self.terminal(Prefix::new(id, BITS).unwrap(), raw);
         let mut node = raw.singleton(id);
-        let depth = self.sibling_depth(id).max(b + 1);
+        let depth = self.sibling_depth(id);
         for d in (0..depth).rev() {
             let path = Prefix::new(id, d).unwrap();
             let right = bit(id, d);
@@ -530,9 +457,6 @@ impl Directory {
             let mut children = [sibling; 2];
             children[usize::from(right)] = node;
             node = Summary::node(d, children);
-            if d == b {
-                node = node.ranked(pair);
-            }
             self.remember(path, children, node);
         }
         self.root = node;

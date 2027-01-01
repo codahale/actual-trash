@@ -321,9 +321,10 @@ async fn maximum_interval_and_final_event() {
         full.root(),
         Summary {
             modified: u64::MAX,
+            pair: [u64::MAX - 1, u64::MAX - 2],
             digest: [9; 64],
         },
-        Population::new(257, vec![], u64::MAX).unwrap(),
+        Population::new(257, u64::MAX).unwrap(),
     )
     .unwrap();
     let offset = bytes.len();

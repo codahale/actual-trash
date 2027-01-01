@@ -100,10 +100,14 @@ use verified_garbage::hashes::sha512::Sha512;
 const MAP: Vector = Vector(include_str!("../../../vectors/directory.txt"));
 
 fn root(key: &str) -> Summary {
-    let bytes = MAP.bytes::<72>(key);
+    let bytes = MAP.bytes::<88>(key);
     Summary {
         modified: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
-        digest: bytes[8..].try_into().unwrap(),
+        pair: [
+            u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+        ],
+        digest: bytes[24..].try_into().unwrap(),
     }
 }
 
@@ -220,7 +224,7 @@ fn singleton_above_the_split_and_expansion() {
     // The first history is alone in the left half. Every subsequent
     // history is on the right, including the one that triggers split 2.
     let root = root("split_root");
-    let population = Population::new(1600, vec![800, 1600], 1600).unwrap();
+    let population = Population::new(1600, 1600).unwrap();
     let zero = Identity::from_bytes([0; 64]);
     let group = Prefix::new(zero, 0).unwrap();
     let buckets = verify_group(
@@ -234,9 +238,9 @@ fn singleton_above_the_split_and_expansion() {
     assert_eq!(buckets.len(), 4);
     assert_eq!(buckets[0].positions(), [1, 0, 0]);
     assert_eq!(buckets[1].positions(), [0; 3]);
-    // The right half's historical rank belongs to neither child.
-    assert_eq!(buckets[2].positions(), [1599, 0, 0]);
-    assert_eq!(buckets[3].positions(), [1600, 0, 0]);
+    // Each child retains its three newest positions across the split.
+    assert_eq!(buckets[2].positions(), [1599, 1596, 1593]);
+    assert_eq!(buckets[3].positions(), [1600, 1598, 1597]);
     let history = |id: Identity, position: u64| Leaf {
         modified: position,
         head: Sha512::digest(&position.to_be_bytes()),
@@ -276,7 +280,7 @@ fn reject_malformed_or_inconsistent_proofs() {
     let owner = Identity::from_bytes(KEYS.bytes("id"));
     let prefix = Prefix::new(owner, 0).unwrap();
     let root = root("root_peer");
-    let pop = Population::new(2, vec![], 12).unwrap();
+    let pop = Population::new(2, 12).unwrap();
     let group = MAP.bytes_vec("group");
     let check = |wire: &[u8]| verify_group(12, root, &pop, prefix, wire);
     for n in 0..group.len() {

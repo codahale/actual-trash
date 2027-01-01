@@ -30,7 +30,7 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::Malformed => "malformed directory data",
             Self::InvalidLeaf => "inconsistent directory leaf",
-            Self::InvalidPopulation => "inconsistent directory population or split history",
+            Self::InvalidPopulation => "inconsistent directory population",
             Self::InvalidProof => "invalid directory proof",
             Self::InvalidPrefix => "invalid directory prefix",
         })

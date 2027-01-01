@@ -24,7 +24,7 @@ const HALTED: u8 = 8;
 const INTENT: u8 = 16;
 
 /// Also used when exporting a complete record for operator recovery.
-/// The body size and popcount determine the body and frontier boundaries.
+/// The tree size in the fixed-width body determines the frontier length.
 pub(super) fn encode_record(record: &Record) -> Vec<u8> {
     let mut out = Vec::from(MAGIC);
     let flag = |present: bool, bit| if present { bit } else { 0 };
@@ -54,8 +54,7 @@ pub(super) fn encode_record(record: &Record) -> Vec<u8> {
 }
 
 fn body_from(input: &mut &[u8]) -> Result<Body> {
-    let len = Body::framed_len(input).map_err(|_| Error::Corrupt)?;
-    let bytes = input.split_off(..len).ok_or(Error::Corrupt)?;
+    let bytes = input.split_off(..Body::SIZE).ok_or(Error::Corrupt)?;
     Body::parse(bytes).map_err(|_| Error::Corrupt)
 }
 

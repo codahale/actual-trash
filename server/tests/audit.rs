@@ -255,7 +255,7 @@ fn audit_checks_the_pending_signature_replies_and_reserved_range() {
     let independent = fs::read(&c.independent).unwrap();
     let original = edit(&c, |_| {});
     let body = 8 + 2 * size_of::<Hash>();
-    let signature = body + certificates::expected(2).encoded_len();
+    let signature = body + Body::SIZE;
     let response = signature + size_of::<Signature>() + Identity::SIZE;
     for (at, error) in [
         (signature, Verification::InvalidLogSignature),

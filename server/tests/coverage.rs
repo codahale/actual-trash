@@ -140,7 +140,7 @@ fn active_split_survives_revocation_and_competing_publications() {
         let snapshot = store.reader().current().unwrap().unwrap();
         assert_eq!(snapshot.body(), &body);
         assert_eq!(body.population().count(), 800);
-        assert_eq!(body.population().splits(), &[800]);
+        assert_eq!(body.population().depth(), 1);
         let leaf = snapshot.leaf(owner).unwrap();
         assert_eq!(leaf, tree.leaf(owner).unwrap());
         assert_eq!(leaf.value.index(), Some(if size == 803 { 802 } else { 0 }));
@@ -151,12 +151,12 @@ fn active_split_survives_revocation_and_competing_publications() {
 
 #[test]
 #[ignore = "1,601 signed revocations and full bucket replay across two splits"]
-fn skipped_history_preserves_split_positions_across_pruning_and_restart() {
+fn skipped_history_preserves_top_positions_across_pruning_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("directory");
     let mut store = Store::create(&path, Role::Directory, pins()).unwrap();
     let mut events = revocations(1601);
-    // Each repetition advances the log without changing a leaf or rank.
+    // Each repetition advances the log without changing any history.
     events.splice(800..800, vec![events[0].clone(); 3]);
     let mut tree = Directory::default();
     let mut frontier = Frontier::default();
@@ -175,8 +175,12 @@ fn skipped_history_preserves_split_positions_across_pruning_and_restart() {
             }
         }
         let body = Body::from_replay(Identity::from(&*LOG), &frontier, &tree).unwrap();
-        let splits: &[u64] = if size < 1603 { &[800] } else { &[800, 1603] };
-        assert_eq!(body.population().splits(), splits);
+        assert_eq!(body.population().depth(), if size < 1603 { 1 } else { 2 });
+        assert_eq!(body.population().count() as usize, histories.len());
+        assert_eq!(
+            body.directory_root().pair,
+            [size as u64 - 1, size as u64 - 2]
+        );
         install(
             &mut store,
             &audit::certificate(&body),
@@ -205,6 +209,14 @@ fn check_histories(
     assert_eq!(proof, tree.group_proof(group).unwrap());
     for bucket in verify_group(tree.size(), tree.root(), tree.population(), group, &proof).unwrap()
     {
+        let mut positions: Vec<_> = histories
+            .iter()
+            .filter(|(id, _)| bucket.prefix().contains(**id))
+            .map(|(_, indices)| *indices.last().unwrap() as u64 + 1)
+            .collect();
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        positions.resize(3, 0);
+        assert_eq!(bucket.positions(), positions.as_slice());
         let mut expected = bucket.openings();
         let mut actual = bucket.openings();
         while let Some((leaf, proof)) = tree.next_opening(&mut expected).unwrap() {
@@ -382,7 +394,7 @@ async fn cold_and_incremental_coverage_match_replay() {
         let cert = audit::certificate(&body);
         install(&mut store, &cert, prior, &events[..size]);
         if size == 800 {
-            assert_eq!(tree.population().splits(), &[800]);
+            assert_eq!(tree.population().depth(), 1);
             *router.lock().unwrap() = Router::new();
             drop(store);
             store = Store::open(&path, Role::Directory, pins()).unwrap();

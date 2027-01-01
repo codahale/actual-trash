@@ -1,7 +1,7 @@
 use super::*;
 
 // Predict the traversal from complete leaf sets. Do not consult the fork
-// index, stored ranks, proof tags or production sizing helpers.
+// index, proof tags or production sizing helpers.
 pub(super) fn check(tree: &Directory, ids: &[Identity]) -> Directory {
     let prior: usize = ids
         .iter()
@@ -14,7 +14,7 @@ pub(super) fn check(tree: &Directory, ids: &[Identity]) -> Directory {
             Some(Value::Active { .. } | Value::Revoked { .. }) => 153,
         })
         .sum();
-    let (mut branches, mut opaque, mut displaced, mut ranks) = (0, 0, 0, 0);
+    let (mut branches, mut opaque, mut displaced) = (0, 0, 0);
     let mut pending = vec![Prefix::new(ids[0], 0).unwrap()];
     while let Some(path) = pending.pop() {
         let leaves: Vec<_> = tree
@@ -22,36 +22,25 @@ pub(super) fn check(tree: &Directory, ids: &[Identity]) -> Directory {
             .values()
             .filter(|l| path.contains(l.id))
             .collect();
-        let Some(maximum) = leaves.iter().map(|l| l.modified).max() else {
+        if leaves.is_empty() {
             continue;
-        };
+        }
         if !ids.iter().any(|&key| path.contains(key)) {
             opaque += 1;
             continue;
         }
-        let ranked_at = tree
-            .population
-            .splits()
-            .iter()
-            .filter(|&&s| s < maximum)
-            .count();
-        let depth = usize::from(path.depth);
-        if leaves.len() == 1 && depth > ranked_at {
+        if leaves.len() == 1 {
             displaced += usize::from(!ids.contains(&leaves[0].id));
             continue;
         }
         branches += 1;
-        ranks += usize::from(depth == ranked_at);
         pending.extend([path.child(false), path.child(true)]);
     }
 
     let wire = tree.witness_proof(ids).unwrap();
     let tags = 2 * branches + 1;
-    assert_eq!(
-        wire.len(),
-        prior + tags + 72 * opaque + 136 * displaced + 16 * ranks
-    );
-    assert!(wire.len() <= 38_122 * ids.len());
+    assert_eq!(wire.len(), prior + tags + 88 * opaque + 152 * displaced);
+    assert!(wire.len() <= 46_298 * ids.len());
     let opened =
         Directory::open(tree.size, tree.root, tree.population.clone(), ids, &wire).unwrap();
     // A displaced owner contributes a terminal, never an updatable leaf.

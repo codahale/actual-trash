@@ -58,28 +58,22 @@ fn exact_budget_shortening_and_fixed_recovery() -> Result<()> {
         Body::from_replay(genesis.body.log_id(), &frontier, &reference)?
     );
     assert!(full.data.starts_with(&raw[1..].concat()));
-    // Both identities share a singleton below the ranked root. Removing
+    // The base contains only the owner, a singleton at the root. Removing
     // the owner's revoke changes MATCH to DISPLACED in the reused view.
-    let side = usize::from(owner.as_bytes()[0] >> 7);
     let proof = &full.data[full.raw_len..];
-    assert_eq!(proof.len(), 153 + 8 + 3 + 16);
-    assert_eq!(proof[153 + 8 + 1 + side], 3);
+    assert_eq!(proof.len(), 153 + 8 + 1);
+    assert_eq!(proof[153 + 8], 3);
     let limit = full.data.len();
-    let cap = limit + MAX_BATCH_BYTES - pins.validation_budget(&full.body);
+    let cap = limit + MAX_BATCH_BYTES - pins.validation_budget();
     let exact = Batch::select(&db, &base, 5, pins, cap)?;
     assert_eq!(exact.data, full.data);
     let shorter = Batch::select(&db, &base, 5, pins, cap - 1)?;
     assert_eq!(shorter.body.tree_size(), 4);
     let proof = &shorter.data[shorter.raw_len..];
-    assert_eq!(proof.len(), 8 + 3 + 64 + 72 + 16);
-    assert_eq!(proof[8 + 1 + side], 4);
-    assert_eq!(&proof[8 + 2 + side..][..64], owner.as_bytes());
-    assert!(Batch::build(&db, &base, 5, true, |_| limit - 1).is_err());
-    // The reserve must survive an increase in target header length too.
-    let split = Batch::build(&db, &base, 5, false, |b| {
-        if b == &base.body { limit } else { limit - 8 }
-    })?;
-    assert_eq!(split.data, shorter.data);
+    assert_eq!(proof.len(), 8 + 1 + 64 + 88);
+    assert_eq!(proof[8], 4);
+    assert_eq!(&proof[9..][..64], owner.as_bytes());
+    assert!(Batch::build(&db, &base, 5, true, limit - 1).is_err());
     let recovered = Batch::recover(&db, &base, &shorter.body, pins)?;
     assert_eq!(recovered.data, shorter.data);
     let tx = store.owned.write()?;
@@ -112,7 +106,7 @@ fn refuse_corrupt_reservations_and_changed_bytes() -> Result<()> {
     let db = store.owned.db.begin_read()?;
     assert!(Batch::select(&db, &base, 0, pins, MAX_BATCH_BYTES).is_err());
     assert!(Batch::select(&db, &base, 2, pins, MAX_BATCH_BYTES).is_err());
-    assert!(Batch::build(&db, &base, u64::MAX, true, |_| 65536).is_err());
+    assert!(Batch::build(&db, &base, u64::MAX, true, 65536).is_err());
     let mut batch = Batch::select(&db, &base, 1, pins, MAX_BATCH_BYTES)?;
     let mut wrong = batch.body.encode();
     wrong[72] ^= 1;

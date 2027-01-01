@@ -13,11 +13,11 @@ use crate::support::certificates::{DATA, KEYS, LOG, expected, history, pins, val
 #[test]
 fn certificate_quorum_order_and_freshness() {
     let pins = pins();
-    assert_eq!(pins.max_catchup_len(), 31896);
+    assert_eq!(pins.max_catchup_len(), 31472);
     for n in [0, 12] {
-        for (name, len, bitmap) in [("quorum", 18749, 0xe0), ("all", 23384, 0xf0)] {
+        for (name, len, bitmap) in [("quorum", 18765, 0xe0), ("all", 23400, 0xf0)] {
             let bytes = DATA.bytes_vec(&format!("{name}_{n}"));
-            let offset = Body::PREFIX + size_of::<Signature>();
+            let offset = Body::SIZE + size_of::<Signature>();
             assert_eq!(bytes.len(), len);
             assert_eq!(bytes[offset], bitmap);
             let cert = pins.verify(&bytes).unwrap();
@@ -79,7 +79,7 @@ fn catchup_defers_only_the_local_witness() {
     assert_eq!(checked.signature(), cert.signature());
     assert!(checked.own().is_none());
 
-    let offset = base.encoded_len() + size_of::<Signature>() + pins.bitmap_len();
+    let offset = Body::SIZE + size_of::<Signature>() + pins.bitmap_len();
     for (i, key) in KEYS[..3].iter().enumerate() {
         let own = Identity::from(key);
         let checked = pins.check_catchup(&bytes, own, 12, None).unwrap();
@@ -117,12 +117,12 @@ fn catchup_checks_the_policy_quorum_and_exact_base() {
         Error::InvalidPolicy
     );
     assert_eq!(check(&bytes, own, 11, None), Error::InvalidBody);
-    let conflicting = body(12, 12, 2, &[]);
+    let conflicting = body(12, 12, 2);
     assert_eq!(
         check(&bytes, own, 12, Some(&conflicting)),
         Error::InvalidBody
     );
-    let offset = Body::PREFIX + size_of::<Signature>();
+    let offset = Body::SIZE + size_of::<Signature>();
     let mut bad = bytes.clone();
     bad[offset - 1] ^= 1;
     assert_eq!(check(&bad, own, 12, None), Error::InvalidLogSignature);
@@ -136,16 +136,17 @@ fn catchup_checks_the_policy_quorum_and_exact_base() {
     assert_eq!(check(&bad, own, 12, None), Error::Malformed);
 }
 
-fn body(size: u64, modified: u64, count: u64, splits: &[u64]) -> Body {
+fn body(size: u64, modified: u64, count: u64) -> Body {
     Body::from_parts(
         Identity::from(&*LOG),
         size,
         [77; 64],
         Summary {
             modified,
+            pair: [modified - 1, if count > 2 { modified - 2 } else { 0 }],
             digest: [88; 64],
         },
-        Population::new(count, splits.to_vec(), modified).unwrap(),
+        Population::new(count, modified).unwrap(),
     )
     .unwrap()
 }
@@ -155,34 +156,33 @@ fn successor_and_extension_are_independent() {
     let genesis = Body::genesis(&LOG);
     let frontier = Frontier::default();
     let mut invalid = genesis.encode();
-    for i in [71, 72, 143, 144, 215] {
+    for i in [71, 72, 143, 151, 159, 160, 231] {
         invalid[i] ^= 1;
         assert!(Body::parse(&invalid).is_err());
         invalid[i] ^= 1;
     }
-    let old = body(1000, 999, 800, &[900]);
+    let old = body(1000, 999, 800);
     assert_eq!(Body::parse(&old.encode()), Ok(old.clone()));
     assert_eq!(old.check_successor(&old), Ok(()));
     assert_eq!(
-        body(999, 999, 800, &[900]).check_successor(&old),
+        body(999, 999, 800).check_successor(&old),
         Err(Error::Rollback)
     );
     assert_eq!(
-        body(1000, 998, 800, &[900]).check_successor(&old),
+        body(1000, 998, 800).check_successor(&old),
         Err(Error::Equivocation)
     );
     for bad in [
-        body(1001, 1001, 799, &[]),
-        body(1001, 1001, 802, &[900]),
-        body(1001, 1001, 800, &[899]),
-        body(1001, 1000, 800, &[900]),
-        body(1001, 999, 801, &[900]),
+        body(1001, 1001, 799),
+        body(1001, 1001, 802),
+        body(1001, 1000, 800),
+        body(1001, 999, 801),
     ] {
         assert_eq!(bad.check_successor(&old), Err(Error::InvalidBody));
     }
-    assert!(body(1001, 999, 800, &[900]).check_successor(&old).is_ok());
-    assert!(old.check_successor(&body(950, 900, 799, &[])).is_err());
-    assert!(old.check_successor(&body(899, 899, 799, &[])).is_ok());
+    assert!(body(1001, 999, 800).check_successor(&old).is_ok());
+    assert!(old.check_successor(&body(950, 900, 799)).is_ok());
+    assert!(old.check_successor(&body(899, 899, 799)).is_ok());
     assert!(old.check_successor(&genesis).is_ok());
     assert!(old.extend(&genesis, &frontier, &[]).is_err());
     let bytes = DATA.bytes_vec("body_1");
@@ -192,21 +192,29 @@ fn successor_and_extension_are_independent() {
     assert!(first.extend(&genesis, &extended, &[root]).is_err());
     assert_eq!(first.extend(&first, &extended, &[]).unwrap(), extended);
     assert!(first.extend(&first, &extended, &[root]).is_err());
-    assert!(Body::parse(&old.encode()[..216]).is_err());
-    let mut broken = old.encode();
-    broken[216..].copy_from_slice(&1000u64.to_be_bytes());
-    assert!(Body::parse(&broken).is_err());
+    assert!(Body::parse(&old.encode()[..231]).is_err());
+    for (offset, value) in [
+        (144, 999u64), // second position equals the maximum
+        (152, 998),    // third position equals the second
+        (152, 0),      // too few positions for the population
+        (224, 2),      // too many positions for the population
+        (224, 1000),   // population exceeds the maximum
+    ] {
+        let mut broken = old.encode();
+        broken[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+        assert!(Body::parse(&broken).is_err());
+    }
 }
 
 #[test]
 fn policy_bounds_and_maximum_certificate() {
     // KEYS.md §10.2 allows a full path for each distinct target. A
     // displaced singleton has a longer terminal but only an 8-byte prior.
-    let present = 217 + 512 * (1 + 1 + 72) + 1 + 16;
-    let displaced = 8 + 511 * (1 + 1 + 72) + 1 + 136 + 16;
-    assert_eq!((present, displaced), (38_122, 37_975));
+    let present = 217 + 512 * (1 + 1 + 88) + 1;
+    let displaced = 8 + 511 * (1 + 1 + 88) + 1 + 152;
+    assert_eq!((present, displaced), (46_298, 46_151));
     let allowance = Event::MAX_SIZE + present.max(displaced);
-    assert_eq!(allowance, 46_983);
+    assert_eq!(allowance, 55_159);
     let check_capacity = |budget: usize, count: usize, spare: usize| {
         assert_eq!(budget, count * allowance + spare);
         assert!((count + 1) * allowance > budget);
@@ -216,12 +224,11 @@ fn policy_bounds_and_maximum_certificate() {
     }
     assert!(Pins::new(&LOG, [&*LOG], 1, 0).is_err());
     assert!(Pins::new(&LOG, [&KEYS[0]; 2], 2, 0).is_err());
-    let splits: Vec<_> = (0..55).map(|i| 800u64 << i).collect();
-    let largest = body(u64::MAX, u64::MAX, u64::MAX, &splits);
-    assert_eq!(largest.encoded_len(), 656);
-    assert_eq!(largest.timestamped(0).len(), 664);
-    assert_eq!(pins().validation_budget(&largest), 67_071_676);
-    check_capacity(pins().validation_budget(&largest), 1_427, 26_935);
+    let largest = body(u64::MAX, u64::MAX, u64::MAX);
+    assert_eq!(largest.encode().len(), 232);
+    assert_eq!(largest.timestamped(0).len(), 240);
+    assert_eq!(pins().validation_budget(), 67_072_524);
+    check_capacity(pins().validation_budget(), 1_215, 54_339);
     let log = SigningKey87::from_seed(&[4; 32]).unwrap();
     let body = Body::from_parts(
         Identity::from(log.verifying_key()),
@@ -254,9 +261,9 @@ fn policy_bounds_and_maximum_certificate() {
         assert_eq!(p.bitmap_len(), width);
     }
     let pins = Pins::new(log.verifying_key(), keys, 256, 0).unwrap();
-    assert_eq!(pins.validation_budget(&body), 65_903_625);
-    assert_eq!(pins.max_catchup_len(), 1_199_947);
-    check_capacity(pins.validation_budget(&body), 1_402, 33_459);
+    assert_eq!(pins.validation_budget(), 65_904_473);
+    assert_eq!(pins.max_catchup_len(), 1_199_523);
+    check_capacity(pins.validation_budget(), 1_194, 44_627);
     let message = body.timestamped(300);
     let signed: Vec<_> = witnesses
         .iter()
@@ -273,7 +280,7 @@ fn policy_bounds_and_maximum_certificate() {
         .map(|(id, raw)| (*id, CosignResponse::parse(raw).unwrap()))
         .collect();
     let bytes = pins.assemble(&body, &signature, &replies).unwrap();
-    assert_eq!(bytes.len(), 1_191_875);
+    assert_eq!(bytes.len(), 1_191_451);
     assert_eq!(pins.max_certificate_len(), bytes.len());
     let cert = pins.verify(&bytes).unwrap();
     assert_eq!(cert.observed_at(600), Some(300));
@@ -401,7 +408,7 @@ fn reject_bad_batches_in_verification_order() {
     )
     .unwrap();
     assert_eq!(check(&substituted), Err(Error::InvalidBody));
-    for i in [events[1].len() + 9, tail.len() - 1] {
+    for i in [events[1].len() + 9, tail.len() - 2] {
         tail[i] ^= 1;
         assert_eq!(
             validate_batch(&first, &frontier, &next, &tail),
@@ -448,14 +455,14 @@ fn checkpoint_split_during_direct_validation() {
         next.append(leaf_hash(raw)).unwrap();
     }
     let target = Body::from_replay(base.log_id(), &next, &tree).unwrap();
-    assert_eq!(target.population().splits(), [800]);
+    assert_eq!(target.population().depth(), 1);
     assert_eq!(target.population().count(), 801);
     assert_eq!(
         validate_batch(&base, &frontier, &target, &tail).unwrap(),
         next
     );
     let mut bad = target.encode();
-    bad[216..].copy_from_slice(&801u64.to_be_bytes());
+    bad[224..].copy_from_slice(&800u64.to_be_bytes());
     let altered = Body::parse(&bad).unwrap();
     assert!(altered.check_successor(&base).is_ok());
     assert_eq!(

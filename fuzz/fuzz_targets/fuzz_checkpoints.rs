@@ -17,7 +17,7 @@ static CHECKPOINT: LazyLock<Vec<u8>> = LazyLock::new(|| DATA.bytes_vec("all_12")
 
 // Build exact frames for every signer subset, including short quorums.
 fn subset(mask: u8) -> Vec<u8> {
-    let bitmap = Body::PREFIX + size_of::<Signature>();
+    let bitmap = Body::SIZE + size_of::<Signature>();
     let mut bytes = CHECKPOINT[..bitmap].to_vec();
     bytes.push(mask);
     let (replies, tail) = CHECKPOINT[bitmap + 1..].as_chunks::<{ CosignResponse::SIZE }>();
@@ -39,7 +39,7 @@ fuzz_target!(|data: &[u8]| {
         input.rest().to_vec()
     } else {
         let template = match mode {
-            1 => &CHECKPOINT[..Body::PREFIX],
+            1 => &CHECKPOINT[..Body::SIZE],
             2 => selected.as_deref().unwrap(),
             _ => &CHECKPOINT,
         };
@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
     };
     if let Ok(body) = Body::parse(&bytes) {
         assert_eq!(body.encode(), bytes);
-        assert_eq!(Body::framed_len(&bytes).unwrap(), bytes.len());
+        assert_eq!(Body::SIZE, bytes.len());
     }
     let pins = pins();
     let own = &KEYS[usize::from(selector >> 2) % KEYS.len()];
@@ -67,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
             .is_ok_and(|cert| cert.body().tree_size() == 12)
     );
     if let Ok(cert) = complete {
-        let bitmap = cert.body().encoded_len() + size_of::<Signature>();
+        let bitmap = Body::SIZE + size_of::<Signature>();
         assert_eq!(bytes[bitmap] & 15, 0);
         let count = bytes[bitmap].count_ones() as usize;
         assert!(count >= 3);

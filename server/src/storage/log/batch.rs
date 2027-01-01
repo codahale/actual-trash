@@ -23,7 +23,6 @@ pub(super) struct Batch {
     first: Option<Prefix>,
     leaves: Vec<Leaf>,
     forks: Vec<(Prefix, Fork)>,
-    ranks: Vec<(u64, [u64; 2])>,
     history: Vec<Leaf>,
 }
 
@@ -36,9 +35,13 @@ impl Batch {
         max_batch_bytes: usize,
     ) -> Result<Self> {
         let reduction = MAX_BATCH_BYTES - max_batch_bytes;
-        Self::build(db, base, admitted, false, |body| {
-            pins.validation_budget(body) - reduction
-        })
+        Self::build(
+            db,
+            base,
+            admitted,
+            false,
+            pins.validation_budget() - reduction,
+        )
     }
 
     pub(super) fn recover(
@@ -48,36 +51,32 @@ impl Batch {
         pins: &Pins<'_>,
     ) -> Result<Self> {
         reserved.check_successor(&base.body)?;
-        let batch = Self::build(db, base, reserved.tree_size(), true, |body| {
-            pins.validation_budget(body)
-        })?;
+        let batch = Self::build(
+            db,
+            base,
+            reserved.tree_size(),
+            true,
+            pins.validation_budget(),
+        )?;
         if batch.body != *reserved {
             return Err(Error::Corrupt);
         }
         Ok(batch)
     }
 
-    fn build(
-        db: &Connection,
-        base: &State,
-        end: u64,
-        fixed: bool,
-        budget: impl Fn(&Body) -> usize,
-    ) -> Result<Self> {
+    fn build(db: &Connection, base: &State, end: u64, fixed: bool, budget: usize) -> Result<Self> {
         let start = base.body.tree_size();
         let count = end.checked_sub(start).ok_or(Error::Corrupt)?;
-        // The target header can grow at a split, never shrink. Bound the
-        // raw prefix before loading paths, even for a corrupt reservation.
-        let upper = budget(&base.body);
-        let limit = count.min((upper / Event::SIZES[0]) as u64);
+        // Bound the raw prefix before loading paths, even for a corrupt reservation.
+        let limit = count.min((budget / Event::SIZES[0]) as u64);
         if limit == 0 || (fixed && limit != count) {
             return Err(Error::Corrupt);
         }
-        let mut data = Vec::with_capacity(upper.min(limit as usize * Event::MAX_SIZE));
+        let mut data = Vec::with_capacity(budget.min(limit as usize * Event::MAX_SIZE));
         let mut ranges = Vec::with_capacity(limit as usize);
         events::scan(db, start, start + limit, |raw| {
             let next = data.len() + raw.len();
-            if next > upper {
+            if next > budget {
                 if fixed {
                     return Err(Error::Corrupt);
                 }
@@ -103,8 +102,7 @@ impl Batch {
             };
             let proof = view.witness_proof(&ids)?;
             let total = raw_len + proof.len();
-            let mut available = upper;
-            if total <= upper {
+            if total <= budget {
                 let mut frontier = base.frontier.clone();
                 let history = {
                     for event in &selected {
@@ -120,47 +118,38 @@ impl Batch {
                     view.root(),
                     view.population().clone(),
                 )?;
-                available = budget(&body);
-                if total <= available {
-                    // Release the full path view before independently validating
-                    // the wire proof. Only the publication delta survives.
-                    let first = view.first();
-                    let leaves = view.changed_leaves().collect();
-                    let forks = view.changed_forks().collect();
-                    let ranks = view.changed_ranks().collect();
-                    drop(view);
-                    drop(selected);
-                    data.truncate(raw_len);
-                    data.reserve_exact(proof.len());
-                    data.extend_from_slice(&proof);
-                    drop(proof);
-                    if validate_batch(&base.body, &base.frontier, &body, &data)? != frontier {
-                        return Err(Error::Corrupt);
-                    }
-                    return Ok(Self {
-                        body,
-                        data: data.into(),
-                        raw_len,
-                        base: base.clone(),
-                        frontier,
-                        first,
-                        leaves,
-                        forks,
-                        ranks,
-                        history,
-                    });
+                // Release the full path view before independently validating
+                // the wire proof. Only the publication delta survives.
+                let first = view.first();
+                let leaves = view.changed_leaves().collect();
+                let forks = view.changed_forks().collect();
+                drop(view);
+                drop(selected);
+                data.truncate(raw_len);
+                data.reserve_exact(proof.len());
+                data.extend_from_slice(&proof);
+                drop(proof);
+                if validate_batch(&base.body, &base.frontier, &body, &data)? != frontier {
+                    return Err(Error::Corrupt);
                 }
-            } else {
-                // The shorter prefix opens a subset of the same paths. The
-                // proof must change, but this view has not applied any events.
-                loaded = Some(view);
+                return Ok(Self {
+                    body,
+                    data: data.into(),
+                    raw_len,
+                    base: base.clone(),
+                    frontier,
+                    first,
+                    leaves,
+                    forks,
+                    history,
+                });
             }
             if fixed {
                 return Err(Error::Corrupt);
             }
-            // Dropping a suffix changes the multiproof and possibly the
-            // target depth. Always rebuild and measure the new bytes.
-            let trim = (total - available).div_ceil(Event::SIZES[0]);
+            // A shorter prefix reuses the loaded paths, but needs a new proof.
+            loaded = Some(view);
+            let trim = (total - budget).div_ceil(Event::SIZES[0]);
             let kept = selected.len().saturating_sub(trim).max(selected.len() / 2);
             for event in selected.drain(kept..) {
                 raw_len -= event.as_bytes().len();
@@ -193,7 +182,6 @@ impl Batch {
             size,
             self.leaves.iter().copied(),
             self.forks.iter().copied(),
-            self.ranks.iter().copied(),
         )?;
         Ok(State {
             body: self.body.clone(),

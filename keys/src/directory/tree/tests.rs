@@ -18,63 +18,47 @@ fn id(n: u64) -> Identity {
     Identity::from_bytes(Sha512::digest(&n.to_be_bytes()))
 }
 
-// Reconstruct from the current leaves only. Determine all three ranks by
-// sorting positions, independently of the incremental rank updates.
+// Resolve each prefix from all current leaves, sorting the entire slice for
+// its positions independently of the production merge and path indexes.
 fn rebuild(tree: &Directory) -> Summary {
-    let mut layer: Vec<_> = tree
-        .leaves
-        .values()
-        .map(|leaf| (leaf.id, leaf.summary().singleton(leaf.id), true))
-        .collect();
-    for d in (0..BITS).rev() {
-        let mut next = Vec::new();
-        let mut i = 0;
-        while i < layer.len() {
-            let prefix = Prefix::new(layer[i].0, d).unwrap();
-            let mut children = [Summary::empty(d + 1); 2];
-            let first = i;
-            while i < layer.len() && prefix.contains(layer[i].0) {
-                let (key, summary, _) = layer[i];
-                children[usize::from(bit(key, d))] = summary;
-                i += 1;
+    let leaves: Vec<_> = tree.leaves.values().filter(|l| l.modified > 0).collect();
+    let mut work = vec![(0, leaves.as_slice(), false)];
+    let mut stack: Vec<Summary> = Vec::new();
+    while let Some((depth, slice, joined)) = work.pop() {
+        match slice {
+            [] => stack.push(Summary::empty(depth)),
+            [leaf] => stack.push(leaf.summary().singleton(leaf.id)),
+            _ if !joined => {
+                let split = slice.partition_point(|leaf| !bit(leaf.id, depth));
+                work.push((depth, slice, true));
+                work.push((depth + 1, &slice[split..], false));
+                work.push((depth + 1, &slice[..split], false));
             }
-            // An unranked singleton passes through. Above a rank, even a
-            // chain of one-child nodes must be hashed all the way up.
-            let single = i == first + 1 && layer[first].2;
-            let mut splits = std::iter::once(0)
-                .chain(tree.population.splits.iter().copied())
-                .chain([tree.size]);
-            let maximum = children[0].modified.max(children[1].modified);
-            if let Some(lower) = splits.nth(usize::from(d))
-                && let Some(upper) = splits.next()
-                && lower < maximum
-                && maximum <= upper
-            {
-                let mut positions = tree
-                    .leaves
-                    .values()
-                    .filter(|l| prefix.contains(l.id) && l.modified > lower)
-                    .map(|l| l.modified)
-                    .collect::<Vec<_>>();
+            _ => {
+                let right = stack.pop().unwrap();
+                let left = stack.pop().unwrap();
+                let mut positions: Vec<_> = slice.iter().map(|l| l.modified).collect();
                 positions.sort_unstable_by(|a, b| b.cmp(a));
                 positions.resize(3, 0);
-                assert_eq!(positions[0], maximum);
-                assert_eq!(tree.ranks[&prefix].as_slice(), positions);
-                let node = Summary::node(d, children).ranked([positions[1], positions[2]]);
-                next.push((prefix.key, node, false));
-            } else {
-                assert!(!tree.ranks.contains_key(&prefix));
-                let node = if single {
-                    layer[first].1
-                } else {
-                    Summary::node(d, children)
-                };
-                next.push((prefix.key, node, single));
+                let mut hash = Sha512::default();
+                hash.update(b"actual-trash-v1 hash:dir:node");
+                hash.update(&depth.to_be_bytes());
+                for child in [left, right] {
+                    for position in [child.modified, child.pair[0], child.pair[1]] {
+                        hash.update(&position.to_be_bytes());
+                    }
+                    hash.update(&child.digest);
+                }
+                stack.push(Summary {
+                    modified: positions[0],
+                    pair: [positions[1], positions[2]],
+                    digest: hash.finalize(),
+                });
             }
         }
-        layer = next;
     }
-    layer.first().map_or(Summary::genesis(), |e| e.1)
+    assert_eq!(stack.len(), 1);
+    stack[0]
 }
 
 // Synthetic history-only leaf updates let the map tests exercise splits
@@ -99,6 +83,11 @@ fn verify_buckets(tree: &Directory) {
             .filter(|l| bucket.prefix().contains(l.id))
             .collect::<Vec<_>>();
         ordered.sort_unstable_by_key(|l| std::cmp::Reverse(l.modified));
+        let mut expected = [0; 3];
+        for (position, leaf) in expected.iter_mut().zip(&ordered) {
+            *position = leaf.modified;
+        }
+        assert_eq!(bucket.positions(), expected);
         let mut openings = bucket.openings();
         for leaf in ordered {
             assert_eq!(openings.newest_remaining(), leaf.modified);
@@ -134,7 +123,7 @@ fn splits_during_witness_updates() {
         let event = Event::parse(bytes).unwrap().verify().unwrap();
         tree.append(&event).unwrap();
         witness.append(&event).unwrap();
-        assert_eq!(tree.population.splits(), [800]);
+        assert_eq!(tree.population.depth(), 1);
         assert_eq!(tree.population.count(), 800);
         assert_eq!(tree.root, witness.root);
         assert_eq!(tree.population, witness.population);
@@ -148,7 +137,7 @@ fn splits_during_witness_updates() {
     for i in 800..1600 {
         update(&mut tree, id(i));
     }
-    assert_eq!(tree.population.splits(), [800, 1602]);
+    assert_eq!(tree.population.depth(), 2);
     let mut ids = [id(0), id(70), id(1800)];
     ids.sort();
     let proof = tree.witness_proof(&ids).unwrap();
@@ -165,7 +154,7 @@ fn splits_during_witness_updates() {
 }
 
 #[test]
-fn historical_and_current_ranks_in_postorder() {
+fn all_bucket_positions_survive_a_split() {
     let mut tree = Directory::default();
     for i in 0..1597 {
         update(&mut tree, id(i));
@@ -176,15 +165,16 @@ fn historical_and_current_ranks_in_postorder() {
     for byte in [0x00, 0x40, 0x20, 0x80, 0xc0, 0x90, 0xd0, 0xa0, 0xe0] {
         update(&mut tree, key(byte));
     }
-    assert_eq!(tree.population.splits(), [800, 1600]);
+    assert_eq!(tree.population.depth(), 2);
     assert_eq!(tree.root, rebuild(&tree));
 
     let group = Prefix::new(key(0), 0).unwrap();
     let proof = tree.group_proof(group).unwrap();
     let verify = |wire: &[u8]| verify_group(tree.size, tree.root, &tree.population, group, wire);
     let buckets = verify(&proof).unwrap();
-    assert_eq!(buckets[0].positions(), [1600, 0, 0]);
-    assert_eq!(buckets[1].positions(), [1599, 0, 0]);
+    assert_eq!(buckets[0].positions()[..2], [1600, 1598]);
+    assert_eq!(buckets[1].positions()[0], 1599);
+    verify_buckets(&tree);
     assert_eq!(buckets[2].positions(), [1605, 1603, 1601]);
     assert_eq!(buckets[3].positions(), [1606, 1604, 1602]);
     let mut openings = buckets[0].openings();
@@ -193,7 +183,7 @@ fn historical_and_current_ranks_in_postorder() {
     assert_eq!(openings.newest_remaining(), 1598);
     let mut reordered = proof.clone();
     // Root and left BRANCH tags precede the first two bucket summaries.
-    reordered[2..2 + 2 * 72].rotate_left(72);
+    reordered[2..2 + 2 * 88].rotate_left(88);
     assert!(verify(&reordered).is_err());
 
     let ids = [key(0x20), key(0xa0), key(0xe0)];
@@ -201,50 +191,45 @@ fn historical_and_current_ranks_in_postorder() {
     let witness = tree.witness_proof(&ids).unwrap();
     let open =
         |wire: &[u8]| Directory::open(tree.size, tree.root, tree.population.clone(), &ids, wire);
-    // Each pair immediately follows its own subtree in either traversal.
-    let pairs =
-        [[1599u64, 1598], [1603, 1601], [1604, 1602]].map(|pair| pair.map(u64::to_be_bytes));
-    let offsets = |wire: &[u8]| {
-        pairs.each_ref().map(|pair| {
-            wire.windows(16)
-                .position(|w| w == pair.as_flattened())
-                .unwrap()
-        })
-    };
-    assert_eq!(offsets(&proof), [146, 235, 323]);
-    assert!(offsets(&witness).is_sorted());
-    // Swapping the two current pairs preserves both local ordering bounds.
-    for i in 0..2 {
-        let swapped = |wire: &[u8]| {
-            let starts = offsets(wire);
-            let mut bad = wire.to_vec();
-            for j in 0..16 {
-                bad.swap(starts[i] + j, starts[i + 1] + j);
-            }
-            bad
-        };
-        assert!(verify(&swapped(&proof)).is_err());
-        assert!(open(&swapped(&witness)).is_err());
+    // Swap the last two buckets' pairs, preserving local order and bounds.
+    let mut swapped = proof.clone();
+    for j in 0..16 {
+        swapped.swap(3 + 2 * 88 + 8 + j, 3 + 3 * 88 + 8 + j);
     }
+    assert!(verify(&swapped).is_err());
+    // The witness leaves bucket 01 opaque. Its two extra positions are
+    // still authenticated by the parent, even below the global top three.
+    let mut opaque = vec![1];
+    buckets[1].summary().encode(&mut opaque);
+    let offset = witness
+        .windows(opaque.len())
+        .position(|w| w == opaque)
+        .unwrap();
+    let mut corrupt = witness.clone();
+    corrupt[offset + 1 + 23] ^= 1;
+    assert!(open(&corrupt).is_err());
 
     let mut partial = open(&witness).unwrap();
     for changed in [ids[1], ids[0]] {
         update(&mut partial, changed);
         update(&mut tree, changed);
         assert_eq!(partial.root, tree.root);
-        assert_eq!(partial.ranks, tree.ranks);
+        assert_eq!(partial.root, rebuild(&tree));
     }
-    assert_eq!(tree.ranks[&buckets[0].prefix()], [1608, 0, 0]);
+    assert_eq!(tree.summary(buckets[0].prefix()).modified, 1608);
+    assert_eq!(
+        tree.summary(buckets[0].prefix()).pair,
+        buckets[0].summary().pair
+    );
 }
 
-// The split positions are real thresholds. Only the paths under test
+// Use the actual population thresholds. Only the paths under test
 // need materializing, even for a population requiring 55 prefix bits.
 fn at_depth(b: u16) -> Directory {
-    let splits: Vec<_> = (0..b).map(|d| 800u64 << d).collect();
-    let size = splits.last().copied().unwrap_or(0);
+    let size = if b == 0 { 0 } else { 800u64 << (b - 1) };
     Directory {
         size,
-        population: Population::new(size, splits, size).unwrap(),
+        population: Population::new(size, size).unwrap(),
         ..Directory::default()
     }
 }
@@ -252,23 +237,27 @@ fn at_depth(b: u16) -> Directory {
 #[test]
 fn population_limits_and_group_shapes() {
     assert_eq!(Population::depth_for(u64::MAX), MAX_PREFIX_BITS);
-    assert!(Population::new(800, vec![799], 800).is_err());
-    assert!(Population::new(800, vec![801], 800).is_err());
-    assert!(Population::new(1600, vec![1600, 1600], 1600).is_err());
-    assert!(Population::new(1600, vec![800], 1600).is_err());
+    assert!(Population::new(800, 799).is_err());
+    assert_eq!(Population::new(799, 800).unwrap().depth(), 0);
+    assert_eq!(Population::new(800, 800).unwrap().depth(), 1);
+    assert_eq!(Population::new(1600, 1800).unwrap().depth(), 2);
     assert!(Prefix::new(id(0), 513).is_err());
     assert!(group_proof_limit(56).is_err());
     for b in [0u16, 1, 5, 6, 14, 18, 55] {
         let group = Prefix::new(id(0), b.saturating_sub(5)).unwrap();
         let mut tree = at_depth(b);
-        update(&mut tree, id(0));
+        for suffix in 0..3 {
+            let mut key = *id(0).as_bytes();
+            key[63] ^= suffix;
+            update(&mut tree, Identity::from_bytes(key));
+        }
         let data = tree.group_proof(group).unwrap();
         // Each level before the last contributes a branch and an empty
         // sibling. The last branch reaches two untagged bucket summaries.
         let expected = if b == 0 {
             88
         } else {
-            2 * usize::from(b - 1) + 1 + 2 * 72 + 16
+            2 * usize::from(b - 1) + 1 + 2 * 88
         };
         assert_eq!(data.len(), expected);
         let check = |wire: &[u8]| verify_group(tree.size, tree.root, &tree.population, group, wire);
@@ -287,7 +276,7 @@ fn population_limits_and_group_shapes() {
             let opposite = Prefix::new(id(0), 0).unwrap().child(!bit(id(0), 0));
             let empty = Prefix::new(opposite.key(), b - 5).unwrap();
             let proof = tree.group_proof(empty).unwrap();
-            assert_eq!(proof.len(), 1 + 1 + 73);
+            assert_eq!(proof.len(), 1 + 1 + 89);
             let buckets =
                 verify_group(tree.size, tree.root, &tree.population, empty, &proof).unwrap();
             assert_eq!(buckets.len(), 32);
@@ -306,17 +295,20 @@ fn maximum_group_proof() {
         (0u16, 88),
         (1, 177),
         (5, 2847),
-        (6, 2921),
-        (14, 3513),
-        (18, 3809),
-        (55, 6547),
+        (6, 2937),
+        (14, 3657),
+        (18, 4017),
+        (55, 7347),
     ] {
         let mut tree = at_depth(b);
-        // Populate every sibling above the group, then rank every bucket.
+        // Populate every sibling above the group, then every bucket.
         let mut group = Prefix::new(id(0), 0).unwrap();
         for _ in 0..b.saturating_sub(5) {
             update(&mut tree, group.child(true).key());
             group = group.child(false);
+        }
+        if b == 1 {
+            update(&mut tree, one_bit(1));
         }
         let first = tree.size + 1;
         let targets = group_targets(group, b).unwrap();
@@ -328,14 +320,19 @@ fn maximum_group_proof() {
         let mut proof = tree.group_proof(group).unwrap();
         let branches = usize::from(group.depth) + targets.len() - 1;
         let siblings = usize::from(group.depth);
-        assert_eq!(proof.len(), branches + 73 * siblings + 88 * targets.len());
+        assert_eq!(proof.len(), branches + 89 * siblings + 88 * targets.len());
         assert_eq!(proof.len(), maximum);
         assert_eq!(group_proof_limit(b).unwrap(), maximum);
         let check = |wire: &[u8]| verify_group(tree.size, root, &tree.population, group, wire);
         let buckets = check(&proof).unwrap();
         assert_eq!(buckets.len(), targets.len());
         for (bucket, position) in buckets.iter().zip(first..) {
-            assert_eq!(bucket.positions(), [position, 0, 0]);
+            let second = if b == 1 && position == first {
+                first - 1
+            } else {
+                0
+            };
+            assert_eq!(bucket.positions(), [position, second, 0]);
         }
         assert!(check(&proof[..proof.len() - 1]).is_err());
         proof.push(0);
@@ -364,6 +361,7 @@ fn singleton_above_group_and_bucket_cuts() {
     later.size = split.size;
     later.population = split.population;
     update(&mut later, Identity::from_bytes([255; 64]));
+    update(&mut later, one_bit(0));
     let root = rebuild(&later);
     assert_eq!(root, later.root);
     for byte in [0x00, 0x40] {
@@ -387,6 +385,25 @@ fn one_bit(depth: usize) -> Identity {
     let mut bytes = [0; 64];
     bytes[depth / 8] = 0x80 >> (depth % 8);
     Identity::from_bytes(bytes)
+}
+
+#[test]
+fn summary_positions_fit_the_remaining_fingerprint_bits() {
+    let mut tree = Directory::default();
+    let id = Identity::from_bytes([0; 64]);
+    update(&mut tree, id);
+    update(&mut tree, one_bit(511));
+    update(&mut tree, one_bit(510));
+    for depth in [510, 511, 512] {
+        let node = tree.summary(Prefix::new(id, depth).unwrap());
+        assert_eq!(node.validate(depth, tree.size), Ok(()));
+        if depth < 512 {
+            assert_eq!(
+                node.validate(depth + 1, tree.size),
+                Err(Error::InvalidProof)
+            );
+        }
+    }
 }
 
 fn root_openings(tree: &Directory, root: Summary) -> crate::directory::Openings {
@@ -440,10 +457,10 @@ fn maximum_witness_and_progressive_proofs() {
     }
 
     // There are 511 branches with opaque siblings, then the final
-    // conflicting occupant. The root is the only ranked node.
+    // conflicting occupant.
     let absent = tree.witness_proof(&[target]).unwrap();
-    assert_eq!(absent.len(), 8 + 511 * (1 + 73) + 137 + 16);
-    assert_eq!(absent.len(), 37_975);
+    assert_eq!(absent.len(), 8 + 511 * (1 + 89) + 153);
+    assert_eq!(absent.len(), 46_151);
     assert_eq!(&absent[8..8 + 511], &[2; 511]);
     assert_eq!(absent[8 + 511], 4);
     let mut partial = Directory::open(
@@ -473,8 +490,8 @@ fn maximum_witness_and_progressive_proofs() {
     assert_eq!(tree.root, root);
     assert_eq!(partial.root, root);
     let present = tree.witness_proof(&[target]).unwrap();
-    assert_eq!(present.len(), 217 + 512 * (1 + 73) + 1 + 16);
-    assert_eq!(present.len(), 38_122);
+    assert_eq!(present.len(), 217 + 512 * (1 + 89) + 1);
+    assert_eq!(present.len(), 46_298);
     assert_eq!(present[217 + 512], 3);
     let restored = Directory::open(
         tree.size,
@@ -490,12 +507,12 @@ fn maximum_witness_and_progressive_proofs() {
     let mut client = server.clone();
     let (first, wire) = tree.next_opening(&mut server).unwrap().unwrap();
     assert_eq!(first, leaf);
-    assert_eq!(wire.len(), 2 + 64 + 512 * 72);
-    assert_eq!(wire.len(), 36_930);
+    assert_eq!(wire.len(), 2 + 64 + 512 * 88);
+    assert_eq!(wire.len(), 45_122);
     assert_eq!(&wire[..2], &512u16.to_be_bytes());
     assert_eq!(&wire[2..66], &[255; 64]);
     let check = client.opening_check(target).unwrap();
-    for end in (0..66).chain((66..wire.len()).step_by(72)) {
+    for end in (0..66).chain((66..wire.len()).step_by(88)) {
         assert_eq!(check.verify(&leaf, &wire[..end]), Err(Error::Malformed));
     }
     client.verify(&leaf, &mut wire.as_slice()).unwrap();
@@ -521,7 +538,7 @@ fn progressive_bitmap_boundaries() {
             update(&mut tree, one_bit(usize::from(end - 1)));
             update(&mut tree, Identity::from_bytes([0; 64]));
             if start == 1 {
-                // Open the opposite half first to leave an unranked start.
+                // Open the opposite half first to leave a deeper start.
                 update(&mut tree, one_bit(0));
             }
             let mut server = root_openings(&tree, rebuild(&tree));
@@ -532,7 +549,7 @@ fn progressive_bitmap_boundaries() {
             let mut client = server.clone();
             let (first, mut wire) = tree.next_opening(&mut server).unwrap().unwrap();
             let (last, tail) = tree.next_opening(&mut server).unwrap().unwrap();
-            assert_eq!(wire.len(), 2 + usize::from(len).div_ceil(8) + 72);
+            assert_eq!(wire.len(), 2 + usize::from(len).div_ceil(8) + 88);
             assert_eq!(&wire[..2], &end.to_be_bytes());
             assert_eq!(wire[2], 0x80);
             assert_eq!(tail, end.to_be_bytes());
@@ -595,22 +612,25 @@ proptest! {
 }
 
 #[test]
-fn authenticated_owner_position_precedes_rank_failure() {
-    let mut tree = Directory::default();
-    update(&mut tree, id(1));
-    update(&mut tree, id(2));
-    let group = Prefix::new(id(1), 0).unwrap();
-    let mut proof = tree.group_proof(group).unwrap();
-    let bucket = verify_group(2, tree.root, &tree.population, group, &proof).unwrap()[0];
-    let (mut leaf, wire) = tree.next_opening(&mut bucket.openings()).unwrap().unwrap();
-
-    // A valid commitment to an inconsistent schedule. The second position
-    // cannot be zero because the first opening reveals another identity.
-    proof[72..].fill(0);
-    let root = Summary::decode(&mut proof.as_slice())
-        .unwrap()
-        .ranked([0, 0]);
-    let bucket = verify_group(2, root, &tree.population, group, &proof).unwrap()[0];
+fn authenticated_owner_position_precedes_ordering_failure() {
+    // The two oldest siblings claim the same position, outside the top
+    // three. Authentication succeeds before traversal detects the tie.
+    let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
+    leaf.modified = 5;
+    let mut root = leaf.summary().singleton(leaf.id);
+    let mut wire = vec![0, 4, 0xf0];
+    for (depth, position) in (0..4).rev().zip([4, 3, 1, 1]) {
+        let mut other = Leaf::empty(one_bit(depth));
+        other.modified = position;
+        let sibling = other.summary().singleton(other.id);
+        sibling.encode(&mut wire);
+        root = Summary::node(depth as u16, [root, sibling]);
+    }
+    let population = Population::new(5, 5).unwrap();
+    let group = Prefix::new(leaf.id, 0).unwrap();
+    let mut proof = Vec::new();
+    root.encode(&mut proof);
+    let bucket = verify_group(5, root, &population, group, &proof).unwrap()[0];
     for expected in [true, false] {
         let mut authenticated = false;
         let result = bucket
@@ -619,5 +639,11 @@ fn authenticated_owner_position_precedes_rank_failure() {
         assert_eq!(result, Err(Error::InvalidProof));
         assert_eq!(authenticated, expected);
         leaf.head[0] ^= 1;
+    }
+    for pair in [[5, 3], [4, 4], [3, 4], [0, 1], [0, 0], [4, 0]] {
+        let malformed = Summary { pair, ..root };
+        proof.clear();
+        malformed.encode(&mut proof);
+        assert!(verify_group(5, malformed, &population, group, &proof).is_err());
     }
 }

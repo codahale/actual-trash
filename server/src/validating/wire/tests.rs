@@ -25,18 +25,16 @@ fn body(size: u64, count: u64) -> Body {
     if size == 0 {
         return Body::genesis(LOG.verifying_key());
     }
-    let splits = (0..Population::depth_for(count))
-        .map(|i| 800u64 << i)
-        .collect();
     Body::from_parts(
         Identity::from(LOG.verifying_key()),
         size,
         [8; 64],
         Summary {
             modified: size,
+            pair: [count.saturating_sub(1), count.saturating_sub(2)],
             digest: [9; 64],
         },
-        Population::new(count, splits, size).unwrap(),
+        Population::new(count, size).unwrap(),
     )
     .unwrap()
 }
@@ -93,11 +91,8 @@ fn input(bytes: Vec<u8>, width: usize, withhold: bool) -> Reader {
 #[tokio::test]
 async fn header_checks_precede_request_tail() {
     let pins = pins();
-    for (target, size) in [
-        (body(0, 0), 4852),
-        (body(120, 99), 4852),
-        (body(u64::MAX, u64::MAX), 5292),
-    ] {
+    let size = 4868;
+    for target in [body(0, 0), body(120, 99), body(u64::MAX, u64::MAX)] {
         let base = target.tree_size();
         for flag in [0, 1] {
             let raw = header(base, &target, flag);
@@ -106,14 +101,7 @@ async fn header_checks_precede_request_tail() {
             assert_eq!(h.verify(&pins), Ok(target.clone()));
             assert_eq!(h.base, base);
             assert_eq!(h.catchup, flag == 1);
-            for len in [
-                0,
-                7,
-                8 + Body::PREFIX - 1,
-                8 + target.encoded_len(),
-                size - 2,
-                size - 1,
-            ] {
+            for len in [0, 7, 8 + Body::SIZE - 1, 8 + Body::SIZE, size - 2, size - 1] {
                 assert!(matches!(
                     input(raw[..len].to_vec(), 17, false).header().await,
                     Err(BAD)
@@ -134,16 +122,21 @@ async fn header_checks_precede_request_tail() {
             Err(BAD)
         );
     }
+    // Invalid root positions and population take precedence over a bad signature.
     let mut wire = header(120, &target, 0);
+    for offset in [136, 144, 152, 224] {
+        let mut invalid = wire.clone();
+        invalid[8 + offset] = 0xff;
+        assert_eq!(
+            input(invalid, 257, true)
+                .header()
+                .await
+                .unwrap()
+                .verify(&pins),
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        );
+    }
     wire[8 + 136] = 0xff;
-    assert_eq!(
-        input(wire.clone(), 257, true)
-            .header()
-            .await
-            .unwrap()
-            .verify(&pins),
-        Err(StatusCode::UNPROCESSABLE_ENTITY)
-    );
     wire[8] ^= 1;
     assert_eq!(
         input(wire, 107, true).header().await.unwrap().verify(&pins),
@@ -165,16 +158,16 @@ async fn event_budgets_before_proof_and_before_replies() {
 
     let base = body(10230, 6000);
     let catchup = proof(&base, 10000, 0xe0);
-    assert_eq!(catchup.len(), 19293);
+    assert_eq!(catchup.len(), 19285);
     for n in [9291, 9292] {
         let target = body(10230 + n, 6000);
         for needed in [false, true] {
             let mut wire = header(10230, &target, 1);
-            assert_eq!(wire.len(), 4876);
+            assert_eq!(wire.len(), 4868);
             let len = if n == 9291 {
                 catchup.len()
             } else {
-                8 + base.encoded_len() + size_of::<Signature>() + 1
+                8 + Body::SIZE + size_of::<Signature>() + 1
             };
             wire.extend_from_slice(&catchup[..len]);
             let mut reader = input(wire, 19, n == 9292);
@@ -236,7 +229,8 @@ async fn proof_boundaries_and_redundant_framing() {
 
     // Ignore invalid bounds, insufficient quorum, invalid signatures and
     // corrupt roots in a redundant proof. Leave the validation bytes alone.
-    wire[8 + 136] = 0xff;
+    wire[8 + 144] = 0xff;
+    wire[8 + 224] = 0xff;
     wire.extend_from_slice(b"next");
     for width in [1, 19, wire.len()] {
         let mut reader = input(wire.clone(), width, false);
@@ -244,7 +238,7 @@ async fn proof_boundaries_and_redundant_framing() {
         assert_eq!(reader.proof(&h, &target, &pins, old, false).await, Ok(None));
         assert_eq!(reader.finish(Tail::Direct).await.unwrap(), b"next");
     }
-    let bitmap = 8 + Body::PREFIX + size_of::<Signature>();
+    let bitmap = 8 + Body::SIZE + size_of::<Signature>();
     wire[bitmap] |= 1;
     for needed in [false, true] {
         let mut reader = input(wire[..=bitmap].to_vec(), 1024, true);

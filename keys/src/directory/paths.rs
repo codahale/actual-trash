@@ -21,7 +21,6 @@ pub trait PathSource {
 
     fn leaf(&mut self, id: Identity) -> Result<Leaf, Self::Error>;
     fn fork(&mut self, path: Prefix) -> Result<Fork, Self::Error>;
-    fn ranks(&mut self, modified: u64) -> Result<[u64; 2], Self::Error>;
 }
 
 /// A checked view of selected fingerprints. Only these paths are available
@@ -148,16 +147,6 @@ impl PathView {
                 (path, Fork { summary, children })
             })
     }
-
-    /// A history append can create a rank pair at exactly one depth.
-    /// Its position therefore identifies the pair across all snapshots.
-    pub fn changed_ranks(&self) -> impl Iterator<Item = (u64, [u64; 2])> {
-        self.tree
-            .ranks
-            .values()
-            .filter(|p| p[0] > self.initial)
-            .map(|&[m, s, t]| (m, [s, t]))
-    }
 }
 
 impl Directory {
@@ -167,8 +156,8 @@ impl Directory {
         first: Prefix,
         ids: &[Identity],
     ) -> Result<(), S::Error> {
-        let mut stack = vec![(first, 0)];
-        while let Some((path, start)) = stack.pop() {
+        let mut stack = vec![first];
+        while let Some(path) = stack.pop() {
             let i = ids.partition_point(|&id| id < path.key);
             let selected = ids.get(i).is_some_and(|&id| path.contains(id));
             let node = if path.depth == BITS {
@@ -192,33 +181,24 @@ impl Directory {
                 if selected {
                     self.forks.insert(path, fork.summary);
                     for child in fork.children.into_iter().rev() {
-                        stack.push((child, path.depth + 1));
+                        stack.push(child);
                     }
                 }
                 fork.summary
             };
-            if node.modified == 0 || node.modified > self.size {
+            node.validate(path.depth, self.size)?;
+            if node.modified == 0 || (path.depth < BITS && node.pair[0] == 0) {
                 return Err(Error::InvalidProof.into());
             }
             if path.depth == BITS || !selected {
                 self.terminal(path, node);
-            }
-            // The maximum is constant along a unary path. Load at most
-            // one rank pair, omitting an opaque endpoint's own pair.
-            let d = self.population.rank_depth(node.modified);
-            if d >= start && (d < path.depth || (selected && d == path.depth)) {
-                let pair = source.ranks(node.modified)?;
-                self.record_ranks(Prefix::new(path.key, d)?, node.modified, pair)?;
             }
         }
         // Prefix ordering visits deeper forks first in reverse. Check
         // every opened fork before relying on it to validate its parent.
         for (&path, &expected) in self.forks.iter().rev() {
             let children = [false, true].map(|right| self.summary(path.child(right)));
-            let mut node = Summary::node(path.depth, children);
-            if let Some(&[_, second, third]) = self.ranks.get(&path) {
-                node = node.ranked([second, third]);
-            }
+            let node = Summary::node(path.depth, children);
             if node != expected || children[0].modified == children[1].modified {
                 return Err(Error::InvalidProof.into());
             }

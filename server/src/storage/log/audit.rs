@@ -96,8 +96,8 @@ pub(super) fn replay(
             })
             .collect::<Result<Vec<_>>>()?;
         if let Some(current) = published.filter(|_| start < end) {
-            // Open every live path against the certified root. Rank rows
-            // and node versions can differ with publication boundaries.
+            // Open every live path against the certified root. Node
+            // versions can differ with publication boundaries.
             let mut ids = events.iter().map(Event::identity).collect::<Vec<_>>();
             ids.sort_unstable();
             ids.dedup();
@@ -176,11 +176,6 @@ fn check_map(db: &Connection, state: &State) -> Result<()> {
         || db.query_row("SELECT count(*) FROM map_changes", [], |r| {
             r.get::<_, u64>(0)
         })? != links
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM map_ranks WHERE modified > ?)",
-            [key(size)],
-            |r| r.get::<_, bool>(0),
-        )?
     {
         return Err(Error::Audit("published map indexes".into()));
     }

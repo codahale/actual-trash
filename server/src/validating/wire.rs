@@ -3,7 +3,7 @@
 
 use actual_trash_keys::{
     Event, Identity,
-    certificate::{Body, CosignResponse, MAX_BATCH_BYTES, Pins, Signature},
+    certificate::{Body, COSIGN_HEADER_SIZE, CosignResponse, MAX_BATCH_BYTES, Pins, Signature},
     tlog::{Hash, cover},
 };
 use axum::{
@@ -44,10 +44,8 @@ impl Header {
     }
 
     fn budget(&self, target: &Body, proof: usize) -> Result<()> {
-        let header = 8 + self.target.len() + size_of::<Signature>() + 1;
-        let bytes = MAX_BATCH_BYTES
-            .checked_sub(header)
-            .and_then(|b| b.checked_sub(proof))
+        let bytes = (MAX_BATCH_BYTES - COSIGN_HEADER_SIZE)
+            .checked_sub(proof)
             .ok_or(LARGE)?;
         let count = target.tree_size().checked_sub(self.base).ok_or(BAD)?;
         if count > (bytes / Event::SIZES[0]) as u64 {
@@ -129,19 +127,10 @@ impl Reader {
         Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
     }
 
-    // Derive body length from N without interpreting any signed fields.
-    // A redundant certificate requires framing alone.
-    async fn framed(&mut self) -> Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(Body::MAX_SIZE);
-        self.read(Body::PREFIX, Some(&mut bytes)).await?;
-        let len = Body::framed_len(&bytes).map_err(|_| BAD)?;
-        self.read(len - Body::PREFIX, Some(&mut bytes)).await?;
-        Ok(bytes)
-    }
-
     pub(super) async fn header(&mut self) -> Result<Header> {
         let base = self.number().await?;
-        let target = self.framed().await?;
+        let mut target = Vec::with_capacity(Body::SIZE);
+        self.read(Body::SIZE, Some(&mut target)).await?;
         let log = Identity::from_bytes(*target.first_chunk().unwrap());
         let mut signed = Vec::with_capacity(size_of::<Signature>() + 1);
         self.read(size_of::<Signature>() + 1, Some(&mut signed))
@@ -175,10 +164,10 @@ impl Reader {
         old: u64,
         needed: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let mut cert = self.framed().await?;
-        let bitmap = cert.len() + size_of::<Signature>();
-        self.read(size_of::<Signature>() + pins.bitmap_len(), Some(&mut cert))
-            .await?;
+        let bitmap = Body::SIZE + size_of::<Signature>();
+        let prefix = bitmap + pins.bitmap_len();
+        let mut cert = Vec::with_capacity(prefix);
+        self.read(prefix, Some(&mut cert)).await?;
         let signers = pins.signer_count(&cert[bitmap..]).map_err(|_| BAD)?;
         let replies = signers.checked_mul(CosignResponse::SIZE).ok_or(LARGE)?;
         let roots = root_count(old, header.base)?

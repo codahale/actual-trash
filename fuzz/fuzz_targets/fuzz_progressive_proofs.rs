@@ -56,17 +56,14 @@ static DATA: LazyLock<Fixture> = LazyLock::new(|| {
 // Two splits put the first history above the bucket cut. Its group proof
 // carries a displaced singleton and its opening has no bitmap bytes.
 static SPLIT: LazyLock<Fixture> = LazyLock::new(|| {
-    let root = MAP.bytes::<72>("split_root");
+    let root = MAP.bytes::<{ Summary::SIZE }>("split_root");
     let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
     leaf.modified = 1;
     leaf.head = Sha512::digest(&leaf.modified.to_be_bytes());
     Fixture {
         size: 1600,
-        root: Summary {
-            modified: u64::from_be_bytes(root[..8].try_into().unwrap()),
-            digest: root[8..].try_into().unwrap(),
-        },
-        population: Population::new(1600, vec![800, 1600], 1600).unwrap(),
+        root: Summary::decode(&mut root.as_slice()).unwrap(),
+        population: Population::new(1600, 1600).unwrap(),
         group: MAP.bytes_vec("split_group"),
         openings: vec![(leaf, MAP.bytes_vec("split_first"))],
     }

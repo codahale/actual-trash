@@ -42,12 +42,11 @@ fn intermittent(service: Router, outage: Duration, recovered: watch::Sender<bool
         async move {
             let (parts, body) = req.into_parts();
             let wire = to_bytes(body, MAX_BATCH_BYTES).await.unwrap();
-            let len = Checkpoint::framed_len(&wire[8..]).unwrap();
-            let target = Checkpoint::parse(&wire[8..8 + len]).unwrap();
+            let target = Checkpoint::parse(&wire[8..8 + Checkpoint::SIZE]).unwrap();
             if target.tree_size() != 0 && first.get_or_init(Instant::now).elapsed() < outage {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let proof = wire[8 + len + size_of::<Signature>()] == 1;
+            let proof = wire[8 + Checkpoint::SIZE + size_of::<Signature>()] == 1;
             let response = service
                 .oneshot(Request::from_parts(parts, Body::from(wire)))
                 .await

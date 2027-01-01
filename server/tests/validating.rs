@@ -210,25 +210,23 @@ async fn catch_up_commits_before_a_failed_direct_advance() {
         );
     }
     let mut advance = [retry.as_slice(), &tail].concat();
-    // The sole owner's proof ends in BRANCH, MATCH and EMPTY (in bit
-    // order), then the root's rank pair. A rejected advance is retryable.
-    let root = advance.len() - 16 - 3;
-    let tags = &advance[root..root + 3];
-    assert!(matches!(tags, [2, 0, 3] | [2, 3, 0]));
-    let matched = root + if tags[1] == 3 { 1 } else { 2 };
-    for (offset, tag, status) in [
-        (root, 0xff, 400), // unknown
-        (root, 1, 400),    // OPAQUE on a target path
-        (root, 3, 422),    // MATCH above the singleton cut
-        (matched, 0, 422), // EMPTY contradicts the present prior
+    // The sole owner's proof terminates at the root with MATCH.
+    assert_eq!(advance.last(), Some(&3));
+    for (tag, status) in [
+        (0xff, 400), // unknown
+        (1, 400),    // OPAQUE on a target path
+        (2, 400),    // BRANCH without children
+        (0, 422),    // EMPTY contradicts the present prior
+        (4, 422),    // DISPLACED contradicts the present prior
     ] {
         let mut invalid = advance.clone();
-        invalid[offset] = tag;
+        *invalid.last_mut().unwrap() = tag;
         post(&app, invalid, status).await;
     }
-    *advance.last_mut().unwrap() ^= 1;
+    let head_end = advance.len() - 2;
+    advance[head_end] ^= 1;
     post(&app, advance.clone(), 422).await;
-    *advance.last_mut().unwrap() ^= 1;
+    advance[head_end] ^= 1;
     let reply = post(&app, advance.clone(), 200).await;
     verify(&target, &reply);
     // A conflicting target takes precedence over the different base.
@@ -297,7 +295,7 @@ async fn self_signature_ahead_halts_before_roots_and_survives_restart() {
     let app = router(dir.path(), false);
     post(&app, withhold(cached.clone()), 503).await;
     let mut bad = cached;
-    bad[8 + genesis.encoded_len()] ^= 1;
+    bad[8 + Body::SIZE] ^= 1;
     post(&app, withhold(bad.clone()), 400).await;
     bad[8] ^= 1;
     post(&app, withhold(bad), 404).await;
@@ -339,7 +337,7 @@ fn witness_provisioning_requires_complete_pins() {
     assert!(!run("own", "1", "init").status.success());
     let record = run("own", "1", "export");
     assert!(record.status.success());
-    assert!(record.stdout.len() > Body::PREFIX);
+    assert!(record.stdout.len() > Body::SIZE);
     fs::remove_file(root.join("primary")).unwrap();
     assert!(!run("own", "1", "init").status.success());
 }

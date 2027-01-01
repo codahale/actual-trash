@@ -10,12 +10,13 @@ pub use crate::checkpoint::{
 use crate::{
     Event, Identity, VerifiedEvent, VerifyingKey87,
     checkpoint::{LOG_CONTEXT, Observations, SIG_SIZE, WITNESS_CONTEXT},
-    directory::{self, Directory, MAX_PREFIX_BITS, Population, Summary},
+    directory::{self, Directory, Population, Summary},
     tlog::{Frontier, Hash, MAX_EXTENSION_ROOTS, empty_root, leaf_hash},
 };
 use std::collections::BTreeMap;
 
 pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+pub const COSIGN_HEADER_SIZE: usize = 8 + Body::SIZE + SIG_SIZE + 1;
 
 /// The unique canonical encoding of a checkpoint commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +29,7 @@ pub struct Body {
 }
 
 impl Body {
-    pub const PREFIX: usize = 216;
-    pub const MAX_SIZE: usize = Self::PREFIX + MAX_PREFIX_BITS as usize * 8;
+    pub const SIZE: usize = Identity::SIZE + 8 + size_of::<Hash>() + Summary::SIZE + 8;
 
     pub fn genesis(log: &VerifyingKey87) -> Self {
         Self {
@@ -96,39 +96,19 @@ impl Body {
         &self.population
     }
 
-    /// Determine framing from the count alone, including for skipped proofs.
-    pub fn framed_len(prefix: &[u8]) -> Result<usize, Error> {
-        let head = prefix
-            .first_chunk::<{ Self::PREFIX }>()
-            .ok_or(Error::Malformed)?;
-        let n = u64::from_be_bytes(*head.last_chunk().unwrap());
-        Ok(Self::PREFIX + 8 * usize::from(Population::depth_for(n)))
-    }
-
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != Self::framed_len(bytes)? {
+        if bytes.len() != Self::SIZE {
             return Err(Error::Malformed);
         }
         let log = Identity::from_bytes(*bytes.first_chunk().unwrap());
         let size = u64::from_be_bytes(bytes[64..72].try_into().unwrap());
         let log_root = bytes[72..136].try_into().unwrap();
-        let directory_root = Summary {
-            modified: u64::from_be_bytes(bytes[136..144].try_into().unwrap()),
-            digest: bytes[144..208].try_into().unwrap(),
-        };
-        let mut rest = bytes[208..]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|v| u64::from_be_bytes(*v));
-        let count = rest.next().unwrap();
-        let population = Population::new(count, rest.collect(), directory_root.modified)
-            .map_err(|_| Error::InvalidBody)?;
+        let mut rest = &bytes[136..];
+        let directory_root = Summary::decode(&mut rest).map_err(|_| Error::Malformed)?;
+        let count = u64::from_be_bytes(rest.try_into().map_err(|_| Error::Malformed)?);
+        let population =
+            Population::new(count, directory_root.modified).map_err(|_| Error::InvalidBody)?;
         Self::from_parts(log, size, log_root, directory_root, population)
-    }
-
-    pub fn encoded_len(&self) -> usize {
-        Self::PREFIX + self.population.splits().len() * 8
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -137,19 +117,16 @@ impl Body {
         out.extend_from_slice(&self.log_root);
         self.directory_root.encode(out);
         out.extend_from_slice(&self.population.count().to_be_bytes());
-        for split in self.population.splits() {
-            out.extend_from_slice(&split.to_be_bytes());
-        }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.encoded_len());
+        let mut bytes = Vec::with_capacity(Self::SIZE);
         self.encode_into(&mut bytes);
         bytes
     }
 
     pub fn timestamped(&self, time: u64) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(8 + self.encoded_len());
+        let mut bytes = Vec::with_capacity(8 + Self::SIZE);
         bytes.extend_from_slice(&time.to_be_bytes());
         self.encode_into(&mut bytes);
         bytes
@@ -193,13 +170,7 @@ impl Body {
             .count()
             .checked_sub(old.population.count())
             .ok_or(Error::InvalidBody)?;
-        let new_splits = self
-            .population
-            .splits()
-            .strip_prefix(old.population.splits())
-            .ok_or(Error::InvalidBody)?;
         if added > growth
-            || new_splits.first().is_some_and(|&s| s <= old.size)
             || (self.directory_root.modified <= old.size
                 && (self.directory_root != old.directory_root || added != 0))
         {
@@ -302,10 +273,7 @@ impl<'a> Pins<'a> {
     }
 
     pub fn max_certificate_len(&self) -> usize {
-        Body::MAX_SIZE
-            + SIG_SIZE
-            + self.bitmap_len()
-            + self.witnesses().len() * CosignResponse::SIZE
+        Body::SIZE + SIG_SIZE + self.bitmap_len() + self.witnesses().len() * CosignResponse::SIZE
     }
 
     pub fn max_catchup_len(&self) -> usize {
@@ -313,8 +281,8 @@ impl<'a> Pins<'a> {
     }
 
     /// Reserve room for all late responses to the published checkpoint.
-    pub fn validation_budget(&self, target: &Body) -> usize {
-        MAX_BATCH_BYTES - (8 + target.encoded_len() + SIG_SIZE + 1) - self.max_catchup_len()
+    pub fn validation_budget(&self) -> usize {
+        MAX_BATCH_BYTES - COSIGN_HEADER_SIZE - self.max_catchup_len()
     }
 
     /// Check bitmap framing even in a redundant catch-up proof. This
@@ -399,8 +367,7 @@ impl<'a> Pins<'a> {
         defer: Option<Identity>,
         mut verified: impl FnMut(Identity, CosignResponse<'b>),
     ) -> Result<Catchup<'b>, Error> {
-        let len = Body::framed_len(bytes)?;
-        let (body, rest) = bytes.split_at_checked(len).ok_or(Error::Malformed)?;
+        let (body, rest) = bytes.split_at_checked(Body::SIZE).ok_or(Error::Malformed)?;
         let (signature, rest) = rest.split_first_chunk().ok_or(Error::Malformed)?;
         let (bitmap, mut rest) = rest
             .split_at_checked(self.bitmap_len())

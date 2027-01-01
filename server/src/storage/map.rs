@@ -8,7 +8,7 @@ use actual_trash_keys::{
     certificate::Body,
     directory::{Fork, Leaf, PathSource, PathView, Prefix, Summary},
 };
-use rusqlite::{CachedStatement, Connection, OptionalExtension, params};
+use rusqlite::{CachedStatement, Connection, params};
 
 // Each change names the version it superseded, or zero for a new path.
 // Index by version so both pruning and abandoning a private suffix visit
@@ -26,12 +26,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             path BLOB NOT NULL CHECK(length(path) = 66),
             previous INTEGER NOT NULL CHECK(previous < version),
             PRIMARY KEY(version, path)
-        ) STRICT, WITHOUT ROWID;
-        CREATE TABLE map_ranks (
-            modified INTEGER PRIMARY KEY,
-            left_rank INTEGER NOT NULL,
-            right_rank INTEGER NOT NULL
-        ) STRICT;",
+        ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
 }
@@ -55,7 +50,6 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Prefix> {
 
 struct Source<'a> {
     nodes: CachedStatement<'a>,
-    ranks: CachedStatement<'a>,
     size: u64,
 }
 
@@ -66,8 +60,6 @@ impl<'a> Source<'a> {
                 "SELECT version, data FROM map_nodes
                  WHERE path = ? AND version <= ? ORDER BY version DESC LIMIT 1",
             )?,
-            ranks: db
-                .prepare_cached("SELECT left_rank, right_rank FROM map_ranks WHERE modified = ?")?,
             size,
         })
     }
@@ -96,33 +88,17 @@ impl PathSource for Source<'_> {
     }
 
     fn fork(&mut self, path: Prefix) -> Result<Fork> {
-        self.read(path, |version, data| {
-            let (summary, children) = data.split_first_chunk::<72>().ok_or(Error::Corrupt)?;
-            let modified = u64::from_be_bytes(*summary.first_chunk().unwrap());
-            if modified == 0 || modified > version {
+        self.read(path, |version, mut data| {
+            let summary = Summary::decode(&mut data)?;
+            if summary.modified > version || summary.pair[0] == 0 {
                 return Err(Error::Corrupt);
             }
-            let (left, right) = children.split_at_checked(66).ok_or(Error::Corrupt)?;
+            let (left, right) = data.split_at_checked(66).ok_or(Error::Corrupt)?;
             Ok(Fork {
-                summary: Summary {
-                    modified,
-                    digest: *summary.last_chunk().unwrap(),
-                },
+                summary,
                 children: [decode(left)?, decode(right)?],
             })
         })
-    }
-
-    fn ranks(&mut self, modified: u64) -> Result<[u64; 2]> {
-        if modified == 0 || modified > self.size {
-            return Err(Error::Corrupt);
-        }
-        self.ranks
-            .query_row([key(modified)], |r| {
-                Ok([number(r.get(0)?), number(r.get(1)?)])
-            })
-            .optional()?
-            .ok_or(Error::Corrupt)
     }
 }
 
@@ -144,13 +120,7 @@ pub(super) fn load(
 }
 
 pub(super) fn save(db: &Connection, view: &PathView) -> Result<()> {
-    save_rows(
-        db,
-        view.size(),
-        view.changed_leaves(),
-        view.changed_forks(),
-        view.changed_ranks(),
-    )
+    save_rows(db, view.size(), view.changed_leaves(), view.changed_forks())
 }
 
 /// Directory replay streams these rows from a live view. A log advance
@@ -160,7 +130,6 @@ pub(super) fn save_rows(
     size: u64,
     leaves: impl Iterator<Item = Leaf>,
     forks: impl Iterator<Item = (Prefix, Fork)>,
-    ranks: impl Iterator<Item = (u64, [u64; 2])>,
 ) -> Result<()> {
     let version = key(size);
     let mut change = db.prepare_cached(
@@ -179,7 +148,7 @@ pub(super) fn save_rows(
         node.execute(params![path, version, data])?;
         Ok(())
     };
-    let mut data = Vec::with_capacity(217);
+    let mut data = Vec::with_capacity(Summary::SIZE + 2 * 66);
     for leaf in leaves {
         data.clear();
         leaf.encode_prior(&mut data);
@@ -192,14 +161,6 @@ pub(super) fn save_rows(
             data.extend_from_slice(&encode(child));
         }
         save_node(path, &data)?;
-    }
-    let mut rank = db.prepare_cached(
-        "INSERT OR IGNORE INTO map_ranks(modified, left_rank, right_rank) VALUES (?, ?, ?)",
-    )?;
-    for (modified, [left, right]) in ranks {
-        if rank.execute([key(modified), key(left), key(right)])? != 1 {
-            return Err(Error::Corrupt);
-        }
     }
     Ok(())
 }
@@ -222,7 +183,6 @@ pub(super) fn discard_after(db: &Connection, size: u64) -> Result<()> {
         db.prepare_cached("SELECT path, version FROM map_changes WHERE version > ?")?;
     remove_nodes(db, changes.query([size])?)?;
     db.execute("DELETE FROM map_changes WHERE version > ?", [size])?;
-    db.execute("DELETE FROM map_ranks WHERE modified > ?", [size])?;
     Ok(())
 }
 
@@ -341,7 +301,9 @@ mod tests {
         let mut source = Source::new(&read, 4).unwrap();
         assert_eq!(source.leaf(alice).unwrap().modified, 3);
         assert_eq!(source.leaf(bob).unwrap().modified, 2);
-        assert!(source.ranks(4).is_err());
+        let fork = source.fork(first.unwrap()).unwrap();
+        assert_eq!(fork.summary.modified, 3);
+        assert_eq!(fork.summary.pair, [2, 0]);
         assert!(load(&read, &body, first, &ids).is_err());
         drop(source);
         drop(read);

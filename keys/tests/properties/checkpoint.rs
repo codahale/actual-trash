@@ -57,7 +57,7 @@ proptest! {
     fn changed_signatures(position in any::<usize>(), bit in 0..8u8) {
         let pins = pins();
         let mut bytes = DATA.bytes_vec("all_12");
-        let start = Body::PREFIX;
+        let start = Body::SIZE;
         let index = start + position % size_of::<Signature>();
         bytes[index] ^= 1 << bit;
         prop_assert_eq!(pins.verify(&bytes).unwrap_err(), Error::InvalidLogSignature);

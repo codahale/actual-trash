@@ -36,10 +36,8 @@ impl Evidence {
             }
             Self::Owner(input) => {
                 let (check, leaf, proof) = input.as_ref();
-                let data = check.encode();
                 let mut out = vec![2];
-                out.extend((data.len() as u16).to_be_bytes());
-                out.extend(data);
+                out.extend(check.encode());
                 out.extend(leaf.id.as_bytes());
                 leaf.encode_prior(&mut out);
                 out.extend_from_slice(proof);
@@ -60,17 +58,17 @@ impl Evidence {
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
         match bytes {
             [1, raw @ ..] => Ok(Self::Revocation(raw.to_vec())),
-            [2, a, b, rest @ ..] => {
-                let len = usize::from(u16::from_be_bytes([*a, *b]));
-                let (data, rest) = rest.split_at_checked(len).ok_or(Error::Corrupt)?;
+            [2, rest @ ..] => {
+                let (data, rest) = rest
+                    .split_at_checked(OpeningCheck::SIZE)
+                    .ok_or(Error::Corrupt)?;
                 let check = OpeningCheck::decode(data)?;
                 let (id, mut proof) = rest.split_first_chunk().ok_or(Error::Corrupt)?;
                 let leaf = Leaf::decode_prior(Identity::from_bytes(*id), u64::MAX, &mut proof)?;
                 Ok(Self::Owner(Box::new((check, leaf, proof.to_vec()))))
             }
             [3, rest @ ..] => {
-                let len = Body::framed_len(rest).map_err(|_| Error::Corrupt)?;
-                let (encoded, rest) = rest.split_at_checked(len).ok_or(Error::Corrupt)?;
+                let (encoded, rest) = rest.split_at_checked(Body::SIZE).ok_or(Error::Corrupt)?;
                 let body = Body::parse(encoded).map_err(|_| Error::Corrupt)?;
                 let (key, proof) = rest.split_first_chunk().ok_or(Error::Corrupt)?;
                 let group = Prefix::new(

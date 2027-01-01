@@ -140,7 +140,7 @@ def published(root, url, size):
             conn.request("GET", endpoint.path + "/checkpoint")
             reply = conn.getresponse()
             data = reply.read()
-            if reply.status == 200 and len(data) >= 216 and int.from_bytes(data[64:72], "big") == size:
+            if reply.status == 200 and len(data) >= 232 and int.from_bytes(data[64:72], "big") == size:
                 return data
         time.sleep(0.1)
     raise RuntimeError(f"{url} did not serve size {size}")

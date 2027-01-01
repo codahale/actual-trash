@@ -205,10 +205,12 @@ fn recover_all_group_positions_after_crash_and_pin_loss() -> Result<()> {
 
 #[test]
 fn invalid_evidence_installs_no_protection() -> Result<()> {
-    assert!(matches!(
-        Evidence::decode(&[3, 0xaa, 0x55]),
-        Err(Error::Corrupt)
-    ));
+    for tag in [2, 3] {
+        assert!(matches!(
+            Evidence::decode(&[tag, 0xaa, 0x55]),
+            Err(Error::Corrupt)
+        ));
+    }
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store");
     let mut store = ClientStore::create(&path, config())?;
@@ -358,7 +360,7 @@ async fn interrupt_write(write: Write, point: Point, revoke: bool) -> Result<()>
         opening.extend(1u64.to_be_bytes());
     }
     opening.extend(tree.leaf(id)?.head);
-    opening.extend([0, 1, 0]); // one ranked step and no siblings
+    opening.extend([0, 0]); // singleton at the root
 
     let serve = async {
         origin

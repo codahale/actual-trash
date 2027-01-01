@@ -76,8 +76,7 @@ impl Proposal {
     }
 
     fn decode(mut bytes: &[u8], pins: &Pins<'_>) -> Result<Self> {
-        let len = Body::framed_len(bytes)?;
-        let body = Body::parse(bytes.split_off(..len).ok_or(Error::Corrupt)?)?;
+        let body = Body::parse(bytes.split_off(..Body::SIZE).ok_or(Error::Corrupt)?)?;
         let mut proposal = Self::reserve(body);
         if !bytes.is_empty() {
             let sig: &Signature = bytes

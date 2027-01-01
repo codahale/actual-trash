@@ -39,7 +39,7 @@ static ROUTES: LazyLock<BTreeMap<String, Bytes>> = LazyLock::new(|| {
     {
         let size = index + 1;
         let cert = LOCAL.bytes_vec(&format!("checkpoint_{size}"));
-        let body = Body::parse(&cert[..Body::PREFIX]).unwrap();
+        let body = Body::parse(&cert[..Body::SIZE]).unwrap();
         let digest = Identity::from(body.directory_root().digest);
         let raw = EVENTS.bytes_vec(name);
         let old = Identity::from(leaf.head);

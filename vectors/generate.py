@@ -296,12 +296,12 @@ def reduction_vectors(material, events):
     return fields
 
 
-def directory_parent(depth, left, right):
+def directory_parent(depth, left, right, positions=bytes(24)):
     content = h(LABEL + b"hash:dir:node" + u16(depth) + left + right)
-    return max(left[:8], right[:8]) + content
+    return positions + content
 
 
-DIRECTORY_EMPTY = {512: u64(0) + h(LABEL + b"hash:dir:empty")}
+DIRECTORY_EMPTY = {512: bytes(24) + h(LABEL + b"hash:dir:empty")}
 for d in reversed(range(512)):
     DIRECTORY_EMPTY[d] = directory_parent(d, DIRECTORY_EMPTY[d + 1], DIRECTORY_EMPTY[d + 1])
 
@@ -314,33 +314,27 @@ def children(ids, depth):
 
 
 class Directory:
-    # Repartition the complete set of histories for every snapshot. Determine
-    # ranks by sorting actual positions, independently of incremental replay.
-    def __init__(self, leaves, splits=()):
+    # Repartition all histories for every snapshot. Sort each subtree's
+    # leaf positions independently of the implementation's child merge.
+    def __init__(self, leaves):
         self.leaves = leaves.copy()
-        self.depth = len(splits)
+        self.depth = (len(leaves) // 800).bit_length()
         self.nodes = {}
         self.singletons = {}
-        self.ranks = {}
 
         def build(d, prefix, ids):
             if not ids:
                 return DIRECTORY_EMPTY[d]
             path = d, prefix
             positions = sorted((leaves[key][:8] for key in ids), reverse=True)
-            rank_depth = sum(u64(s) < positions[0] for s in splits)
-            if len(ids) == 1 and d > rank_depth:
+            top = b"".join(positions[:3]).ljust(24, b"\0")
+            if len(ids) == 1:
                 key = self.singletons[path] = ids[0]
-                node = positions[0] + h(LABEL + b"hash:dir:singleton" + key + self.raw(key)[8:])
+                node = top + h(LABEL + b"hash:dir:singleton" + key + self.raw(key)[24:])
             else:
                 left, right = children(ids, d)
                 node = directory_parent(d, build(d + 1, 2 * prefix, left),
-                                        build(d + 1, 2 * prefix + 1, right))
-                if d == rank_depth:
-                    lower = u64(splits[d - 1] if d else 0)
-                    pair = b"".join(p for p in positions[1:3] if p > lower).ljust(16, b"\0")
-                    self.ranks[path] = node, pair
-                    node = node[:8] + h(LABEL + b"hash:dir:ranked" + node[8:] + pair)
+                                        build(d + 1, 2 * prefix + 1, right), top)
             self.nodes[path] = node
             return node
 
@@ -348,7 +342,7 @@ class Directory:
 
     def raw(self, key):
         prior = self.leaves[key]
-        return prior[:8] + h(LABEL + b"hash:dir:leaf" + key + prior[8:])
+        return prior[:8] + bytes(16) + h(LABEL + b"hash:dir:leaf" + key + prior[8:])
 
     def proof(self, targets, depth):
         def visit(d, prefix, ids):
@@ -358,9 +352,8 @@ class Directory:
                 if not node:
                     return u8(0)
                 return u8(1) + (self.raw(self.singletons[path]) if d == 512 else node)
-            content, pair = self.ranks.get(path, (node, b""))
             if d == depth and depth != 512:
-                return (content or DIRECTORY_EMPTY[d]) + pair
+                return node or DIRECTORY_EMPTY[d]
             if not node:
                 return u8(0)
             if path in self.singletons:
@@ -370,7 +363,7 @@ class Directory:
                 return u8(4) + key + self.raw(key)
             left, right = children(ids, d)
             return (u8(2) + visit(d + 1, 2 * prefix, left)
-                    + visit(d + 1, 2 * prefix + 1, right) + pair)
+                    + visit(d + 1, 2 * prefix + 1, right))
 
         return visit(0, 0, targets)
 
@@ -437,20 +430,19 @@ def directory_vectors(material, client, reduction):
     fields["deep_witness"] = tree.witness(target)
     fields["deep_opening"] = tree.opening(target, 0)
 
-    # Two splits leave a lone old history in the left half. The right half
-    # retains its depth-one rank until the next update on that side.
+    # Two splits leave a lone old history in the left half.
     leaves = {bytes(64): u64(1) + u8(0) + h(u64(1))}
     for i in range(2, 1601):
         head = h(u64(i))
         key = u8(head[0] | 128) + head[1:]
         leaves[key] = u64(i) + u8(0) + head
-    tree = Directory(leaves, (800, 1600))
+    tree = Directory(leaves)
     fields["split_root"] = tree.root
     fields["split_group"] = tree.group()
     fields["split_witness"] = tree.witness(peer, key)
     fields["split_first"] = tree.opening(bytes(64), 2)
     leaves[peer] = peer_prior(1600)
-    fields["split_after_peer"] = Directory(leaves, (800, 1600)).root
+    fields["split_after_peer"] = Directory(leaves).root
 
     # At depth seven, group 01 discloses a lone history in 00, while
     # group 10 contains two displaced owners. All other histories are in 11.
@@ -460,7 +452,7 @@ def directory_vectors(material, client, reduction):
         head = h(u64(i))
         key = owners[i - 1] if i <= 3 else u8(head[0] | 192) + head[1:]
         leaves[key] = u64(i) + u8(0) + head
-    tree = Directory(leaves, [800 << d for d in range(7)])
+    tree = Directory(leaves)
     fields["owners_root"] = tree.root
     fields["owners_outside"] = tree.group(1)
     fields["owners_group"] = tree.group(2)
@@ -897,20 +889,18 @@ def certificate_vectors(events, client, reduction, directory, operators):
         fields[f"all_{n}"] = signed + u8(0xf0) + b"".join(replies)
 
     # Synthetic histories all occupy bucket 000000. The left group has
-    # one ranked bucket, while the right group can terminate at EMPTY.
+    # one populated bucket, while the right group can terminate at EMPTY.
     positions = [*range(1, 25598), 29000, 30000, 32768]
     histories = {}
     for i in positions:
         head = h(u64(i))
         key = u8(head[0] & 3) + head[1:]
         histories[key] = u64(i) + u8(0) + head
-    splits = [800 << i for i in range(6)]
-    tree = Directory(histories, splits)
-    fields["group_bucket"] = tree.nodes[6, 0][8:]
+    tree = Directory(histories)
+    fields["group_bucket"] = tree.nodes[6, 0][24:]
     fields["group_left"] = tree.group(0)
     fields["group_right"] = tree.group(1)
     body = log_id + u64(32768) + h(b"opaque log subtree") + tree.root + u64(len(histories))
-    body += b"".join(u64(s) for s in splits)
     signed, replies = certify(operators, body, (100, 100, 200, 460))
     fields["group_checkpoint"] = signed + u8(0xe0) + b"".join(replies[:3])
     return fields

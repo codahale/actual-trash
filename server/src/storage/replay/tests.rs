@@ -323,7 +323,11 @@ fn wrong_target_population_preserves_cursor_and_halts_at_completion() -> Result<
     // plausible from genesis but contradicted by the first private batch.
     let a = publication(1, None);
     let b = publication(2, None);
+    let c = publication(3, None);
+    let d = publication(4, None);
     let mut all = [a.as_slice(); 257];
+    all[253] = &d;
+    all[254] = &c;
     all[255] = &b;
     let (_, actual) = replay(&all);
     let target = Body::from_parts(
@@ -331,7 +335,7 @@ fn wrong_target_population_preserves_cursor_and_halts_at_completion() -> Result<
         257,
         *actual.log_root(),
         actual.directory_root(),
-        Population::new(1, vec![], actual.directory_root().modified)?,
+        Population::new(3, actual.directory_root().modified)?,
     )?;
     let cert = certificate(&target, 2);
     store.replay(&cert, 0, &all[..256], &suffix(&all, 256), 2)?;
@@ -342,7 +346,7 @@ fn wrong_target_population_preserves_cursor_and_halts_at_completion() -> Result<
         .pending()?
         .expect("private batch must survive restart");
     assert_eq!(cursor.0.tree_size(), 256);
-    assert_eq!(cursor.0.population().count(), 2);
+    assert_eq!(cursor.0.population().count(), 4);
     assert_eq!(cursor.2, cert);
     assert!(matches!(
         store.replay(&cert, 256, &all[256..], &[], 3),
@@ -370,7 +374,7 @@ fn wrong_target_population_preserves_cursor_and_halts_at_completion() -> Result<
 }
 
 #[test]
-fn wrong_split_position_halts_only_at_final_replay() -> Result<()> {
+fn wrong_bucket_depth_halts_only_at_final_replay() -> Result<()> {
     use actual_trash_keys::directory::Population;
 
     let dir = tempfile::tempdir()?;
@@ -385,13 +389,13 @@ fn wrong_split_position_halts_only_at_final_replay() -> Result<()> {
     all.insert(799, all[0]);
     let (_, actual) = replay(&all);
     assert_eq!(actual.population().count(), 800);
-    assert_eq!(actual.population().splits(), &[801]);
+    assert_eq!(actual.population().depth(), 1);
     let target = Body::from_parts(
         actual.log_id(),
         actual.tree_size(),
         *actual.log_root(),
         actual.directory_root(),
-        Population::new(800, vec![800], actual.directory_root().modified)?,
+        Population::new(799, actual.directory_root().modified)?,
     )?;
     let cert = certificate(&target, 2);
     for start in [0, 256, 512] {

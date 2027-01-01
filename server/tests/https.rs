@@ -9,7 +9,11 @@ use actual_trash_client::{
     thin::{ClientStore, Deployment, Network, Publication, Selection, Status},
 };
 use actual_trash_https::BINARY;
-use actual_trash_keys::{Event, Identity, certificate::CosignResponse, leaf_hash};
+use actual_trash_keys::{
+    Event, Identity,
+    certificate::{Body, CosignResponse},
+    leaf_hash,
+};
 use actual_trash_server::{
     https::{Endpoint, connector},
     storage::log::{Config, Limits, Log},
@@ -330,7 +334,7 @@ async fn renew_stale_quorum_and_restart_partial_round() {
     let verified = pins().verify(&next).unwrap();
     assert_eq!(verified.body(), &round.body);
     assert_eq!(
-        &next[..round.body.encoded_len() + verified.signature().len()],
+        &next[..Body::SIZE + verified.signature().len()],
         &probe[8..probe.len() - 1]
     );
     assert_eq!(

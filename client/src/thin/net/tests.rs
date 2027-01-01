@@ -66,19 +66,15 @@ pub(in crate::thin) const MAP: Vector = Vector(include_str!("../../../../vectors
 
 pub(in crate::thin) fn split_checkpoint(name: &str, depth: u16) -> Result<(Vec<u8>, Frontier)> {
     // Pin an independent directory at a split with a synthetic log frontier.
-    let root = MAP.bytes::<72>(name);
-    let splits: Vec<_> = (0..depth).map(|d| 800u64 << d).collect();
-    let size = *splits.last().unwrap();
+    let root = MAP.bytes::<88>(name);
+    let size = 800u64 << (depth - 1);
     let frontier = Frontier::restore(size, &[[1; 64], [2; 64], [3; 64]])?;
     let body = Body::from_parts(
         Identity::from(LOG.verifying_key()),
         frontier.size(),
         frontier.root(),
-        Summary {
-            modified: u64::from_be_bytes(root[..8].try_into().unwrap()),
-            digest: root[8..].try_into().unwrap(),
-        },
-        Population::new(size, splits, size)?,
+        Summary::decode(&mut root.as_slice())?,
+        Population::new(size, size)?,
     )?;
     Ok((sign_checkpoint(&body)?, frontier))
 }
@@ -188,10 +184,10 @@ async fn group_response_limits() -> Result<()> {
         (0, 88),
         (1, 177),
         (5, 2_847),
-        (6, 2_921),
-        (14, 3_513),
-        (18, 3_809),
-        (55, 6_547),
+        (6, 2_937),
+        (14, 3_657),
+        (18, 4_017),
+        (55, 7_347),
     ] {
         let limit = group_proof_limit(depth)?;
         let exact = Input::new(binary_response(vec![0; size]), true)?;
@@ -212,7 +208,7 @@ async fn opening_framing_preserves_record_boundaries() -> Result<()> {
     // Empty bitmap at depth 512, then a maximal opening and the next tag.
     let mut full = vec![2, 0];
     full.extend([0xff; 64]);
-    full.resize(36_930, 42);
+    full.resize(45_122, 42);
     let bytes = [&[2, 0][..], &full, &[1]].concat();
     let mut input = Input::new(binary_response(bytes), true)?;
     assert_eq!(read_opening(&mut input, 512).await?, [2, 0]);
@@ -492,7 +488,7 @@ fn sync_failure_boundaries() {
     }
     let len = actual_trash_keys::Event::SIZES[0];
     for mode in 0..8 {
-        for position in [len - 1, len, len + 80, len + 81, len + 82] {
+        for position in [len - 1, len, len + 79, len + 80, len + 81] {
             check_damage(24 | mode, position, 3, 33);
         }
     }
@@ -568,7 +564,7 @@ async fn cancellation_keeps_authorization_and_stale_retries_never_send() -> Resu
     Ok(())
 }
 
-// The independent vectors have a single bucket with one ranked root opening.
+// The independent vectors have a single bucket with one singleton opening.
 async fn directory_transcript(
     origin: &mut Origin,
     store: &mut crate::thin::ClientStore<'_>,
@@ -591,7 +587,7 @@ async fn directory_transcript(
     let group = CLIENT.bytes_vec(&format!("group_{n}"));
     let bucket = format!("/bucket/-/{}/1", Identity::from(root.digest));
     let record = CLIENT.bytes_vec(&format!("bucket_{n}"));
-    let leaf = record.strip_suffix(&[0, 1, 0]).unwrap();
+    let leaf = record.strip_suffix(&[0, 0]).unwrap();
     let head = Identity::from_bytes(*leaf.last_chunk().unwrap());
     let previous = store.owners()[&id]
         .audit

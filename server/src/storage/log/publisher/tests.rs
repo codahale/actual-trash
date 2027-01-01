@@ -120,10 +120,10 @@ impl Exchange {
     }
 
     fn header_only(&self, size: u64) {
-        assert_eq!(self.wire.len(), 4852);
+        assert_eq!(self.wire.len(), 4868);
         assert_eq!(self.wire[..8], size.to_be_bytes());
         assert_eq!(self.wire[72..80], size.to_be_bytes());
-        assert_eq!(self.wire[4851], 0);
+        assert_eq!(self.wire[4867], 0);
     }
 }
 
@@ -217,7 +217,7 @@ async fn redirect_before_and_after_installation_probes_original_witness() {
 
     let original = server.next().await;
     let wire = original.wire.clone();
-    assert!(wire.len() > 4852);
+    assert!(wire.len() > 4868);
     original.redirect();
     let probe = server.next().await;
     probe.header_only(1);
@@ -307,7 +307,7 @@ async fn stalled_renewal_does_not_block_growth_or_retry_after_publication() {
     // An exact 409 overrides the remembered size for this request only.
     admit(&log, 14);
     let next = server.next().await;
-    assert_eq!(next.wire[4851], 0);
+    assert_eq!(next.wire[4867], 0);
     next.respond
         .send(
             Response::builder()
@@ -318,10 +318,10 @@ async fn stalled_renewal_does_not_block_growth_or_retry_after_publication() {
         )
         .unwrap();
     let with_proof = server.next().await;
-    assert_eq!(with_proof.wire[4851], 1);
-    assert_eq!(with_proof.wire[4852..4860], 0u64.to_be_bytes());
-    assert_eq!(&with_proof.wire[..4851], &next.wire[..4851]);
-    assert!(with_proof.wire.ends_with(&next.wire[4852..]));
+    assert_eq!(with_proof.wire[4867], 1);
+    assert_eq!(with_proof.wire[4868..4876], 0u64.to_be_bytes());
+    assert_eq!(&with_proof.wire[..4867], &next.wire[..4867]);
+    assert!(with_proof.wire.ends_with(&next.wire[4868..]));
     assert_eq!(*peer.hint.lock().unwrap(), Some(1));
     let success = with_proof.validate(&validator).await;
     with_proof.respond.send(success).unwrap();
@@ -561,7 +561,7 @@ async fn late_conflict_selects_the_first_proof_on_the_next_advance() {
     let peer = worker.peers.iter().find(|p| p.id == id).unwrap().clone();
     d.jobs.spawn(worker.run(Duration::from_millis(30)));
     let stalled = d.next().await;
-    assert_eq!(stalled.wire[4851], 0);
+    assert_eq!(stalled.wire[4867], 0);
     for (server, signer) in &mut others {
         let upload = server.next().await;
         assert_eq!(upload.wire, stalled.wire);
@@ -596,8 +596,8 @@ async fn late_conflict_selects_the_first_proof_on_the_next_advance() {
     let bare = others[0].0.next().await;
     assert_eq!(bare.wire[..8], 3u64.to_be_bytes());
     assert_eq!(bare.wire[72..80], 4u64.to_be_bytes());
-    assert_eq!(bare.wire[4851], 0);
-    let mut expected = bare.wire[..4851].to_vec();
+    assert_eq!(bare.wire[4867], 0);
+    let mut expected = bare.wire[..4867].to_vec();
     expected.push(1);
     expected.extend(1u64.to_be_bytes());
     expected.extend_from_slice(base.certificate());
@@ -606,7 +606,7 @@ async fn late_conflict_selects_the_first_proof_on_the_next_advance() {
             &base.event(index).unwrap(),
         ));
     }
-    expected.extend_from_slice(&bare.wire[4852..]);
+    expected.extend_from_slice(&bare.wire[4868..]);
     assert_eq!(next.wire.as_ref(), expected);
     let signed = next.validate(&app).await;
     assert_eq!(signed.status(), StatusCode::OK);
@@ -860,15 +860,15 @@ async fn recover(interrupt: bool) {
     probe.conflict(&validator, 0).await;
 
     let mut retry = server.next().await;
-    assert_eq!(&retry.wire[..4851], &original[..4851]);
-    assert_eq!(retry.wire[4851], 1);
-    assert_eq!(retry.wire[4852..4860], 0u64.to_be_bytes());
-    assert_eq!(retry.wire[4860..4860 + cert.len()], cert);
-    assert_eq!(&retry.wire[4860 + cert.len() + 64..], &original[4852..]);
+    assert_eq!(&retry.wire[..4867], &original[..4867]);
+    assert_eq!(retry.wire[4867], 1);
+    assert_eq!(retry.wire[4868..4876], 0u64.to_be_bytes());
+    assert_eq!(retry.wire[4876..4876 + cert.len()], cert);
+    assert_eq!(&retry.wire[4876 + cert.len() + 64..], &original[4868..]);
     if interrupt {
         // Transport stops after the final extension root. Hide the witness's
         // response so the log cannot infer which installation committed.
-        retry.wire.truncate(4860 + cert.len() + 64);
+        retry.wire.truncate(4876 + cert.len() + 64);
         assert_eq!(
             retry.validate(&validator).await.status(),
             StatusCode::BAD_REQUEST

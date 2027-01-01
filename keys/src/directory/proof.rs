@@ -72,7 +72,7 @@ pub fn group_proof_limit(b: u16) -> Result<usize, Error> {
     let g = b.saturating_sub(5);
     let q = 1usize << (b - g);
     // Each displaced singleton replaces at least two buckets and a branch.
-    Ok(74 * usize::from(g) + (q - 1) + 88 * q)
+    Ok((2 + Summary::SIZE) * usize::from(g) + (q - 1) + Summary::SIZE * q)
 }
 
 /// Bitmap bytes after the terminal depth in one progressive opening.
@@ -83,7 +83,7 @@ pub fn opening_bitmap_len(start: u16, end: u16) -> Result<usize, Error> {
     Ok(usize::from(end - start).div_ceil(8))
 }
 
-/// Validate an opening bitmap before reading its 72-byte sibling summaries.
+/// Validate an opening bitmap before reading its 88-byte sibling summaries.
 pub fn opening_sibling_count(start: u16, end: u16, bitmap: &[u8]) -> Result<usize, Error> {
     if bitmap.len() != opening_bitmap_len(start, end)? {
         return Err(Error::Malformed);
@@ -106,7 +106,7 @@ impl<'a> Siblings<'a> {
         let (bitmap, rest) = input
             .split_at_checked(opening_bitmap_len(start, end)?)
             .ok_or(Error::Malformed)?;
-        let len = opening_sibling_count(start, end, bitmap)? * 72;
+        let len = opening_sibling_count(start, end, bitmap)? * Summary::SIZE;
         let (data, rest) = rest.split_at_checked(len).ok_or(Error::Malformed)?;
         *input = rest;
         Ok(Self {
@@ -159,7 +159,7 @@ impl Directory {
             return Err(Error::InvalidProof);
         }
         search(ids, |work| {
-            let path = match work {
+            match work {
                 Search::Visit(path, lo, hi) if lo == hi => {
                     // The path supplies the identity at depth 512. Transmit
                     // the raw summary so updates can bind it exactly once.
@@ -177,23 +177,14 @@ impl Directory {
                     return Ok(false);
                 }
                 Search::Visit(path, ..) if depth != BITS && path.depth == depth => {
-                    let node = if self.ranks.contains_key(&path) {
-                        Summary::node(
-                            depth,
-                            [false, true].map(|right| self.summary(path.child(right))),
-                        )
-                    } else {
-                        self.summary(path)
-                    };
-                    node.encode(out);
-                    path
+                    self.summary(path).encode(out);
                 }
                 Search::Visit(path, lo, hi) => {
                     let Some((first, node)) = self.first(path) else {
                         out.push(EMPTY);
                         return Ok(false);
                     };
-                    if first.depth != BITS || self.singleton_depth(node) > path.depth {
+                    if first.depth != BITS {
                         out.push(BRANCH);
                         return Ok(true);
                     }
@@ -204,13 +195,8 @@ impl Directory {
                         out.extend_from_slice(first.key.as_bytes());
                         node.encode(out);
                     }
-                    return Ok(false);
                 }
-                Search::Join(path) => path,
-            };
-            if let Some([_, second, third]) = self.ranks.get(&path) {
-                out.extend_from_slice(&second.to_be_bytes());
-                out.extend_from_slice(&third.to_be_bytes());
+                Search::Join(_) => {}
             }
             Ok(false)
         })
@@ -269,11 +255,8 @@ impl Directory {
         mut input: &[u8],
     ) -> Result<(), Error> {
         self.population.check_root(self.size, self.root)?;
-        let mut stack: Vec<(Summary, bool)> = Vec::new();
+        let mut stack: Vec<Summary> = Vec::new();
         search(ids, |work| {
-            // Only an explicit leaf establishes singleton status. Opaque
-            // internal siblings and group cuts may hide multiple histories.
-            let mut singleton = false;
             let node = match work {
                 Search::Visit(path, lo, hi) if lo == hi => match take(&mut input)? {
                     [EMPTY] => Summary::empty(path.depth),
@@ -285,7 +268,6 @@ impl Directory {
                         node.validate(path.depth, self.size)?;
                         self.terminal(path, node);
                         if path.depth == BITS {
-                            singleton = true;
                             node.singleton(path.key)
                         } else {
                             node
@@ -294,7 +276,8 @@ impl Directory {
                     _ => return Err(Error::Malformed),
                 },
                 Search::Visit(path, i, _) if depth != BITS && path.depth == depth => {
-                    let node = self.finish_node(path, Summary::decode(&mut input)?, &mut input)?;
+                    let node = Summary::decode(&mut input)?;
+                    node.validate(path.depth, self.size)?;
                     targets[i] = node;
                     node
                 }
@@ -309,32 +292,30 @@ impl Directory {
                     else {
                         return Ok(true);
                     };
-                    singleton = node.modified != 0;
                     node
                 }
                 Search::Join(path) => {
-                    let (right, right_single) = stack.pop().unwrap();
-                    let (left, left_single) = stack.pop().unwrap();
+                    let right = stack.pop().unwrap();
+                    let left = stack.pop().unwrap();
                     let children = [left, right];
-                    let node =
-                        self.finish_node(path, Summary::node(path.depth, children), &mut input)?;
-                    let lone_leaf = (left_single && right.modified == 0)
-                        || (right_single && left.modified == 0);
-                    if node.modified == 0 || (lone_leaf && self.singleton_depth(node) <= path.depth)
-                    {
+                    let node = Summary::node(path.depth, children);
+                    // Every branch covers at least two histories, even
+                    // when one child is opaque or both share a long prefix.
+                    if node.pair[0] == 0 || left.modified == right.modified {
                         return Err(Error::InvalidProof);
                     }
+                    node.validate(path.depth, self.size)?;
                     self.remember(path, children, node);
                     node
                 }
             };
-            stack.push((node, singleton));
+            stack.push(node);
             Ok(false)
         })?;
         if !input.is_empty() {
             return Err(Error::Malformed);
         }
-        if stack != [(self.root, false)] {
+        if stack != [self.root] {
             return Err(Error::InvalidProof);
         }
         Ok(())
@@ -380,10 +361,7 @@ impl Directory {
             }
             _ => return Err(Error::InvalidProof),
         };
-        if node.modified == 0
-            || node.modified > self.size
-            || self.singleton_depth(node) > path.depth
-        {
+        if node.modified == 0 || node.modified > self.size || node.pair != [0; 2] {
             return Err(Error::InvalidProof);
         }
         // A displaced leaf participates in reconstruction, but is never
@@ -395,33 +373,14 @@ impl Directory {
         }
         Ok(Some(bound))
     }
-
-    fn finish_node(
-        &mut self,
-        path: Prefix,
-        content: Summary,
-        input: &mut &[u8],
-    ) -> Result<Summary, Error> {
-        content.validate(path.depth, self.size)?;
-        if !self.population.ranked(path.depth, content.modified) {
-            return Ok(content);
-        }
-        let pair = [number(input)?, number(input)?];
-        // A descendant's maximum cannot exceed its parent's. The disjoint
-        // split intervals therefore preclude nested ranks on an opened path.
-        self.record_ranks(path, content.modified, pair)?;
-        Ok(content.ranked(pair))
-    }
 }
 
-/// An authenticated group target, including only ranks for the bucket itself.
+/// An authenticated group target with up to three scheduling positions.
 #[derive(Debug, Clone, Copy)]
 pub struct Bucket {
     prefix: Prefix,
     summary: Summary,
     size: u64,
-    pair: Option<[u64; 2]>,
-    split: u64,
 }
 
 impl Bucket {
@@ -432,7 +391,7 @@ impl Bucket {
         self.summary
     }
     pub fn positions(&self) -> [u64; 3] {
-        let [p2, p3] = self.pair.unwrap_or_default();
+        let [p2, p3] = self.summary.pair;
         [self.summary.modified, p2, p3]
     }
 
@@ -491,16 +450,10 @@ pub fn verify_group_with(
     Ok(ids
         .into_iter()
         .zip(targets)
-        .map(|(key, summary)| {
-            let prefix = Prefix { key, depth: b };
-            let pair = tree.ranks.get(&prefix).map(|&[_, s, t]| [s, t]);
-            Bucket {
-                prefix,
-                summary,
-                size,
-                pair,
-                split: population.lower(b),
-            }
+        .map(|(key, summary)| Bucket {
+            prefix: Prefix { key, depth: b },
+            summary,
+            size,
         })
         .collect())
 }
@@ -540,11 +493,6 @@ impl Openings {
             depth: start.depth,
             size: self.bucket.size,
             expected,
-            pair: if start == self.bucket.prefix {
-                self.bucket.pair
-            } else {
-                None
-            },
         })
     }
 }
@@ -564,9 +512,7 @@ impl Directory {
         }
         let leaf = self.leaf(id)?;
         let mut out = Vec::new();
-        let end = self
-            .sibling_depth(id)
-            .max(start.depth + u16::from(self.ranks.contains_key(&start)));
+        let end = self.sibling_depth(id).max(start.depth);
         out.extend_from_slice(&end.to_be_bytes());
         out.resize(2 + opening_bitmap_len(start.depth, end)?, 0);
         let mut i = 0;
@@ -593,22 +539,18 @@ pub struct OpeningCheck {
     depth: u16,
     size: u64,
     expected: Summary,
-    pair: Option<[u64; 2]>,
 }
 
 impl OpeningCheck {
+    /// Encoded length of a saved owner opening check in bytes.
+    pub const SIZE: usize = 64 + 2 + 8 + Summary::SIZE;
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(163);
+        let mut out = Vec::with_capacity(Self::SIZE);
         out.extend_from_slice(self.id.as_bytes());
         out.extend_from_slice(&self.depth.to_be_bytes());
         out.extend_from_slice(&self.size.to_be_bytes());
         self.expected.encode(&mut out);
-        out.push(u8::from(self.pair.is_some()));
-        if let Some(pair) = self.pair {
-            for position in pair {
-                out.extend_from_slice(&position.to_be_bytes());
-            }
-        }
         out
     }
 
@@ -619,21 +561,10 @@ impl OpeningCheck {
         let depth = u16::from_be_bytes(take(&mut bytes)?);
         let size = number(&mut bytes)?;
         let expected = Summary::decode(&mut bytes)?;
-        if depth > BITS || expected.modified == 0 || expected.modified > size {
+        if depth > BITS || expected.modified == 0 {
             return Err(Error::InvalidProof);
         }
-        let pair = match take(&mut bytes)? {
-            [0] => None,
-            [1] if depth <= MAX_PREFIX_BITS => {
-                let second = number(&mut bytes)?;
-                let third = number(&mut bytes)?;
-                if second >= expected.modified || (third != 0 && third >= second) {
-                    return Err(Error::InvalidProof);
-                }
-                Some([second, third])
-            }
-            _ => return Err(Error::Malformed),
-        };
+        expected.validate(depth, size)?;
         if !bytes.is_empty() {
             return Err(Error::Malformed);
         }
@@ -642,7 +573,6 @@ impl OpeningCheck {
             depth,
             size,
             expected,
-            pair,
         })
     }
 
@@ -668,10 +598,7 @@ impl OpeningCheck {
         leaf.validate(self.size)?;
         let start = Prefix::new(self.id, self.depth)?;
         let end = u16::from_be_bytes(take(input)?);
-        let mut required = self.depth + u16::from(self.pair.is_some());
-        if end < required {
-            return Err(Error::InvalidProof);
-        }
+        let mut required = self.depth;
         let mut siblings = Siblings::read(self.depth, end, input)?;
         let mut stack = Vec::new();
         for step in walk(leaf.id, start, end) {
@@ -688,13 +615,7 @@ impl OpeningCheck {
                 Step::Join(path) => {
                     let right = stack.pop().unwrap();
                     let left = stack.pop().unwrap();
-                    let mut node = Summary::node(path.depth, [left, right]);
-                    if path == start
-                        && let Some(pair) = self.pair
-                    {
-                        node = node.ranked(pair);
-                    }
-                    node
+                    Summary::node(path.depth, [left, right])
                 }
             };
             stack.push(node);
@@ -734,13 +655,10 @@ impl Openings {
                 return Err(Error::InvalidProof);
             }
         }
-        if let Some(pair) = self.bucket.pair
-            && let Some(&rank) = pair.get(self.seen.len() - 1)
+        if let Some(&rank) = self.bucket.summary.pair.get(self.seen.len() - 1)
+            && self.newest_remaining() != rank
         {
-            let next = self.newest_remaining();
-            if (rank != 0 && next != rank) || (rank == 0 && next > self.bucket.split) {
-                return Err(Error::InvalidProof);
-            }
+            return Err(Error::InvalidProof);
         }
         Ok(())
     }
@@ -752,7 +670,7 @@ mod tests {
 
     // Two histories differing at the final path bit. The second opening
     // starts at depth 512 and carries just the two-byte terminal depth.
-    fn fixture(second: u64) -> (Openings, Leaf, Leaf, Vec<u8>) {
+    fn fixture() -> (Openings, Leaf, Leaf, Vec<u8>) {
         let mut key = [0; 64];
         let mut left = Leaf::empty(Identity::from_bytes(key));
         left.modified = 1;
@@ -764,13 +682,10 @@ mod tests {
         for d in (0..511).rev() {
             node = Summary::node(d, [node, Summary::empty(d + 1)]);
         }
-        let pair = [second, 0];
         let bucket = Bucket {
             prefix: root_path(),
-            summary: node.ranked(pair),
+            summary: node,
             size: 2,
-            pair: Some(pair),
-            split: 0,
         };
         let mut proof = BITS.to_be_bytes().to_vec();
         proof.resize(66, 0);
@@ -781,7 +696,7 @@ mod tests {
 
     #[test]
     fn recover_each_opening_without_the_traversal() {
-        let (mut state, first, last, proof) = fixture(1);
+        let (mut state, first, last, proof) = fixture();
         let saved = state.opening_check(first.id).unwrap().encode();
         state.verify(&first, &mut proof.as_slice()).unwrap();
         assert!(state.opening_check(first.id).is_err());
@@ -802,6 +717,7 @@ mod tests {
         assert!(check.verify(&last, &511u16.to_be_bytes()).is_err());
         assert!(check.verify(&last, &513u16.to_be_bytes()).is_err());
         for mut bytes in [saved, next] {
+            assert_eq!(bytes.len(), OpeningCheck::SIZE);
             for n in 0..bytes.len() {
                 assert!(OpeningCheck::decode(&bytes[..n]).is_err());
             }
@@ -814,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_stops_at_the_first_eligible_depth() {
+    fn opening_stops_at_the_first_singleton() {
         let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
         leaf.modified = 1;
         let singleton = leaf.summary().singleton(leaf.id);
@@ -824,7 +740,6 @@ mod tests {
             depth: 0,
             size: 1,
             expected: singleton,
-            pair: None,
         };
         check.verify(&leaf, &[0, 0]).unwrap();
         assert_eq!(check.verify(&leaf, &[0, 0, 0]), Err(Error::Malformed));
@@ -832,9 +747,6 @@ mod tests {
         // alone would accept this opening.
         check.expected = unary;
         assert_eq!(check.verify(&leaf, &[0, 1, 0]), Err(Error::InvalidProof));
-        check.pair = Some([0; 2]);
-        check.expected = unary.ranked([0; 2]);
-        check.verify(&leaf, &[0, 1, 0]).unwrap();
         assert_eq!(check.verify(&leaf, &[0, 0]), Err(Error::InvalidProof));
         assert_eq!(check.verify(&leaf, &[0, 1, 1]), Err(Error::Malformed));
         let mut explicit = vec![0, 1, 0x80];
@@ -843,22 +755,20 @@ mod tests {
     }
 
     #[test]
-    fn witness_stops_at_the_first_eligible_singleton() {
+    fn witness_stops_at_the_first_singleton() {
         let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
         leaf.modified = 1;
         let single = leaf.summary().singleton(leaf.id);
-        let root = |left| Summary::node(0, [left, Summary::empty(1)]).ranked([0; 2]);
-        let expanded = Summary::node(1, [single, Summary::empty(2)]);
+        let expanded = Summary::node(0, [single, Summary::empty(1)]);
         let mut neighbor = [0; 64];
         neighbor[63] = 1;
         let neighbor = Identity::from_bytes(neighbor);
-        let population = Population::new(1, vec![], 1).unwrap();
+        let population = Population::new(1, 1).unwrap();
         for id in [leaf.id, neighbor] {
-            let open = |left, extra| {
+            let open = |root, extra| {
                 let mut wire = Vec::new();
                 let prior = if id == leaf.id { leaf } else { Leaf::empty(id) };
                 prior.encode_prior(&mut wire);
-                wire.push(BRANCH);
                 if extra {
                     wire.push(BRANCH);
                 }
@@ -872,12 +782,9 @@ mod tests {
                 if extra {
                     wire.push(EMPTY);
                 }
-                wire.push(EMPTY);
-                wire.extend([0; 16]);
-                Directory::open(1, root(left), population.clone(), &[id], &wire)
+                Directory::open(1, root, population.clone(), &[id], &wire)
             };
-            // The ranked root needs a unary step, but a second one is
-            // noncanonical even if the supplied root commits to it.
+            // Even a single unary step is noncanonical above a lone leaf.
             open(single, false).unwrap();
             assert_eq!(open(expanded, true).err(), Some(Error::InvalidProof));
         }
@@ -901,12 +808,33 @@ mod tests {
         wire.extend([EMPTY, OPAQUE]);
         leaf.summary().encode(&mut wire);
         wire.extend([EMPTY; 511]);
-        wire.extend([0; 16]);
-        let population = Population::new(1, vec![], 1).unwrap();
+        let population = Population::new(1, 1).unwrap();
         let target = Identity::from_bytes([0; 64]);
         assert_eq!(
-            Directory::open(1, root.ranked([0; 2]), population, &[target], &wire).err(),
+            Directory::open(1, root, population, &[target], &wire).err(),
             Some(Error::InvalidProof)
+        );
+    }
+
+    #[test]
+    fn group_rejects_equal_child_maxima_even_with_a_matching_root() {
+        let population = Population::new(800, 800).unwrap();
+        let mut wire = vec![BRANCH];
+        let children = [799, 798].map(|second| {
+            let child = Summary {
+                modified: 800,
+                pair: [second, second - 2],
+                digest: [second as u8; 64],
+            };
+            child.encode(&mut wire);
+            child
+        });
+        // The merged triple alone cannot distinguish the duplicate.
+        let root = Summary::node(0, children);
+        assert_eq!(root.pair, [799, 798]);
+        assert_eq!(
+            verify_group(800, root, &population, root_path(), &wire).unwrap_err(),
+            Error::InvalidProof
         );
     }
 
@@ -915,14 +843,15 @@ mod tests {
         let id = Identity::from_bytes([0; 64]);
         let leaf = Summary {
             modified: 1,
+            pair: [0; 2],
             digest: [1; 64],
         };
         let other = Summary {
             modified: 25_600,
+            pair: [25_599, 25_598],
             digest: [2; 64],
         };
-        let population =
-            Population::new(25_600, vec![800, 1600, 3200, 6400, 12_800, 25_600], 25_600).unwrap();
+        let population = Population::new(25_600, 25_600).unwrap();
         let prefix = Prefix::new(id, 1).unwrap();
         let left = Summary::node(
             1,
@@ -953,9 +882,10 @@ mod tests {
                 1,
                 Summary {
                     modified: 1,
+                    pair: [0; 2],
                     digest: [1; 64],
                 },
-                Population::new(1, vec![], 1).unwrap(),
+                Population::new(1, 1).unwrap(),
                 &[id],
                 &wire,
             )
@@ -970,11 +900,12 @@ mod tests {
         displaced.extend([0xff; 64]);
         Summary {
             modified: 1,
+            pair: [0; 2],
             digest: [1; 64],
         }
         .encode(&mut displaced);
-        // The root must carry a rank. At its left child this identity
-        // falls outside the opened prefix.
+        // The bound digest differs at the root. At its left child this
+        // identity falls outside the opened prefix.
         assert_eq!(open(&displaced), Some(Error::InvalidProof));
         displaced.insert(0, BRANCH);
         assert_eq!(open(&displaced), Some(Error::InvalidProof));
@@ -984,17 +915,17 @@ mod tests {
     fn progressive_opening_checks_committed_sibling_maxima() {
         let mut leaf = Leaf::empty(Identity::from_bytes([0; 64]));
         leaf.modified = 3;
-        for (siblings, second, valid) in [
-            ([2, 0], 2, true),
-            ([3, 0], 0, false), // tied with the opened leaf
-            ([4, 0], 0, false), // exceeds the opened leaf
-            ([2, 2], 2, false), // duplicate pending positions
-            ([1, 0], 2, false), // next maximum differs from the known rank
-            ([0, 0], 2, false), // exhausted with a rank outstanding
+        for (siblings, second, authentic, valid) in [
+            ([2, 0], 2, true, true),
+            ([3, 0], 0, true, false),  // tied with the opened leaf
+            ([4, 0], 0, false, false), // exceeds the opened leaf
+            ([2, 2], 2, true, false),  // duplicate pending positions
+            ([1, 0], 2, false, false), // next maximum differs from the known rank
+            ([0, 0], 2, false, false), // exhausted with a rank outstanding
         ] {
             // Construct the commitment from the same siblings supplied by
             // the opening. Changing the wire alone would fail the root check.
-            let end = if siblings[0] == 0 { 1 } else { BITS };
+            let end = if siblings[0] == 0 { 0 } else { BITS };
             let mut opening = end.to_be_bytes().to_vec();
             opening.resize(2 + usize::from(end).div_ceil(8), 0);
             let mut node = leaf.summary().singleton(leaf.id);
@@ -1006,6 +937,7 @@ mod tests {
                 {
                     sibling = Summary {
                         modified,
+                        pair: [0; 2],
                         digest: [d as u8; 64],
                     };
                     opening[2] |= 0x80 >> i;
@@ -1013,20 +945,19 @@ mod tests {
                 }
                 node = Summary::node(d, [node, sibling]);
             }
-            let pair = [second, 0];
-            let mut group = Vec::new();
-            node.encode(&mut group);
-            group.extend(pair.map(u64::to_be_bytes).as_flattened());
-            let count = 1 + u64::from(opening[2].count_ones());
-            let population = Population::new(count, vec![], 4).unwrap();
-            let bucket =
-                verify_group(4, node.ranked(pair), &population, root_path(), &group).unwrap()[0];
+            // Keep the digest but substitute the claimed scheduling pair.
+            node.pair = [second, 0];
+            let bucket = Bucket {
+                prefix: root_path(),
+                summary: node,
+                size: 4,
+            };
             let mut state = bucket.openings();
             let mut authenticated = false;
             let result = state.verify_with(&leaf, &mut opening.as_slice(), || authenticated = true);
-            // A larger sibling changes the selected maximum itself. The
-            // other inconsistencies are detected only after authentication.
-            assert_eq!(authenticated, siblings[0] <= leaf.modified);
+            // Rank mismatches fail authentication. A tie can reproduce
+            // the summary but still fails the ordering checks.
+            assert_eq!(authenticated, authentic);
             if valid {
                 result.unwrap();
                 assert_eq!(state.newest_remaining(), second);
@@ -1038,7 +969,11 @@ mod tests {
 
     #[test]
     fn recovery_stops_at_authentication_before_ordering_checks() {
-        let (mut state, mut first, _, proof) = fixture(0);
+        let (mut state, mut first, _, proof) = fixture();
+        // A different pending subtree already claims the same position
+        // as the sibling opened by this proof. This can only be detected
+        // after the leaf itself authenticates.
+        state.pending.insert(1, (root_path(), first.summary()));
         let saved = state.opening_check(first.id).unwrap().encode();
         let mut authenticated = false;
         let result = state.verify_with(&first, &mut proof.as_slice(), || authenticated = true);

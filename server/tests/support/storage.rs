@@ -202,7 +202,7 @@ pub fn check_log_storage(ops: &[u8]) {
                     assert_eq!(round.base, published as u64);
                     assert_eq!(round.renewal, published == admitted.len());
                     let request = log.request(&round, None, false).unwrap().unwrap();
-                    let offset = 8 + body.encoded_len();
+                    let offset = 8 + Body::SIZE;
                     assert_eq!(&request[..8], round.base.to_be_bytes());
                     assert_eq!(&request[8..offset], body.encode());
                     let end = offset + size_of::<Signature>();
@@ -228,7 +228,7 @@ pub fn check_log_storage(ops: &[u8]) {
                     let old = time - 1;
                     let mut expected = p.request.to_vec();
                     if old < published as u64 {
-                        let flag = 8 + p.round.body.encoded_len() + size_of::<Signature>();
+                        let flag = 8 + Body::SIZE + size_of::<Signature>();
                         let tail = expected.split_off(flag);
                         expected.push(1);
                         expected.extend(old.to_be_bytes());
@@ -338,9 +338,9 @@ static CERTS: LazyLock<[(Body, Vec<u8>); 4]> =
     LazyLock::new(|| std::array::from_fn(|size| certify(&CHAIN[..size])));
 
 pub fn header(base: usize, target: usize, proof: bool) -> Vec<u8> {
-    let (body, certificate) = &CERTS[target];
+    let (_, certificate) = &CERTS[target];
     let mut wire = (base as u64).to_be_bytes().to_vec();
-    wire.extend(&certificate[..body.encoded_len() + size_of::<Signature>()]);
+    wire.extend(&certificate[..Body::SIZE + size_of::<Signature>()]);
     wire.push(u8::from(proof));
     wire
 }
@@ -390,7 +390,7 @@ pub fn check_witness_recovery(ops: &[u8]) {
         let old = catchup.then(|| durable.min(base - 1) as u64);
         let mut wire = wire(base, target, old, op & 8 != 0);
         if op & 16 != 0 {
-            wire[8 + CERTS[target].0.encoded_len()] ^= 1;
+            wire[8 + Body::SIZE] ^= 1;
         }
         let (status, reply) = runtime.block_on(post(&app, wire));
         let expected = if op & 16 != 0 {

@@ -125,16 +125,17 @@ fn detect_inconsistent_derived_indexes() -> Result<()> {
         "UPDATE history SET owner = ? WHERE idx = ?",
         rusqlite::params![id.as_bytes(), key(1)],
     )?;
-    let rank: (i64, i64) = db.query_row(
-        "DELETE FROM map_ranks WHERE modified = ? RETURNING left_rank, right_rank",
-        [key(2)],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let path = map::encode(state.first.unwrap());
+    let fork: Vec<u8> =
+        db.query_row("SELECT data FROM map_nodes WHERE path = ?", [path], |row| {
+            row.get(0)
+        })?;
+    let mut damaged = fork.clone();
+    damaged[15] ^= 1;
+    let replace = "UPDATE map_nodes SET data = ? WHERE path = ?";
+    db.execute(replace, rusqlite::params![damaged, path])?;
     assert!(matches!(audit(), Err(Error::Audit(s)) if s.contains("paths")));
-    db.execute(
-        "INSERT INTO map_ranks(modified, left_rank, right_rank) VALUES(?, ?, ?)",
-        [key(2), rank.0, rank.1],
-    )?;
+    db.execute(replace, rusqlite::params![fork, path])?;
     db.execute(
         "UPDATE subtrees SET hash = zeroblob(64) WHERE idx = ? AND height = 1",
         [key(1)],

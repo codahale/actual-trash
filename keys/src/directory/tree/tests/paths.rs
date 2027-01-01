@@ -6,7 +6,6 @@ struct Rows {
     first: Option<Prefix>,
     leaves: BTreeMap<Identity, Leaf>,
     forks: BTreeMap<Prefix, Fork>,
-    ranks: BTreeMap<u64, [u64; 2]>,
     reads: usize,
 }
 
@@ -21,13 +20,6 @@ impl PathSource for Rows {
         self.reads += 1;
         self.forks.get(&path).copied().ok_or(Error::InvalidProof)
     }
-    fn ranks(&mut self, modified: u64) -> Result<[u64; 2], Error> {
-        self.reads += 1;
-        self.ranks
-            .get(&modified)
-            .copied()
-            .ok_or(Error::InvalidProof)
-    }
 }
 
 impl Rows {
@@ -41,9 +33,6 @@ impl Rows {
         for (&path, &summary) in &tree.forks {
             let children = [false, true].map(|right| first(path.child(right)).unwrap());
             rows.forks.insert(path, Fork { summary, children });
-        }
-        for &[m, s, t] in tree.ranks.values() {
-            rows.ranks.insert(m, [s, t]);
         }
         rows
     }
@@ -64,9 +53,6 @@ impl Rows {
         self.first = view.first();
         self.leaves.extend(view.changed_leaves().map(|l| (l.id, l)));
         self.forks.extend(view.changed_forks());
-        for (position, pair) in view.changed_ranks() {
-            assert!(self.ranks.insert(position, pair).is_none());
-        }
     }
 
     fn check_proofs(&mut self, tree: &Directory, ids: &[Identity]) {
@@ -74,10 +60,6 @@ impl Rows {
         assert_eq!(self.first, expected.first);
         assert_eq!(self.leaves, expected.leaves);
         assert_eq!(self.forks, expected.forks);
-        // Older snapshots may still reference superseded rank rows.
-        for (position, pair) in expected.ranks {
-            assert_eq!(self.ranks[&position], pair);
-        }
         let restored = self.load(tree, ids).unwrap();
         assert_eq!(
             restored.witness_proof(ids).unwrap(),
@@ -144,7 +126,6 @@ impl Rows {
         if history.is_empty() {
             assert_eq!(view.changed_leaves().count(), 0);
             assert_eq!(view.changed_forks().count(), 0);
-            assert_eq!(view.changed_ranks().count(), 0);
         }
         assert_eq!(
             view.witness_proof(ids).unwrap(),
@@ -202,7 +183,7 @@ fn reload_untouched_descendant_after_two_splits() {
     }
     tree.append(&initial).unwrap();
     let before = tree.summary(parent);
-    let ranks = tree.ranks[&parent];
+    assert_ne!(before.pair[1], 0);
 
     // Trigger both splits with changes confined to the opposite half.
     let mut others = (1598..).map(id).filter(|&key| !parent.contains(key));
@@ -211,9 +192,8 @@ fn reload_untouched_descendant_after_two_splits() {
             update(&mut tree, others.next().unwrap());
         }
         assert_eq!(tree.summary(parent), before);
-        assert_eq!(tree.ranks[&parent], ranks);
     }
-    assert_eq!(tree.population.splits(), [800, 1600, 3200]);
+    assert_eq!(tree.population.depth(), 3);
 
     let mut rows = Rows::from_tree(&tree);
     let mut view = rows.load(&tree, &[owner]).unwrap();
@@ -225,8 +205,10 @@ fn reload_untouched_descendant_after_two_splits() {
     tree.append(&revoke).unwrap();
     let rebuilt = rebuild(&tree);
     assert_eq!(view.root(), rebuilt);
-    assert!(!tree.ranks.contains_key(&parent));
-    assert_eq!(tree.ranks[&Prefix::new(owner, 3).unwrap()], [3201, 0, 0]);
+    assert_eq!(tree.summary(parent).pair, before.pair);
+    let child = tree.summary(Prefix::new(owner, 3).unwrap());
+    assert_eq!(child.modified, 3201);
+    assert_ne!(child.pair[1], 0);
 
     rows.persist(&view);
     let restored = rows.load(&tree, &[owner]).unwrap();
@@ -283,11 +265,11 @@ fn corrupted_paths_cannot_be_used_for_replay() {
         .unwrap()
         .children
         .swap(0, 1);
-    rows.ranks.insert(2, [2, 0]);
+    rows.forks.get_mut(&root_path()).unwrap().summary.pair = [2, 0];
     assert!(rows.load(&tree, &[left]).is_err());
-    rows.ranks.insert(2, [0, 0]);
+    rows.forks.get_mut(&root_path()).unwrap().summary.pair = [0, 0];
     assert!(rows.load(&tree, &[left]).is_err());
-    rows.ranks.insert(2, [1, 0]);
+    rows.forks.get_mut(&root_path()).unwrap().summary.pair = [1, 0];
     assert!(rows.load(&tree, &[left]).is_ok());
     rows.leaves.get_mut(&right).unwrap().head[0] ^= 1;
     assert!(rows.load(&tree, &[left]).is_err());
@@ -359,7 +341,8 @@ fn batches_ending_at_and_just_after_a_split() {
         for count in [1, 2] {
             let mut after = tree.clone();
             Rows::from_tree(&tree).check_batch(&mut after, &[owner], &batch[..count]);
-            assert_eq!(after.population.splits().last(), Some(&split));
+            assert_eq!(after.population.count(), split);
+            assert_eq!(after.population.depth(), tree.population.depth() + 1);
             assert_eq!(after.size, split - 1 + count as u64);
         }
     }
@@ -431,7 +414,7 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
     assert_eq!(partial.root(), tree.root());
 
     assert_eq!(rows.check_batch(&mut tree, &ids, &events), raw.len() - 1);
-    assert_eq!(tree.population.splits(), [800]);
+    assert_eq!(tree.population.depth(), 1);
     // Check the deepest fork even when higher forks match the root.
     rows.leaves
         .get_mut(&Identity::from_bytes(near))
@@ -450,7 +433,7 @@ fn batch_matches_sequential_replay_with_splits_and_repeated_owners() {
 }
 
 #[test]
-fn batch_preserves_then_replaces_a_historical_rank() {
+fn batch_recomputes_parent_positions_across_a_split() {
     let signed = owner_events();
     let [rotate, initial, revoke] = signed.each_ref().map(|raw| Event::parse(raw).unwrap());
     let half = Prefix::new(initial.identity(), 1).unwrap();
@@ -478,12 +461,14 @@ fn batch_preserves_then_replaces_a_historical_rank() {
     // The last update touches only the opposite half.
     let first = [rotate, revoke, revoke, same[0], same[1], other[0]];
     assert_eq!(rows.check_batch(&mut tree, &ids, &first), 5);
-    assert_eq!(tree.population.splits(), [800, 1603]);
-    assert_eq!(tree.ranks[&half], [1603, 1602, 1600]);
+    assert_eq!(tree.population.depth(), 2);
+    assert_eq!(tree.summary(half).modified, 1603);
+    assert_eq!(tree.summary(half).pair, [1602, 1600]);
 
     let second = [same[0], initial, other[0], same[1], same[0]];
     assert_eq!(rows.check_batch(&mut tree, &ids, &second), second.len());
-    assert!(!tree.ranks.contains_key(&half));
+    assert_eq!(tree.summary(half).modified, 1609);
+    assert_eq!(tree.summary(half).pair, [1608, 1606]);
 
     let before = tree.root;
     assert_eq!(rows.check_batch(&mut tree, &ids, &[revoke, revoke]), 0);

@@ -297,9 +297,9 @@ fn restart_after_each_reservation_signature_and_saved_quorum() -> Result<()> {
     assert!(recovered.recovered);
     assert_eq!(log.request(&recovered, None, false)?.unwrap(), request);
     let probe = log.request(&recovered, Some(0), true)?.unwrap();
-    assert_eq!(probe.len(), 4852);
+    assert_eq!(probe.len(), 4868);
     assert_eq!(probe[..8], 1u64.to_be_bytes());
-    assert_eq!(probe[8..], request[8..4852]);
+    assert_eq!(probe[8..], request[8..4868]);
 
     // A quorum in an interrupted publication must complete at reopen,
     // with no signing key, clock or network.

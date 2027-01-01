@@ -140,8 +140,7 @@ fn headers(mode: u8) -> HeaderMap {
 // Mirror the status boundaries of a direct advance from the empty tree.
 // Fix base at zero so no mutation can select a catch-up proof.
 fn direct(mut data: &[u8]) -> Result<Body, u16> {
-    let len = Body::framed_len(data).map_err(|_| 400u16)?;
-    let raw = data.split_off(..len).ok_or(400u16)?;
+    let raw = data.split_off(..Body::SIZE).ok_or(400u16)?;
     let (sig, rest) = data
         .split_first_chunk::<{ size_of::<Signature>() }>()
         .ok_or(400u16)?;
@@ -154,7 +153,7 @@ fn direct(mut data: &[u8]) -> Result<Body, u16> {
     }
     let target = Body::parse(raw).map_err(|_| 422u16)?;
     target.verify_log(&LOG, sig).map_err(|_| 400u16)?;
-    let room = MAX_BATCH_BYTES - 8 - len - sig.len() - 1;
+    let room = MAX_BATCH_BYTES - 8 - Body::SIZE - sig.len() - 1;
     if target.tree_size() > (room / Event::SIZES[0]) as u64 {
         return Err(413);
     }

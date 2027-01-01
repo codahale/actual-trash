@@ -77,7 +77,9 @@ effective at index 5. `signing` starts with a signing-only identity and
 `direct` revokes an unpublished identity.
 
 `directory.txt` gives the genesis and empty leaf summaries, then the
-root after each occurrence in `competing`. After a peer publication,
+root after each occurrence in `competing`. Each 88-byte summary contains
+the three greatest history positions in descending order, padded on the
+right with zeros, followed by the 64-byte digest. After a peer publication,
 `root_peer` commits to both identities. `group` proves the root bucket.
 `witness` opens the owner, `displaced` queries the owner's ID with its low
 bit flipped, and `multi` queries both IDs and the peer. Each includes the
@@ -133,17 +135,17 @@ as lowercase hexadecimal followed by a newline.
 four witness seeds and verification keys in fingerprint order. The policy
 requires three signatures and tolerates one faulty witness. Each
 `body_N` commits to the first N events of the `directory.txt` history.
-These checkpoints have bucket depth zero and a 216-byte body. At genesis
+These checkpoints have bucket depth zero and a 232-byte body. At genesis
 and after the peer publication, `quorum_N` contains the first three
 signatures (bitmap `e0`) and `all_N` includes all four (bitmap `f0`).
 The two equal timestamps at 100 and the later timestamps at 200 and 460
 exercise freshness independently of certificate validity.
 
 `group_checkpoint` is a synthetic depth-six checkpoint with two groups.
-`group_left` authenticates one ranked bucket (digest `group_bucket`) with
+`group_left` authenticates one populated bucket (digest `group_bucket`) with
 25,600 history-only leaves and 31 empty buckets. `group_right` authenticates
 32 empty buckets with a single EMPTY tag and the left sibling. The generator
-rebuilds the directory from the leaves and split history. The log root is
+computes each subtree’s positions by sorting its leaves. The log root is
 opaque so clients can test independent progress after a damaged group proof
 or interrupted bucket read without a large log.
 
