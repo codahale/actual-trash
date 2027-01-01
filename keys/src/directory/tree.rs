@@ -1,5 +1,5 @@
 //! Sparse directory commitments. Store only terminal subtrees, forks and
-//! ranked positions. Unary paths are reconstructed from the nearest fork.
+//! ranked positions, with one intermediate digest per long unary path.
 
 use super::{Effect, Error, Hash, Identity, Leaf, VerifiedEvent, number, take};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -8,6 +8,10 @@ use verified_garbage::hashes::sha512::Sha512;
 pub const MAX_PREFIX_BITS: u16 = 55;
 const SPLIT_THRESHOLD: u64 = 800;
 pub(super) const BITS: u16 = 512;
+
+// Below every possible rank pair. A split cannot change the digest at
+// this depth. Only an update inside that prefix can change it.
+pub(super) const LIFT_DEPTH: u16 = MAX_PREFIX_BITS + 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Population {
@@ -218,6 +222,12 @@ impl Summary {
         }
     }
 
+    fn parent(self, key: Identity, depth: u16) -> Self {
+        let mut children = [Self::empty(depth + 1); 2];
+        children[usize::from(bit(key, depth))] = self;
+        Self::hash_node(depth, children)
+    }
+
     pub(super) fn ranked(mut self, pair: [u64; 2]) -> Self {
         let mut h = Sha512::default();
         h.update(b"actual-trash-v1 hash:dir:ranked");
@@ -261,6 +271,8 @@ pub struct Directory {
     // A terminal is a populated leaf or an opaque, nonempty proof sibling.
     pub(super) terminals: BTreeMap<Identity, (u16, Summary)>,
     pub(super) forks: BTreeMap<Prefix, Summary>,
+    // At most one shortcut per terminal, even with many query paths.
+    pub(super) lifted: BTreeMap<Prefix, Summary>,
     pub(super) positions: BTreeMap<u64, Identity>,
     pub(super) ranks: BTreeMap<Prefix, [u64; 3]>,
 }
@@ -275,6 +287,7 @@ impl Default for Directory {
             partial: false,
             terminals: BTreeMap::new(),
             forks: BTreeMap::new(),
+            lifted: BTreeMap::new(),
             ranks: BTreeMap::new(),
             positions: BTreeMap::new(),
         }
@@ -307,6 +320,9 @@ impl Directory {
     }
 
     pub(super) fn remember(&mut self, path: Prefix, children: [Summary; 2], summary: Summary) {
+        if path.depth == LIFT_DEPTH && summary.modified != 0 {
+            self.lifted.insert(path, summary);
+        }
         if children.iter().all(|s| s.modified != 0) {
             self.forks.insert(path, summary);
         }
@@ -341,15 +357,42 @@ impl Directory {
         }
     }
 
+    // Expand a compressed edge once while loading authenticated paths or
+    // installing a leaf. Subsequent sibling queries can reuse the long
+    // unranked tail even if a new fork splits the edge above it.
+    pub(super) fn lift_unranked(
+        &mut self,
+        first: Prefix,
+        mut node: Summary,
+        depth: u16,
+    ) -> Summary {
+        debug_assert!(depth > self.population.depth());
+        for d in (depth..first.depth).rev() {
+            node = node.parent(first.key, d);
+            if d == LIFT_DEPTH {
+                self.lifted.insert(Prefix::new(first.key, d).unwrap(), node);
+            }
+        }
+        node
+    }
+
     // Lift a cached digest through the intervening unary path.
     pub(super) fn summary(&self, path: Prefix) -> Summary {
         let Some((first, mut node)) = self.first(path) else {
             return Summary::empty(path.depth);
         };
-        for d in (path.depth..first.depth).rev() {
-            let mut children = [Summary::empty(d + 1); 2];
-            children[usize::from(bit(first.key, d))] = node;
-            node = Summary::node(d, children);
+        let mut depth = first.depth;
+        if path.depth <= LIFT_DEPTH
+            && depth > LIFT_DEPTH
+            && let Some(&cached) = self
+                .lifted
+                .get(&Prefix::new(first.key, LIFT_DEPTH).unwrap())
+        {
+            node = cached;
+            depth = LIFT_DEPTH;
+        }
+        for d in (path.depth..depth).rev() {
+            node = node.parent(first.key, d);
             if self.population.ranked(d, node.modified) {
                 let [_, second, third] = self.ranks[&Prefix::new(first.key, d).unwrap()];
                 node = node.ranked([second, third]);
@@ -370,6 +413,20 @@ impl Directory {
         Ok(effect)
     }
 
+    // In sorted order a closest prefix match must be an immediate
+    // neighbor. Below the last divergence every sibling is empty.
+    pub(super) fn sibling_depth(&self, id: Identity) -> u16 {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let left = self.terminals.range(..id).next_back();
+        let right = self.terminals.range((Excluded(id), Unbounded)).next();
+        [left, right]
+            .into_iter()
+            .flatten()
+            .map(|(&other, _)| common(other, id) + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn install(&mut self, leaf: Leaf, old: u64) {
         let id = leaf.id;
         let mut node = leaf.summary();
@@ -378,9 +435,12 @@ impl Directory {
             self.positions.insert(leaf.modified, id);
         }
         self.leaves.insert(id, leaf);
-        self.terminal(Prefix::new(id, BITS).unwrap(), node);
+        let terminal = Prefix::new(id, BITS).unwrap();
+        self.terminal(terminal, node);
         let b = self.population.depth();
-        for d in (0..BITS).rev() {
+        let depth = self.sibling_depth(id).max(b + 1);
+        node = self.lift_unranked(terminal, node, depth);
+        for d in (0..depth).rev() {
             let path = Prefix::new(id, d).unwrap();
             let right = bit(id, d);
             let sibling = self.summary(path.child(!right));

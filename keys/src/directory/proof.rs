@@ -2,7 +2,7 @@
 
 use super::{
     Directory, Error, Identity, Leaf, MAX_PREFIX_BITS, Population, Prefix, Summary, number, take,
-    tree::{BITS, bit, common},
+    tree::{BITS, LIFT_DEPTH, bit, common},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -138,7 +138,19 @@ impl Directory {
         out.resize(offset + n.div_ceil(8), 0);
         let mut i = 0;
         let mut ranks = Vec::new();
-        for step in walk(ids, start, depth) {
+        // If every target is alone below the last possible rank, its
+        // remaining unary path contributes only zero bitmap bits. Include
+        // absent targets in the separation check as well as stored leaves.
+        let through = if depth == BITS
+            && start.depth <= LIFT_DEPTH
+            && ids.array_windows().all(|&[a, b]| common(a, b) < LIFT_DEPTH)
+            && ids.iter().all(|&id| self.sibling_depth(id) <= LIFT_DEPTH)
+        {
+            LIFT_DEPTH
+        } else {
+            depth
+        };
+        for step in walk(ids, start, through) {
             match step {
                 Step::Sibling(path) => {
                     let node = self.summary(path);
@@ -147,6 +159,9 @@ impl Directory {
                         node.encode(out);
                     }
                     i += 1;
+                }
+                Step::Target(path, _) if path.depth < depth => {
+                    i += usize::from(depth - path.depth);
                 }
                 Step::Target(path, _) | Step::Join(path) => {
                     if include_ranks

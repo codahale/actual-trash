@@ -3,7 +3,9 @@
 
 use super::{
     Directory, Effect, Error, Identity, Leaf, Openings, Population, Prefix, Summary, VerifiedEvent,
-    group_targets, proof::root_path, tree::BITS,
+    group_targets,
+    proof::root_path,
+    tree::{BITS, LIFT_DEPTH},
 };
 
 /// A real fork and its two nonempty child subtrees in left-to-right order.
@@ -212,6 +214,11 @@ impl Directory {
             };
             if node.modified == 0 || node.modified > self.size {
                 return Err(Error::InvalidProof.into());
+            }
+            // The compressed edge crosses the cache depth. Its lower
+            // endpoint is checked by the join below this edge, if opened.
+            if start <= LIFT_DEPTH && path.depth > LIFT_DEPTH {
+                self.lift_unranked(path, node, LIFT_DEPTH);
             }
             if path.depth == BITS || !selected {
                 self.terminal(path, node);

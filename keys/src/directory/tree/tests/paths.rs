@@ -236,3 +236,71 @@ fn corrupted_paths_cannot_be_used_for_replay() {
     rows.leaves.remove(&right);
     assert!(rows.load(&tree, &[left]).is_err());
 }
+
+#[test]
+fn split_and_replace_a_compressed_edge_at_the_cache_boundary() {
+    let events = owner_events();
+    let owner = Event::parse(&events[1]).unwrap().identity();
+    let neighbor = |depth: u16| {
+        let mut bytes = *owner.as_bytes();
+        bytes[usize::from(depth / 8)] ^= 0x80 >> (depth % 8);
+        Identity::from_bytes(bytes)
+    };
+    let opposite = neighbor(0);
+    for depth in [LIFT_DEPTH - 1, LIFT_DEPTH, BITS - 1] {
+        let mut tree = Directory::default();
+        update(&mut tree, opposite);
+        update(&mut tree, neighbor(depth));
+        let mut rows = Rows::from_tree(&tree);
+        let mut view = rows.load(&tree, &[owner]).unwrap();
+        let proof = view.witness_proof(&[owner]).unwrap();
+        let mut partial = Directory::open(
+            tree.size,
+            tree.root,
+            tree.population.clone(),
+            &[owner],
+            &proof,
+        )
+        .unwrap();
+        for raw in [&events[1], &events[2], &events[2]] {
+            let event = Event::parse(raw).unwrap().verify().unwrap();
+            let effect = tree.append(&event).unwrap();
+            assert_eq!(view.append(&event).unwrap(), effect);
+            assert_eq!(partial.append(&event).unwrap(), effect);
+            assert_eq!(tree.root, rebuild(&tree));
+            assert_eq!(view.root(), tree.root);
+            assert_eq!(partial.root(), tree.root);
+            assert!(tree.lifted.len() <= tree.terminals.len());
+            let mut reference = tree.clone();
+            reference.lifted.clear();
+            for id in [owner, opposite] {
+                assert_eq!(tree.witness_proof(&[id]), reference.witness_proof(&[id]));
+            }
+        }
+        // The split is now an unopened fork in the sibling subtree.
+        rows.persist(&view);
+        let restored = rows.load(&tree, &[opposite]).unwrap();
+        assert_eq!(
+            restored.witness_proof(&[opposite]),
+            tree.witness_proof(&[opposite])
+        );
+    }
+}
+
+#[test]
+fn absent_targets_share_a_long_empty_path() {
+    let mut tree = Directory::default();
+    update(&mut tree, Identity::from_bytes([255; 64]));
+    let mut right = [0; 64];
+    right[63] = 1;
+    let ids = [Identity::from_bytes([0; 64]), Identity::from_bytes(right)];
+    let proof = tree.witness_proof(&ids).unwrap();
+    let mut partial =
+        Directory::open(tree.size, tree.root, tree.population.clone(), &ids, &proof).unwrap();
+    for key in ids {
+        update(&mut tree, key);
+        update(&mut partial, key);
+        assert_eq!(tree.root, partial.root);
+        assert_eq!(tree.root, rebuild(&tree));
+    }
+}

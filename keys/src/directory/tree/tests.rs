@@ -330,6 +330,11 @@ proptest! {
         for i in ops {
             update(&mut tree, id(i));
             prop_assert_eq!(tree.root, rebuild(&tree));
+            let mut uncached = tree.clone();
+            uncached.lifted.clear();
+            let mut targets = [id(i), id(8)];
+            targets.sort_unstable();
+            prop_assert_eq!(tree.witness_proof(&targets), uncached.witness_proof(&targets));
         }
         verify_buckets(&tree);
     }
