@@ -29,6 +29,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     Io(io::Error),
     Database(redb::Error),
+    Sqlite(rusqlite::Error),
     /// An I/O or consistency failure disabled this witness store.
     WitnessStopped,
     Schema,
@@ -52,6 +53,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Io(e) => return e.fmt(f),
+            Self::Sqlite(e) => return write!(f, "SQLite error ({e})"),
             Self::Database(e) => return write!(f, "database error ({e})"),
             Self::WitnessStopped => "witness signing halted",
             Self::Schema => "unsupported storage format",
@@ -76,6 +78,7 @@ impl std::error::Error for Error {
         match self {
             Self::Io(e) => Some(e),
             Self::Database(e) => Some(e),
+            Self::Sqlite(e) => Some(e),
             Self::Verification(e) => Some(e),
             _ => None,
         }
@@ -85,6 +88,12 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
     }
 }
 

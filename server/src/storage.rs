@@ -10,6 +10,13 @@ pub mod log;
 mod map;
 mod replay;
 mod snapshot;
+// Exercise the SQLite indexes alongside the active redb store before cutover.
+#[cfg(test)]
+mod sql;
+#[cfg(test)]
+mod sqlite_events;
+#[cfg(test)]
+mod sqlite_map;
 pub use snapshot::{Reader, Snapshot};
 
 use crate::{Error, Ownership, Result, sync_parent};
