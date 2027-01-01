@@ -8,7 +8,7 @@ pub use crate::checkpoint::{
     CosignResponse, Error, MAX_WITNESSES, Signature, WITNESS_MAX_AGE, WITNESS_RENEWAL,
 };
 use crate::{
-    Event, Identity, VerifyingKey87,
+    Event, Identity, VerifiedEvent, VerifyingKey87,
     checkpoint::{LOG_CONTEXT, Observations, SIG_SIZE, WITNESS_CONTEXT},
     directory::{self, Directory, MAX_PREFIX_BITS, Population, Summary},
     tlog::{Frontier, Hash, MAX_EXTENSION_ROOTS, empty_root, leaf_hash},
@@ -496,6 +496,23 @@ impl<'a> Certificate<'a> {
     }
 }
 
+/// Run standalone checks for each event, keeping the original order.
+/// Directory replay and the log frontier still depend on that order.
+pub fn verify_events<'a>(events: &[Event<'a>]) -> Result<Vec<VerifiedEvent<'a>>, Error> {
+    #[cfg(feature = "parallel")]
+    if events.len() >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return events
+            .par_iter()
+            .map(|event| event.verify().map_err(|_| Error::InvalidEvent))
+            .collect();
+    }
+    events
+        .iter()
+        .map(|event| event.verify().map_err(|_| Error::InvalidEvent))
+        .collect()
+}
+
 /// Validate a nonempty advance (§6.2) without modifying the durable base.
 /// The witness verifies the target log signature in the request header.
 /// The log also runs this check *before* reserving and signing that body.
@@ -528,10 +545,7 @@ pub fn validate_batch(
     }
     target.check_frontier(&next)?;
 
-    let verified = events
-        .into_iter()
-        .map(|event| event.verify().map_err(|_| Error::InvalidEvent))
-        .collect::<Result<Vec<_>, _>>()?;
+    let verified = verify_events(&events)?;
     let mut ids: Vec<_> = verified.iter().map(|v| v.event().identity()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -549,9 +563,8 @@ pub fn validate_batch(
             Error::InvalidProof
         }
     })?;
-    for event in &verified {
-        tree.append(event).map_err(|_| Error::InvalidProof)?;
-    }
+    tree.append_batch(&verified)
+        .map_err(|_| Error::InvalidProof)?;
     if &Body::from_replay(base.log, &next, &tree)? != target {
         return Err(Error::InvalidBody);
     }

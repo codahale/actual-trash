@@ -228,6 +228,13 @@ impl Summary {
         Self::hash_node(depth, children)
     }
 
+    fn lift(mut self, first: Prefix, depth: u16) -> Self {
+        for d in (depth..first.depth).rev() {
+            self = self.parent(first.key, d);
+        }
+        self
+    }
+
     pub(super) fn ranked(mut self, pair: [u64; 2]) -> Self {
         let mut h = Sha512::default();
         h.update(b"actual-trash-v1 hash:dir:ranked");
@@ -238,6 +245,22 @@ impl Summary {
         self.digest = h.finalize();
         self
     }
+}
+
+// Each compressed edge consists entirely of unranked unary nodes
+// between its endpoint and this depth, independent of the upper tree.
+pub(super) fn lift_tails(edges: &mut [(Prefix, Summary)]) {
+    let lift = |(path, node): &mut (Prefix, Summary)| {
+        *node = node.lift(*path, LIFT_DEPTH);
+        *path = Prefix::new(path.key, LIFT_DEPTH).unwrap();
+    };
+    #[cfg(feature = "parallel")]
+    if edges.len() >= 8 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        edges.par_iter_mut().for_each(lift);
+        return;
+    }
+    edges.iter_mut().for_each(lift);
 }
 
 impl Leaf {
@@ -357,25 +380,6 @@ impl Directory {
         }
     }
 
-    // Expand a compressed edge once while loading authenticated paths or
-    // installing a leaf. Subsequent sibling queries can reuse the long
-    // unranked tail even if a new fork splits the edge above it.
-    pub(super) fn lift_unranked(
-        &mut self,
-        first: Prefix,
-        mut node: Summary,
-        depth: u16,
-    ) -> Summary {
-        debug_assert!(depth > self.population.depth());
-        for d in (depth..first.depth).rev() {
-            node = node.parent(first.key, d);
-            if d == LIFT_DEPTH {
-                self.lifted.insert(Prefix::new(first.key, d).unwrap(), node);
-            }
-        }
-        node
-    }
-
     // Lift a cached digest through the intervening unary path.
     pub(super) fn summary(&self, path: Prefix) -> Summary {
         let Some((first, mut node)) = self.first(path) else {
@@ -413,6 +417,42 @@ impl Directory {
         Ok(effect)
     }
 
+    // Both PathView and Directory::open explicitly load absent target leaves.
+    // Apply each owner's changes in order before hashing independent leaf
+    // paths. Never materialize an ID outside the authenticated target set.
+    pub(crate) fn append_batch(
+        &mut self,
+        events: &[VerifiedEvent<'_>],
+    ) -> Result<Vec<Leaf>, Error> {
+        let mut latest = BTreeMap::new();
+        let mut history = Vec::with_capacity(events.len());
+        let mut size = self.size;
+        for event in events {
+            let id = event.event().identity();
+            let leaf = latest
+                .entry(id)
+                .or_insert(*self.leaves.get(&id).ok_or(Error::InvalidProof)?);
+            if leaf.apply(size, event)? != Effect::RepeatedRevoke {
+                history.push(*leaf);
+            }
+            size += 1;
+        }
+        drop(latest);
+
+        // Only the unranked tails are independent. Forks, ranks and
+        // population splits must observe all earlier history entries.
+        let mut tails: Vec<_> = history
+            .iter()
+            .map(|leaf| (Prefix::new(leaf.id, BITS).unwrap(), leaf.summary()))
+            .collect();
+        lift_tails(&mut tails);
+        for (&leaf, (_, tail)) in history.iter().zip(tails) {
+            self.install_with_tail(leaf, self.leaves[&leaf.id].modified, Some(tail));
+        }
+        self.size = size;
+        Ok(history)
+    }
+
     // In sorted order a closest prefix match must be an immediate
     // neighbor. Below the last divergence every sibling is empty.
     pub(super) fn sibling_depth(&self, id: Identity) -> u16 {
@@ -428,6 +468,10 @@ impl Directory {
     }
 
     fn install(&mut self, leaf: Leaf, old: u64) {
+        self.install_with_tail(leaf, old, None);
+    }
+
+    fn install_with_tail(&mut self, leaf: Leaf, old: u64, tail: Option<Summary>) {
         let id = leaf.id;
         let mut node = leaf.summary();
         if !self.partial {
@@ -439,7 +483,16 @@ impl Directory {
         self.terminal(terminal, node);
         let b = self.population.depth();
         let depth = self.sibling_depth(id).max(b + 1);
-        node = self.lift_unranked(terminal, node, depth);
+        // Check against the live tree here. Even a new sibling from
+        // this batch can force the path to fork below the cache depth.
+        if depth <= LIFT_DEPTH {
+            let path = Prefix::new(id, LIFT_DEPTH).unwrap();
+            let tail = tail.unwrap_or_else(|| node.lift(terminal, LIFT_DEPTH));
+            self.lifted.insert(path, tail);
+            node = tail.lift(path, depth);
+        } else {
+            node = node.lift(terminal, depth);
+        }
         for d in (0..depth).rev() {
             let path = Prefix::new(id, d).unwrap();
             let right = bit(id, d);

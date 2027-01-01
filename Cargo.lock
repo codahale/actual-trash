@@ -101,6 +101,7 @@ dependencies = [
  "actual-trash-identity",
  "base64 0.23.1",
  "proptest",
+ "rayon",
  "verified-garbage",
 ]
 

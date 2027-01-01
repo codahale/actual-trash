@@ -1,6 +1,10 @@
 use super::*;
 use crate::storage::{Role, Store};
-use actual_trash_keys::{SigningRequest, directory::Directory, tlog::Frontier};
+use actual_trash_keys::{
+    SigningRequest,
+    directory::{Directory, Effect},
+    tlog::Frontier,
+};
 use verified_garbage::mldsa87::SigningKey87;
 
 fn signed(seed: u8, revoke: bool) -> Vec<u8> {

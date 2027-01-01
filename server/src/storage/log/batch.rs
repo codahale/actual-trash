@@ -7,8 +7,8 @@ use crate::{
 };
 use actual_trash_keys::{
     Event,
-    certificate::{Body, MAX_BATCH_BYTES, Pins, validate_batch},
-    directory::{Effect, Fork, Leaf, Prefix},
+    certificate::{Body, MAX_BATCH_BYTES, Pins, validate_batch, verify_events},
+    directory::{Fork, Leaf, Prefix},
     tlog::{Frontier, leaf_hash},
 };
 use axum::body::Bytes;
@@ -75,45 +75,44 @@ impl Batch {
         }
         let mut data = Vec::with_capacity(upper.min(limit as usize * Event::MAX_SIZE));
         let mut ranges = Vec::with_capacity(limit as usize);
-        for index in start..start + limit {
-            let raw = events::event(db, end, index)?;
+        events::scan(db, start, start + limit, |raw| {
             let next = data.len() + raw.len();
             if next > upper {
                 if fixed {
                     return Err(Error::Corrupt);
                 }
-                break;
+                return Ok(false);
             }
             ranges.push(data.len()..next);
-            data.extend_from_slice(&raw);
-        }
+            data.extend_from_slice(raw);
+            Ok(true)
+        })?;
         let mut selected = ranges
             .into_iter()
             .map(|range| Event::parse(&data[range]).map_err(|_| Error::Corrupt))
             .collect::<Result<Vec<_>>>()?;
         let mut raw_len = data.len();
+        let mut loaded = None;
         while !selected.is_empty() {
             let mut ids: Vec<_> = selected.iter().map(Event::identity).collect();
             ids.sort_unstable();
             ids.dedup();
-            let mut view = timed!("paths", base.paths(db, &ids))?;
+            let mut view = match loaded.take() {
+                Some(view) => view,
+                None => timed!("paths", base.paths(db, &ids))?,
+            };
             let proof = timed!("proof", view.witness_proof(&ids))?;
             let total = raw_len + proof.len();
             let mut available = upper;
             if total <= upper {
                 let mut frontier = base.frontier.clone();
-                let mut history = Vec::with_capacity(selected.len());
-                timed!(
-                    "reduce",
+                let history = timed!("reduce", {
                     for event in &selected {
                         frontier.append(leaf_hash(event.as_bytes()))?;
-                        let verified = event.verify().map_err(|_| Error::Corrupt)?;
-                        if view.append(&verified)? != Effect::RepeatedRevoke {
-                            // A later event for the same identity can overwrite this leaf.
-                            history.push(view.leaf(event.identity())?);
-                        }
                     }
-                );
+                    let verified = verify_events(&selected).map_err(|_| Error::Corrupt)?;
+                    view.append_batch(&verified)?
+                });
                 let body = Body::from_parts(
                     base.body.log_id(),
                     frontier.size(),
@@ -155,6 +154,10 @@ impl Batch {
                         history,
                     });
                 }
+            } else {
+                // The shorter prefix opens a subset of the same paths. The
+                // proof must change, but this view has not applied any events.
+                loaded = Some(view);
             }
             if fixed {
                 return Err(Error::Corrupt);
@@ -181,7 +184,7 @@ impl Batch {
         let mut data = self.data.get(..self.raw_len).ok_or(Error::Corrupt)?;
         events::scan(tx, base.body.tree_size(), size, |raw| {
             data = data.strip_prefix(raw).ok_or(Error::Corrupt)?;
-            Ok(())
+            Ok(true)
         })?;
         if !data.is_empty() {
             return Err(Error::Corrupt);

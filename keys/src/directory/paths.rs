@@ -5,7 +5,7 @@ use super::{
     Directory, Effect, Error, Identity, Leaf, Openings, Population, Prefix, Summary, VerifiedEvent,
     group_targets,
     proof::root_path,
-    tree::{BITS, LIFT_DEPTH},
+    tree::{BITS, LIFT_DEPTH, lift_tails},
 };
 
 /// A real fork and its two nonempty child subtrees in left-to-right order.
@@ -104,6 +104,12 @@ impl PathView {
         self.tree.append(event)
     }
 
+    /// Apply verified events in log order. Return each history entry at
+    /// its original position, including intermediate updates to one owner.
+    pub fn append_batch(&mut self, events: &[VerifiedEvent<'_>]) -> Result<Vec<Leaf>, Error> {
+        self.tree.append_batch(events)
+    }
+
     pub fn witness_proof(&self, ids: &[Identity]) -> Result<Vec<u8>, Error> {
         for &id in ids {
             self.leaf(id)?;
@@ -163,27 +169,9 @@ impl Directory {
         first: Prefix,
         ids: &[Identity],
     ) -> Result<(), S::Error> {
-        enum Step {
-            Read(Prefix, u16),
-            Join(Prefix, Summary),
-        }
-        let mut stack = vec![Step::Read(first, 0)];
-        while let Some(step) = stack.pop() {
-            let (path, start) = match step {
-                Step::Read(path, start) => (path, start),
-                Step::Join(path, expected) => {
-                    let children = [false, true].map(|right| self.summary(path.child(right)));
-                    let mut node = Summary::node(path.depth, children);
-                    if let Some(&[_, second, third]) = self.ranks.get(&path) {
-                        node = node.ranked([second, third]);
-                    }
-                    if node != expected || children[0].modified == children[1].modified {
-                        return Err(Error::InvalidProof.into());
-                    }
-                    self.forks.insert(path, node);
-                    continue;
-                }
-            };
+        let mut edges = Vec::new();
+        let mut stack = vec![(first, 0)];
+        while let Some((path, start)) = stack.pop() {
             let i = ids.partition_point(|&id| id < path.key);
             let selected = ids.get(i).is_some_and(|&id| path.contains(id));
             let node = if path.depth == BITS {
@@ -205,9 +193,9 @@ impl Directory {
                     }
                 }
                 if selected {
-                    stack.push(Step::Join(path, fork.summary));
+                    self.forks.insert(path, fork.summary);
                     for child in fork.children.into_iter().rev() {
-                        stack.push(Step::Read(child, path.depth + 1));
+                        stack.push((child, path.depth + 1));
                     }
                 }
                 fork.summary
@@ -215,10 +203,8 @@ impl Directory {
             if node.modified == 0 || node.modified > self.size {
                 return Err(Error::InvalidProof.into());
             }
-            // The compressed edge crosses the cache depth. Its lower
-            // endpoint is checked by the join below this edge, if opened.
             if start <= LIFT_DEPTH && path.depth > LIFT_DEPTH {
-                self.lift_unranked(path, node, LIFT_DEPTH);
+                edges.push((path, node));
             }
             if path.depth == BITS || !selected {
                 self.terminal(path, node);
@@ -232,6 +218,21 @@ impl Directory {
             if d >= start && (d < path.depth || (selected && d == path.depth)) {
                 let pair = source.ranks(node.modified)?;
                 self.record_ranks(Prefix::new(path.key, d)?, node.modified, pair)?;
+            }
+        }
+        lift_tails(&mut edges);
+        self.lifted.extend(edges);
+
+        // Prefix ordering visits deeper forks first in reverse. Check
+        // every opened fork before relying on it to validate its parent.
+        for (&path, &expected) in self.forks.iter().rev() {
+            let children = [false, true].map(|right| self.summary(path.child(right)));
+            let mut node = Summary::node(path.depth, children);
+            if let Some(&[_, second, third]) = self.ranks.get(&path) {
+                node = node.ranked([second, third]);
+            }
+            if node != expected || children[0].modified == children[1].modified {
+                return Err(Error::InvalidProof.into());
             }
         }
         Ok(())

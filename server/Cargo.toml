@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 actual-trash-https = { workspace = true, features = ["transport"] }
-actual-trash-keys = { path = "../keys" }
+actual-trash-keys = { path = "../keys", features = ["parallel"] }
 axum = { version = "0.8", default-features = false, features = ["original-uri"] }
 clap.workspace = true
 getrandom.workspace = true

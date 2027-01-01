@@ -123,18 +123,19 @@ pub(super) fn interval(db: &Connection, size: u64, start: u64, end: u64) -> Resu
     let mut bytes = Vec::with_capacity((stop - start) as usize * Event::MAX_SIZE);
     scan(db, start, stop, |raw| {
         bytes.extend_from_slice(raw);
-        Ok(())
+        Ok(true)
     })?;
     bytes.extend_from_slice(roots(db, size, stop, end)?.as_flattened());
     Ok(bytes)
 }
 
-/// Visit exactly the requested dense prefix in order, checking every stored hash.
+/// Visit a dense range in order and check every stored hash. The visitor
+/// returns false to stop at the first event outside the batch budget.
 pub(super) fn scan(
     db: &Connection,
     start: u64,
     end: u64,
-    mut visit: impl FnMut(&[u8]) -> Result<()>,
+    mut visit: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<()> {
     let mut stmt = db.prepare_cached(
         "SELECT hash, raw, idx FROM events WHERE idx >= ?1 AND idx < ?2 ORDER BY idx",
@@ -145,7 +146,9 @@ pub(super) fn scan(
         if key(index) != row.get::<_, i64>(2)? {
             return Err(Error::Corrupt);
         }
-        visit(occurrence(row)?)?;
+        if !visit(occurrence(row)?)? {
+            break;
+        }
     }
     Ok(())
 }
