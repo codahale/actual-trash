@@ -1,7 +1,7 @@
 //! Readers restrict every lookup to a single serving version.
 
 use super::{
-    Owned, State, events, load_version,
+    Owned, Role, State, events, load_version,
     sql::{Read, key, number},
 };
 use crate::{Error, Result};
@@ -12,7 +12,7 @@ use actual_trash_keys::{
     tlog::{Frontier, Hash},
 };
 use rusqlite::{Connection, Row};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn serving(row: &Row<'_>) -> Result<(State, Vec<u8>)> {
     let (state, cert) = load_version(row)?;
@@ -40,7 +40,7 @@ impl Reader {
     pub fn at(&self, size: u64) -> Result<Option<Snapshot>> {
         self.get(|db| {
             let mut stmt = db.prepare_cached(
-                "SELECT size,body,frontier,first,certificate FROM serving WHERE size=?",
+                "SELECT size,body,frontier,first,certificate FROM serving WHERE size=? AND expired=0",
             )?;
             stmt.query([key(size)])?.next()?.map(serving).transpose()
         })
@@ -50,57 +50,106 @@ impl Reader {
         &self,
         select: impl FnOnce(&Connection) -> Result<Option<(State, Vec<u8>)>>,
     ) -> Result<Option<Snapshot>> {
+        let mut pins = self.0.pins.lock().map_err(|_| Error::Corrupt)?;
         let db = self.0.db.begin_read()?;
         let Some((state, cert)) = select(&db)? else {
             return Ok(None);
         };
+        let source = match self.0.role {
+            Role::Log => Source::Log(db),
+            Role::Directory => {
+                *pins.entry(state.body.tree_size()).or_default() += 1;
+                Source::Directory(Pin {
+                    owned: self.0.clone(),
+                    size: state.body.tree_size(),
+                })
+            }
+        };
         Ok(Some(Snapshot {
-            db: Arc::new(Mutex::new(db)),
+            source,
             state,
             cert,
         }))
     }
+
+    /// Reserve the sizes before pruning can retire them. Load certificates
+    /// only as needed. No SQLite cursor survives a blocked response.
     pub(super) fn retained(&self) -> Result<impl Iterator<Item = Result<Snapshot>>> {
-        let db = self.0.db.begin_read()?;
-        let mut versions = Vec::new();
-        {
-            let mut stmt = db.prepare_cached(
-                "SELECT size,body,frontier,first,certificate FROM serving ORDER BY size DESC",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                versions.push(serving(row)?);
-            }
+        if self.0.role != Role::Directory {
+            return Err(Error::Configuration);
         }
-        let db = Arc::new(Mutex::new(db));
-        Ok(versions.into_iter().map(move |(state, cert)| {
+        let mut pins = self.0.pins.lock().map_err(|_| Error::Corrupt)?;
+        let versions: Vec<_> = self
+            .versions()?
+            .into_iter()
+            .map(|size| {
+                *pins.entry(size).or_default() += 1;
+                Pin {
+                    owned: self.0.clone(),
+                    size,
+                }
+            })
+            .collect();
+        drop(pins);
+        Ok(versions.into_iter().map(|pin| {
+            let db = pin.owned.db.begin_read()?;
+            let mut stmt = db.prepare_cached(
+                "SELECT size,body,frontier,first,certificate FROM serving WHERE size=?",
+            )?;
+            let (state, cert) =
+                serving(stmt.query([key(pin.size)])?.next()?.ok_or(Error::Corrupt)?)?;
             Ok(Snapshot {
+                source: Source::Directory(pin),
                 state,
                 cert,
-                db: db.clone(),
             })
         }))
     }
 
     pub fn versions(&self) -> Result<Vec<u64>> {
         let db = self.0.db.begin_read()?;
-        let mut stmt = db.prepare_cached("SELECT size FROM serving ORDER BY size DESC")?;
+        let mut stmt =
+            db.prepare_cached("SELECT size FROM serving WHERE expired=0 ORDER BY size DESC")?;
         Ok(stmt
             .query_map([], |row| row.get(0).map(number))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
 
+struct Pin {
+    owned: Arc<Owned>,
+    size: u64,
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut pins = self.owned.pins.lock().unwrap();
+        let count = pins.get_mut(&self.size).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            pins.remove(&self.size);
+        }
+    }
+}
+
+// Publication immediately removes old log paths. Directory versions can be
+// looked up again from a short transaction even after their metadata expires.
+enum Source {
+    Log(Read),
+    Directory(Pin),
+}
+
 pub struct Snapshot {
-    db: Arc<Mutex<Read>>,
+    source: Source,
     state: State,
     cert: Vec<u8>,
 }
 
 impl Snapshot {
     fn read<T>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let db = self.db.lock().map_err(|_| Error::Corrupt)?;
-        query(&db)
+        match &self.source {
+            Source::Log(db) => query(db),
+            Source::Directory(pin) => query(&*pin.owned.db.begin_read()?),
+        }
     }
 
     pub fn body(&self) -> &Body {
@@ -156,6 +205,16 @@ impl Snapshot {
         new: &Hash,
         emit: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<bool> {
-        self.read(|db| events::history(|| Ok(db), self.size(), id, old, new, emit))
+        match &self.source {
+            Source::Log(db) => events::history(|| Ok(&**db), self.size(), id, old, new, emit),
+            Source::Directory(pin) => events::history(
+                || pin.owned.db.begin_read(),
+                self.size(),
+                id,
+                old,
+                new,
+                emit,
+            ),
+        }
     }
 }

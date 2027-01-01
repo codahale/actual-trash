@@ -64,6 +64,8 @@ fn check_binding(db: &Connection, expected: &[u8]) -> Result<()> {
 }
 
 struct Owned {
+    role: Role,
+    pins: std::sync::Mutex<std::collections::BTreeMap<u64, usize>>,
     db: Database,
 }
 
@@ -213,13 +215,17 @@ impl<'a> Store<'a> {
     fn connect(path: &Path, role: Role, pins: Pins<'a>, create: bool) -> Result<Self> {
         let path = path.canonicalize()?;
         let db = Database::open(&path)?;
-        let owned = Arc::new(Owned { db });
+        let owned = Arc::new(Owned {
+            role,
+            pins: Default::default(),
+            db,
+        });
         let config = binding(role, &pins);
         if create {
             let tx = owned.write()?;
             tx.execute_batch("CREATE TABLE deployment(id INTEGER PRIMARY KEY CHECK(id=0),binding BLOB NOT NULL) STRICT;
                 CREATE TABLE serving(size INTEGER PRIMARY KEY,body BLOB NOT NULL,frontier BLOB NOT NULL,
-                    first BLOB,certificate BLOB NOT NULL,retired INTEGER) STRICT;
+                    first BLOB,certificate BLOB NOT NULL,retired INTEGER,expired INTEGER NOT NULL DEFAULT 0) STRICT;
                 CREATE TABLE private(id INTEGER PRIMARY KEY CHECK(id=0),size INTEGER NOT NULL,body BLOB NOT NULL,
                     frontier BLOB NOT NULL,first BLOB,certificate BLOB NOT NULL,origin INTEGER NOT NULL) STRICT;")?;
             tx.execute("INSERT INTO deployment VALUES(0,?)", [&config])?;
@@ -304,8 +310,21 @@ impl<'a> Store<'a> {
         let Some(cutoff) = now.checked_sub(RETENTION) else {
             return Ok(());
         };
+        // Serialize pin acquisition with retiring metadata. A reader that
+        // already selected an expired version still needs its map paths.
+        let pins = self.owned.pins.lock().map_err(|_| Error::Corrupt)?;
         let tx = self.owned.write()?;
-        tx.execute("DELETE FROM serving WHERE retired<=?", [key(cutoff)])?;
+        tx.execute(
+            "UPDATE serving SET expired=1 WHERE retired<=? AND expired=0",
+            [key(cutoff)],
+        )?;
+        match pins.keys().next() {
+            Some(&size) => tx.execute(
+                "DELETE FROM serving WHERE expired=1 AND size<?",
+                [key(size)],
+            )?,
+            None => tx.execute("DELETE FROM serving WHERE expired=1", [])?,
+        };
         let first: Option<i64> = tx.query_row("SELECT min(size) FROM serving", [], |r| r.get(0))?;
         if let Some(n) = first {
             map::prune(&tx, number(n))?;

@@ -8,7 +8,7 @@ use crate::{
 use actual_trash_https::BINARY;
 use actual_trash_keys::{
     Identity,
-    directory::{Leaf, MAX_PREFIX_BITS, Prefix, Value, verify_group},
+    directory::{Bucket, Leaf, MAX_PREFIX_BITS, Prefix, Value, verify_group},
     tlog::Hash,
 };
 use axum::{
@@ -62,6 +62,13 @@ pub fn router(reader: Reader) -> Router {
             reader,
             slots: Arc::new(Semaphore::new(16)),
         })
+}
+
+// Release the other retained versions before waiting on the consumer.
+enum Selected {
+    BadDepth,
+    Proof(Prefix),
+    Bucket(Bucket, u128),
 }
 
 enum Query {
@@ -151,8 +158,7 @@ impl Query {
     }
 
     fn serve(self, reader: &Reader, out: &Output) -> Result<StatusCode> {
-        let mut retained = reader.retained()?;
-        let Some(current) = retained.next().transpose()? else {
+        let Some(current) = reader.current()? else {
             return Ok(MISSING);
         };
         match self {
@@ -175,32 +181,71 @@ impl Query {
                 }
             }
             Self::Proof(..) | Self::Bucket(..) => {
-                for item in std::iter::once(Ok(current)).chain(retained) {
-                    if out.0.is_closed() {
-                        break;
-                    }
-                    if let Some(status) = self.version(&item?, out)? {
-                        return Ok(status);
+                let Some((snapshot, selected)) = self.select(reader, current, out)? else {
+                    return Ok(MISSING);
+                };
+                match selected {
+                    Selected::BadDepth => return Ok(BAD),
+                    Selected::Proof(group) => out.send(snapshot.group_proof(group)?)?,
+                    Selected::Bucket(bucket, end) => {
+                        if end / 2 < u128::from(snapshot.body().population().count()) {
+                            let mut state = bucket.openings();
+                            for rank in 1..=end {
+                                if out.0.is_closed() {
+                                    break;
+                                }
+                                let Some((leaf, proof)) = snapshot.next_opening(&mut state)? else {
+                                    break;
+                                };
+                                if rank > end / 2 {
+                                    out.send(record(&snapshot, leaf, &proof)?)?;
+                                }
+                            }
+                        }
                     }
                 }
-                return Ok(MISSING);
             }
         }
         Ok(StatusCode::OK)
     }
 
+    fn select(
+        &self,
+        reader: &Reader,
+        current: Snapshot,
+        out: &Output,
+    ) -> Result<Option<(Snapshot, Selected)>> {
+        if let Some(selected) = self.version(&current)? {
+            return Ok(Some((current, selected)));
+        }
+        let before = current.body().tree_size();
+        drop(current);
+        for item in reader.retained()? {
+            if out.0.is_closed() {
+                break;
+            }
+            let item = item?;
+            if item.body().tree_size() < before
+                && let Some(selected) = self.version(&item)?
+            {
+                return Ok(Some((item, selected)));
+            }
+        }
+        Ok(None)
+    }
+
     // A bucket can remain available after the rest of its map has changed.
     // Match the requested prefix and digest against each retained snapshot.
-    fn version(&self, snapshot: &Snapshot, out: &Output) -> Result<Option<StatusCode>> {
+    fn version(&self, snapshot: &Snapshot) -> Result<Option<Selected>> {
         let body = snapshot.body();
         let depth = body.population().depth();
         let group_depth = depth.saturating_sub(5);
         match *self {
             Self::Proof(digest, group) if body.directory_root().digest == digest => {
                 if group.depth() != group_depth {
-                    return Ok(Some(BAD));
+                    return Ok(Some(Selected::BadDepth));
                 }
-                out.send(snapshot.group_proof(group)?)?;
+                Ok(Some(Selected::Proof(group)))
             }
             Self::Bucket(prefix, root, end) if prefix.depth() == depth => {
                 let group = Prefix::new(prefix.key(), group_depth)?;
@@ -215,27 +260,10 @@ impl Query {
                     .into_iter()
                     .find(|b| b.prefix() == prefix)
                     .ok_or(Error::Corrupt)?;
-                if bucket.summary().digest != root {
-                    return Ok(None);
-                }
-                if end / 2 < u128::from(body.population().count()) {
-                    let mut state = bucket.openings();
-                    for rank in 1..=end {
-                        if out.0.is_closed() {
-                            break;
-                        }
-                        let Some((leaf, proof)) = snapshot.next_opening(&mut state)? else {
-                            break;
-                        };
-                        if rank > end / 2 {
-                            out.send(record(snapshot, leaf, &proof)?)?;
-                        }
-                    }
-                }
+                Ok((bucket.summary().digest == root).then_some(Selected::Bucket(bucket, end)))
             }
-            _ => return Ok(None),
+            _ => Ok(None),
         }
-        Ok(Some(StatusCode::OK))
     }
 }
 
@@ -263,7 +291,7 @@ fn record(snapshot: &Snapshot, leaf: Leaf, proof: &[u8]) -> Result<Vec<u8>> {
 }
 
 // Keep at most two queued records per worker. Cancellation releases the
-// read transaction and permit even when the writer was blocked on a send.
+// version pin and permit even when the writer was blocked on a send.
 enum Part {
     Data(Bytes),
     End(StatusCode),
