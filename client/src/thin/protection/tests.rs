@@ -255,6 +255,7 @@ fn torn_pin_and_frontier_preserve_pending_owner_and_authorizations() -> Result<(
         Err(Error::Configuration)
     ));
     profile.set_len(len - 65)?;
+    drop(profile); // Windows needs the handle closed before reset replaces the profile.
     let mut lost = ClientStore::open(&path, config())?;
     assert!(lost.checkpoint().is_none());
     lost.authorize_pin_reset()?;
