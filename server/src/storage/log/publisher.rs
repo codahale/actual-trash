@@ -18,7 +18,7 @@ use axum::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -35,6 +35,13 @@ pub struct Publisher {
     key: Arc<SigningKey87>,
     peers: Vec<Arc<Peer>>,
     tls: Option<TlsConnector>,
+}
+
+// The final receiver drops when all first uploads have acquired capacity
+// and built their requests. The next batch can start before replies arrive.
+struct Initial {
+    payload: Payload,
+    _queued: watch::Receiver<()>,
 }
 
 struct Peer {
@@ -82,26 +89,41 @@ impl Publisher {
 
     /// Returning from the worker stops the listener on a local failure.
     /// Network failures affect only the corresponding witness.
-    pub async fn run(self, interval: Duration) {
-        if let Err(error) = self.publish(interval).await {
+    /// Accumulate for at most `delay` after an idle log admits its first
+    /// group. Drain outstanding admissions immediately after each quorum.
+    pub async fn run(self, delay: Duration) {
+        if let Err(error) = self.publish(delay).await {
             eprintln!("log publication stopped: {error}");
         }
     }
 
-    async fn publish(self, interval: Duration) -> https::Result<()> {
-        let interval = interval.clamp(Duration::from_millis(1), CADENCE);
+    async fn publish(self, delay: Duration) -> https::Result<()> {
+        let delay = delay.clamp(Duration::from_millis(1), CADENCE);
         // Bound full uploads separately so a stalled renewal cannot delay
         // the next advance. A full request can be as large as 64 MiB.
         let advances = Arc::new(Semaphore::new(4));
         let renewals = Arc::new(Semaphore::new(64));
         let mut tasks = JoinSet::new();
         let mut active: Option<(u64, bool, watch::Sender<()>)> = None;
-        let mut queued = Weak::new();
-        let mut next = Instant::now();
-        let mut renewal = next;
+        let (queued, _) = watch::channel(());
+        let mut growth = self.log.growth.subscribe();
+        // Check recovered state immediately, before waiting for new arrivals.
+        let mut renewal = Instant::now();
+        let mut next = Some(renewal);
         loop {
             tokio::select! {
-                _ = sleep_until(next) => (),
+                _ = growth.changed() => {
+                    next = Some(match *growth.borrow_and_update() {
+                        Some(first) => first + delay,
+                        None => Instant::now(),
+                    });
+                    continue;
+                }
+                _ = async {
+                    sleep_until(next.unwrap()).await;
+                    queued.closed().await;
+                }, if next.is_some() => (),
+                _ = sleep_until(renewal) => (),
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                     result??;
                     continue;
@@ -109,16 +131,16 @@ impl Publisher {
             }
             let now = Instant::now();
             let renew = now >= renewal;
+            if renew {
+                renewal = now + CADENCE;
+            }
+            let grow = queued.is_closed() && next.is_some_and(|at| now >= at);
+            if grow {
+                next = None;
+            }
             let log = self.log.clone();
             let key = self.key.clone();
-            // Only one batch may be waiting for its first uploads. Neither
-            // publication nor renewal waits for these witnesses to reply.
-            let grow = queued.strong_count() == 0;
             let round = spawn_blocking(move || log.prepare_round(&key, renew, grow)).await??;
-            next = Instant::now() + interval;
-            if renewal > now {
-                next = next.min(renewal);
-            }
             let Some((round, initial)) = round else {
                 continue;
             };
@@ -137,10 +159,12 @@ impl Publisher {
             }
             renewal = Instant::now() + CADENCE;
             let permits = if round.renewal { &renewals } else { &advances };
-            let initial = initial.map(Arc::new);
-            if let Some(payload) = &initial {
-                queued = Arc::downgrade(payload);
-            }
+            let initial = initial.map(|payload| {
+                Arc::new(Initial {
+                    payload,
+                    _queued: queued.subscribe(),
+                })
+            });
             let round = Arc::new(round);
             // Supersede retries and probes, preserving first uploads and
             // accepting late signatures and hints for the original body.
@@ -176,7 +200,7 @@ impl Peer {
         tls: Option<TlsConnector>,
         permits: Arc<Semaphore>,
         mut ticks: watch::Receiver<()>,
-        mut initial: Option<Arc<Payload>>,
+        mut initial: Option<Arc<Initial>>,
     ) -> https::Result<()> {
         let session = self.endpoint.session(tls.as_ref());
         let end = round.body.tree_size();
@@ -208,9 +232,10 @@ impl Peer {
             let old = conflict.or_else(|| *self.hint.lock().unwrap());
             let store = log.clone();
             let target = round.clone();
-            let wire =
-                spawn_blocking(move || store.build_request(&target, old, probe, first.as_deref()))
-                    .await??;
+            let wire = spawn_blocking(move || {
+                store.build_request(&target, old, probe, first.as_ref().map(|i| &i.payload))
+            })
+            .await??;
             let Some(wire) = wire else { return Ok(()) };
             if cancellable && ticks.has_changed().is_err() {
                 return Ok(());

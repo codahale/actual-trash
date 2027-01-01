@@ -182,7 +182,7 @@ fn reject_zero_limits_before_serving() {
         "--max-per-identity",
         "--max-per-ip",
         "--window-seconds",
-        "--interval-seconds",
+        "--batch-delay-ms",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_actual-trash-log"))
             .current_dir(dir.path())

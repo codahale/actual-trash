@@ -175,7 +175,7 @@ fn log_cmd(root: &Path, witnesses: &[Process; 4]) -> Command {
 fn start_log(root: &Path, witnesses: &[Process; 4]) -> Process {
     run(
         &mut log_cmd(root, witnesses),
-        &["--ca", "ca", "--interval-seconds", "1"],
+        &["--ca", "ca", "--batch-delay-ms", "50"],
     )
 }
 

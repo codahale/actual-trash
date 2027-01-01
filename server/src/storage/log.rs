@@ -178,6 +178,9 @@ pub struct Log {
     owned: Arc<Owned>,
     writer: Mutex<Writer>,
     published: tokio::sync::watch::Sender<u64>,
+    // Some marks the first durable arrival at an idle log. None signals
+    // remaining backlog after quorum, ready for immediate publication.
+    growth: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -262,6 +265,7 @@ impl Log {
                     .map_or(0, |p| p.body.tree_size()),
             ),
             writer: Mutex::new(writer),
+            growth: tokio::sync::watch::channel(None).0,
         })
     }
 
@@ -323,7 +327,16 @@ impl Log {
             }
         }
         if next.admitted.size() != writer.head.admitted.size() {
+            let idle = writer.head.pending.is_none()
+                && writer
+                    .head
+                    .published
+                    .as_ref()
+                    .is_some_and(|p| p.body.tree_size() == writer.head.admitted.size());
             writer.commit(tx, next)?;
+            if idle {
+                self.growth.send_replace(Some(tokio::time::Instant::now()));
+            }
         }
         Ok(results)
     }
@@ -500,6 +513,9 @@ impl Log {
         writer.commit(tx, next)?;
         if advance {
             self.published.send_replace(body.tree_size());
+            if writer.head.admitted.size() > body.tree_size() {
+                self.growth.send_replace(None);
+            }
         }
         Ok(true)
     }

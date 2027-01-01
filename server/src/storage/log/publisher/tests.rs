@@ -239,6 +239,34 @@ async fn redirect_before_and_after_installation_probes_original_witness() {
 }
 
 #[tokio::test]
+async fn durable_arrivals_start_one_deadline_and_quorum_releases_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, key, witness) = fixture(dir.path());
+    config.initialize().unwrap();
+    let log = Log::open(config).unwrap();
+    let signers = std::slice::from_ref(&witness);
+    expired(&log, &log.prepare(&key, false).unwrap().unwrap(), signers);
+    let mut growth = log.growth.subscribe();
+    admit(&log, 7);
+    assert!(growth.has_changed().unwrap());
+    assert!(growth.borrow_and_update().is_some());
+    admit(&log, 8);
+    assert!(!growth.has_changed().unwrap());
+    let first = log.prepare(&key, false).unwrap().unwrap();
+    admit(&log, 9);
+    assert!(!growth.has_changed().unwrap());
+    expired(&log, &first, signers);
+    assert!(growth.has_changed().unwrap());
+    assert!(growth.borrow_and_update().is_none());
+    let second = log.prepare(&key, false).unwrap().unwrap();
+    expired(&log, &second, signers);
+    assert!(!growth.has_changed().unwrap());
+    admit(&log, 10);
+    assert!(growth.has_changed().unwrap());
+    assert!(growth.borrow().is_some());
+}
+
+#[tokio::test]
 async fn stalled_renewal_does_not_block_growth_or_retry_after_publication() {
     let dir = tempfile::tempdir().unwrap();
     let (config, key, witness) = fixture(dir.path());
@@ -324,15 +352,20 @@ fn expired(log: &Log, round: &Round, signers: &[SigningKey87]) {
 
 #[tokio::test]
 async fn queued_witnesses_receive_the_initial_advance_when_the_first_wave_fails() {
-    queued_advance(false).await;
+    queued_advance(false, false).await;
 }
 
 #[tokio::test]
 async fn early_quorum_publishes_without_cancelling_queued_initial_uploads() {
-    queued_advance(true).await;
+    queued_advance(true, false).await;
 }
 
-async fn queued_advance(early_quorum: bool) {
+#[tokio::test]
+async fn backlog_resumes_when_the_last_first_upload_starts() {
+    queued_advance(true, true).await;
+}
+
+async fn queued_advance(early_quorum: bool, backlog: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (mut config, key, _) = fixture(dir.path());
     let witnesses: Vec<_> = (20..32)
@@ -373,7 +406,10 @@ async fn queued_advance(early_quorum: bool) {
     let worker = Publisher::new(log.clone(), key, endpoints, None).unwrap();
     let peers = worker.peers.clone();
     let mut jobs = JoinSet::new();
-    jobs.spawn(worker.run(Duration::from_millis(30)));
+    jobs.spawn(worker.run(CADENCE));
+    if backlog {
+        admit(&log, 13);
+    }
     let mut held = Vec::new();
     let mut servers = Vec::new();
     if early_quorum {
@@ -449,6 +485,23 @@ async fn queued_advance(early_quorum: bool) {
             .unwrap();
         while let Some(result) = first.join_next().await {
             held.push(result.unwrap());
+        }
+        if backlog {
+            // All four upload permits are still occupied. Preparation must
+            // resume without a reply, another admission or the 60 s tick.
+            assert_eq!(held.len(), 4);
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(next) = &log.lock().unwrap().head.pending {
+                        assert_eq!(next.body.tree_size(), 2);
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            return;
         }
         for (late, witness, request) in held {
             sign(witness, request);

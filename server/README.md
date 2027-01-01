@@ -97,8 +97,11 @@ numbered buckets are immutable. Owner history responses use
 and saves the signature before distribution. It publishes as soon as a
 quorum signs, including at genesis. Until then, reads see the last published
 prefix or HTTP 404 if none exists. The log can continue admitting events.
-`--interval-seconds` controls growth checks (1–60 seconds, default 60).
-An idle log requests fresh cosignatures every minute.
+After an idle period, the first durable admission starts a fixed
+`--batch-delay-ms` timer (1–60,000 ms, default 50). Subsequent arrivals
+do not extend it. At quorum the publisher drains any remaining backlog
+without a further accumulation delay. An idle log requests fresh
+cosignatures every minute, including while accumulating a batch.
 
 The log sends each new proposal to every witness, with up to four advance
 uploads at a time. Queued first attempts continue after quorum. The next
@@ -108,9 +111,10 @@ Admission and idle renewal can continue during that wait.
 `serve --max-batch-bytes` caps each new reservation at 4 MiB by default.
 Specify a byte count from 2,097,152 through 67,108,864. The limit includes
 the header and room for the largest catch-up proof under the witness policy.
-Use smaller batches for slower links and shorter growth intervals if the
-admission backlog grows. A restart with a lower limit still finishes the
-exact pending reservation, which can require up to 64 MiB per request.
+Use smaller batches for slower links. Monitor the gap between admitted
+and published events separately from HTTP acknowledgement latency.
+A restart with a lower limit still finishes the exact pending reservation,
+which can require up to 64 MiB per request.
 Connection setup has a 10 second deadline. During a transfer, each 64 KiB
 of body data renews the 30 second timeout. Allow for both transfer time and
 witness validation when sizing batches.

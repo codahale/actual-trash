@@ -287,7 +287,7 @@ async fn replicate_and_restart_offline() {
     success(log_command().arg("init"));
     let log = Service::start(
         &mut log_command(),
-        &["--ca", "ca", "--interval-seconds", "1"],
+        &["--ca", "ca", "--batch-delay-ms", "50"],
     );
     let url = log.url.clone();
     let start = || {

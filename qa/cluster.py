@@ -114,7 +114,7 @@ def services(stack, root, bins, previous=None, *, children, limits=(), crash=Fal
         log.extend(["--witness", f"{key}={url}"])
     if previous is None:
         subprocess.run([*log, "init"], cwd=root, check=True, timeout=15)
-    url = serve(stack, root, log, *ca, "--interval-seconds", "1",
+    url = serve(stack, root, log, *ca, "--batch-delay-ms", "50",
                 "--submission-token", "server.token", *limits,
                 previous=previous[0] if previous else None, **options)
     if previous is None:

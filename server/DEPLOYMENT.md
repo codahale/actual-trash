@@ -116,7 +116,7 @@ start_services() {
         witness_pids="$witness_pids $!"
     done
     sh log.sh serve --listen 127.0.0.1:9443 --tls-cert "$TLS/log-chain.pem" \
-        --tls-key "$TLS/log-key.pem" --ca roots.pem --interval-seconds 2 &
+        --tls-key "$TLS/log-key.pem" --ca roots.pem --batch-delay-ms 50 &
     log_pid=$!
     sh directory.sh serve --listen 127.0.0.1:9447 \
         --tls-cert "$TLS/directory-chain.pem" --tls-key "$TLS/directory-key.pem" \

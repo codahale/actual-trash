@@ -66,9 +66,9 @@ enum Command {
         /// File containing a bearer token required for publications.
         #[arg(long)]
         submission_token: Option<PathBuf>,
-        /// Seconds between growth checks. Idle checkpoints renew every minute.
-        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=60))]
-        interval_seconds: u64,
+        /// Milliseconds to accumulate a batch after idle. Backlog drains immediately.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=60000))]
+        batch_delay_ms: u64,
         /// Maximum bytes per new cosign request including catch-up reserve (2–64 MiB).
         #[arg(long, default_value_t = Log::DEFAULT_BATCH_BYTES)]
         max_batch_bytes: usize,
@@ -157,7 +157,7 @@ async fn main() -> Result<()> {
             listen,
             ca,
             submission_token,
-            interval_seconds,
+            batch_delay_ms,
             max_batch_bytes,
             window_seconds,
             max_publications,
@@ -185,7 +185,7 @@ async fn main() -> Result<()> {
             listen
                 .run(
                     router(log, token, limits),
-                    publisher.run(Duration::from_secs(interval_seconds)),
+                    publisher.run(Duration::from_millis(batch_delay_ms)),
                 )
                 .await?;
         }
