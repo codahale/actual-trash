@@ -1,6 +1,6 @@
 //! Run with `cargo bench -p actual-trash-server --bench storage -- <mode> [events]`.
 //! `load` and `drain` accept `[concurrency] [gap_us]`. The latter preloads
-//! all admissions. `live` accepts `[events_per_second] [interval_ms] [outage_ms]`.
+//! all admissions. `live` accepts `[events_per_second] [batch_delay_ms] [outage_ms]`.
 #![forbid(unsafe_code)]
 mod fixture;
 mod live;

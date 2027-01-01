@@ -113,6 +113,11 @@ Specify a byte count from 2,097,152 through 67,108,864. The limit includes
 the header and room for the largest catch-up proof under the witness policy.
 Use smaller batches for slower links. Monitor the gap between admitted
 and published events separately from HTTP acknowledgement latency.
+Track certification rate and HTTP 503 responses under sustained load.
+The batch delay only controls the wait after idle. It cannot bound
+inclusion latency when admissions outpace publication. See the
+[checkpoint publication benchmarks](benches/storage/PUBLICATION.md)
+for measurements with four validating witnesses.
 A restart with a lower limit still finishes the exact pending reservation,
 which can require up to 64 MiB per request.
 Connection setup has a 10 second deadline. During a transfer, each 64 KiB

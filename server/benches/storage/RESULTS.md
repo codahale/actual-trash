@@ -3,7 +3,9 @@
 The main gain came from sharing durable writes across requests. With 32
 callers, grouping on redb increased admission throughput 11.5×. Moving
 that grouped path to SQLite added another 1.82×. Faster admission can
-leave a substantial backlog for the publisher.
+leave a substantial backlog for the publisher. See the subsequent
+[checkpoint publication benchmarks](PUBLICATION.md) for changes to
+certification throughput and inclusion latency.
 
 ## HTTP admission
 

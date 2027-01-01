@@ -1,12 +1,23 @@
-//! Run a real admission group in a child so no shutdown code runs at the cut.
+//! Interrupt admissions and publication without running shutdown code.
 use super::*;
-use std::{fs, num::NonZeroU32, process::Command, sync::OnceLock};
+use std::{
+    fs,
+    num::NonZeroU32,
+    process::Command,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const ROOT: &str = "AT_GROUP_ROOT";
 static CUT: OnceLock<String> = OnceLock::new();
+// The second commit in prepare persists the signature.
+static SKIP_RESERVATION: AtomicBool = AtomicBool::new(false);
 
 pub(in crate::storage::log) fn interrupt(point: &str) {
-    if CUT.get().is_some_and(|cut| cut == point) {
+    if CUT.get().is_some_and(|cut| cut == point) && !SKIP_RESERVATION.swap(false, Ordering::Relaxed)
+    {
         std::process::exit(73);
     }
 }
@@ -138,5 +149,120 @@ fn failed_second_insert_rolls_back_the_group_and_quotas() -> Result<()> {
     ));
     drop(log);
     assert_eq!(config.audit(None)?.admitted, 2);
+    Ok(())
+}
+
+#[test]
+fn recover_publication_across_commit_and_sync() -> Result<()> {
+    // Exit without destructors. For the reservation and signature cuts
+    // the two commits happen in a single prepare call. At quorum, hold
+    // an additional admitted event outside the reserved prefix.
+    const STEP: &str = "AT_PUBLICATION_STEP";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let (config, key, witness) = fixture(root.as_ref());
+        let log = Log::open(config)?;
+        let step = std::env::var(STEP).unwrap();
+        let cut = std::env::var("AT_GROUP_CUT").unwrap();
+        if step == "publish" {
+            let round = log.prepare(&key, false)?.unwrap();
+            CUT.set(cut).unwrap();
+            confirm(&log, &round, &witness, 2);
+        } else {
+            SKIP_RESERVATION.store(step == "sign", Ordering::Relaxed);
+            CUT.set(cut).unwrap();
+            log.prepare(&key, false)?.unwrap();
+        }
+        interrupt("done");
+        panic!("missed publication crash point");
+    }
+
+    for (step, cut) in [
+        ("prepare", "before"),
+        ("prepare", "after"),
+        ("sign", "before"),
+        ("sign", "after"),
+        ("prepare", "done"),
+        ("publish", "before"),
+        ("publish", "after"),
+        ("publish", "done"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (config, key, witness) = fixture(dir.path());
+        config.initialize()?;
+        let log = Log::open(config.clone())?;
+        confirm(&log, &log.prepare(&key, false)?.unwrap(), &witness, 1);
+        let first = published(&witness);
+        admit(&log, &first);
+        let reserved = if step == "publish" {
+            let round = log.prepare(&key, false)?.unwrap();
+            let request = log.request(&round, None, false)?.unwrap();
+            admit(&log, &published(&key));
+            Some(request)
+        } else {
+            None
+        };
+        drop(log);
+        let exit = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "storage::log::tests::group_crash::recover_publication_across_commit_and_sync",
+            ])
+            .env(ROOT, dir.path())
+            .env(STEP, step)
+            .env("AT_GROUP_CUT", cut)
+            .status()?;
+        assert_eq!(exit.code(), Some(73), "{step} {cut}");
+        let report = config.audit(None);
+        if cut == "after" {
+            assert!(matches!(report, Err(Error::Rollback)));
+        } else {
+            report?;
+        }
+        let log = Log::open(config.clone())?;
+        let installed = step == "publish" && cut != "before";
+        assert_eq!(
+            log.snapshot()?.unwrap().body().tree_size(),
+            u64::from(installed)
+        );
+        {
+            let writer = log.lock()?;
+            let expected_pending = !installed && (step != "prepare" || cut != "before");
+            assert_eq!(writer.head.pending.is_some(), expected_pending);
+            if let Some(pending) = &writer.head.pending {
+                assert_eq!(
+                    pending.signature.is_some(),
+                    step == "publish" || cut == "done" || (step == "sign" && cut == "after")
+                );
+            }
+        }
+        if !installed {
+            let round = log.prepare(&key, false)?.unwrap();
+            assert_eq!(round.body.tree_size(), 1);
+            if let Some(wire) = &reserved {
+                assert_eq!(&log.request(&round, None, false)?.unwrap(), wire);
+            }
+            confirm(&log, &round, &witness, 2);
+        }
+        let view = log.snapshot()?.unwrap();
+        assert_eq!(view.event(0)?, first);
+        assert!(view.event(1).is_err());
+        drop(view);
+        if step == "publish" {
+            let suffix = log.prepare(&key, false)?.unwrap();
+            assert_eq!(suffix.base, 1);
+            assert_eq!(suffix.body.tree_size(), 2);
+            confirm(&log, &suffix, &witness, 3);
+        }
+        drop(log);
+        let size = if step == "publish" { 2 } else { 1 };
+        assert_eq!(
+            config.audit(None)?,
+            Report {
+                admitted: size,
+                published: Some(size),
+                pending: None
+            }
+        );
+    }
     Ok(())
 }

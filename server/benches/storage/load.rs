@@ -61,7 +61,7 @@ pub fn run(config: &Config, raw: &[Vec<u8>], concurrency: usize, gap_us: u64, dr
                     let end = crate::publish(&writer);
                     if end > 0 {
                         rounds.push((end, Instant::now()));
-                space.sample(&directory);
+                        space.sample(&directory);
                     }
                 }
             }

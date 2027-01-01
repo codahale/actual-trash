@@ -60,8 +60,8 @@ fn intermittent(service: Router, outage: Duration, recovered: watch::Sender<bool
     })
 }
 
-pub fn run(raw: &[Vec<u8>], rate: usize, interval_ms: u64, delay_ms: u64) {
-    assert!(rate > 0 && interval_ms > 0);
+pub fn run(raw: &[Vec<u8>], rate: usize, batch_delay_ms: u64, outage_ms: u64) {
+    assert!(rate > 0 && batch_delay_ms > 0);
     let dir = tempfile::tempdir().unwrap();
     let keys = [78, 79, 80, 81].map(|seed| SigningKey87::from_seed(&[seed; 32]).unwrap());
     let config = Config {
@@ -93,8 +93,8 @@ pub fn run(raw: &[Vec<u8>], rate: usize, interval_ms: u64, delay_ms: u64) {
             let mut app = validating::Service::open(key, vec![state])
                 .unwrap()
                 .router();
-            if i == 3 && delay_ms > 0 {
-                app = intermittent(app, Duration::from_millis(delay_ms), recovered.clone());
+            if i == 3 && outage_ms > 0 {
+                app = intermittent(app, Duration::from_millis(outage_ms), recovered.clone());
             }
             let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), None)
                 .await
@@ -109,7 +109,7 @@ pub fn run(raw: &[Vec<u8>], rate: usize, interval_ms: u64, delay_ms: u64) {
         }
         let key = SigningKey87::from_seed(&[77; 32]).unwrap();
         let publisher = Publisher::new(log.clone(), key, peers, None).unwrap();
-        jobs.spawn(publisher.run(Duration::from_millis(interval_ms)));
+        jobs.spawn(publisher.run(Duration::from_millis(batch_delay_ms)));
         timeout(Duration::from_secs(30), async {
             while log.snapshot().unwrap().is_none() {
                 sleep(Duration::from_millis(5)).await;
@@ -117,12 +117,11 @@ pub fn run(raw: &[Vec<u8>], rate: usize, interval_ms: u64, delay_ms: u64) {
         })
         .await
         .expect("genesis publication");
-        let mut progress = log.published();
+        let mut progress = log.publications();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         jobs.spawn(async move {
-            while progress.changed().await.is_ok() {
-                let end = *progress.borrow_and_update();
-                tx.send((end, Instant::now())).unwrap();
+            while let Ok(round) = progress.recv().await {
+                tx.send(round).unwrap();
             }
         });
 
@@ -154,12 +153,12 @@ pub fn run(raw: &[Vec<u8>], rate: usize, interval_ms: u64, delay_ms: u64) {
         replies.retain(|r| r.3 == StatusCode::OK);
         assert_eq!(raw.len(), busy + replies.len());
         report(&log, raw, rate, start, &mut rx, &replies).await;
-        if delay_ms > 0 {
+        if outage_ms > 0 {
             let caught_up = matches!(
                 timeout(Duration::from_secs(2), catchup.wait_for(|done| *done)).await,
                 Ok(Ok(_))
             );
-            println!("outage_ms={delay_ms} proof_accepted={caught_up}");
+            println!("outage_ms={outage_ms} proof_accepted={caught_up}");
         }
         jobs.shutdown().await;
     });

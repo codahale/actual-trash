@@ -99,20 +99,20 @@ impl Batch {
             ids.dedup();
             let mut view = match loaded.take() {
                 Some(view) => view,
-                None => timed!("paths", base.paths(db, &ids))?,
+                None => base.paths(db, &ids)?,
             };
-            let proof = timed!("proof", view.witness_proof(&ids))?;
+            let proof = view.witness_proof(&ids)?;
             let total = raw_len + proof.len();
             let mut available = upper;
             if total <= upper {
                 let mut frontier = base.frontier.clone();
-                let history = timed!("reduce", {
+                let history = {
                     for event in &selected {
                         frontier.append(leaf_hash(event.as_bytes()))?;
                     }
                     let verified = verify_events(&selected).map_err(|_| Error::Corrupt)?;
                     view.append_batch(&verified)?
-                });
+                };
                 let body = Body::from_parts(
                     base.body.log_id(),
                     frontier.size(),
@@ -134,11 +134,7 @@ impl Batch {
                     data.reserve_exact(proof.len());
                     data.extend_from_slice(&proof);
                     drop(proof);
-                    if timed!(
-                        "validate",
-                        validate_batch(&base.body, &base.frontier, &body, &data)
-                    )? != frontier
-                    {
+                    if validate_batch(&base.body, &base.frontier, &body, &data)? != frontier {
                         return Err(Error::Corrupt);
                     }
                     return Ok(Self {
