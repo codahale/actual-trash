@@ -367,8 +367,7 @@ impl Store<'_> {
 // arbitrary extensions, owner audits and progressive openings after promotion.
 fn check_indexes(db: &Connection, mut frontier: Frontier, state: &State) -> Result<()> {
     let end = state.body.tree_size();
-    // The history primary key enforces one owner per event. Its unique
-    // (owner, head) index supplies the reverse lookup from the same row.
+    // The history primary key enforces one owner per event.
     let extra: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM history WHERE idx >= ?)",
         [key(end)],

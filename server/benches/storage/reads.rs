@@ -1,6 +1,6 @@
 use actual_trash_keys::{
     Event, Identity,
-    directory::{Directory, Leaf, Openings, Prefix, verify_group},
+    directory::{Directory, Openings, Prefix, verify_group},
 };
 use actual_trash_server::storage::Snapshot;
 use std::{collections::BTreeMap, time::Instant};
@@ -96,12 +96,11 @@ pub fn run(view: &Snapshot, raw: &[Vec<u8>]) {
         first.push(start.elapsed());
         assert_eq!(event, raw[index as usize]);
 
-        let old = Leaf::empty(id).head;
-        let new = view.leaf(id).unwrap().head;
+        let new = view.leaf(id).unwrap().modified;
         let mut records = Vec::new();
         let start = Instant::now();
         assert!(
-            view.history(id, &old, &new, |index, event| {
+            view.history(0, new, |index, event| {
                 records.push((index, event.to_vec()));
                 Ok(())
             })

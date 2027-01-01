@@ -88,11 +88,7 @@ pub(super) async fn audit(
     let owner = store.profile.owners.get(&id).ok_or(Error::UnknownOwner)?;
     let mut replay = Replay::new(owner, id, &target, size)?;
     if replay.end > replay.start {
-        let path = format!(
-            "/audit/{id}/{}/{}",
-            Identity::from(replay.entry.leaf.head),
-            Identity::from(target.leaf.head)
-        );
+        let path = format!("/audit/{}/{}", replay.entry.leaf.modified, replay.end);
         net::stream(net::start(session, &path).await?, async |input| {
             while !input.eof().await? {
                 let header = input.take(12).await?;

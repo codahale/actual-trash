@@ -76,7 +76,7 @@ enum Query {
     Extension(u64, u64),
     Proof(Hash, Prefix),
     Bucket(Prefix, Hash, u128),
-    Audit(Identity, Hash, Hash),
+    Audit(u64, u64),
 }
 
 type Http<T> = std::result::Result<T, StatusCode>;
@@ -115,12 +115,16 @@ impl Query {
         let mut next = || fields.next().ok_or(BAD);
         let query = match next()? {
             "checkpoint" => Self::Checkpoint,
-            "extension" => {
+            route @ ("extension" | "audit") => {
                 let (old, new) = (number(next()?)?, number(next()?)?);
                 if old >= new {
                     return Err(BAD);
                 }
-                Self::Extension(old, new)
+                if route == "audit" {
+                    Self::Audit(old, new)
+                } else {
+                    Self::Extension(old, new)
+                }
             }
             "proof" => Self::Proof(digest(next()?)?, prefix(next()?, MAX_PREFIX_BITS - 5)?),
             "bucket" => {
@@ -133,13 +137,6 @@ impl Query {
                     return Err(BAD);
                 }
                 Self::Bucket(prefix, root, end)
-            }
-            "audit" => {
-                let (id, old, new) = (digest(next()?)?.into(), digest(next()?)?, digest(next()?)?);
-                if old == new {
-                    return Err(BAD);
-                }
-                Self::Audit(id, old, new)
             }
             _ => return Err(MISSING),
         };
@@ -169,8 +166,8 @@ impl Query {
                 }
                 out.send(current.roots(old, new)?.as_flattened().to_vec())?;
             }
-            Self::Audit(id, old, new) => {
-                if !current.history(id, &old, &new, |index, raw| {
+            Self::Audit(old, new) => {
+                if !current.history(old, new, |index, raw| {
                     let mut record = Vec::with_capacity(12 + raw.len());
                     record.extend((8 + raw.len() as u32).to_be_bytes());
                     record.extend(index.to_be_bytes());

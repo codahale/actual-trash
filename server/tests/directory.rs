@@ -8,7 +8,7 @@ use actual_trash_https::{BINARY, Endpoint, connector};
 use actual_trash_keys::{
     Event, Identity, SigningRequest,
     certificate::{Body, CosignResponse, Pins},
-    directory::{Directory, Leaf, Prefix, verify_group},
+    directory::{Directory, Prefix, verify_group},
     tlog::leaf_hash,
 };
 use actual_trash_server::storage::{Role, Store};
@@ -361,13 +361,8 @@ async fn replicate_and_restart_offline() {
         replica.get(&format!("/bucket/-/{digest}/1"), 200).await,
         record
     );
-    let from = Identity::from_bytes(Leaf::empty(id).head);
-    let to = Identity::from_bytes(leaf.head);
     let mut history = ((8 + raw.len()) as u32).to_be_bytes().to_vec();
     history.extend(0u64.to_be_bytes());
     history.extend(raw);
-    assert_eq!(
-        replica.get(&format!("/audit/{id}/{from}/{to}"), 200).await,
-        history
-    );
+    assert_eq!(replica.get("/audit/0/1", 200).await, history);
 }

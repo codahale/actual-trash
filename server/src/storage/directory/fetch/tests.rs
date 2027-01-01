@@ -788,7 +788,7 @@ async fn compare_schedules() {
                     "/extension/0/1".to_owned(),
                     format!("/proof/{digest}/-"),
                     format!("/bucket/-/{digest}/1"),
-                    format!("/audit/{digest}/{digest}/{}", "1".repeat(128)),
+                    "/audit/0/1".to_owned(),
                     "/bad".to_owned(),
                 ] {
                     let res = api

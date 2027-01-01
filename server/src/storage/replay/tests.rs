@@ -127,6 +127,7 @@ fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()
         WrongOwner,
         MissingHistory,
         WrongHead,
+        DuplicateHead,
         ExtraHistory,
         RepeatedRevoke,
         BeyondCursor,
@@ -138,13 +139,13 @@ fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()
         Damage::WrongOwner,
         Damage::MissingHistory,
         Damage::WrongHead,
+        Damage::DuplicateHead,
         Damage::ExtraHistory,
         Damage::RepeatedRevoke,
         Damage::BeyondCursor,
     ] {
         let tx = store.owned.write()?;
-        // SQLite's row and unique keys prevent a second owner or a
-        // duplicate (owner, head) from appearing as stray index entries.
+        // Each history position can name only one owner.
         assert!(
             tx.execute(
                 "INSERT INTO history(idx, owner, head) VALUES(?, ?, ?)",
@@ -152,16 +153,16 @@ fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()
             )
             .is_err()
         );
-        assert!(tx.execute(
-            "INSERT INTO history(idx, owner, head) SELECT ?, owner, head FROM history WHERE idx = ?",
-            [key(16), key(3)],
-        ).is_err());
         let changed = match damage {
             Damage::MissingEvent(index) => tx.execute("DELETE FROM events WHERE idx = ?", [key(index)])?,
             Damage::MissingSubtree => tx.execute("DELETE FROM subtrees WHERE idx = ? AND height = 1", [key(3)])?,
             Damage::WrongOwner => tx.execute("UPDATE history SET owner = zeroblob(64) WHERE idx = ?", [key(3)])?,
             Damage::MissingHistory => tx.execute("DELETE FROM history WHERE idx = ?", [key(3)])?,
             Damage::WrongHead => tx.execute("UPDATE history SET head = zeroblob(64) WHERE idx = ?", [key(255)])?,
+            Damage::DuplicateHead => tx.execute(
+                "UPDATE history SET head = (SELECT head FROM history WHERE idx = ?) WHERE idx = ?",
+                [key(3), key(255)],
+            )?,
             Damage::ExtraHistory => tx.execute(
                 "INSERT INTO history(idx, owner, head) VALUES(?, ?, ?)",
                 params![key(16), id.as_bytes(), [7u8; 64]],
@@ -198,10 +199,9 @@ fn inconsistent_private_indexes_are_discarded_before_installation() -> Result<()
     let snapshot = store.reader().current()?.unwrap();
     assert_eq!(snapshot.certificate(), cert);
     assert_eq!(snapshot.roots(2, 4)?, suffix(&all[..4], 2));
-    let initial = actual_trash_keys::directory::Leaf::empty(id).head;
     let mut positions = vec![];
     assert!(
-        snapshot.history(id, &initial, &snapshot.leaf(id)?.head, |i, bytes| {
+        snapshot.history(0, snapshot.leaf(id)?.modified, |i, bytes| {
             assert_eq!(bytes, raw);
             positions.push(i);
             Ok(())

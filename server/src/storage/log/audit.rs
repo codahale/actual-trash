@@ -183,7 +183,6 @@ fn check_map(db: &Connection, state: &State) -> Result<()> {
 }
 
 fn check_histories(db: &Connection, scratch: &Connection) -> Result<()> {
-    // The owner, reverse lookup head and position now share a single row.
     const ROWS: &str = "SELECT idx, owner, head FROM history ORDER BY idx";
     let mut source = db.prepare(ROWS)?;
     let mut replay = scratch.prepare(ROWS)?;

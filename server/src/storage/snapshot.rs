@@ -200,21 +200,15 @@ impl Snapshot {
     }
     pub fn history(
         &self,
-        id: Identity,
-        old: &Hash,
-        new: &Hash,
+        old: u64,
+        new: u64,
         emit: impl FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<bool> {
         match &self.source {
-            Source::Log(db) => events::history(|| Ok(&**db), self.size(), id, old, new, emit),
-            Source::Directory(pin) => events::history(
-                || pin.owned.db.begin_read(),
-                self.size(),
-                id,
-                old,
-                new,
-                emit,
-            ),
+            Source::Log(db) => events::history(|| Ok(&**db), self.size(), old, new, emit),
+            Source::Directory(pin) => {
+                events::history(|| pin.owned.db.begin_read(), self.size(), old, new, emit)
+            }
         }
     }
 }

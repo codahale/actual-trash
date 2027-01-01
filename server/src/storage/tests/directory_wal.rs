@@ -20,9 +20,8 @@ fn stalled_history_pins_the_map_but_allows_wal_reset() -> Result<()> {
         let (blocked, ready) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
         let reader = scope.spawn(move || -> Result<()> {
-            let first = Leaf::empty(owner).head;
             let mut seen = 0;
-            assert!(old.history(owner, &first, &leaf.head, |index, bytes| {
+            assert!(old.history(0, leaf.modified, |index, bytes| {
                 if index == 0 {
                     blocked.send(()).unwrap();
                     wait.recv().unwrap();
@@ -34,7 +33,7 @@ fn stalled_history_pins_the_map_but_allows_wal_reset() -> Result<()> {
             })?);
             assert_eq!(seen, 17);
             assert_eq!(old.leaf(owner)?, leaf);
-            let cancelled = old.history(owner, &first, &leaf.head, |_, _| {
+            let cancelled = old.history(0, leaf.modified, |_, _| {
                 Err(io::Error::from(io::ErrorKind::BrokenPipe).into())
             });
             assert!(

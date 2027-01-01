@@ -10,7 +10,7 @@ use actual_trash_client::thin::{ClientStore, Deployment, Network, Selection, Sta
 use actual_trash_keys::{
     Event, Identity, SigningRequest,
     certificate::Body,
-    directory::{Directory, Effect, Leaf, Prefix, verify_group},
+    directory::{Directory, Effect, Prefix, verify_group},
     tlog::{Frontier, REPLAY_WIDTH, cover, leaf_hash},
 };
 use actual_trash_server::{
@@ -225,10 +225,9 @@ fn check_histories(
                 Some((leaf, proof))
             );
             let mut indices = histories.remove(&leaf.id).unwrap().into_iter();
-            let start = Leaf::empty(leaf.id).head;
             assert!(
                 snapshot
-                    .history(leaf.id, &start, &leaf.head, |index, raw| {
+                    .history(0, leaf.modified, |index, raw| {
                         assert_eq!(indices.next(), Some(index as usize));
                         assert_eq!(raw, events[index as usize]);
                         Ok(())

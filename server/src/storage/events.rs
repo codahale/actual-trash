@@ -32,8 +32,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             owner BLOB NOT NULL CHECK (length(owner) = 64),
             head BLOB NOT NULL CHECK (length(head) = 64)
         ) STRICT;
-        CREATE INDEX history_by_owner ON history(owner, idx);
-        CREATE UNIQUE INDEX history_heads ON history(owner, head);"
+        CREATE INDEX history_by_owner ON history(owner, idx);"
     ))?;
     Ok(())
 }
@@ -167,12 +166,15 @@ pub(super) fn owner(db: &Connection, size: u64, position: u64) -> Result<Identit
         return Err(Error::Corrupt);
     }
     let index = position.checked_sub(1).ok_or(Error::Corrupt)?;
+    history_owner(db, index)?.ok_or(Error::Corrupt)
+}
+
+fn history_owner(db: &Connection, index: u64) -> Result<Option<Identity>> {
     let id = db
         .prepare_cached("SELECT owner FROM history WHERE idx = ?1")?
         .query_row([key(index)], |row| row.get(0))
-        .optional()?
-        .ok_or(Error::Corrupt)?;
-    Ok(Identity::from_bytes(id))
+        .optional()?;
+    Ok(id.map(Identity::from_bytes))
 }
 
 /// Emit the nonempty audit interval (old, new] in order. Missing or
@@ -181,57 +183,37 @@ pub(super) fn owner(db: &Connection, size: u64, position: u64) -> Result<Identit
 pub(super) fn history<R: Deref<Target = Connection>>(
     mut read: impl FnMut() -> Result<R>,
     size: u64,
-    id: Identity,
-    old: &Hash,
-    new: &Hash,
+    old: u64,
+    new: u64,
     mut emit: impl FnMut(u64, &[u8]) -> Result<()>,
 ) -> Result<bool> {
-    if old == new {
+    if old >= new || new > size {
         return Ok(false);
     }
-    let (mut first, last) = {
+    let id = {
         let db = read()?;
-        let mut heads = db.prepare_cached(
-            "SELECT idx FROM history WHERE owner = ?1 AND head = ?2 AND idx < ?3",
-        )?;
-        let mut locate = |hash: &Hash| {
-            heads
-                .query_row(params![id.as_bytes(), hash, key(size)], |row| row.get(0))
-                .optional()
-                .map(|idx| idx.map(number))
-        };
-        let Some(last) = locate(new)? else {
+        let Some(id) = history_owner(&db, new - 1)? else {
             return Ok(false);
         };
-        let first = if *old == Leaf::empty(id).head {
-            0
-        } else {
-            let Some(previous) = locate(old)? else {
-                return Ok(false);
-            };
-            if previous >= last {
-                return Ok(false);
-            }
-            previous + 1
-        };
-        (first, last)
+        if old != 0 && history_owner(&db, old - 1)? != Some(id) {
+            return Ok(false);
+        }
+        id
     };
-    while first <= last {
+    let mut first = old;
+    while first < new {
         let mut chunk = Vec::new();
         {
             let db = read()?;
             let mut stmt = db.prepare_cached(
-                "SELECT e.hash, e.raw, h.idx, h.head
+                "SELECT e.hash, e.raw, h.idx
                  FROM history h LEFT JOIN events e ON e.idx = h.idx
-                 WHERE h.owner = ?1 AND h.idx BETWEEN ?2 AND ?3
+                 WHERE h.owner = ?1 AND h.idx >= ?2 AND h.idx < ?3
                  ORDER BY h.idx LIMIT 16",
             )?;
-            let mut rows = stmt.query(params![id.as_bytes(), key(first), key(last)])?;
+            let mut rows = stmt.query(params![id.as_bytes(), key(first), key(new)])?;
             while let Some(row) = rows.next()? {
                 let index = number(row.get(2)?);
-                if index == last && row.get::<_, Hash>(3)? != *new {
-                    return Err(Error::Corrupt);
-                }
                 chunk.push((index, occurrence(row)?.to_vec()));
             }
         }
@@ -349,19 +331,19 @@ mod tests {
         let raw = [&publish, &peer, &publish, &revoke, &revoke, &publish];
         let id = Event::parse(&publish).unwrap().identity();
         let mut leaf = Leaf::empty(id);
-        let mut heads = vec![leaf.head];
+        let mut positions = vec![leaf.modified];
         let mut frontier = Frontier::default();
         for (i, bytes) in raw.iter().enumerate() {
             let ev = Event::parse(bytes).unwrap().verify().unwrap();
             append(&tx, &mut frontier, bytes)?;
             if ev.event().identity() == id && leaf.apply(i as u64, &ev)? != Effect::RepeatedRevoke {
                 record(&tx, &leaf)?;
-                heads.push(leaf.head);
+                positions.push(leaf.modified);
             }
         }
         tx.commit()?;
         let db = database.begin_read()?;
-        assert_eq!(heads.len(), 5);
+        assert_eq!(positions, [0, 1, 3, 4, 6]);
         assert_eq!(find(&db, 0, &publish)?, None);
         assert_eq!(find(&db, 6, &publish)?, Some(0));
         assert_eq!(find(&db, 3, &revoke)?, None);
@@ -376,9 +358,8 @@ mod tests {
             let found = history(
                 || Ok(&*db),
                 size,
-                id,
-                &old,
-                &new,
+                old,
+                new,
                 |index, bytes| {
                     assert_eq!(bytes, raw[index as usize]);
                     delivered.push(index);
@@ -388,20 +369,20 @@ mod tests {
             assert_eq!(found, !delivered.is_empty());
             Ok(delivered)
         };
-        assert_eq!(read(6, heads[0], heads[4])?, [0, 2, 3, 5]);
-        assert_eq!(read(6, heads[1], heads[3])?, [2, 3]);
-        assert!(read(5, heads[0], heads[4])?.is_empty());
-        assert!(read(6, heads[2], heads[2])?.is_empty());
-        assert!(read(6, heads[2], heads[1])?.is_empty());
-        assert!(read(6, [7; 64], heads[3])?.is_empty());
-        assert!(read(6, heads[0], [7; 64])?.is_empty());
+        assert_eq!(read(6, 0, 6)?, [0, 2, 3, 5]);
+        assert_eq!(read(6, 1, 4)?, [2, 3]);
+        assert!(read(5, 0, 6)?.is_empty());
+        assert!(read(6, 3, 3)?.is_empty());
+        assert!(read(6, 3, 1)?.is_empty());
+        // The repeated revocation at position 5 is not a history append.
+        assert!(read(6, 5, 6)?.is_empty());
+        assert!(read(6, 0, 5)?.is_empty());
         let mut calls = 0;
         let failed = history(
             || Ok(&*db),
             6,
-            id,
-            &heads[0],
-            &heads[4],
+            0,
+            6,
             |_, _| {
                 calls += 1;
                 Err(Error::Stale)
@@ -420,12 +401,11 @@ mod tests {
         assert!(!history(
             || database.begin_read(),
             6,
-            id,
-            &heads[0],
-            &heads[4],
+            0,
+            6,
             |_, _| unreachable!()
         )?);
-        assert_eq!(read(6, heads[0], heads[4])?, [0, 2, 3, 5]);
+        assert_eq!(read(6, 0, 6)?, [0, 2, 3, 5]);
         // A matching index hash alone cannot deduplicate different bytes.
         let tx = database.begin_write()?;
         tx.execute(

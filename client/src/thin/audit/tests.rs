@@ -6,7 +6,7 @@ use crate::thin::{
 use actual_trash_keys::{
     DecapsulationKey1024, SigningRequest, State,
     certificate::{Body, CosignResponse},
-    directory::{Directory, Leaf},
+    directory::Directory,
     tlog::Frontier,
 };
 use std::sync::LazyLock;
@@ -90,10 +90,7 @@ fn authorize(store: &mut ClientStore<'_>, id: Identity, hash: Hash) -> Result<()
 fn stage(store: &mut ClientStore<'_>, raw: &[&[u8]]) -> Result<(Entry, String, Vec<u8>)> {
     let id = Identity::from(OWNER.verifying_key());
     let prior = &store.owners()[&id].audit;
-    let old = prior
-        .entry
-        .as_ref()
-        .map_or_else(|| Leaf::empty(id), |e| e.leaf);
+    let old = prior.entry.as_ref().map_or(0, |e| e.leaf.modified);
     let mut directory = Directory::default();
     let mut frontier = Frontier::default();
     let mut history = Vec::new();
@@ -112,11 +109,7 @@ fn stage(store: &mut ClientStore<'_>, raw: &[&[u8]]) -> Result<(Entry, String, V
         }
     }
     let leaf = directory.leaf(id)?;
-    let path = format!(
-        "/audit/{id}/{}/{}",
-        Identity::from(old.head),
-        Identity::from(leaf.head)
-    );
+    let path = format!("/audit/{old}/{}", leaf.modified);
     let body = Body::from_replay(Identity::from(LOG.verifying_key()), &frontier, &directory)?;
     let signature = LOG.sign(&body.encode(), Body::LOG_CONTEXT).unwrap();
     let mut reply = 100u64.to_be_bytes().to_vec();
@@ -154,6 +147,38 @@ async fn audit_staged(
     let bytes = store.profile.pin.certificate.clone().unwrap();
     let certificate = store.deployment.pins()?.verify(&bytes)?;
     audit(store, session, id, target, &certificate, clock, sample).await
+}
+
+#[tokio::test]
+async fn audit_uses_history_positions_across_a_repeated_revocation() -> Result<()> {
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let deployment = deployment(&url);
+    let network = Network::new(&deployment, &[])?;
+    let session = network.directory(&deployment, 0)?;
+    let dir = tempfile::tempdir()?;
+    let mut store = ClientStore::create(dir.path().join("owner"), deployment)?;
+    let vk = OWNER.verifying_key();
+    let id = Identity::from(vk);
+    store.register_own(id)?;
+    let revoke = signed(SigningRequest::revoke(vk));
+    let later = signed(SigningRequest::publish(vk, None, None)?);
+    let events: [&[u8]; 3] = [&revoke, &revoke, &later];
+    // At size two the repeated revocation leaves the history at position one.
+    for (size, expected) in [(2, "/audit/0/1"), (3, "/audit/1/3")] {
+        let (target, path, wire) = stage(&mut store, &events[..size])?;
+        assert_eq!(path, expected);
+        origin
+            .exchange(
+                expected,
+                binary_response(wire),
+                audit_staged(&mut store, &session, id, target, &|| Some(100), Some(100)),
+            )
+            .await?;
+    }
+    let flags = &store.owners()[&id].publications[&leaf_hash(&later)];
+    assert!(flags.included && !flags.effective);
+    Ok(())
 }
 
 #[tokio::test]

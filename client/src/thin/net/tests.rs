@@ -619,9 +619,7 @@ async fn directory_transcript(
     now: u64,
     invalid_bucket: Option<Vec<u8>>,
 ) -> Result<crate::thin::Report> {
-    use actual_trash_keys::{Identity, directory::Leaf};
     let (start, n) = (interval.start, interval.end);
-    let id = Identity::from_bytes(CLIENT.bytes("owner"));
     let certificate = CLIENT.bytes_vec(&format!("checkpoint_{n}"));
     let root = store
         .deployment
@@ -633,14 +631,7 @@ async fn directory_transcript(
     let group = CLIENT.bytes_vec(&format!("group_{n}"));
     let bucket = format!("/bucket/-/{}/1", Identity::from(root.digest));
     let record = CLIENT.bytes_vec(&format!("bucket_{n}"));
-    let leaf = record.strip_suffix(&[0, 0]).unwrap();
-    let head = Identity::from_bytes(*leaf.last_chunk().unwrap());
-    let previous = store.owners()[&id]
-        .audit
-        .entry
-        .as_ref()
-        .map_or_else(|| Leaf::empty(id).head, |e| e.leaf.head);
-    let audit = format!("/audit/{id}/{}/{head}", Identity::from(previous));
+    let audit = format!("/audit/{start}/{n}");
     let suffix = if start == 0 && n > 1 {
         format!("0_{n}")
     } else {

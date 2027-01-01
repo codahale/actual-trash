@@ -1,6 +1,6 @@
 //! Disposable HTTP/2 directory backed by the independent local client vectors.
 use crate::vector::Vector;
-use actual_trash_keys::{Event, Identity, certificate::Body, directory::Leaf};
+use actual_trash_keys::{Identity, certificate::Body};
 use http_body_util::Full;
 use hyper::{
     Request, Response,
@@ -20,7 +20,6 @@ use std::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 const LOCAL: Vector = Vector(include_str!("../vectors/client-local.txt"));
-const EVENTS: Vector = Vector(include_str!("../vectors/key-events.txt"));
 
 pub struct Directory {
     pub url: String,
@@ -30,22 +29,12 @@ pub struct Directory {
 
 static ROUTES: LazyLock<BTreeMap<String, Bytes>> = LazyLock::new(|| {
     let mut routes = BTreeMap::new();
-    let id = Identity::from(LOCAL.bytes("owner"));
-    let mut leaf = Leaf::empty(id);
-    let start = Identity::from(leaf.head);
-    for (index, name) in ["initial", "rotate", "retire_after_rotate", "revoke"]
-        .iter()
-        .enumerate()
-    {
+    // Every event in these vectors appends to the same owner's history.
+    for index in 0..4 {
         let size = index + 1;
         let cert = LOCAL.bytes_vec(&format!("checkpoint_{size}"));
         let body = Body::parse(&cert[..Body::SIZE]).unwrap();
         let digest = Identity::from(body.directory_root().digest);
-        let raw = EVENTS.bytes_vec(name);
-        let old = Identity::from(leaf.head);
-        leaf.apply(index as u64, &Event::parse(&raw).unwrap().verify().unwrap())
-            .unwrap();
-        let head = Identity::from(leaf.head);
         let mut route = |url, key: String| {
             routes.insert(url, Bytes::from(LOCAL.bytes_vec(&key)));
         };
@@ -55,16 +44,13 @@ static ROUTES: LazyLock<BTreeMap<String, Bytes>> = LazyLock::new(|| {
             format!("/extension/{index}/{size}"),
             format!("extension_{size}"),
         );
-        route(format!("/audit/{id}/{old}/{head}"), format!("audit_{size}"));
+        route(format!("/audit/{index}/{size}"), format!("audit_{size}"));
         if index > 0 {
             route(
                 format!("/extension/0/{size}"),
                 format!("extension_0_{size}"),
             );
-            route(
-                format!("/audit/{id}/{start}/{head}"),
-                format!("audit_0_{size}"),
-            );
+            route(format!("/audit/0/{size}"), format!("audit_0_{size}"));
         }
         routes.insert(format!("/checkpoint/{size}"), cert.into());
     }

@@ -98,8 +98,14 @@ async fn reject_noncanonical_paths_and_extra_input() -> Result<()> {
         "/extension/1/0".into(),
         "/extension/1/2/3".into(),
         "/extension/1/18446744073709551616".into(),
-        format!("/audit/{digest}/{digest}/{digest}"),
-        format!("/audit/{digest}/{digest}/-"),
+        "/audit/00/1".into(),
+        "/audit/+0/1".into(),
+        "/audit/0/01".into(),
+        "/audit/0/-".into(),
+        "/audit/0/1/2".into(),
+        "/audit/1/1".into(),
+        "/audit/2/1".into(),
+        "/audit/0/18446744073709551616".into(),
         format!("/proof/{digest}/"),
         format!("/proof/{digest}/1012"),
         format!("/proof/{digest}/{}", "1".repeat(51)),
@@ -256,6 +262,7 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
     let new_digest = hex(new.root().digest);
     let current_path = format!("/proof/{new_digest}/-");
     error(&api, &current_path, 404).await;
+    error(&api, "/audit/1/8", 404).await;
     store.replay(&certificate(&target, 5), 4, &events[4..], &[], 5)?;
 
     assert_eq!(fetch(&api, &old_path, 200, IMMUTABLE).await, proof);
@@ -298,20 +305,22 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
         assert_eq!(fetch(&api, &url, 200, IMMUTABLE).await, expected);
     }
 
-    let start = hex(Leaf::empty(owner).head);
-    let prior = hex(old.leaf(owner)?.head);
-    let head = hex(new.leaf(owner)?.head);
-    let interval = |a, b| format!("/audit/{owner}/{a}/{b}");
+    assert_eq!(old.leaf(owner)?.modified, 1);
+    assert_eq!(new.leaf(owner)?.modified, 8);
     let expected = [0, 4, 5, 7].map(|i| history_record(i as u64, events[i]));
     assert_eq!(
-        fetch(&api, &interval(start, head), 200, PRIVATE).await,
+        fetch(&api, "/audit/0/8", 200, PRIVATE).await,
         expected.concat()
     );
     assert_eq!(
-        fetch(&api, &interval(prior, head), 200, PRIVATE).await,
+        fetch(&api, "/audit/1/8", 200, PRIVATE).await,
         expected[1..].concat()
     );
-    error(&api, &interval(head, prior), 404).await;
+    error(&api, "/audit/8/1", 400).await;
+    // Position 2 belongs to another owner. Position 7 repeats the revocation.
+    for path in ["/audit/2/8", "/audit/1/7", "/audit/7/8", "/audit/0/10"] {
+        error(&api, path, 404).await;
+    }
     store.prune(604)?;
     assert_eq!(
         fetch(&api, &old_path, 200, IMMUTABLE).await,
@@ -324,10 +333,7 @@ async fn exact_numbered_records_histories_and_retained_versions() -> Result<()> 
     assert_eq!(retained.next().unwrap()?.body(), &first);
     error(&api, &old_path, 404).await;
     error(&api, &format!("{old_bucket}/1"), 404).await;
-    assert_eq!(
-        fetch(&api, &interval(start, prior), 200, PRIVATE).await,
-        expected[0]
-    );
+    assert_eq!(fetch(&api, "/audit/0/1", 200, PRIVATE).await, expected[0]);
     Ok(())
 }
 
@@ -336,22 +342,15 @@ async fn streaming_cancellation_releases_permit_and_failed_worker_truncates() ->
     let (_dir, mut store, _api) = setup()?;
     let raw = publication(0, None);
     let events = [raw.as_slice(); 8];
-    let (tree, body) = replay(&events);
+    let (_, body) = replay(&events);
     store.replay(&certificate(&body, 1), 0, &events, &[], 1)?;
-    let id = Event::parse(&raw).unwrap().identity();
-    let path = format!(
-        "/audit/{}/{}/{}",
-        id,
-        hex(Leaf::empty(id).head),
-        hex(tree.leaf(id)?.head)
-    );
     let access = Access {
         reader: store.reader(),
         slots: Arc::new(Semaphore::new(1)),
     };
     let response = read(
         State(access.clone()),
-        Request::get(path).body(Body::empty()).unwrap(),
+        Request::get("/audit/0/8").body(Body::empty()).unwrap(),
     )
     .await
     .unwrap();

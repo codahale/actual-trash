@@ -329,7 +329,7 @@ async fn exercise(root: &Path) -> actual_trash_client::thin::Result<()> {
             .lock()
             .unwrap()
             .iter()
-            .any(|path| path.starts_with(&format!("/audit/{id}/")))
+            .any(|path| path == "/audit/0/1")
     );
     drop(client);
 

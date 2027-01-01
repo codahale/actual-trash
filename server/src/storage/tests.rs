@@ -215,16 +215,11 @@ fn retained_readers_and_private_replay() {
     let mut positions = Vec::new();
     assert!(
         latest
-            .history(
-                owner,
-                &Leaf::empty(owner).head,
-                &tree.leaf(owner).unwrap().head,
-                |i, raw| {
-                    assert_eq!(raw, a);
-                    positions.push(i);
-                    Ok(())
-                }
-            )
+            .history(0, tree.leaf(owner).unwrap().modified, |i, raw| {
+                assert_eq!(raw, a);
+                positions.push(i);
+                Ok(())
+            })
             .unwrap()
     );
     assert_eq!(positions, (0..257).filter(|&i| i != 11).collect::<Vec<_>>());
@@ -488,9 +483,7 @@ async fn independent_owner_audits_survive_snapshot_eviction()
         move |request: Request, next: middleware::Next| {
             let fail = fail.clone();
             async move {
-                if request.uri().path().starts_with(&format!("/audit/{a}/"))
-                    && fail.swap(false, Ordering::Relaxed)
-                {
+                if request.uri().path() == "/audit/0/1" && fail.swap(false, Ordering::Relaxed) {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 next.run(request).await

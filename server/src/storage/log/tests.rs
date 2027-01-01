@@ -177,12 +177,10 @@ fn newest_replies_survive_concurrent_publication_and_late_renewal() -> Result<()
     let leaf = current.leaf(id)?;
     assert_eq!(leaf.modified, 2);
     let mut history = Vec::new();
-    assert!(
-        current.history(id, &Leaf::empty(id).head, &leaf.head, |i, raw| {
-            history.push((i, raw.to_vec()));
-            Ok(())
-        })?
-    );
+    assert!(current.history(0, leaf.modified, |i, raw| {
+        history.push((i, raw.to_vec()));
+        Ok(())
+    })?);
     assert_eq!(history, [(0, raw), (1, conflicting)]);
     let archived = frozen.certificate().to_vec();
     drop((frozen, current, latest, log));
