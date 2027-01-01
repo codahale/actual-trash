@@ -310,7 +310,7 @@ impl Store<'_> {
             }
             tx.execute("DELETE FROM replay_halt", [])?;
         }
-        tx.commit()?;
+        tx.commit_replay()?;
         Ok((!complete).then_some(next.frontier))
     }
 

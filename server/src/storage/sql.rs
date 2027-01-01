@@ -159,6 +159,19 @@ impl Drop for Database {
     }
 }
 
+fn checkpoint(db: &Connection, mode: &str) -> Result<(i32, i64, i64)> {
+    let start = Instant::now();
+    let (busy, frames, copied): (i32, i64, i64) =
+        db.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    let elapsed = start.elapsed();
+    if busy != 0 || elapsed >= Duration::from_millis(100) || frames - copied >= 4096 {
+        eprintln!("WAL {mode} {elapsed:?} busy={busy} frames={frames} copied={copied}");
+    }
+    Ok((busy, frames, copied))
+}
+
 // PASSIVE can run alongside a writer. RESTART also needs the SQLite
 // writer lock, so only attempt it between transactions and never wait
 // for readers. Skip idle databases after a successful checkpoint.
@@ -176,15 +189,7 @@ fn maintain(db: &Connection, writer: &Mutex<Connection>, previous: &mut Option<i
         } else {
             None
         };
-        let start = Instant::now();
-        let (busy, frames, copied): (i32, i64, i64) =
-            db.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-        let elapsed = start.elapsed();
-        if busy != 0 || elapsed >= Duration::from_millis(100) || frames > copied {
-            eprintln!("WAL {mode} {elapsed:?} busy={busy} frames={frames} copied={copied}");
-        }
+        let (busy, frames, copied) = checkpoint(db, mode)?;
         if busy != 0 || frames != copied {
             return Ok(());
         }
@@ -208,6 +213,18 @@ impl Write<'_> {
         self.execute_batch("COMMIT")?;
         Ok(())
     }
+
+    // Continuous replay can start the next write before a background
+    // checkpoint finishes, preventing WAL reuse across many intervals.
+    // Maintenance failure cannot undo an already committed cursor.
+    pub(super) fn commit_replay(self) -> Result<()> {
+        self.execute_batch("COMMIT")?;
+        if let Err(e) = checkpoint(&self, "PASSIVE") {
+            eprintln!("replay WAL checkpoint failed: {e}");
+        }
+        Ok(())
+    }
+
     pub(crate) fn abort(self) -> Result<()> {
         self.execute_batch("ROLLBACK")?;
         Ok(())
