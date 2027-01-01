@@ -19,7 +19,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use proptest::prelude::*;
 use scenarios::{CLIENT, check_damage, check_freshening, check_submission, check_sync};
 use std::{
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -244,6 +247,7 @@ type Exchange = (Request<Bytes>, oneshot::Sender<Response<Incoming>>);
 pub(in crate::thin) struct Origin {
     pub(in crate::thin) url: String,
     requests: mpsc::UnboundedReceiver<Exchange>,
+    connections: Arc<AtomicUsize>,
     _jobs: JoinSet<()>,
 }
 
@@ -252,11 +256,14 @@ impl Origin {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, requests) = mpsc::unbounded_channel();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         let mut jobs = JoinSet::new();
         jobs.spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::Relaxed);
                 let tx = tx.clone();
                 connections.spawn(async move {
                     let service = service_fn(move |req: Request<HttpIncoming>| {
@@ -281,13 +288,26 @@ impl Origin {
         Self {
             url,
             requests,
+            connections,
             _jobs: jobs,
         }
     }
 
-    pub(in crate::thin) async fn respond(&mut self, path: &str, response: Response<Incoming>) {
+    pub(in crate::thin) fn connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::thin) async fn expect_idle(&mut self) {
+        assert!(
+            timeout(Duration::from_millis(10), self.requests.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    async fn receive(&mut self) -> (String, oneshot::Sender<Response<Incoming>>) {
         let (req, sender) = self.requests.recv().await.unwrap();
-        assert_eq!(req.uri().path_and_query().unwrap().as_str(), path);
+        let path = req.uri().path_and_query().unwrap().as_str();
         if path.starts_with("/log/") {
             assert_eq!(req.method(), Method::POST);
             assert!(binary(req.headers()));
@@ -312,7 +332,34 @@ impl Origin {
         ] {
             assert!(!req.headers().contains_key(header));
         }
+        (path.to_owned(), sender)
+    }
+
+    pub(in crate::thin) async fn respond(&mut self, path: &str, response: Response<Incoming>) {
+        let (actual, sender) = self.receive().await;
+        assert_eq!(actual, path);
         sender.send(response).unwrap();
+    }
+
+    // Withhold all headers until every request in the round has arrived.
+    pub(in crate::thin) async fn first_round(
+        &mut self,
+        base: &str,
+        count: usize,
+    ) -> Vec<oneshot::Sender<Response<Incoming>>> {
+        let mut received = Vec::new();
+        for _ in 0..count {
+            received.push(self.receive().await);
+        }
+        received.sort_by(|a, b| a.0.cmp(&b.0));
+        received
+            .into_iter()
+            .enumerate()
+            .map(|(i, (path, reply))| {
+                assert_eq!(path, format!("{base}/{}", 1 << i));
+                reply
+            })
+            .collect()
     }
 
     pub(in crate::thin) async fn exchange<T>(
@@ -427,17 +474,16 @@ async fn complete_evidence_is_available_before_a_trailing_error() {
 
     let mut verified = false;
     let result = origin
-        .exchange(
-            "/directory/bucket",
-            response,
-            stream(&session, "/bucket", async |input| {
+        .exchange("/directory/bucket", response, async {
+            stream(start(&session, "/bucket").await?, async |input| {
                 let bytes = input.take(raw.len()).await?;
                 let event = actual_trash_keys::Event::parse(&bytes)?.verify()?;
                 verified = event.event().is_revoke();
                 gate.notify_one();
                 Ok(())
-            }),
-        )
+            })
+            .await
+        })
         .await;
     assert!(verified);
     assert!(matches!(result, Err(Error::InvalidResponse)));

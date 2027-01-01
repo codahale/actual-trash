@@ -281,7 +281,10 @@ async fn refresh(
         1 + changed.next_power_of_two().ilog2() as usize
     };
     assert_eq!(read.len(), batches, "size {size}, cutoff {prior}");
-    read.collect()
+    // Only the initial /1, /2 and /4 requests may reach the server out of order.
+    let mut read: Trace = read.collect();
+    read[..batches.min(3)].sort_by(|a, b| a.0.cmp(&b.0));
+    read
 }
 
 // Each identity appears once, so rank r is independently known to have

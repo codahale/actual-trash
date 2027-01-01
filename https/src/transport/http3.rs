@@ -10,6 +10,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+#[derive(Clone)]
 pub(super) struct Sender {
     connection: quinn::Connection,
     requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,

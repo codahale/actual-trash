@@ -181,11 +181,24 @@ async fn fetch(
     let network = Network::new(&store.deployment, &[])?;
     let session = network.directory(&store.deployment, 0)?;
     let digest = Identity::from_bytes(bucket.summary().digest);
+    let base = format!("/bucket/-/{digest}");
+    let covered = cutoff(&store.profile, bucket.prefix())?;
+    let count = bucket
+        .positions()
+        .into_iter()
+        .filter(|&p| p > covered)
+        .count();
     timeout(Duration::from_secs(5), async {
         let (found, ()) = tokio::join!(lookup(store, &session, bucket), async {
-            for (i, bytes) in batches.into_iter().enumerate() {
-                let path = format!("/bucket/-/{digest}/{}", 1u128 << i);
-                origin.respond(&path, binary_response(bytes)).await;
+            let mut replies = origin.first_round(&base, count).await;
+            // On early failure, leave later responses pending until cancelled.
+            let pending = replies.split_off(batches.len());
+            for (reply, bytes) in replies.into_iter().zip(batches).rev() {
+                reply.send(binary_response(bytes)).unwrap();
+                tokio::task::yield_now().await;
+            }
+            for mut reply in pending {
+                reply.closed().await;
             }
         });
         found
@@ -314,5 +327,74 @@ async fn require_complete_rounded_response_past_cutoff() -> Result<()> {
     ));
     let found = fetch(&mut origin, &mut store, bucket, batches).await?;
     assert_eq!(found[&id], Entry::empty(id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_round_uses_shared_cutoff_then_doubles_serially() -> Result<()> {
+    let mut origin = Origin::new().await;
+    let url = origin.url.clone();
+    let dir = tempfile::tempdir()?;
+    let mut store = ClientStore::create(
+        dir.path().join("profile"),
+        deployment("http://log.test", &url),
+    )?;
+    let raw: Vec<_> = (1..=9).map(|seed| event(seed, false, false)).collect();
+    let (bucket, batches) = responses(&raw)?;
+    let contact = Identity::from_bytes([1; 64]);
+    let owner = Identity::from_bytes([2; 64]);
+    store.pin_contact("absent", contact)?;
+    store.register_own(owner)?;
+    store.profile.contacts.get_mut(&contact).unwrap().size = Some(9);
+    let session = Network::new(&store.deployment, &[])?;
+    let session = session.directory(&store.deployment, 0)?;
+    let base = format!(
+        "/bucket/-/{}",
+        Identity::from_bytes(bucket.summary().digest)
+    );
+    // As in a refresh, start with an established HTTP/2 connection.
+    origin
+        .exchange(
+            "/proof",
+            binary_response(""),
+            crate::thin::net::get(&session, "/proof", 0),
+        )
+        .await?;
+    for (cutoff, first, total) in [
+        (9, 0, 0),
+        (8, 1, 1),
+        (7, 2, 2),
+        (6, 3, 3),
+        (5, 3, 3),
+        (4, 3, 4),
+        (0, 3, 5),
+    ] {
+        store.profile.owners.get_mut(&owner).unwrap().audit.size = Some(cutoff);
+        let serve = async {
+            let replies = origin.first_round(&base, first).await;
+            // No /8 or later request before the complete first round.
+            origin.expect_idle().await;
+            for (i, reply) in replies.into_iter().enumerate().rev() {
+                reply.send(binary_response(batches[i].clone())).unwrap();
+                tokio::task::yield_now().await;
+            }
+            for (i, bytes) in batches.iter().enumerate().take(total).skip(first) {
+                origin
+                    .respond(
+                        &format!("{base}/{}", 1 << i),
+                        binary_response(bytes.clone()),
+                    )
+                    .await;
+            }
+        };
+        let (found, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(lookup(&mut store, &session, bucket), serve)
+        })
+        .await
+        .unwrap();
+        let found = found?;
+        assert_eq!(found.contains_key(&contact), cutoff == 0);
+    }
+    assert_eq!(origin.connections(), 1);
     Ok(())
 }

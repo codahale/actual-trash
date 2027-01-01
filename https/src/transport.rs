@@ -157,7 +157,7 @@ impl Endpoint {
     }
 }
 
-/// One idle connection for a single origin and trust configuration.
+/// One reusable connection for a single origin and trust configuration.
 pub struct Session<'a> {
     endpoint: &'a Endpoint,
     tls: Option<&'a TlsConnector>,
@@ -167,12 +167,18 @@ pub struct Session<'a> {
 impl Session<'_> {
     /// Bound connection setup separately from the transfer. Upload and
     /// response body progress extend the deadline through the response reader.
-    /// Cancellation or timeout drops the connection without replay.
+    /// Cancellation or timeout drops the stream without replay.
     pub async fn request<T, F: Future<Output = T>>(
         &self,
         request: Request<Bytes>,
         read: impl FnOnce(Response<Incoming>) -> F,
     ) -> Result<T> {
+        self.start(request).await?.read(read).await
+    }
+
+    /// Start a request whose response will be consumed in order with other
+    /// requests. Keep HTTP/2 and HTTP/3 available for concurrent streams.
+    pub async fn start(&self, request: Request<Bytes>) -> Result<Transfer<'_>> {
         let mut conn = timeout(Duration::from_secs(10), async {
             let previous = self.idle.lock().unwrap().take();
             if let Some(mut conn) = previous
@@ -183,17 +189,43 @@ impl Session<'_> {
             self.endpoint.connect(self.tls).await
         })
         .await??;
+        if let Some(shared) = conn.share() {
+            *self.idle.lock().unwrap() = Some(shared);
+        }
         let progress = Progress::new(Duration::from_secs(30));
-        progress
-            .run(async {
-                let request = request.map(|bytes| progress.track(Full::new(bytes)).boxed_unsync());
-                let response = conn.send(self.endpoint, request).await?;
-                progress.restart();
-                let result = read(response.map(|body| progress.track(body).boxed_unsync())).await;
-                *self.idle.lock().unwrap() = Some(conn);
-                Ok(result)
-            })
-            .await?
+        let request = request.map(|bytes| progress.track(Full::new(bytes)).boxed_unsync());
+        let response = progress.run(conn.send(self.endpoint, request)).await??;
+        progress.restart();
+        Ok(Transfer {
+            response,
+            progress,
+            conn,
+            idle: &self.idle,
+        })
+    }
+}
+
+/// A response with a live connection and its original progress deadline.
+pub struct Transfer<'a> {
+    response: Response<Incoming>,
+    progress: Progress,
+    conn: Connection,
+    idle: &'a Mutex<Option<Connection>>,
+}
+
+impl Transfer<'_> {
+    pub async fn read<T, F: Future<Output = T>>(
+        self,
+        read: impl FnOnce(Response<Incoming>) -> F,
+    ) -> Result<T> {
+        let body = self
+            .response
+            .map(|body| self.progress.track(body).boxed_unsync());
+        let result = self.progress.run(read(body)).await?;
+        if matches!(self.conn.sender, Sender::Http1(_)) {
+            *self.idle.lock().unwrap() = Some(self.conn);
+        }
+        Ok(result)
     }
 }
 
@@ -207,12 +239,14 @@ enum Sender {
 
 struct Connection {
     sender: Sender,
-    driver: JoinHandle<()>,
+    driver: Arc<Driver>,
 }
 
-impl Drop for Connection {
+struct Driver(JoinHandle<()>);
+
+impl Drop for Driver {
     fn drop(&mut self) {
-        self.driver.abort();
+        self.0.abort();
     }
 }
 
@@ -223,7 +257,22 @@ impl Connection {
         let driver = tokio::spawn(async move {
             let _ = driver.await;
         });
-        Self { sender, driver }
+        Self {
+            sender,
+            driver: Arc::new(Driver(driver)),
+        }
+    }
+
+    fn share(&self) -> Option<Self> {
+        let sender = match &self.sender {
+            Sender::Http1(_) => return None,
+            Sender::Http2(sender) => Sender::Http2(sender.clone()),
+            Sender::Http3(sender) => Sender::Http3(sender.clone()),
+        };
+        Some(Self {
+            sender,
+            driver: self.driver.clone(),
+        })
     }
 
     async fn http1(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Result<Self> {
@@ -243,7 +292,7 @@ impl Connection {
         match &mut self.sender {
             Sender::Http1(sender) => sender.ready().await.is_ok(),
             Sender::Http2(sender) => sender.ready().await.is_ok(),
-            Sender::Http3(sender) => sender.ready() && !self.driver.is_finished(),
+            Sender::Http3(sender) => sender.ready() && !self.driver.0.is_finished(),
         }
     }
 

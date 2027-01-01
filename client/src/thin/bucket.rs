@@ -3,7 +3,7 @@
 
 use super::{
     ClientStore, Coverage, Entry, Error, Profile, Result,
-    net::{Input, stream},
+    net::{Input, start, stream},
 };
 use actual_trash_https::Session;
 use actual_trash_identity::pkh_kem;
@@ -14,6 +14,7 @@ use actual_trash_keys::{
     },
     tlog::{Hash, leaf_hash},
 };
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use std::collections::BTreeMap;
 
 pub(super) fn prefix(path: Prefix) -> String {
@@ -209,12 +210,27 @@ pub(super) async fn lookup(
     let base = format!("/bucket/{}/{root}", prefix(path));
     let mut entries = BTreeMap::new();
     let mut openings = bucket.openings();
+    // §10.3. Only the first round can overlap. Queue just the requests
+    // justified by distinct histories above the shared cutoff. Stream
+    // each body in rank order, even if a later response arrives first.
+    let mut first = FuturesOrdered::new();
+    for (end, position) in [1, 2, 4].into_iter().zip(bucket.positions()) {
+        if position <= covered {
+            break;
+        }
+        let url = format!("{base}/{end}");
+        first.push_back(async move { start(session, &url).await });
+    }
     let mut end = 1u128;
     while openings.newest_remaining() > covered {
         if end > 1u128 << 64 {
             return Err(Error::InvalidProof);
         }
-        stream(session, &format!("{base}/{end}"), async |input| {
+        let transfer = match first.next().await {
+            Some(result) => result?,
+            None => start(session, &format!("{base}/{end}")).await?,
+        };
+        stream(transfer, async |input| {
             for _ in end / 2..end {
                 if openings.newest_remaining() == 0 {
                     break;

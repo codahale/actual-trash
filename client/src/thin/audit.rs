@@ -93,7 +93,7 @@ pub(super) async fn audit(
             Identity::from(replay.entry.leaf.head),
             Identity::from(target.leaf.head)
         );
-        net::stream(session, &path, async |input| {
+        net::stream(net::start(session, &path).await?, async |input| {
             while !input.eof().await? {
                 let header = input.take(12).await?;
                 let length = u32::from_be_bytes(*header.first_chunk().unwrap()) as usize;

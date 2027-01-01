@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 secure-enclave = ["dep:cryptokit"]
-sync = ["actual-trash-https/transport", "dep:http-body-util", "dep:hyper"]
+sync = ["actual-trash-https/transport", "dep:http-body-util", "dep:hyper", "dep:futures-util"]
 fuzzing = ["sync"]
 
 [dependencies]
@@ -15,6 +15,7 @@ actual-trash-https.workspace = true
 actual-trash-identity.workspace = true
 actual-trash-keys = { path = "../keys" }
 actual-trash-messages.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 getrandom.workspace = true
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
@@ -28,7 +29,6 @@ cryptokit = { package = "cryptokit-rs", version = "=0.4.1", optional = true }
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 

@@ -3,7 +3,7 @@
 
 use super::{Deployment, Error, Hash, Result};
 use actual_trash_https::{
-    BINARY, Endpoint, Incoming, Session, SubmissionToken, TlsConnector, binary, connector,
+    BINARY, Endpoint, Incoming, Session, SubmissionToken, TlsConnector, Transfer, binary, connector,
 };
 use http_body_util::BodyExt;
 use hyper::{
@@ -202,13 +202,19 @@ pub(super) async fn get(session: &Session<'_>, path: &str, limit: usize) -> Resu
         .map_err(Error::Transport)?
 }
 
+pub(super) async fn start<'a>(session: &'a Session<'_>, path: &str) -> Result<Transfer<'a>> {
+    session
+        .start(request(path)?)
+        .await
+        .map_err(Error::Transport)
+}
+
 pub(super) async fn stream<T>(
-    session: &Session<'_>,
-    path: &str,
+    transfer: Transfer<'_>,
     consume: impl AsyncFnOnce(&mut Input) -> Result<T>,
 ) -> Result<T> {
-    session
-        .request(request(path)?, |response| async move {
+    transfer
+        .read(|response| async move {
             let mut input = Input::new(response, true)?;
             let value = consume(&mut input).await?;
             if !input.eof().await? {

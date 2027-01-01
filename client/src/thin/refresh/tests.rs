@@ -98,9 +98,14 @@ async fn remote_failures_warn_before_independent_work_and_preserve_its_warnings(
                 .await;
             if !bad_group {
                 let bucket = Identity::from_bytes(CERTS.bytes("group_bucket"));
-                origin
-                    .respond(&format!("/bucket/000000/{bucket}/1"), binary_response(""))
+                let mut replies = origin
+                    .first_round(&format!("/bucket/000000/{bucket}"), 3)
                     .await;
+                replies.remove(0).send(binary_response("")).unwrap();
+                // The failed first opening must cancel the other two reads.
+                for mut reply in replies {
+                    reply.closed().await;
+                }
             }
             // Withhold the independent proof until the caller has learned
             // of the failure. Waiting for the final result would deadlock.
