@@ -125,7 +125,7 @@ impl Storage {
         self.stamp = None;
     }
     pub(super) fn create(path: &Path, binding: Hash, profile: &Profile) -> Result<Self> {
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
