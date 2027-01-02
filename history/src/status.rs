@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{EncapsulationKey1024, Error, Identity, Statement, VerifyingKey87};
 
 /// Current state of a key history (HISTORY.md §5.2).
@@ -27,7 +29,7 @@ pub struct Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Current {
     Unknown,
-    Active(u64, Box<EncapsulationKey1024>),
+    Active(u64, Arc<EncapsulationKey1024>),
     Conflicted(u64),
     Revoked,
 }
@@ -54,17 +56,17 @@ impl Status {
         if statement.identity() != self.identity {
             return Err(Error::IdentityMismatch);
         }
-        let Some((sequence, key)) = statement.update() else {
+        let Some((sequence, key)) = statement.shared_update() else {
             self.current = Current::Revoked;
             return Ok(());
         };
         match &self.current {
-            Current::Active(n, current) if sequence == *n && key != current.as_ref() => {
+            Current::Active(n, current) if sequence == *n && key != current => {
                 self.current = Current::Conflicted(sequence);
             }
             Current::Active(n, _) | Current::Conflicted(n) if sequence <= *n => {}
             Current::Revoked => {}
-            _ => self.current = Current::Active(sequence, Box::new(key.clone())),
+            _ => self.current = Current::Active(sequence, Arc::clone(key)),
         }
         Ok(())
     }
@@ -102,6 +104,20 @@ impl Status {
 mod tests {
     use super::*;
     use crate::{DecapsulationKey1024, Event, SigningKey87};
+
+    #[test]
+    fn active_status_shares_the_statement_key() {
+        let owner = SigningKey87::from_seed(&[1; 32]).unwrap();
+        let dk = DecapsulationKey1024::from_seed(&[2; 64]).unwrap();
+        let event = Event::update(&owner, 0, dk.encapsulation_key()).unwrap();
+        let statement = event.statement();
+        let mut status = Status::new(statement.identity());
+        status.apply(statement).unwrap();
+
+        let (_, key) = statement.update().unwrap();
+        assert!(std::ptr::eq(status.encryption_key().unwrap(), key));
+        assert!(std::ptr::eq(status.clone().encryption_key().unwrap(), key));
+    }
 
     #[test]
     fn sender_policy_tracks_conflicts_and_recovery() {

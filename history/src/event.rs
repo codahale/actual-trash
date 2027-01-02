@@ -48,7 +48,11 @@ impl Statement {
 
     /// Sequence number and ML-KEM key for an update, or `None` for a revocation.
     pub fn update(&self) -> Option<(u64, &EncapsulationKey1024)> {
-        self.update.as_ref().map(|(n, ek)| (*n, ek.as_ref()))
+        self.shared_update().map(|(n, ek)| (n, ek.as_ref()))
+    }
+
+    pub(crate) fn shared_update(&self) -> Option<(u64, &Arc<EncapsulationKey1024>)> {
+        self.update.as_ref().map(|(n, ek)| (*n, ek))
     }
 }
 
