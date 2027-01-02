@@ -1,9 +1,9 @@
 # Actual Trash reference vectors
 
 All keys and randomness are public test data. The [generator](generate.py)
-uses Python and OpenSSL independently of the Rust implementation. All vectors
-follow [MESSAGES.md](../MESSAGES.md).
-The Rust tests check these frames with all three public receiver APIs
+uses Python and OpenSSL independently of the Rust implementation. The vectors
+cover [key histories](../HISTORY.md) and [messages](../MESSAGES.md).
+The Rust tests check encrypted messages with all three public receiver APIs
 (`decrypt`, `authenticate`, and `decrypt_reader`).
 
 Fields are hexadecimal bytes in wire order.
@@ -31,13 +31,19 @@ and two binary files per message. `body-<case>.bin` holds the `B`-byte encrypted
 body (chunks interleaved with inline postorder tree nodes). `message-<case>.bin`
 holds the complete frame, including header, body, padding, and trailer.
 
-## Keys and detached signatures
+## Keys, histories and detached signatures
 
 - `keys.txt` gives the 32-byte `ML-DSA-87` seed (`00 01 … 1f`), derived
   2,592-byte verification key `vk`, 64-byte identity hash `id = pkh_mldsa(vk)`,
   and two independent 64-byte `ML-KEM-1024` seeds (`kem_seed_0`, `kem_seed_1`)
   with derived encapsulation keys (`ek_0`, `ek_1`) and `pkh_kem` digests
   (`pkh_kem_0`, `pkh_kem_1`).
+- `history.txt` uses the same signing key and identifier as `keys.txt`.
+  It gives the ML-KEM seed and sequence number from
+  [HISTORY.md Appendix A](../HISTORY.md#appendix-a-conformance-examples).
+  For each of `update` and `revocation` it records the signing randomness
+  (`_rnd`), labeled statement digest (`_digest`), complete signed event
+  and SHA-512 checksum of the event (`_sha512`).
 - `sign-<n>.txt` uses the `keys.txt` identity key and a file of `n` bytes
   (1 MiB leaves). It records the public salt, `ML-DSA-87` signing randomness
   `rnd`, leaf hashes, root, and both encodings. Leaf, internal node, and

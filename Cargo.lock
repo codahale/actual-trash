@@ -6,6 +6,7 @@ version = 4
 name = "actual-trash-fuzz"
 version = "0.0.0"
 dependencies = [
+ "actual-trash-history",
  "actual-trash-messages",
  "libfuzzer-sys",
  "rayon",
@@ -24,6 +25,15 @@ dependencies = [
  "rpassword",
  "yubikit",
  "zeroize",
+]
+
+[[package]]
+name = "actual-trash-history"
+version = "0.1.0"
+dependencies = [
+ "actual-trash-identity",
+ "proptest",
+ "verified-garbage",
 ]
 
 [[package]]

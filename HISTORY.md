@@ -147,9 +147,9 @@ Eligibility is independent of other events. Gaps, conflicts, supersession, and r
 
 #### 5.1.4 Owner issuance rules
 
-The owner signs each statement with the ML-DSA signing credential corresponding to `vk`. The issuing device uses its local record of updates it has issued and authenticated updates it has observed for that key.
+The owner signs each statement with the ML-DSA signing credential corresponding to `vk`. Each issuing device maintains a local record of updates it has issued or authenticated for that key.
 
-- The initial sequence number may be any `Sequence` value. For each subsequent update, choose a number greater than the highest one known to the device. Gaps are permitted. If the maximum has been reached, §5.4 applies. Two devices can independently choose the same number. Retrying publication of an unchanged update uses its original sequence number.
+- If the device has neither issued nor authenticated an update for this key, it may choose any `Sequence` value. Otherwise, the device must choose a sequence number greater than the highest one in its record for each new update, even the first one it issues. Gaps are permitted. If the maximum has been reached, §5.4 applies. Two devices can independently choose the same number. Retrying publication of an unchanged update uses its original sequence number.
 - For routine rotation, the owner should generate a fresh ML-KEM key pair.
 - Possess the ML-KEM decapsulation key corresponding to each `ek` at issuance. The verifier checks the encapsulation key and the owner's signature. The event carries no proof of possession of the decapsulation key.
 - The owner may sign a revocation certificate at any time, including before the first update. Once the owner releases a certificate or learns that a valid certificate has been released, they cease issuing updates for that ML-DSA key.
@@ -199,7 +199,7 @@ An adversary with temporary signing access can issue an update at the maximum se
 The owner compares the visible history `H` with the independently recorded set of statements they expected to be published, `E`. Include a pre-signed revocation statement in `E` only once the owner intends to publish it.
 
 1. Identify missing statements (`E ∖ H`) and unexpected statements (`H ∖ E`) using statement equality (§5.1.2).
-2. Identify every sequence number at which distinct ML-KEM keys appear, including conflicts superseded by later updates.
+2. Identify every sequence number at which updates in `H` specify distinct ML-KEM keys, including conflicts superseded by later updates. A disagreement that appears only when combining `H` and `E` is reported through the missing and unexpected statements in step 1.
 3. Compare the status and any active ML-KEM key derived from `H` with those the owner expected.
 
 An unexpected statement warrants investigation even if the current status and encryption key match the owner's expectations. The audit covers only the history visible to the owner (§4.5). If the owner omits an intended publication from `E`, the audit cannot detect its absence and will flag it as unexpected if present.

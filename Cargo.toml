@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["fuzz", "hardware", "identity", "messages", "xtask"]
+members = ["fuzz", "hardware", "history", "identity", "messages", "xtask"]
 exclude = ["vendor/cryptokit-rs"]
-default-members = ["hardware", "identity", "messages"]
+default-members = ["hardware", "history", "identity", "messages"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+actual-trash-history = { path = "history" }
 actual-trash-identity = { path = "identity" }
 actual-trash-messages = { path = "messages" }
 clap = { version = "4", features = ["derive"] }

@@ -211,6 +211,24 @@ def keys(vk):
     )
 
 
+def history_vectors(vk, private_pem):
+    kem_seed = bytes(range(32, 96))
+    ek, _ = kem_keypair(kem_seed)
+    sequence = u64(0x0102030405060708)
+    fields = dict(id=pkh_mldsa(vk), kem_seed=kem_seed, sequence=sequence)
+    for name, statement, context, rnd in [
+        ("update", u8(0) + vk + sequence + ek, b"sig:history:encryption-key", bytes(range(96, 128))),
+        ("revocation", u8(1) + vk, b"sig:history:revocation", bytes(range(128, 160))),
+    ]:
+        d = h(KEY_PREFIX + b"hash:history:statement" + statement)
+        event = statement + sign(private_pem, KEY_PREFIX + context, d, rnd)
+        fields[f"{name}_rnd"] = rnd
+        fields[f"{name}_digest"] = d
+        fields[name] = event
+        fields[f"{name}_sha512"] = h(event)
+    return fields
+
+
 def tree_leaf(domain, salt, i, chunk):
     return h(LABEL + domain + b":leaf" + salt + u64(i) + u64(len(chunk)) + chunk)
 
@@ -559,6 +577,7 @@ def generate(output):
     vk_s, private_s = mldsa_keypair(SENDER_MLDSA_SEED)
     material = keys(vk_s)
     save("keys.txt", material)
+    save("history.txt", history_vectors(vk_s, private_s))
     save("layout.txt", layout_vectors())
     save("dem.txt", stream_vectors())
 

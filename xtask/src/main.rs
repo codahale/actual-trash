@@ -23,7 +23,7 @@ enum Task {
         /// Use the release profile.
         #[arg(long)]
         release: bool,
-        /// Override PROPTEST_CASES (default 64, or 16 for signing properties).
+        /// Override each property's default case count (PROPTEST_CASES).
         #[arg(long)]
         iterations: Option<usize>,
     },

@@ -1,0 +1,13 @@
+[package]
+name = "actual-trash-history"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+actual-trash-identity = { workspace = true, features = ["getrandom"] }
+verified-garbage.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
