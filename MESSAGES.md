@@ -23,7 +23,7 @@ Actual Trash is a post-quantum public-key protocol for signing and encrypting of
 - **Fixed suites.** Each version specifies its algorithms and encodings. Distinct protocol labels separate versions (§9).
 - **Post-quantum only.** The public-key algorithms are exclusively post-quantum (`ML-KEM-1024` and `ML-DSA-87`). CNSA 2.0 [CNSA2] guides the choice of security level and symmetric primitives but is not a compliance requirement.
 - **Standard primitives.** Use standard primitives wherever possible.
-- **Decoupled identity and confidentiality.** An `ML-DSA-87` verification key `vk` (2,592 bytes)—identified compactly by its 64-byte `SHA-512` hash `id = pkh_mldsa(vk)`—identifies a participant independently of `ML-KEM-1024` confidentiality keys, so signing and encryption keys can be rotated and managed separately. Both encrypted messages and detached signatures carry the sender's full `vk_S` so receivers holding only the 64-byte `id_S` can verify signatures and discover `vk_S` offline.
+- **Decoupled identity and confidentiality.** The [identity](IDENTITY.md) of a participant depends only on their `ML-DSA-87` verification key `vk`. A participant can rotate `ML-KEM-1024` confidentiality keys without changing their identity. Both encrypted messages and detached signatures carry the sender's full `vk_S` so receivers holding only the 64-byte `id_S` can verify signatures and discover `vk_S` offline.
 - **Signcryption.** Sign every encrypted message once under `sk_S` and encrypt the file once, regardless of the number of recipient keys.
 - **Metadata privacy.** To an outside observer, a complete encrypted message should look like random bytes of the same length. Hide other recipients' identities and their exact number from each recipient, subject to Padmé padding of recipient counts and message lengths (§§2.3, 2.5, 5.1).
 - **Authenticated random access and streaming.** On seekable input, verify and decrypt encrypted byte ranges—or verify detached file ranges—in `O(log n)` tree lookups without reading the whole message or file. Indexed detached signatures also verify leaves incrementally on a non-seekable pipe.
@@ -176,7 +176,7 @@ MAX_MESSAGE           = 285873023221760  ; 65·2^42 (260 TiB), Padmé(M) at s = 
 
 ; Domain-separation helpers
 Label(purpose)        = NAME ‖ "-v1 " ‖ purpose            ; protocol v1 operations
-pkh_mldsa(vk)         = SHA-512(NAME ‖ " hash:mldsa-key" ‖ vk)
+pkh_mldsa(vk)         = key_id(vk)                        ; IDENTITY.md
 pkh_kem(ek)           = SHA-512(NAME ‖ " hash:kem-key"   ‖ ek)
 ```
 
@@ -190,7 +190,7 @@ All `purpose` strings passed to `Label(...)` follow a `<role>:<name>` hierarchy 
 | HKDF | `Label("kdf:chunk")` | Chunk header and body keys (§5.3) |
 | HKDF | `Label("kdf:tree")` | Segmented inline tree-node CTR key (§5.3) |
 | HKDF | `Label("kdf:trailer")` | Trailer GCM key (§5.3) |
-| SHA-512 | `NAME ‖ " hash:mldsa-key"` | Verification key hash `pkh_mldsa(vk)` (unversioned, §4.2) |
+| SHA-512 | [Identity label](IDENTITY.md#key-identifier) | Verification key hash `pkh_mldsa(vk)` (unversioned, §4.2) |
 | SHA-512 | `NAME ‖ " hash:kem-key"` | Encapsulation key hash `pkh_kem(ek)` (unversioned, §4.2) |
 | SHA-512 | `Label("hash:recipients")` | Recipient region digest `H_R` (§5.4) |
 | SHA-512 | `Label("hash:body:leaf")` | Encrypted body Merkle tree leaf hash (§§3.3, 5.3) |
@@ -281,9 +281,10 @@ This specification treats `ML-DSA-87` and `ML-KEM-1024` keys abstractly by the c
 
 ### 4.2 Public-key hashes
 
+This specification uses `pkh_mldsa(vk)` to denote the shared `key_id(vk)` function defined in [IDENTITY.md](IDENTITY.md#key-identifier). For ML-KEM encapsulation keys, the message protocol uses the following hash.
+
 ```
-pkh_mldsa(vk) = SHA-512(NAME ‖ " hash:mldsa-key" ‖ vk)
-pkh_kem(ek)   = SHA-512(NAME ‖ " hash:kem-key"   ‖ ek)
+pkh_kem(ek) = SHA-512(NAME ‖ " hash:kem-key" ‖ ek)
 ```
 
 Both hashes are unversioned so keys and identity hashes remain stable across versions using the same algorithm suite (§9).
